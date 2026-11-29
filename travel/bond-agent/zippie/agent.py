@@ -24,6 +24,7 @@ from zippie import (
     shaper,
     status_doc,
     telemetry,
+    tunnel,
     wifi,
     # Re-exported: tests patch station_info as agent.wifi_uci, and the roster's
     # real host adapter reads that same module at call time.
@@ -47,6 +48,7 @@ from zippie.models import (
     PolicyConfig,
 )
 from zippie.pairing import PairingRequests
+from zippie.route_tunnels import RouteTunnels
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, UsageStore
 from zippie.leg_roster import DynamicChange, LegRoster
@@ -573,11 +575,9 @@ class BondAgent:
         # flapping upstream cannot turn into a DHCP renew storm.
         self._renew_last: dict[str, float] = {}
         self._renew_cooldown_s = 30.0
-        # Escalation ladder per uplink: a renew that does not restore the
-        # default within a loop pass or two escalates to a netifd bounce
-        # (GL's multi-WAN daemon owns the route and ignores mere renews -
-        # measured live 2026-07-30). Keyed by physical ifname.
-        self._heal_state: dict[str, dict] = {}
+        # The tick can escalate to a bounce. Its state is separate from the
+        # monitor thread's renews.
+        self._route_tunnels = RouteTunnels(self.config, heal_cooldown_s=self._renew_cooldown_s)
         # Anti-flap membership gate (join_streak_min): paths that failed must
         # rebuild a healthy streak before rejoining; tracked here, not in the
         # pure policy layer, because it is stateful across loop passes.
@@ -607,6 +607,15 @@ class BondAgent:
             self.config.policy.resolver_kick_service,
             min_interval_s=self.config.policy.resolver_kick_min_interval_s,
         )
+        # Local resolver watchdog (#132). Runs on the control loop cadence but
+        # only checks every 30s; a stopped nextdns or a silent port 53 for two
+        # consecutive checks restarts it through _resolver above.
+        self._resolver_watchdog = net.ResolverWatchdog(
+            self._resolver,
+            interval_s=30.0,
+            query_timeout_s=2.0,
+            cooldown_s=300.0,
+        )
         # A bond with one dying leg beats an idle healthy WAN, and takes the
         # LAN with it (#124). See BondStanddown and _install_default_route.
         self._standdown = BondStanddown(self.config.policy)
@@ -626,6 +635,19 @@ class BondAgent:
         if roster is None:
             roster = self.__dict__["_leg_roster"] = LegRoster(leg_store=None)
         return roster
+
+    @property
+    def resolver_watchdog(self):
+        """The local resolver watchdog. Lazily created so an agent built with
+        object.__new__ (common in predicate tests) does not AttributeError."""
+        wd = self.__dict__.get("_resolver_watchdog")
+        if wd is None:
+            wd = self.__dict__["_resolver_watchdog"] = net.ResolverWatchdog(None)
+        return wd
+
+    @resolver_watchdog.setter
+    def resolver_watchdog(self, value):
+        self.__dict__["_resolver_watchdog"] = value
 
     # The roster's state under the names the console seam, the status document
     # and the tests already use. Assigning one replaces the roster's.
@@ -957,12 +979,12 @@ class BondAgent:
             table="off",
             fwmark=None,
         )
-        if not net.dry_run() and not self._tunnel_is_live(PACKET_IFACE):
-            try:
-                net.wg_quick_up(str(conf), PACKET_IFACE, address=addr, mtu=mtu)
-            except net.NetError as exc:
-                log.error("packet-mode tunnel %s failed to come up: %s", PACKET_IFACE, exc)
-                raise
+        try:
+            started = tunnel.bring_up_if_needed(conf, PACKET_IFACE, address=addr, mtu=mtu)
+        except net.NetError as exc:
+            log.error("packet-mode tunnel %s failed to come up: %s", PACKET_IFACE, exc)
+            raise
+        if started:
             # Only here, and only after the interface was actually created:
             # the shaper is attached to the link, so a new link has no shaper
             # no matter what uci says. Never raises - the bond coming up
@@ -1279,199 +1301,25 @@ class BondAgent:
         return self._resolve_home_ip() or host
 
     def _ensure_path_tunnel(self, idx: int, path: PathRuntime, host: str) -> None:
-        """Reconcile ONE leg: decide what its tunnel should be, then make it so.
-
-        Raises nothing. A leg that cannot be built is a DOWN leg carrying the
-        reason, not a failed pass - see ensure_tunnels on why that containment
-        is the point.
-        """
-        # Named before any early return. wg_iface is how the rest of the agent
-        # refers to this leg's tunnel (teardown, counters, the console), and a
-        # leg being unusable this pass does not change what its tunnel is
-        # called.
-        path.wg_iface = self._wg_iface(path)
-
-        identity = self._path_identity(path)
-        if identity is None:
-            path.state = PathState.DOWN
-            path.last_error = "missing per-path WireGuard key/address (re-import client bundle)"
-            return
-        if not path.interface:
-            # No uplink matched, so there is nothing to dial over. A tunnel
-            # left from an earlier pass has to go: it would hold a socket on an
-            # interface the agent no longer believes it owns.
-            self._teardown_path(path)
-            path.state = PathState.DOWN
-            return
-
-        conf = self._write_path_conf(idx, path, host, identity)
-        if not self._bring_up_path_tunnel(path, conf):
-            return
-        self._pin_endpoint_route(host, path, idx)
-
-    def _path_identity(self, path: PathRuntime) -> tuple[str, str] | None:
-        """This leg's WireGuard key and inner address, or None if unknowable.
-
-        Pure decision, no side effects: what the tunnel SHOULD be, separate
-        from anything that builds it.
-
-        Per-leg material wins over the top-level pair because home issues one
-        peer per leg; the top-level pair is the older single-peer layout and
-        only fills gaps. None means no client bundle has been imported for this
-        leg, and a conf written without a key produces an interface that
-        exists, never handshakes, and is read as a live tunnel by every later
-        pass - so the leg is refused rather than half-built.
-        """
-        priv = path.config.private_key or self.config.private_key
-        addr = path.config.address_cidr or self.config.home.address_cidr
-        if not priv or not addr:
-            return None
-        return priv, addr
-
-    def _leg_dns(self, idx: int) -> list[str]:
-        """Only the first leg may install the resolver.
-
-        wg-quick rewrites resolv.conf per interface, so if every leg claimed
-        DNS the last one up would win and teardown order would silently decide
-        which resolver the router uses.
-        """
-        return self.config.home.dns if idx == 0 else []
-
-    def _write_path_conf(
-        self, idx: int, path: PathRuntime, host: str, identity: tuple[str, str]
-    ) -> Path:
-        """Write this leg's wg config and say where it landed.
-
-        `table = off` because routes belong to the agent's own policy pass;
-        wg-quick installing its own would race the multipath route this tunnel
-        is meant to be a nexthop of.
-
-        The fwmark is per leg and is what lets every tunnel dial the SAME home
-        endpoint down a DIFFERENT link. Sharing one, they fight over a single
-        /32 and all but one never handshake (live, 2026-07-27).
-        """
-        priv, addr = identity
-        conf = self._conf_path(path)
-        net.write_wg_config(
-            str(conf),
-            private_key=priv,
-            address=addr,
-            dns=self._leg_dns(idx),
-            peer_public_key=self.config.home.server_public_key,
-            endpoint=f"{host}:{path.port or self.config.home.ports[0]}",
-            allowed_ips=self.config.home.allowed_ips,
-            keepalive=self.config.home.persistent_keepalive,
-            mtu=path.config.mtu,
-            table="off",
-            fwmark=self._fwmark_for(idx),
+        self._route_tunnels.reconcile_leg(
+            idx,
+            path,
+            host,
+            wg_iface=self._wg_iface(path),
+            conf_path=self._conf_path,
+            tear_down=self._teardown_path,
+            pin_endpoint=self._pin_endpoint_route,
         )
-        return conf
-
-    def _bring_up_path_tunnel(self, path: PathRuntime, conf: Path) -> bool:
-        """Raise this leg's tunnel unless it is already carrying.
-
-        Answers "is this tunnel fit to have a route pinned to it". False means
-        it is not AND the reason is already recorded on the path, so the caller
-        only has to skip it.
-        """
-        if net.dry_run() or self._tunnel_is_live(path.wg_iface):
-            return True
-        try:
-            # address/mtu passed explicitly: the native path (OpenWrt, no
-            # wg-quick) applies them with `ip`, since `wg setconf` cannot. The
-            # address is the LEG'S OWN, never the home fallback the conf may
-            # have used - applying a borrowed one would put a second peer's
-            # inner source on this interface, which home silently drops.
-            net.wg_quick_up(
-                str(conf),
-                path.wg_iface,
-                address=path.config.address_cidr or None,
-                mtu=path.config.mtu,
-            )
-        except net.NetError as exc:
-            path.last_error = str(exc)
-            path.state = PathState.DOWN
-            log.error("wg up failed for %s: %s", path.name, exc)
-            return False
-        return True
-
-    @staticmethod
-    def _tunnel_is_live(iface: str) -> bool:
-        """Existing AND up, not merely existing.
-
-        A bring-up that died halfway (setconf timeout, 2026-08-02) leaves the
-        interface present but DOWN, and an existence-only check reads that
-        wreck as a live tunnel on every later pass - the leg stays DEGRADED
-        until a human restarts the agent. Not-up means rebuild.
-        """
-        return Path(f"/sys/class/net/{iface}").exists() and net.link_is_up(iface)
-
-    def _fwmark_for(self, idx: int) -> int:
-        return self.config.fwmark_base + idx
-
-    def _table_for(self, idx: int) -> int:
-        return self.config.table_base + idx
 
     def _pin_endpoint_route(self, host: str, path: PathRuntime, idx: int) -> None:
-        """Give this tunnel its own link, via fwmark + a private table.
-
-        Every tunnel dials the SAME home endpoint. The previous approach wrote
-        `<endpoint>/32 via <this link's gw>` into the MAIN table, so tunnel N+1
-        simply overwrote tunnel N and all outer packets left down one link --
-        the others could never handshake. Live on 2026-07-27, pb0 sat at
-        handshake=NEVER with rx=0 because pb1 had claimed the shared route.
-
-        WireGuard stamps this tunnel's encrypted packets with its FwMark; the
-        rule below steers exactly those into a table whose only entry is this
-        link's default route. Nothing is shared, so nothing contends.
-        """
-        if not path.interface:
-            return
-        mark = self._fwmark_for(idx)
-        table = self._table_for(idx)
-        gw = self._default_gw(path.interface)
-        if not net.pin_link_table(table, path.interface, gw):
-            # An empty private table means this tunnel's marked packets have
-            # nowhere to go. Say so on the path rather than letting it read as
-            # a mysterious no-handshake.
-            path.last_error = (
-                f"no route in table {table} for {path.interface} (gateway {gw or 'not found'})"
-            )
-            if gw is None:
-                self._heal_uplink(path.interface)
-            return
-        net.ip_rule_ensure(mark, table)
-
-        # Belt and braces: also resolve the endpoint so a failure here surfaces
-        # as a path error rather than a silent no-handshake.
-        try:
-            net.resolve_host(host)
-        except net.NetError as exc:
-            path.last_error = str(exc)
+        self._route_tunnels.pin_endpoint(host, path, idx)
 
     def _heal_uplink(self, ifname: str) -> None:
-        """Escalating recovery for a bound uplink with no usable gateway.
+        self._route_tunnels.heal_uplink(ifname)
 
-        Ladder: renew (cheap, fixes plain-netifd cases) -> bounce (what
-        `ifup` does; required on GL where the multi-WAN daemon owns the
-        default route and ignores renews) -> cooldown. Driven from the
-        control loop's pin failures, so the event thread never blocks and a
-        healthy interface is never touched.
-        """
-        now = time.monotonic()
-        st = self._heal_state.setdefault(ifname, {"stage": 0, "at": 0.0})
-        if net.link_has_default(ifname):
-            self._heal_state.pop(ifname, None)
-            return
-        if now - st["at"] < self._renew_cooldown_s:
-            return
-        st["at"] = now
-        if st["stage"] == 0:
-            st["stage"] = 1
-            net.netifd_renew(ifname)
-        else:
-            st["stage"] = 0
-            net.netifd_bounce(ifname)
+    @property
+    def _heal_state(self) -> dict[str, dict]:
+        return self._route_tunnels.heal_state
 
     def _default_gw(self, iface: str) -> str | None:
         """Delegates to net.link_gateway, which is scoped to the interface.
@@ -1484,9 +1332,7 @@ class BondAgent:
         return net.link_gateway(iface)
 
     def _teardown_path(self, path: PathRuntime) -> None:
-        conf = self._conf_path(path)
-        if conf.exists() or net.dry_run():
-            net.wg_quick_down(str(conf), path.wg_iface)
+        self._route_tunnels.tear_down(self._conf_path(path), path.wg_iface)
 
     def _on_uplink_addr_loss(self, ifname: str) -> None:
         """A bonded uplink just lost its IPv4 address: withdraw it NOW.
@@ -2987,13 +2833,14 @@ class BondAgent:
         The transport's stats are read ONCE and shared by the `transport` and
         `economy` blocks, so the two cannot disagree within one document.
         """
+        build_data = build.build_info(config_sha256=self.config_meta.get("sha256"))
         with self._lock:
             transport = getattr(self, "_transport", None)
             stats = transport.stats_dict() if transport is not None else None
             totals = self._link_totals()
             return status_doc.StatusSnapshot(
                 version=__version__,
-                build=build.build_info(config_sha256=self.config_meta.get("sha256")),
+                build=build_data,
                 mode=self.config.policy.mode.value,
                 datapath=self.config.policy.datapath.value,
                 transport_stats=stats,
@@ -3009,6 +2856,31 @@ class BondAgent:
                 addr_monitor_alive=self.addr_monitor.alive,
                 addr_monitor_restarts=self.addr_monitor.restarts,
                 resolver_kicks=self._resolver.kicks,
+                resolver_watchdog_last_check=(
+                    self.resolver_watchdog.last_check
+                    if getattr(self, "resolver_watchdog", None) is not None
+                    else None
+                ),
+                resolver_watchdog_restarts=(
+                    self.resolver_watchdog.restarts
+                    if getattr(self, "resolver_watchdog", None) is not None
+                    else 0
+                ),
+                resolver_watchdog_consecutive_failures=(
+                    self.resolver_watchdog.consecutive_failures
+                    if getattr(self, "resolver_watchdog", None) is not None
+                    else 0
+                ),
+                resolver_watchdog_last_result=(
+                    self.resolver_watchdog.last_result
+                    if getattr(self, "resolver_watchdog", None) is not None
+                    else None
+                ),
+                resolver_watchdog_last_failure=(
+                    self.resolver_watchdog.last_failure
+                    if getattr(self, "resolver_watchdog", None) is not None
+                    else None
+                ),
                 standdown=self._standdown.standing_down,
                 standdowns=self._standdown.standdowns,
                 standdown_recoveries=self._standdown.recoveries,
@@ -3629,6 +3501,34 @@ class BondAgent:
             log.warning("could not persist console token: %s", exc)
         return token
 
+    def discovery_roster(self) -> list[dict[str, Any]]:
+        """Return the discovery roster for peer verification.
+
+        Each entry has client_id and key_hex (the discovery key derived from
+        the pairing key). All dynamic legs share the same pairing key (the
+        console token), so they share the same discovery key. Client IDs are
+        assigned sequentially based on dynamic leg names.
+        """
+        token = self.console_token()
+        # Derive discovery key from pairing key (console token).
+        # PeerDiscoveryKey in Go: HMAC-SHA256(pairing_key, "zippie/peer-proof/v1")
+        import hashlib
+        import hmac
+
+        pairing_key = token.encode("utf-8")
+        peer_domain = b"zippie/peer-proof/v1"
+        discovery_key = hmac.new(pairing_key, peer_domain, hashlib.sha256).digest()
+        discovery_key_hex = discovery_key.hex()
+
+        # Assign client IDs to dynamic legs sequentially by name.
+        roster = []
+        dynamic_legs = []
+        with self.dynamic._lock:
+            dynamic_legs = sorted(self.dynamic._legs.values(), key=lambda leg: leg.name)
+        for idx, _ in enumerate(dynamic_legs, start=1):
+            roster.append({"client_id": idx, "key_hex": discovery_key_hex})
+        return roster
+
     def set_leg_fields(self, name: str, fields: dict[str, Any]) -> dict[str, Any]:
         """Apply an operator edit and make it take effect immediately.
 
@@ -3664,7 +3564,9 @@ class BondAgent:
     def start_dashboard(self) -> None:
         # The console reaches the agent only through console.ConsoleSeam, which
         # this class satisfies as it stands (#374).
-        _install_dashboard_listeners(self, console.make_handler(self))
+        _install_dashboard_listeners(
+            self, console.make_handler(self, device_records=self.config.dashboard_device_records)
+        )
 
     def stop_dashboard(self) -> None:
         for server in (self._https, self._http):
@@ -3754,6 +3656,13 @@ class BondAgent:
         # same as no signal at all. Cached behind a TTL, so this is a dict
         # lookup on all but one tick in five minutes.
         self._resolve_home_ip()
+        wd = getattr(self, "_resolver_watchdog", None)
+        if wd is not None:
+            try:
+                if wd.run_once(force=False):
+                    self.telemetry.emit_count("resolver_watchdog_restart", 1, [])
+            except Exception:  # noqa: BLE001
+                log.exception("resolver watchdog tick failed")
         self.write_status_file()
         self.telemetry.emit_status(self.status_dict())
 

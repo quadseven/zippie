@@ -40,6 +40,12 @@ final class BondModel: ObservableObject {
     /// Leg order, held stable so a leg does not change colour when another
     /// joins or leaves mid-drive.
     @Published private(set) var seriesOrder: [String] = []
+    /// Verified peers discovered on the local network. Updated from
+    /// PeerDiscoveryService events; only verified peers are published.
+    @Published private(set) var nearbyPeers: [VerifiedPeer] = []
+    /// Maps the Bonjour service name to the verified peer, so a vanished
+    /// event (which only carries the service name) can remove the right peer.
+    private var nearbyPeerByServiceName: [String: VerifiedPeer] = [:]
 
     private let defaults: UserDefaults
     private var ticker: AnyCancellable?
@@ -53,13 +59,63 @@ final class BondModel: ObservableObject {
     /// router holds and no more.
     private static let seriesCap = 720
 
+    /// The Bonjour name this companion browses under.
+    private static let discoveryServiceName = "zippie-companion"
+
+    private let peerDiscovery: PeerDiscoveryService
+    private var peerDiscoveryTask: Task<Void, Never>?
+
     init(defaults: UserDefaults? = RelayConfiguration.sharedDefaults) {
         self.defaults = defaults ?? .standard
+
+        // Browse only: the phone holds no discovery proof of its own, so it
+        // has no TXT record a peer could verify and advertises nothing.
+        let config = PeerDiscoveryService.Config(
+            serviceName: Self.discoveryServiceName,
+            listenPort: UInt16(clamping: Settings.listenPort)
+        )
+        self.peerDiscovery = PeerDiscoveryService(
+            config: config,
+            verifier: GoPeerVerifier(),
+            browser: NWBrowserAdapter()
+        )
+
         // One second: fast enough that a share bar animating reads as live,
         // slow enough that a mounted phone is not redrawing constantly.
         ticker = Timer.publish(every: 1, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in Task { await self?.refresh() } }
+
+        startPeerDiscovery()
+    }
+
+    deinit {
+        peerDiscoveryTask?.cancel()
+        peerDiscovery.stop()
+    }
+
+    private func startPeerDiscovery() {
+        peerDiscovery.start()
+        peerDiscoveryTask = Task { [weak self] in
+            for await event in await self?.peerDiscovery.events ?? AsyncStream<PeerEvent>.makeStream().0 {
+                await self?.handlePeerEvent(event)
+            }
+        }
+    }
+
+    private func handlePeerEvent(_ event: PeerEvent) async {
+        switch event {
+        case .discovered(let peer, let serviceName):
+            if !nearbyPeers.contains(where: { $0.clientID == peer.clientID }) {
+                nearbyPeers.append(peer)
+                nearbyPeers.sort { $0.clientID < $1.clientID }
+            }
+            nearbyPeerByServiceName[serviceName] = peer
+        case .vanished(let name):
+            if let peer = nearbyPeerByServiceName.removeValue(forKey: name) {
+                nearbyPeers.removeAll { $0.clientID == peer.clientID }
+            }
+        }
     }
 
     func refresh() async {
@@ -291,11 +347,7 @@ final class BondModel: ObservableObject {
             for url in urls {
                 group.addTask {
                     if case let .success(s) = await BondStatusClient.fetch(
-                        url: url, timeout: timeout,
-                        // Traced, not .shared: dd-sdk-ios cannot instrument a
-                        // session with no delegate, so tracing the shared one
-                        // is configured-but-inert.
-                        session: Observability.tracedSession) {
+                        url: url, timeout: timeout) {
                         return s
                     }
                     return nil
@@ -332,8 +384,7 @@ final class BondModel: ObservableObject {
             // window we pay for.
             let cursor = series.compactMap(\.t).max()
             if case let .success(s) = await BondSeriesClient.fetch(
-                url: url, since: cursor, timeout: 6,
-                session: Observability.tracedSession) {
+                url: url, since: cursor, timeout: 6) {
                 let fresh = s.points ?? []
                 // An empty incremental response means nothing new, NOT that the
                 // history vanished - replacing on empty would blank the chart

@@ -1,4 +1,4 @@
-"""The console: listeners, TLS, the write token check, and the request routes.
+"""The console: listeners, TLS, write authorization, and the request routes.
 
 Moved out of BondAgent.start_dashboard (#374), where the handler was a class
 defined inside the method and closed over the whole agent. Nothing here reaches
@@ -8,14 +8,16 @@ fake in a test without building a BondAgent.
 READS ARE OPEN AND WRITES ARE NOT. The status page is what people look at, and
 gating it would mean pasting a token into a phone before you could see whether
 your internet works. Announce, withdraw, pairing approval and leg edits change
-what the router dials, so they need the bearer token.
+what the router dials, so they require a trusted device or the legacy bearer token.
 """
 
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import logging
+import re
 import secrets
 import ssl
 import threading
@@ -63,6 +65,25 @@ class ConsoleSeam(Protocol):
 
     def series_payload(self, since: int | None) -> dict[str, Any]: ...
 
+    def discovery_roster(self) -> list[dict[str, Any]]: ...
+
+
+def encode_body(raw: bytes, accept_encoding: str | None) -> tuple[bytes, str | None]:
+    """Gzip `raw` when the client accepts it and the body is large enough.
+
+    Returns (body, content_encoding) where content_encoding is None for plain
+    bytes - the caller only sets the header when there is one, because a
+    `Content-Encoding: identity` header is legal but pointless.
+    """
+    if not accept_encoding or "gzip" not in accept_encoding.lower():
+        return raw, None
+    if len(raw) < GZIP_MIN_BYTES:
+        return raw, None
+    # mtime=0: without it gzip stamps the current time into the header, so two
+    # identical payloads produce different bytes and nothing downstream can
+    # cache or compare them.
+    return gzip.compress(raw, mtime=0), "gzip"
+
 
 def encode_json_body(payload: Any, accept_encoding: str | None):
     """Serialise `payload`, gzipping it when the client said it could.
@@ -79,14 +100,7 @@ def encode_json_body(payload: Any, accept_encoding: str | None):
     s over the tailnet before this, against 0.74 s for /api/status (#43).
     """
     raw = json.dumps(payload).encode("utf-8")
-    if not accept_encoding or "gzip" not in accept_encoding.lower():
-        return raw, None
-    if len(raw) < GZIP_MIN_BYTES:
-        return raw, None
-    # mtime=0: without it gzip stamps the current time into the header, so two
-    # identical payloads produce different bytes and nothing downstream can
-    # cache or compare them.
-    return gzip.compress(raw, mtime=0), "gzip"
+    return encode_body(raw, accept_encoding)
 
 
 def _dashboard_tls_context(config: AgentConfig) -> ssl.SSLContext | None:
@@ -94,12 +108,47 @@ def _dashboard_tls_context(config: AgentConfig) -> ssl.SSLContext | None:
         config.dashboard_tls_port,
         config.dashboard_tls_cert,
         config.dashboard_tls_key,
+        client_ca=config.dashboard_client_ca,
+        device_records=config.dashboard_device_records,
     ):
         return None
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(config.dashboard_tls_cert, config.dashboard_tls_key)
+    if config.dashboard_client_ca:
+        context.load_verify_locations(cafile=config.dashboard_client_ca)
+        context.verify_mode = ssl.CERT_OPTIONAL
     return context
+
+
+def _device_id(records_path: str, certificate: bytes) -> str | None:
+    """Look up the verified TLS leaf in the current home-provisioned snapshot."""
+    try:
+        snapshot = json.loads(Path(records_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        log.warning("console could not read device authorization records")
+        return None
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+        return None
+    devices = snapshot.get("devices")
+    if not isinstance(devices, list):
+        return None
+    fingerprint = hashlib.sha256(certificate).hexdigest()
+    records = [device for device in devices if isinstance(device, dict)]
+    matches = [device for device in records if device.get("fingerprint_sha256") == fingerprint]
+    if len(matches) != 1:
+        return None
+    record = matches[0]
+    identity = record.get("device_id")
+    if (
+        record.get("status") != "active"
+        or record.get("migration_status") not in ("migrated", "not_migrated")
+        or not isinstance(identity, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", identity)
+        or any(other is not record and other.get("device_id") == identity for other in records)
+    ):
+        return None
+    return identity
 
 
 # A TLS handshake must not run in the accept loop. Wrapping the LISTENING
@@ -228,7 +277,7 @@ def _announce_host_for(body: dict, source: str, warned: dict, name: str) -> str:
         if warned.get(name) != claimed:
             warned[name] = claimed
             log.warning(
-                "leg %s announced host %s but reached us from %s - dialling %s, "
+                "leg %r announced host %r but reached us from %s - dialing %s, "
                 "the address that demonstrably works (#252). A phone on two "
                 "networks offers the wrong one.",
                 name or "<unnamed>",
@@ -253,27 +302,77 @@ def _token_matches(authorization: str | None, token: str) -> bool:
     return secrets.compare_digest(offered, token)
 
 
-def _dashboard_html() -> str:
-    candidates = [
-        Path(__file__).resolve().parents[3] / "dashboard" / "static" / "index.html",
-        Path("/opt/zippie/dashboard/static/index.html"),
-        Path("/usr/share/zippie/index.html"),
-    ]
-    for here in candidates:
-        if here.is_file():
-            return here.read_text(encoding="utf-8")
-    return """<!doctype html><html><body><h1>Zippie</h1>
+_FALLBACK_HTML = """<!doctype html><html><body><h1>Zippie</h1>
 <pre id=o>loading</pre>
 <script>
 async function t(){const j=await (await fetch('/api/status')).json();
 o.textContent=JSON.stringify(j,null,2)} t(); setInterval(t,1000)
 </script></body></html>"""
 
+_DASHBOARD_CANDIDATES = (
+    Path(__file__).resolve().parents[3] / "dashboard" / "static" / "index.html",
+    Path("/opt/zippie/dashboard/static/index.html"),
+    Path("/usr/share/zippie/index.html"),
+)
+
+_DASHBOARD_CACHE_LOCK = threading.Lock()
+_DASHBOARD_CACHE: tuple[tuple[str, int, int], bytes, bytes | None, str] | None = None
+
+
+def _etag_matches(header: str | None, etag: str) -> bool:
+    """True when an If-None-Match header matches `etag`."""
+    if not header:
+        return False
+    target = etag.strip()
+    for part in header.split(","):
+        tag = part.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == target:
+            return True
+    return False
+
+
+def _dashboard_asset() -> tuple[bytes, bytes | None, str]:
+    """Return `(raw_bytes, gzipped_bytes_or_none, etag)` for the dashboard HTML.
+
+    Cached by `(path, st_mtime_ns, st_size)` so repeated page loads avoid
+    re-reading and re-compressing index.html on the router.
+    """
+    global _DASHBOARD_CACHE
+    chosen: Path | None = None
+    key: tuple[str, int, int] = ("<fallback>", 0, len(_FALLBACK_HTML))
+    for here in _DASHBOARD_CANDIDATES:
+        try:
+            st = here.stat()
+        except OSError:
+            continue
+        if here.is_file():
+            chosen = here
+            key = (str(here), st.st_mtime_ns, st.st_size)
+            break
+
+    with _DASHBOARD_CACHE_LOCK:
+        if _DASHBOARD_CACHE is not None and _DASHBOARD_CACHE[0] == key:
+            return _DASHBOARD_CACHE[1], _DASHBOARD_CACHE[2], _DASHBOARD_CACHE[3]
+
+    raw = chosen.read_bytes() if chosen is not None else _FALLBACK_HTML.encode("utf-8")
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    gz, enc = encode_body(raw, "gzip")
+    gz_bytes = gz if enc == "gzip" else None
+
+    with _DASHBOARD_CACHE_LOCK:
+        _DASHBOARD_CACHE = (key, raw, gz_bytes, etag)
+    return raw, gz_bytes, etag
+
 
 class ConsoleHandler(BaseHTTPRequestHandler):
     """The console's routes. make_handler binds a seam to a subclass of it."""
 
     seam: ConsoleSeam
+    device_records: str
     # Which host each leg last CLAIMED, when that differed from where its
     # announce came from (#252). Only for de-duplicating the warning: a
     # phone renews every 15s and one line per renewal would bury it. Set per
@@ -299,7 +398,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         # file sits on a router whose filesystem is readable by
         # anything that gets a shell.
         log.warning(
-            "console refused %s %s from %s: %d %s",
+            "console refused %s %s from %s: %d %r",
             self.command,
             self.path,
             self.client_address[0],
@@ -313,8 +412,21 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _authed(self) -> bool:
-        return _token_matches(self.headers.get("Authorization"), self.seam.console_token())
+    def _write_actor(self, *, legacy_pairing: bool = False) -> str | None:
+        if self.device_records and isinstance(self.connection, ssl.SSLSocket):
+            certificate = self.connection.getpeercert(binary_form=True)
+            if certificate:
+                identity = _device_id(self.device_records, certificate)
+                if identity is not None:
+                    return f"device:{identity}"
+                self._reject(403, "client certificate is not authorized")
+                return None
+        if legacy_pairing or _token_matches(
+            self.headers.get("Authorization"), self.seam.console_token()
+        ):
+            return self.client_address[0]
+        self._reject(401, "bad or missing bearer token")
+        return None
 
     def _json_body(self) -> dict | None:
         try:
@@ -332,7 +444,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/api/legs/pair":
-            self._pair_ask()
+            actor = self._write_actor(legacy_pairing=True)
+            if actor is not None:
+                self._pair_ask(actor)
             return
         if parsed.path not in (
             "/api/legs/announce",
@@ -344,8 +458,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         # AUTHENTICATED, because an announcement adds a leg the router
         # will DIAL. Unauthenticated, anything on this wifi could point
         # the bond at an address it chose.
-        if not self._authed():
-            self._reject(401, "bad or missing bearer token")
+        actor = self._write_actor()
+        if actor is None:
             return
         body = self._json_body()
         if body is None:
@@ -353,25 +467,25 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/legs/pair/approve":
-            self._pair_approve(body)
+            self._pair_approve(body, actor)
             return
 
         if parsed.path.endswith("withdraw"):
             name = str(body.get("name") or "")
             gone = self.seam.dynamic.withdraw(name)
             log.info(
-                "leg withdrawn name=%s existed=%s by=%s",
+                "leg withdrawn name=%r existed=%s by=%s",
                 name or "<unnamed>",
                 gone,
-                self.client_address[0],
+                actor,
             )
             payload = json.dumps({"leg": name, "withdrawn": gone}).encode()
             self._ok(payload)
             return
 
-        self._announce(body)
+        self._announce(body, actor)
 
-    def _announce(self, body: dict) -> None:
+    def _announce(self, body: dict, actor: str) -> None:
         name = str(body.get("name") or "")
         host = _announce_host_for(body, self.client_address[0], self.claimed_hosts, name)
 
@@ -401,9 +515,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         # that never announced at all.
         log.info(
             "leg announced name=%s endpoint=%s by=%s",
-            leg.name,
+            leg.name.rstrip("\n"),
             leg.relay_endpoint,
-            self.client_address[0],
+            actor,
         )
         self._ok(
             json.dumps(
@@ -415,13 +529,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             ).encode()
         )
 
-    def _pair_ask(self) -> None:
+    def _pair_ask(self, actor: str) -> None:
         """The phone's half of the handshake, asked until approved.
 
-        UNAUTHENTICATED, because the phone has nothing to authenticate
-        with yet; zippie/pairing.py says what protects it instead. The
-        source address, not anything in the body, is what the request
-        is bound to: the token is only ever released back to it.
+        Legacy clients may ask before they have a credential. The pairing
+        flow binds the request and token collection to the source address.
         """
         body = self._json_body()
         if body is None:
@@ -429,7 +541,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         host = self.client_address[0]
         if self.seam.pairing.collect(host, str(body.get("code") or "")):
-            log.info("pairing complete by=%s", host)
+            log.info("pairing complete by=%s", actor)
             reply = {"pairing": "approved", "token": self.seam.console_token()}
             self._ok(json.dumps(reply).encode())
             return
@@ -446,7 +558,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         # Once per request, not once per poll. Never the code.
         if not known:
-            log.info("pairing requested name=%s link=ethernet by=%s", req.name, host)
+            log.info("pairing requested name=%r link=ethernet by=%s", req.name, actor)
         reply = {
             "pairing": "pending",
             "code": req.code,
@@ -454,26 +566,67 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         }
         self._ok(json.dumps(reply).encode())
 
-    def _pair_approve(self, body: dict) -> None:
+    def _pair_approve(self, body: dict, actor: str) -> None:
         """The operator's half: the code read off the phone's screen."""
         req = self.seam.pairing.approve(str(body.get("code") or ""))
         if req is None:
             self._reject(403, "no pending pairing with that code")
             return
         log.info(
-            "pairing approved name=%s host=%s by=%s",
+            "pairing approved name=%r host=%s by=%s",
             req.name,
             req.host,
-            self.client_address[0],
+            actor,
         )
         self._ok(json.dumps({"leg": req.name, "approved": True}).encode())
 
-    def _ok(self, body: bytes, content_type: str = "application/json") -> None:
+    def _ok(
+        self,
+        body: bytes,
+        content_type: str = "application/json",
+        *,
+        encoding: str | None = None,
+        etag: str | None = None,
+        vary: bool = False,
+    ) -> None:
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+        if encoding or vary:
+            # Content-Encoding varies by request header, so a cache
+            # that stores one and serves it to the other hands a
+            # gzip stream to a client that asked for plain JSON.
+            self.send_header("Vary", "Accept-Encoding")
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _ok_json(self, payload: Any) -> None:
+        body, encoding = encode_json_body(payload, self.headers.get("Accept-Encoding"))
+        self._ok(body, "application/json", encoding=encoding)
+
+    def _serve_dashboard(self) -> None:
+        raw, gz_bytes, etag = _dashboard_asset()
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            return
+        accept = self.headers.get("Accept-Encoding") or ""
+        if gz_bytes is not None and "gzip" in accept.lower():
+            self._ok(
+                gz_bytes,
+                "text/html; charset=utf-8",
+                encoding="gzip",
+                etag=etag,
+                vary=True,
+            )
+            return
+        self._ok(raw, "text/html; charset=utf-8", etag=etag, vary=True)
 
     def do_PUT(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -482,8 +635,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._reject(404, "not found")
             return
 
-        if not self._authed():
-            self._reject(401, "bad or missing bearer token")
+        actor = self._write_actor()
+        if actor is None:
             return
 
         try:
@@ -515,18 +668,26 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._reject(400, str(exc))
             return
 
+        log.info("leg fields updated name=%r by=%s", name, actor)
         self._ok(json.dumps({"leg": name, "applied": entry}).encode("utf-8"))
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path in {"/", "/index.html"}:
-            self._ok(_dashboard_html().encode("utf-8"), "text/html; charset=utf-8")
+            self._serve_dashboard()
             return
         if parsed.path == "/api/status":
-            self._ok(json.dumps(self.seam.status_dict()).encode("utf-8"))
+            self._ok_json(self.seam.status_dict())
             return
         if parsed.path == "/api/series":
             self._series(parsed.query)
+            return
+        if parsed.path == "/api/discovery/roster":
+            # The roster carries peer-proof keys, so it needs write authority:
+            # a paired device certificate or the console bearer token.
+            if self._write_actor() is None:
+                return
+            self._ok_json(self.seam.discovery_roster())
             return
         if parsed.path.lower().endswith(".apk"):
             self.send_error(403, "serving APKs from agent dashboard is forbidden")
@@ -545,21 +706,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             except ValueError:
                 # Junk query param must not 500 the console.
                 since = None
-        payload = self.seam.series_payload(since)
-        body, encoding = encode_json_body(payload, self.headers.get("Accept-Encoding"))
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        if encoding:
-            self.send_header("Content-Encoding", encoding)
-            # Content-Encoding varies by request header, so a cache
-            # that stores one and serves it to the other hands a
-            # gzip stream to a client that asked for plain JSON.
-            self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._ok_json(self.seam.series_payload(since))
 
 
-def make_handler(seam: ConsoleSeam) -> type[BaseHTTPRequestHandler]:
+def make_handler(seam: ConsoleSeam, *, device_records: str = "") -> type[BaseHTTPRequestHandler]:
     """A request handler class bound to `seam`, shared by every listener."""
-    return type("Handler", (ConsoleHandler,), {"seam": seam, "claimed_hosts": {}})
+    return type(
+        "Handler",
+        (ConsoleHandler,),
+        {"seam": seam, "claimed_hosts": {}, "device_records": device_records},
+    )
