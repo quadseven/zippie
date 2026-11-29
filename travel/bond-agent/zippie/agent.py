@@ -3577,7 +3577,10 @@ class BondAgent:
                     return True
             return False
         return any(
-            path.effective_weight > 0 and path.state in {PathState.UP, PathState.DEGRADED}
+            path.effective_weight > 0
+            and path.state in {PathState.UP, PathState.DEGRADED}
+            and not path.never_handshaked
+            and (path.rx_bytes > 0 or path.rx_bps > 0)
             for path in self.paths
         )
 

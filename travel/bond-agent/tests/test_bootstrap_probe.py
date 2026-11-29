@@ -97,7 +97,8 @@ def test_arms_only_android_http_probe_when_no_leg_carries(tmp_path: Path):
     assert "www.google.com" not in text
 
     assert any(
-        c == [
+        c
+        == [
             "iptables",
             "-t",
             "nat",

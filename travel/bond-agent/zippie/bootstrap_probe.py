@@ -60,7 +60,9 @@ def _default_run(args: list[str], *, check: bool = False) -> Any:
 def _remove_probe_chain(run_cmd: RunCmd) -> None:
     """Remove the ZIPPIE_PROBE nat/PREROUTING jump and chain (bounded)."""
     for _ in range(8):
-        proc = run_cmd(["iptables", "-t", "nat", "-D", "PREROUTING", "-j", PROBE_CHAIN], check=False)
+        proc = run_cmd(
+            ["iptables", "-t", "nat", "-D", "PREROUTING", "-j", PROBE_CHAIN], check=False
+        )
         if getattr(proc, "returncode", 1) != 0:
             break
     run_cmd(["iptables", "-t", "nat", "-F", PROBE_CHAIN], check=False)
