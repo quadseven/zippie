@@ -68,6 +68,7 @@ class ConsoleSeam(Protocol):
     def discovery_roster(self) -> list[dict[str, Any]]: ...
 
     def issue_device_key(self, name: str) -> dict[str, Any] | None: ...
+    def bootstrap_probe_active(self) -> bool: ...
 
 
 def encode_body(raw: bytes, accept_encoding: str | None) -> tuple[bytes, str | None]:
@@ -679,8 +680,29 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         log.info("leg fields updated name=%r by=%s", name, actor)
         self._ok(json.dumps({"leg": name, "applied": entry}).encode("utf-8"))
 
+    def _serve_bootstrap_probe(self) -> None:
+        """Answer Android's HTTP connectivity check while no leg carries (#18)."""
+        active = bool(getattr(self.seam, "bootstrap_probe_active", lambda: False)())
+        if not active:
+            self.send_error(404)
+            return
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path in {"/generate_204", "/gen_204"}:
+            self._serve_bootstrap_probe()
+            return
+        self.send_error(404)
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if parsed.path in {"/generate_204", "/gen_204"}:
+            self._serve_bootstrap_probe()
+            return
         if parsed.path in {"/", "/index.html"}:
             self._serve_dashboard()
             return

@@ -97,6 +97,12 @@ def cmd_down(args: argparse.Namespace) -> int:
         net.clear_firewall()
     except Exception as exc:
         failures.append(f"firewall cleanup: {exc}")
+    try:
+        from zippie.bootstrap_probe import clear_probe_artifacts
+
+        clear_probe_artifacts()
+    except Exception as exc:
+        failures.append(f"bootstrap probe cleanup: {exc}")
 
     for msg in failures:
         print(f"WARNING: {msg}", file=sys.stderr)

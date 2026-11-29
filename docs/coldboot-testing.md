@@ -183,3 +183,82 @@ a bad hour and a leg that has never worked, and only the second is a
 configuration mistake. Making the leg actually work at home needs a route to
 home that is not the house's own public address - split-horizon DNS or a
 LAN-side home endpoint - which is a separate decision, not a test-harness fix.
+
+## Android Wi-Fi association during a no-WAN cold start
+
+On a cold boot with no wired WAN, Android handsets that previously validated the
+router's SSID run dual connectivity probes as soon as they associate:
+
+- HTTP: `http://connectivitycheck.gstatic.com/generate_204`
+- HTTPS: `https://www.google.com/generate_204`
+
+When both probes fail, Android marks the network `NETWORK_VALIDATION_RESULT_INVALID`,
+tears down the unneeded Wi-Fi association, and disables auto-join with
+`DISABLED_NO_INTERNET_TEMPORARY` or `DISABLED_NO_INTERNET_PERMANENT`. The
+companion app then has no Wi-Fi `Network` object to pin its announce socket to
+(D23), creating a cold-start deadlock.
+
+### Distinguishing SSID refusal from failure to scan
+
+Capture on-device Wi-Fi and connectivity state without toggling Wi-Fi or cutting
+the adb path:
+
+```sh
+adb shell dumpsys wifi > /tmp/wifi-dump.txt
+adb shell dumpsys connectivity > /tmp/conn-dump.txt
+python3 -m zippie.wifi_assoc_diag --ssid <router-ssid> \
+    --wifi-dump /tmp/wifi-dump.txt \
+    --connectivity-dump /tmp/conn-dump.txt --json
+```
+
+Verdicts:
+
+- `REFUSED_AFTER_VALIDATION`: the target SSID appeared in recent scan results
+  and `NetworkSelectionStatus` reports `DISABLED_NO_INTERNET_*` (or
+  `ConnectivityService` recorded `NETWORK_VALIDATION_RESULT_INVALID`). Fix:
+  router-side local HTTP 204 bootstrap probe (`policy.bootstrap_connectivity_probe = true`).
+- `NEVER_SCANNED`: Wi-Fi is enabled and the target SSID is saved with
+  `NETWORK_SELECTION_ENABLED`, yet the SSID is absent from recent scan results
+  (scan suppression / Doze). Fix: request the router Wi-Fi from the companion
+  app using `NetworkRequest` with `TRANSPORT_WIFI` and without
+  `NET_CAPABILITY_INTERNET` while the relay is armed.
+- `ASSOCIATED_PARTIAL_OR_UNVALIDATED`: the handset is associated to the target
+  SSID with `PARTIAL_CONNECTIVITY` or without `VALIDATED`. This is the expected
+  bootstrap state before the first cellular leg carries; if no leg appears,
+  inspect the Wi-Fi-pinned console/announce path (D23).
+- `ASSOCIATED_VALIDATED`: healthy; the cold-start deadlock is not active.
+
+### Local HTTP 204 bootstrap probe behavior
+
+With `policy.bootstrap_connectivity_probe = true` (the default), the bond agent
+arms a local responder (`zippie/bootstrap_probe.py`) whenever zero legs are
+carrying:
+
+1. A dnsmasq drop-in (`/tmp/dnsmasq.d/99-zippie-bootstrap-probe.conf`) resolves
+   only `connectivitycheck.gstatic.com` to `198.18.0.204` (local TTL 0).
+2. A dedicated `nat/PREROUTING` chain (`ZIPPIE_PROBE`) redirects `br-lan`
+   TCP/80 traffic for `198.18.0.204/32` to the zippie console port, leaving the
+   router's own admin UI on port 80 untouched.
+3. The console answers `GET` and `HEAD` for `/generate_204` and `/gen_204` with
+   `HTTP/1.1 204 No Content`, empty body, and `Cache-Control: no-store`.
+
+Resulting Android `NetworkMonitor` behavior during bootstrap:
+
+- **HTTP probe (`http://connectivitycheck.gstatic.com/generate_204`)**: passes
+  with `204 No Content`.
+- **HTTPS probe (`https://www.google.com/generate_204`)**: fails, because
+  `www.google.com` is intentionally not spoofed and has no WAN route yet.
+- **Classification**: passing HTTP plus failing HTTPS yields
+  `PARTIAL_CONNECTIVITY` (`NETWORK_VALIDATION_RESULT_PARTIAL`), not
+  `VALIDATED` and not `NO_INTERNET`. Android does not trigger
+  `DISABLED_NO_INTERNET_*` auto-join rejection, keeps cellular as the default
+  network for ordinary apps, and leaves Wi-Fi associated so the companion app's
+  Wi-Fi-pinned sockets (D23) announce the cellular leg.
+- **Disarm and upgrade**: as soon as any leg is carrying (`contributing=true`),
+  the agent removes the dnsmasq drop-in, deletes the `ZIPPIE_PROBE` chain,
+  reloads dnsmasq, and stops answering `204` (failing closed with `404`). The
+  next Android re-probe reaches real `connectivitycheck.gstatic.com` and
+  `www.google.com` over the live bond and upgrades to `VALIDATED`.
+- **LAN health truth**: `captive.apple.com` is never overridden, so
+  `travel/gl-mt3000/lan-health.sh` and Android `DiagnosticsMeasurer` continue to
+  report real internet reachability.
