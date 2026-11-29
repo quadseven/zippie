@@ -25,6 +25,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from zippie import console
 from zippie.agent import BondAgent
 from zippie.bootstrap_probe import (
@@ -36,6 +38,7 @@ from zippie.bootstrap_probe import (
 )
 from zippie.config import parse_config
 from zippie.dynamic import DynamicLegs
+from zippie.models import PathState
 from zippie.pairing import PairingRequests
 
 
@@ -307,7 +310,8 @@ def test_console_serves_204_only_while_bootstrap_probe_active():
         server.server_close()
 
 
-def test_agent_exposes_bootstrap_probe_state_and_disarms_on_stop(tmp_path: Path):
+@pytest.mark.parametrize("datapath", ["packet", "route"])
+def test_agent_arms_bootstrap_probe_without_receive_evidence(tmp_path: Path, datapath: str):
     cfg = parse_config(
         {
             "agent": {
@@ -324,7 +328,7 @@ def test_agent_exposes_bootstrap_probe_state_and_disarms_on_stop(tmp_path: Path)
                 "ports": [51900],
             },
             "policy": {
-                "datapath": "packet",
+                "datapath": datapath,
                 "transport_port": 51830,
                 "mode": "aggregate",
                 "bootstrap_connectivity_probe": True,
@@ -333,6 +337,9 @@ def test_agent_exposes_bootstrap_probe_state_and_disarms_on_stop(tmp_path: Path)
         }
     )
     agent = BondAgent(cfg)
+    path = agent.paths[0]
+    path.state = PathState.UP
+    path.effective_weight = 1
     runner = _FakeRunner()
     dnsmasq_dir = tmp_path / "dnsmasq.d"
     dnsmasq_dir.mkdir()
