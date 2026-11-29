@@ -64,3 +64,20 @@ def test_every_job_has_timeout(name):
         if not re.search(r"^    timeout-minutes:\s*\d+", body, re.MULTILINE)
     ]
     assert not missing, f"{name}: jobs without timeout-minutes: {missing}"
+
+
+def test_go_datapath_changes_do_not_trigger_router_deploy():
+    text = (WORKFLOWS / "deploy.travel-router.yml").read_text(encoding="utf-8")
+    paths_block = re.search(r"(?ms)^    paths:\n(.*?)(?=^  workflow_dispatch:)", text)
+    assert paths_block, "deploy.travel-router.yml has no push path filter"
+    patterns = [
+        line[8:].strip().strip("'\"")
+        for line in paths_block.group(1).splitlines()
+        if line.startswith("      - ")
+    ]
+
+    assert "travel/**" in patterns, "router source changes must still deploy"
+    assert "!travel/datapath-go/**" in patterns, (
+        "Go datapath changes do not ship to the router and must not restart its bond"
+    )
+    assert patterns.index("travel/**") < patterns.index("!travel/datapath-go/**")
