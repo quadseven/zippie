@@ -46,7 +46,13 @@ def resolver(tmp_path, monkeypatch):
     monkeypatch.setattr(agent.resolver_watchdog, "_clock", lambda: probe.now)
     # Keep the real control tick and status writer, with no live bond to manage.
     monkeypatch.setattr(wifi, "auto_join_configured", lambda *_args: None)
-    for name in ("match_interfaces", "ensure_tunnels", "apply_policy", "_resolve_home_ip"):
+    for name in (
+        "match_interfaces",
+        "ensure_tunnels",
+        "apply_policy",
+        "_resolve_home_ip",
+        "_sync_bootstrap_probe",
+    ):
         monkeypatch.setattr(agent, name, lambda: None)
     agent.telemetry = Mock()
 
