@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 DEFAULT_TTL_S = 3600.0  # one hour: bounded, not permanent
+MAX_TTL_S = 86400.0  # one day: an operator cannot make rollback effectively permanent
 
 
 class BearerRollback:
@@ -42,18 +44,10 @@ class BearerRollback:
         """Return the persisted state, or a disabled state when the file is
         absent, unreadable, or expired. An expired enabled state is persisted
         back as disabled so a restart does not resurrect it."""
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {"enabled": False}
-        if not isinstance(raw, dict):
-            return {"enabled": False}
-        enabled = bool(raw.get("enabled"))
-        expires_at = raw.get("expires_at")
-        if enabled and isinstance(expires_at, (int, float)) and self._clock() > expires_at:
+        state = self.state()
+        if state["expired"]:
             self.disable()
-            return {"enabled": False}
-        return {"enabled": enabled, "expires_at": expires_at}
+        return {"enabled": state["enabled"], "expires_at": state["expires_at"]}
 
     def is_enabled(self) -> bool:
         return bool(self.load().get("enabled"))
@@ -69,13 +63,18 @@ class BearerRollback:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {"enabled": False, "expires_at": None, "expired": False}
-        if not isinstance(raw, dict):
+        if not isinstance(raw, dict) or raw.get("enabled") is not True:
             return {"enabled": False, "expires_at": None, "expired": False}
-        enabled = bool(raw.get("enabled"))
         expires_at = raw.get("expires_at")
-        expired = enabled and isinstance(expires_at, (int, float)) and self._clock() > expires_at
+        if (
+            isinstance(expires_at, bool)
+            or not isinstance(expires_at, (int, float))
+            or not math.isfinite(expires_at)
+        ):
+            return {"enabled": False, "expires_at": None, "expired": False}
+        expired = self._clock() >= expires_at
         return {
-            "enabled": enabled and not expired,
+            "enabled": not expired,
             "expires_at": expires_at,
             "expired": expired,
         }
@@ -89,9 +88,14 @@ class BearerRollback:
         forgotten. `reason` is free text the operator supplies; it is not
         interpreted, only stored and published.
         """
+        if isinstance(ttl_s, bool):
+            raise ValueError(f"ttl_s must be between 0 and {MAX_TTL_S} seconds")
+        ttl = float(ttl_s)
+        if not math.isfinite(ttl) or not 0 < ttl <= MAX_TTL_S:
+            raise ValueError(f"ttl_s must be between 0 and {MAX_TTL_S} seconds")
         state = {
             "enabled": True,
-            "expires_at": self._clock() + max(0.0, float(ttl_s)),
+            "expires_at": self._clock() + ttl,
             "reason": str(reason) or "field rollback",
         }
         self._write(state)

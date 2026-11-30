@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
-from zippie.bearer_rollback import DEFAULT_TTL_S, BearerRollback
+from zippie.bearer_rollback import DEFAULT_TTL_S, MAX_TTL_S, BearerRollback
 from zippie.config import validate_dashboard_tls
 from zippie.dynamic import DynamicLegs, announce_host
 from zippie.models import AgentConfig
@@ -171,13 +171,9 @@ def _migration_complete(records_path: str) -> bool:
     devices = snapshot.get("devices")
     if not isinstance(devices, list) or not devices:
         return False
-    records = [device for device in devices if isinstance(device, dict)]
-    if not records:
+    if any(not isinstance(device, dict) for device in devices):
         return False
-    return all(
-        isinstance(device, dict) and device.get("migration_status") == "migrated"
-        for device in records
-    )
+    return all(device.get("migration_status") == "migrated" for device in devices)
 
 
 # A TLS handshake must not run in the accept loop. Wrapping the LISTENING
@@ -441,7 +437,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _write_actor(self, *, legacy_pairing: bool = False) -> str | None:
+    def _write_actor(
+        self,
+        *,
+        legacy_pairing: bool = False,
+        allow_migration_bearer: bool = False,
+    ) -> str | None:
         if self.device_records and isinstance(self.connection, ssl.SSLSocket):
             certificate = self.connection.getpeercert(binary_form=True)
             if certificate:
@@ -462,6 +463,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if (
                 self.device_records
                 and not legacy_pairing
+                and not allow_migration_bearer
                 and _migration_complete(self.device_records)
                 and not self.seam.bearer_rollback.is_enabled()
             ):
@@ -497,7 +499,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/console/bearer-rollback":
             # The rollback control itself is write-protected: an authenticated
             # operator (certificate or bearer token) enables or disables it.
-            actor = self._write_actor()
+            # The old bearer credential remains valid for this one local
+            # recovery control after migration. Other writes stay gated until
+            # rollback is enabled.
+            actor = self._write_actor(allow_migration_bearer=True)
             if actor is None:
                 return
             body = self._json_body()
@@ -508,13 +513,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if not isinstance(enable, bool):
                 self._reject(400, "enable must be a JSON boolean")
                 return
-            ttl_error = "ttl_s must be a finite positive number of seconds"
+            ttl_error = f"ttl_s must be finite and between 0 and {MAX_TTL_S} seconds"
+            ttl_value = body.get("ttl_s", DEFAULT_TTL_S)
+            if isinstance(ttl_value, bool) or not isinstance(ttl_value, (int, float)):
+                self._reject(400, ttl_error)
+                return
             try:
-                ttl_s = float(body.get("ttl_s", DEFAULT_TTL_S))
+                ttl_s = float(ttl_value)
             except (TypeError, ValueError, OverflowError):
                 self._reject(400, ttl_error)
                 return
-            if not math.isfinite(ttl_s) or ttl_s <= 0:
+            if not math.isfinite(ttl_s) or not 0 < ttl_s <= MAX_TTL_S:
                 self._reject(400, ttl_error)
                 return
             if enable:

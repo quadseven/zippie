@@ -10,7 +10,9 @@ import json
 import time
 from pathlib import Path
 
-from zippie.bearer_rollback import BearerRollback, DEFAULT_TTL_S
+import pytest
+
+from zippie.bearer_rollback import BearerRollback, DEFAULT_TTL_S, MAX_TTL_S
 
 
 def _rollback(tmp_path, clock=None):
@@ -68,6 +70,26 @@ def test_enable_without_ttl_uses_default(tmp_path, monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 1000.0)
     r.enable()
     assert r.state()["expires_at"] == 1000.0 + DEFAULT_TTL_S
+
+
+def test_enable_rejects_ttl_above_bound(tmp_path):
+    r = _rollback(tmp_path)
+    with pytest.raises(ValueError, match="ttl_s"):
+        r.enable(ttl_s=MAX_TTL_S + 1)
+    assert not r.is_enabled()
+
+
+def test_enable_rejects_boolean_ttl(tmp_path):
+    with pytest.raises(ValueError, match="ttl_s"):
+        _rollback(tmp_path).enable(ttl_s=True)
+
+
+def test_enabled_state_without_expiry_fails_closed(tmp_path):
+    state_path = tmp_path / "bearer_rollback.json"
+    state_path.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+    rollback = BearerRollback(tmp_path, clock=lambda: 1000.0)
+    assert not rollback.is_enabled()
+    assert rollback.state() == {"enabled": False, "expires_at": None, "expired": False}
 
 
 def test_reason_is_stored_and_published(tmp_path):

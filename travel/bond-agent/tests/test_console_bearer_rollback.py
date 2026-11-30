@@ -19,16 +19,29 @@ import pytest
 
 from zippie import console
 from zippie.agent import BondAgent
-from zippie.bearer_rollback import BearerRollback
+from zippie.bearer_rollback import BearerRollback, MAX_TTL_S
 from zippie.config import parse_config
 from zippie.dynamic import DynamicLegs
 from zippie.pairing import PairingRequests
 
-# A made-up phone address on the router's LAN. announce() only accepts a
-# private host, so a documentation-range address would be refused.
-PHONE_HOST = "10.99.0.2"  # leak-guard-allow
+# Documentation-range address used in these HTTP tests. The console's normal
+# LAN-address check is patched below because the test server runs on loopback.
+PHONE_HOST = "192.0.2.2"
 # A name long enough to pass the leg name validator (2-32 chars).
 LEG_NAME = "phone-1"
+
+
+@pytest.fixture(autouse=True)
+def allow_documentation_host_for_tests(monkeypatch):
+    """Treat the documentation address as a LAN host in console integration tests."""
+    from zippie import dynamic
+
+    is_private_v4 = dynamic.is_private_v4
+    monkeypatch.setattr(
+        dynamic,
+        "is_private_v4",
+        lambda host: host == PHONE_HOST or is_private_v4(host),
+    )
 
 
 def _agent(tmp_path):
@@ -301,6 +314,22 @@ def test_empty_device_records_means_bearer_still_accepted(tmp_path):
         server.server_close()
 
 
+def test_invalid_device_record_does_not_complete_migration(tmp_path):
+    records = tmp_path / "devices.json"
+    records.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "devices": [
+                    {"device_id": "phone-a", "migration_status": "migrated"},
+                    None,
+                ],
+            }
+        )
+    )
+    assert not console._migration_complete(str(records))
+
+
 # ---- rollback control route -------------------------------------------------
 
 
@@ -330,6 +359,39 @@ def test_authenticated_operator_can_enable_rollback(fake):
     assert seam.bearer_rollback.is_enabled()
 
 
+def test_authenticated_operator_can_enable_rollback_after_migration_complete(tmp_path):
+    records = tmp_path / "devices.json"
+    records.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "devices": [
+                    {
+                        "device_id": "phone-a",
+                        "fingerprint_sha256": "0" * 64,
+                        "status": "active",
+                        "migration_status": "migrated",
+                    }
+                ],
+            }
+        )
+    )
+    seam, base, server = _fake_with_records(tmp_path, records)
+    try:
+        status, body = _call(
+            base,
+            "POST",
+            "/api/console/bearer-rollback",
+            {"enable": True, "ttl_s": 3600},
+            token=seam.console_token(),
+        )
+        assert status == 200, f"expected 200, got {status}: {body}"
+        assert seam.bearer_rollback.is_enabled()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_authenticated_operator_can_disable_rollback(fake):
     seam, base = fake
     seam.bearer_rollback.enable(ttl_s=3600)
@@ -353,6 +415,8 @@ def test_authenticated_operator_can_disable_rollback(fake):
         (b'{"enable": true, "ttl_s": null}', False),
         (b'{"enable": true, "ttl_s": 1e999}', False),
         (b'{"enable": true, "ttl_s": "nan"}', False),
+        (b'{"enable": true, "ttl_s": true}', False),
+        (f'{{"enable": true, "ttl_s": {MAX_TTL_S + 1}}}'.encode(), False),
         (b'{"enable": true, "ttl_s": 0}', False),
         (b'{"enable": true, "ttl_s": -1}', False),
         (b'{"enable": "false"}', False),
