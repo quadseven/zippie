@@ -172,8 +172,8 @@ def test_the_persisted_address_reaches_a_links_remote(tmp_path, monkeypatch):
     a = _agent(tmp_path)
     seen = {}
 
-    def _capture(path, pid, *, usable, carrying, remote):
-        seen[path.name] = remote
+    def _capture(path, default):
+        seen[path.name] = default
 
     # sync_transport returns immediately without a transport, and keepalives it
     # sends at the end are not what this asserts. Only the remote handed down.
@@ -182,7 +182,7 @@ def test_the_persisted_address_reaches_a_links_remote(tmp_path, monkeypatch):
             pass
 
     a._transport = _Stub()  # type: ignore[assignment]
-    monkeypatch.setattr(a, "_reconcile_link", _capture)
+    monkeypatch.setattr(a, "_leg_remote", _capture)
     a.sync_transport()
 
     assert seen, "no link was reconciled at all"

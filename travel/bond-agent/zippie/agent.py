@@ -52,6 +52,7 @@ from zippie.route_tunnels import RouteTunnels
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, UsageStore
 from zippie.leg_roster import DynamicChange, LegRoster
+from zippie.link_reconcile import LinkChange, LinkReconciler, NetLinkHost
 from zippie.usage_ledger import TransportLinkCounters, UsageLedger
 
 log = logging.getLogger("zippie.agent")
@@ -460,13 +461,19 @@ class BondAgent:
         # The tunnel is created with this active value. Recording it here
         # avoids one `wg set` on every startup; transitions update it below.
         self._packet_keepalive_s = self.config.home.persistent_keepalive
-        self._transport_ids: dict[str, int] = {}
-        # pid -> the leg name that LAST held it, kept after the leg is gone.
-        # This is what makes a recycled pid detectable, so the transport can be
-        # told to drop the previous owner's retained keepalive history before a
-        # new leg inherits it (#163). Bounded by the pid space itself (0..255),
-        # so it cannot grow without limit however long the agent runs.
-        self._pid_owner: dict[int, str] = {}
+        # The link reconciler owns the link table: pid allocation, membership,
+        # weight and health. Its host looks the transport up at call time, so it
+        # sees the transport once start_transport() sets it (zippie/link_reconcile.py, #375).
+        self._link_reconciler = LinkReconciler(
+            NetLinkHost(lambda: getattr(self, "_transport", None))
+        )
+        # The link table's state under the names the tests already use. These
+        # are the same objects the reconciler mutates, so reads and writes on
+        # the agent reach the reconciler's state (zippie/link_reconcile.py, #375).
+        self._transport_ids = self._link_reconciler._transport_ids
+        self._transport_links = self._link_reconciler._transport_links
+        self._link_remotes = self._link_reconciler._link_remotes
+        self._pid_owner = self._link_reconciler._pid_owner
         # Durable per-leg state. usage.json is what we MEASURED; legs.json is
         # what the operator TOLD us and overrides the config file.
         # The usage ledger owns usage.json, the delta marks and the throughput
@@ -479,7 +486,6 @@ class BondAgent:
         # Phones on ethernet asking for the console token before they can
         # announce. In memory only - see zippie/pairing.py.
         self.pairing = PairingRequests()
-        self._transport_links: set[int] = set()
         # Last-logged packet-mode facts, so the control loop reports TRANSITIONS
         # rather than restating the steady state once a tick (#87). Declared
         # here rather than reached for with getattr defaults: a missing
@@ -528,9 +534,6 @@ class BondAgent:
         # (monotonic, delivered, delivered_bytes) samples for the route gate's
         # rolling window. Appended once per gate evaluation (~1s).
         self._deliver_samples: deque[tuple[float, int, int]] = deque()
-        # What each transport link is currently dialling, so a changed home
-        # address can be detected and the link rebuilt.
-        self._link_remotes: dict[int, tuple[str, int]] = {}
         self._started = time.time()
         # Metrics ride the very links being measured, so this is
         # fire-and-forget UDP that can never block or fail the bond.
@@ -682,6 +685,14 @@ class BondAgent:
     @_config_baseline.setter
     def _config_baseline(self, baseline: dict[str, dict[str, Any]]) -> None:
         self.leg_roster.config_baseline = baseline
+
+    # The link table's state under the names the tests already use. The
+    # reconciler owns it; these are the same objects the reconciler mutates, so
+    # reads and writes on the agent reach the reconciler's state (zippie/link_reconcile.py, #375).
+    _transport_ids: dict[str, int]
+    _transport_links: set[int]
+    _link_remotes: dict[int, tuple[str, int]]
+    _pid_owner: dict[int, str]
 
     def _assign_ports(self) -> None:
         ports = list(self.config.home.ports)
@@ -1880,80 +1891,15 @@ class BondAgent:
         """
         change = self.leg_roster.reconcile_dynamic(self.paths)
         for name in change.released:
-            self._drop_transport_path(name)
+            self._link_reconciler.drop_path(name)
         return change
 
     def _allocate_transport_pid(self, name: str) -> int:
         """The transport id for this leg, stable for as long as the leg exists.
 
-        IDS COME FROM THE NAME, NOT FROM LIST POSITION (#163). The previous
-        version read `self._transport_ids.setdefault(path.name, idx)`, so a leg
-        joining later took its id from wherever it happened to sit in
-        `self.paths` at that moment - and that list SHRINKS when a leg is
-        removed. Two live legs could be handed the same integer:
-
-            static, static, phone A, phone B   -> 0, 1, 2, 3
-            phone A expires and is removed
-            phone C joins, list is [static, static, B, C]
-              B keeps its stored 3, C takes index 3   -> both on 3
-
-        A collision cross-wires two phones inside the datapath: one link-table
-        entry, one RTT, one rx-age, and - because `remove_link` deliberately
-        preserves the keepalive loss ring (#115) - one loss history.
-
-        LOWEST FREE ID, NOT A COUNTER. `path_id` is ONE BYTE on the wire
-        (`datapath._HEADER` is "!2sBBBQI", and `Frame.pack` rejects anything
-        outside 0..255), so a monotonically increasing id would eventually fail
-        to pack every packet on a long-running agent whose phones come and go.
-        Ids must therefore be recycled - just never while their holder is live,
-        which is what scanning the live values guarantees.
+        Delegates to the link reconciler (zippie/link_reconcile.py, #375).
         """
-        # Imported here, not at module scope, matching how ensure_tunnels pulls
-        # HEADER_LEN: the datapath is only meaningful in packet mode.
-        from zippie.datapath import MAX_PATH_ID
-
-        existing = self._transport_ids.get(name)
-        if existing is not None:
-            return existing
-
-        taken = set(self._transport_ids.values())
-        pid = next(i for i in range(MAX_PATH_ID + 2) if i not in taken)
-        if pid > MAX_PATH_ID:
-            # Every id in the wire field is held by a live leg. Refusing is the
-            # honest failure: handing back a duplicate would silently cross-wire
-            # two legs, which is the defect this function exists to prevent.
-            raise RuntimeError(
-                f"no free transport id for {name}: all {MAX_PATH_ID + 1} are held by live legs"
-            )
-
-        previous = self._pid_owner.get(pid)
-        if previous is not None and previous != name:
-            # The id is being recycled. Whatever the last owner left behind at
-            # this key is about to be read as though it belonged to this leg.
-            transport = getattr(self, "_transport", None)
-            if transport is not None:
-                try:
-                    transport.forget_link(pid)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("forget_link %s: %s", pid, exc)
-            log.info("transport id %d: %s -> %s (recycled)", pid, previous, name)
-        self._pid_owner[pid] = name
-        self._transport_ids[name] = pid
-        return pid
-
-    def _drop_transport_path(self, name: str) -> None:
-        """Remove a path from the transport by name, if it is there."""
-        pid = self._transport_ids.pop(name, None)
-        transport = getattr(self, "_transport", None)
-        if pid is None or transport is None:
-            return
-        if pid in self._transport_links:
-            try:
-                transport.remove_link(pid)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("remove_link %s: %s", name, exc)
-            self._transport_links.discard(pid)
-        self._link_remotes.pop(pid, None)
+        return self._link_reconciler._allocate_transport_pid(name)
 
     def apply_leg_overrides(self) -> None:
         """Let legs.json win over zippie.toml. See LegRoster.apply_overrides."""
@@ -3089,20 +3035,6 @@ class BondAgent:
         except OSError as exc:  # noqa: BLE001
             log.warning("could not persist home address %s: %s", ip, exc)
 
-    def _drop_link(self, pid: int) -> None:
-        """Remove one link and forget everything remembered about it.
-
-        LOGGED, because transport.add_link logs at INFO and this did not. One
-        sided transition logging is worse than none: `logread` showed
-        `link up: ethernet via eth0` every few seconds with no matching down,
-        which reads as a link flapping hard when the truth may be far quieter.
-        A reader cannot tell an add from a re-add without the other half.
-        """
-        log.info("link down: pid %d removed from the transport", pid)
-        self._transport.remove_link(pid)
-        self._transport_links.discard(pid)
-        self._link_remotes.pop(pid, None)
-
     def _masquerade_ifaces(self) -> list[str]:
         """Tunnel interfaces LAN client traffic must be source-NAT'd onto.
 
@@ -3163,82 +3095,6 @@ class BondAgent:
         except ValueError:
             log.warning("path %s: relay_endpoint %r has a bad port; using home", path.name, raw)
             return default
-
-    def _reconcile_link(
-        self, path: PathRuntime, pid: int, *, usable: bool, carrying: bool, remote: tuple[str, int]
-    ) -> None:
-        """Bring ONE link in line with what the control loop wants.
-
-        Split out of sync_transport because that function had grown three
-        interleaved decisions - membership, address changes, and weight - and
-        reading any one of them meant holding the other two in your head.
-
-        USABLE AND CARRYING ARE DIFFERENT QUESTIONS, and conflating them makes
-        shedding absorbing. `usable` is "may this be a transport link at all" -
-        false for a leg with no interface or one the tier gate excluded, and
-        those leave the transport entirely. `carrying` is "may payload go down
-        it", which a leg shed for latency fails while remaining a link.
-
-        A leg REMOVED from the transport gets no keepalives (send_keepalives
-        walks the link table), so it stops being probed, so `path.rtt_ms` goes
-        None, so `update_rtt_tail` returns early and its tail freezes at the
-        value that got it shed - forever. It would never rejoin. The transport
-        already solved this for its own health flag and says so: "Probing only
-        healthy links would make unhealthy absorbing - a leg demoted once could
-        never produce the evidence needed to come back."
-        """
-        from zippie.datapath_port import LinkEndpoint
-
-        if usable and pid in self._transport_links and self._link_remotes.get(pid) != remote:
-            # Dynamic DNS moved the home endpoint. A link cannot be re-pointed
-            # in place, so rebuild it - rare enough that the dropped socket
-            # costs less than dialling a dead address.
-            log.info("link %s: home moved to %s, rebuilding", path.name, remote[0])
-            self._drop_link(pid)
-
-        if not usable:
-            if pid in self._transport_links:
-                # A standby or dead link leaves the transport entirely, so it
-                # cannot be selected even by a stale weight.
-                self._drop_link(pid)
-            return
-
-        if pid not in self._transport_links:
-            self._transport.add_link(
-                LinkEndpoint(
-                    path_id=pid,
-                    name=path.name,
-                    device=path.interface,
-                    remote=remote,
-                    # NO FLOOR. max(1, ...) forced a leg the policy had
-                    # deliberately held out of the bond - weight 0, "held out until
-                    # proven" - into the transport with weight 1, where it took a
-                    # share of real traffic and dropped all of it.
-                    weight=path.effective_weight if carrying else 0,
-                    max_kbps=path.config.max_kbps,
-                )
-            )
-            self._transport_links.add(pid)
-            self._link_remotes[pid] = remote
-
-        # ALWAYS, INCLUDING THE PASS THAT ADDED THE LINK. This used to be the
-        # `elif` arm of the add, so a newly added link never had its health set
-        # until the NEXT pass - a leg admitted and shed on the same pass would
-        # carry a full probe interval of real traffic before anything stopped
-        # it. add_link takes a weight but has no opinion about health.
-        #
-        # Weight 0 AND health false for a shed leg. HEALTH IS THE ONE THAT
-        # STOPS TRAFFIC - scheduler.healthy_paths is what send_payload picks
-        # from, so an unhealthy link takes no sprayed copy and no duplicate.
-        #
-        # The weight is belt-and-braces, and until #92 it did not actually land:
-        # Scheduler.set_weight floored it at 1, so this 0 arrived as a 1 on
-        # every pass. Harmless for shedding, because health had already excluded
-        # the leg - but it silently leaked ~1% of sprayed traffic to anything
-        # held out on WEIGHT alone, which is how the join gate holds a flapping
-        # leg. Fixed there; the claim is true now.
-        self._transport.set_link_weight(pid, path.effective_weight if carrying else 0)
-        self._transport.set_link_health(pid, carrying and path.state is not PathState.DOWN)
 
     def _log_leg_exclusions(self, gated: list[PathRuntime], active: set[str]) -> None:
         """Say WHY a leg is not carrying, naming the right gate.
@@ -3405,16 +3261,18 @@ class BondAgent:
         transport.send_keepalives()
         self._last_transport_probe_at = now
 
-    def sync_transport(self) -> None:
+    def sync_transport(self) -> LinkChange:
         """Push the control loop's view of the links into the transport.
 
         Membership is reconciled rather than rebuilt: tearing down and
         recreating every socket each second would reset the retransmit ring and
         drop packets in flight, which is precisely what the bond exists to
-        avoid. The per-link work lives in _reconcile_link.
+        avoid. The per-link work lives in the link reconciler
+        (zippie/link_reconcile.py, #375). Returns the pass's LinkChange so the
+        tick can pass explicit results forward.
         """
-        if getattr(self, "_transport", None) is None:
-            return
+        if self._transport is None:
+            return LinkChange()
 
         self._flag_never_handshaked()
 
@@ -3442,31 +3300,29 @@ class BondAgent:
         # away from anything hot.
         home = self._resolve_home_ip() or self.config.home.endpoint
 
-        for path in self.paths:
-            # NOT enumerate(): the index is a seat in a list that shrinks when a
-            # leg leaves, and handing that out collided two live legs (#163).
-            pid = self._allocate_transport_pid(path.name)
+        def remote_for(path: PathRuntime) -> tuple[str, int]:
             # Per PATH, not hoisted: the fallback chain ends in path.port, so a
             # leg with its own port keeps it.
             default_remote = (home, self.config.policy.home_port or path.port or 51820)
-            self._reconcile_link(
-                path,
-                pid,
-                # Tier membership decides whether it is a link at all; the
-                # latency verdict decides only whether it carries.
-                usable=path.name in gated_names and path.interface is not None,
-                carrying=path.name in active,
-                # A companion leg dials the PHONE on the LAN, not home: the
-                # phone is the hop that owns the cellular, and sending straight
-                # to home would just be this router's own uplink again under a
-                # different name. Everything else keeps the shared endpoint.
-                remote=self._leg_remote(path, default_remote),
-            )
+            # A companion leg dials the PHONE on the LAN, not home: the phone is
+            # the hop that owns the cellular, and sending straight to home would
+            # just be this router's own uplink again under a different name.
+            # Everything else keeps the shared endpoint.
+            return self._leg_remote(path, default_remote)
+
+        change = self._link_reconciler.sync(
+            self.paths,
+            gated_names=gated_names,
+            carrying_names=active,
+            home=home,
+            remote_for=remote_for,
+        )
 
         # AFTER membership is reconciled, so a leg adopted this pass is probed
         # this pass instead of waiting a full tick to start proving itself.
         if self.config.policy.datapath is Datapath.PACKET:
             self._sync_idle_cadence()
+        return change
 
     def console_token(self) -> str:
         """Shared secret for WRITES to the console.
@@ -3606,7 +3462,11 @@ class BondAgent:
         # startup from zippie.toml, a dynamic leg has no baseline at all - what
         # reconcile writes each tick IS its baseline, so clearing an override
         # now restores the announced label instead of leaving the old one.
-        self.reconcile_dynamic_legs()
+        change = self.reconcile_dynamic_legs()
+        # Pass the roster's result forward: drop the transport link of every
+        # leg that expired or moved, before the next step reads the leg list.
+        for name in getattr(change, "released", ()):
+            self._link_reconciler.drop_path(name)
         self.apply_leg_overrides()
         # AFTER overrides and BEFORE policy, both deliberately. Overrides carry
         # the cycle day this reads, and apply_policy is what recomputes

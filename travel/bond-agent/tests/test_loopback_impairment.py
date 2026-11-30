@@ -1086,7 +1086,6 @@ def test_the_controller_runs_the_shipped_decision_not_a_copy(tmp_path):
         "_probe_packet_leg",
         "apply_policy",
         "sync_transport",
-        "_reconcile_link",
         "_gate_flapped_paths",
     ):
         assert getattr(agent, name).__func__ is getattr(BondAgent, name), (
