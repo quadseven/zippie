@@ -3462,11 +3462,9 @@ class BondAgent:
         # startup from zippie.toml, a dynamic leg has no baseline at all - what
         # reconcile writes each tick IS its baseline, so clearing an override
         # now restores the announced label instead of leaving the old one.
-        change = self.reconcile_dynamic_legs()
-        # Pass the roster's result forward: drop the transport link of every
-        # leg that expired or moved, before the next step reads the leg list.
-        for name in getattr(change, "released", ()):
-            self._link_reconciler.drop_path(name)
+        # Reconcile returns the legs whose transport link must go and drops
+        # them before the next step reads the leg list (LegRoster.reconcile_dynamic, #375).
+        self.reconcile_dynamic_legs()
         self.apply_leg_overrides()
         # AFTER overrides and BEFORE policy, both deliberately. Overrides carry
         # the cycle day this reads, and apply_policy is what recomputes
