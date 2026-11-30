@@ -61,6 +61,14 @@ IFB_DEV=ifbz0
 PROBE_TARGET=${PROBE_TARGET:-8.8.8.8}
 BLACKHOLE_TAG=zippie-chaos-blackhole
 
+# Flow survival measurement over iperf3. A long-lived TCP stream to the home
+# end is started before each impairment and observed through it: if the iperf3
+# client dies, the connection reset; how long the log went silent is the stall.
+HOME_ENDPOINT=${HOME_ENDPOINT:-dns-e.example-home.invalid}
+HOME_PORT=${HOME_PORT:-51902}
+STREAM_DURATION=${STREAM_DURATION:-60}
+IPERF_LOG=${IPERF_LOG:-/tmp/zippie-iperf.log}
+
 say() { echo "$(date +%H:%M:%S) $*" >> "$LOG"; }
 
 # ---------------------------------------------------------------- teardown --
@@ -352,6 +360,57 @@ watch_for() {
     echo "$changes $hit"
 }
 
+# ------------------------------------------------------------------- flow --
+
+# Start an iperf3 TCP stream to the home end. Echoes the iperf3 PID.
+start_iperf_stream() {
+    iperf3 -c "$HOME_ENDPOINT" -p "$HOME_PORT" -t "$STREAM_DURATION" -J \
+        > "$IPERF_LOG" 2>&1 &
+    echo $!
+}
+
+# Is the iperf3 stream process still alive?
+iperf_stream_alive() {
+    [ -n "${IPERF_PID:-}" ] && kill -0 "$IPERF_PID" 2>/dev/null
+}
+
+# Stop the iperf3 stream if it is still running.
+stop_iperf_stream() {
+    [ -n "${IPERF_PID:-}" ] || return 0
+    kill "$IPERF_PID" 2>/dev/null || true
+    wait "$IPERF_PID" 2>/dev/null || true
+    IPERF_PID=""
+}
+
+# Seconds since the iperf log was last written to. 0 when the log is absent.
+iperf_stall_s() {
+    [ -f "$IPERF_LOG" ] || { echo 0; return; }
+    _now=$(date +%s)
+    _mtime=$(date -r "$IPERF_LOG" +%s 2>/dev/null || echo 0)
+    echo $((_now - _mtime))
+}
+
+# Retransmits from the iperf JSON log, empty when it cannot be parsed.
+iperf_retransmits() {
+    [ -f "$IPERF_LOG" ] || return
+    python3 -c 'import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print(d.get("end", {}).get("sum_received", {}).get("retransmits", ""))
+except Exception:
+    print("")' "$IPERF_LOG" 2>/dev/null
+}
+
+# The datapath the agent is currently running, from the console status doc.
+datapath() {
+    curl -fsS --max-time 2 http://127.0.0.1:8787/api/status 2>/dev/null \
+        | python3 -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("datapath", "packet"))
+except Exception:
+    print("packet")' 2>/dev/null
+}
+
 # --------------------------------------------------------------- scenarios --
 
 scenario() {
@@ -405,10 +464,22 @@ scenario() {
     fi
     say "    impairment VERIFIED ($kind)"
 
+    # Start the flow survival stream before the impairment window.
+    IPERF_PID=$(start_iperf_stream)
+    say "    flow stream: pid=$IPERF_PID datapath=$(datapath)"
+
     # shellcheck disable=SC2046  # word splitting is the point: watch_for
     # prints two fields and we want them as $1 and $2.
     set -- $(watch_for "$iface" "$hold" absent)
     say "    during: changes=$1 withdraw_s=$2  [$halves]  $(nexthops)"
+
+    # Flow survival: did the TCP stream make it through the impairment?
+    if iperf_stream_alive; then
+        say "    flow: SURVIVED stall=$(iperf_stall_s)s  retransmits=$(iperf_retransmits)"
+    else
+        say "    flow: RESET stall=$(iperf_stall_s)s"
+    fi
+    stop_iperf_stream
 
     [ "$kind" = blackhole ] && blackhole_off "$iface"
     ingress_off "$iface"

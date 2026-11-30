@@ -253,6 +253,140 @@ blackhole_drops
     assert result.stdout.strip() == "42"
 
 
+# ---- flow survival (iperf3) -------------------------------------------------
+
+
+def _chaos_shell(snippet: str) -> str:
+    """Source chaos.sh as a library and run $snippet, returning stdout."""
+    script = Path(__file__).resolve().parents[3] / "scripts" / "chaos.sh"
+    shell = f"ZIPPIE_CHAOS_LIBRARY=1 . '{script}'\n{snippet}"
+    result = subprocess.run(["sh", "-c", shell], capture_output=True, text=True)
+    return result.stdout
+
+
+def test_iperf_stream_starts_and_returns_pid():
+    """start_iperf_stream launches iperf3 in the background and echoes its PID."""
+    out = _chaos_shell("""
+iperf3() { :; }
+start_iperf_stream
+""").strip()
+    assert out.isdigit() and int(out) > 0, f"expected a positive PID, got: {out}"
+
+
+def test_iperf_stream_alive_true_when_process_exists():
+    """iperf_stream_alive succeeds when kill -0 finds the PID."""
+    out = _chaos_shell("""
+IPERF_PID=999
+kill() { [ "$1" = "-0" ] && [ "$2" = 999 ] && return 0; return 1; }
+iperf_stream_alive && echo ALIVE || echo DEAD
+""")
+    assert "ALIVE" in out
+
+
+def test_iperf_stream_alive_false_when_process_gone():
+    """iperf_stream_alive fails when kill -0 cannot find the PID."""
+    out = _chaos_shell("""
+IPERF_PID=999
+kill() { return 1; }
+iperf_stream_alive && echo ALIVE || echo DEAD
+""")
+    assert "DEAD" in out
+
+
+def test_iperf_stream_alive_false_when_no_pid():
+    """With IPERF_PID unset, iperf_stream_alive reports dead."""
+    out = _chaos_shell("""
+unset IPERF_PID
+iperf_stream_alive && echo ALIVE || echo DEAD
+""")
+    assert "DEAD" in out
+
+
+def test_stop_iperf_stream_kills_and_clears():
+    """stop_iperf_stream kills the PID and clears IPERF_PID."""
+    out = _chaos_shell("""
+IPERF_PID=777
+killed=
+waited=
+kill() { killed=$1; }
+wait() { waited=1; }
+stop_iperf_stream
+echo "killed=$killed waited=$waited pid=${IPERF_PID:-unset}"
+""")
+    assert "killed=777" in out
+    assert "waited=1" in out
+    assert "pid=unset" in out
+
+
+def test_stop_iperf_stream_noop_when_no_pid():
+    """stop_iperf_stream with no PID is a harmless no-op."""
+    out = _chaos_shell("""
+unset IPERF_PID
+stop_iperf_stream
+echo "done"
+""")
+    assert "done" in out
+
+
+def test_iperf_stall_s_zero_when_log_absent():
+    """iperf_stall_s reports 0 when the iperf log does not exist."""
+    out = _chaos_shell("""
+IPERF_LOG=/tmp/does-not-exist.log
+iperf_stall_s
+""")
+    assert out.strip() == "0"
+
+
+def test_iperf_stall_s_from_log_mtime():
+    """iperf_stall_s reports seconds since the log was last written."""
+    out = _chaos_shell("""
+IPERF_LOG=/tmp/zippie-iperf.log
+date() { case "$1" in +%s) echo 1000;; -r) echo 900;; esac; }
+iperf_stall_s
+""")
+    assert out.strip() == "100"
+
+
+def test_iperf_retransmits_from_json_log():
+    """iperf_retransmits parses the end.sum_received.retransmits field."""
+    out = _chaos_shell("""
+IPERF_LOG=/tmp/zippie-iperf.log
+echo '{"end":{"sum_received":{"retransmits":12}}}' > "$IPERF_LOG"
+python3() { if [ "$1" = "-c" ]; then command python3 -c "$2" "$3" 2>/dev/null; else echo '{}'; fi; }
+iperf_retransmits
+""")
+    assert out.strip() == "12"
+
+
+def test_iperf_retransmits_empty_on_bad_log():
+    """iperf_retransmits returns empty when the log is not valid JSON."""
+    out = _chaos_shell("""
+IPERF_LOG=/tmp/zippie-iperf.log
+echo 'not json' > "$IPERF_LOG"
+python3() { if [ "$1" = "-c" ]; then command python3 -c "$2" "$3" 2>/dev/null; else echo '{}'; fi; }
+iperf_retransmits
+""")
+    assert out.strip() == ""
+
+
+def test_datapath_reads_from_console_status():
+    """datapath reads the datapath field from /api/status."""
+    out = _chaos_shell("""
+curl() { echo '{"datapath":"route"}'; }
+datapath
+""")
+    assert out.strip() == "route"
+
+
+def test_datapath_defaults_to_packet():
+    """datapath defaults to packet when the console is unavailable."""
+    out = _chaos_shell("""
+curl() { return 1; }
+datapath
+""")
+    assert out.strip() == "packet"
+
+
 def _clockwork():
     """A hand-cranked monotonic clock. Delay is a TIME property, and a test that
     waited on the wall clock would be slow and flaky in the same stroke."""
