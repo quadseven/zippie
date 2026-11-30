@@ -212,14 +212,6 @@ class LinkReconciler:
             self._transport_links.discard(pid)
         self._link_remotes.pop(pid, None)
 
-    def pid_for(self, name: str) -> int | None:
-        """The transport pid for a leg name, or None when it has none."""
-        return self._transport_ids.get(name)
-
-    def is_linked(self, pid: int) -> bool:
-        """Whether a pid is currently a transport link."""
-        return pid in self._transport_links
-
     # ------------------------------------------------------------ sync --
 
     def sync(

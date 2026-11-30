@@ -174,11 +174,27 @@ def test_the_persisted_address_reaches_a_links_remote(tmp_path, monkeypatch):
 
     def _capture(path, default):
         seen[path.name] = default
+        return default
 
     # sync_transport returns immediately without a transport, and keepalives it
     # sends at the end are not what this asserts. Only the remote handed down.
     class _Stub:
         def send_keepalives(self):
+            pass
+
+        def add_link(self, ep):
+            pass
+
+        def remove_link(self, pid):
+            pass
+
+        def forget_link(self, pid):
+            pass
+
+        def set_link_weight(self, pid, weight):
+            pass
+
+        def set_link_health(self, pid, healthy):
             pass
 
     a._transport = _Stub()  # type: ignore[assignment]

@@ -7,6 +7,8 @@ import struct
 from pathlib import Path
 from types import SimpleNamespace
 
+from zippie.leg_roster import DynamicChange
+from zippie.link_reconcile import LinkChange
 from zippie.isp import DNSClient, ISPNameResolver, _answers, _origin_asn, _provider_from_cymru
 from zippie.models import PathState
 
@@ -285,6 +287,8 @@ def test_control_loop_resolves_names_after_current_path_health_probe(monkeypatch
         "write_status_file",
     ):
         setattr(agent, name, lambda *args, **kwargs: None)
+    agent.reconcile_dynamic_legs = lambda: DynamicChange()
+    agent.sync_transport = lambda: LinkChange()
     agent.probe_paths = lambda: setattr(path, "state", PathState.DOWN)
 
     class CapturingResolver:

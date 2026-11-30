@@ -39,6 +39,8 @@ from __future__ import annotations
 import inspect
 from pathlib import Path
 
+from zippie.leg_roster import DynamicChange
+from zippie.link_reconcile import LinkChange
 from zippie import agent as agent_mod
 from zippie.counters import (
     DEFAULT_SERIES_MAX_RESPONSE_POINTS,
@@ -184,6 +186,8 @@ def test_append_happens_once_per_control_loop_pass(monkeypatch):
         "status_dict",
     ):
         setattr(a, name, lambda *args, **kwargs: None)
+    a.reconcile_dynamic_legs = lambda: DynamicChange()
+    a.sync_transport = lambda: LinkChange()
 
     class _Telemetry:
         def emit_status(self, *args, **kwargs):

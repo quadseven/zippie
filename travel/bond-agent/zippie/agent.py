@@ -3464,7 +3464,7 @@ class BondAgent:
         # now restores the announced label instead of leaving the old one.
         # Reconcile returns the legs whose transport link must go and drops
         # them before the next step reads the leg list (LegRoster.reconcile_dynamic, #375).
-        self.reconcile_dynamic_legs()
+        dynamic_change = self.reconcile_dynamic_legs()
         self.apply_leg_overrides()
         # AFTER overrides and BEFORE policy, both deliberately. Overrides carry
         # the cycle day this reads, and apply_policy is what recomputes
@@ -3506,7 +3506,8 @@ class BondAgent:
         # lagging them by one tick, the same ordering apply_auto_cost_class
         # above already follows for the same reason (#41).
         self._update_bond_shaper_rate()
-        self.sync_transport()
+        link_change = self.sync_transport()
+        self._log_tick_changes(dynamic_change, link_change)
         # In the TICK, not inside sync_transport, which returns early in route
         # mode. Resolution health is exactly as interesting there - route mode
         # is where the hijacked lookup was found - and gating it on the packet
@@ -3523,6 +3524,24 @@ class BondAgent:
                 log.exception("resolver watchdog tick failed")
         self.write_status_file()
         self.telemetry.emit_status(self.status_dict())
+
+    @staticmethod
+    def _log_tick_changes(dynamic: DynamicChange, links: LinkChange) -> None:
+        """Name what this tick's roster and link steps changed, from their results."""
+        if dynamic.released or dynamic.joined:
+            log.debug(
+                "tick roster: joined=%s expired=%s moved=%s",
+                dynamic.joined,
+                dynamic.expired,
+                dynamic.moved,
+            )
+        if links.added or links.removed or links.updated:
+            log.debug(
+                "tick links: added=%s removed=%s updated=%s",
+                links.added,
+                links.removed,
+                links.updated,
+            )
 
     def run(self, *, once: bool = False) -> None:
         self.prepare_dirs()

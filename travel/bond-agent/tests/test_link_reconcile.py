@@ -91,7 +91,7 @@ def _wired(tmp_path, monkeypatch):
     t = _RecordingTransport()
     a._transport = t
     monkeypatch.setattr(a, "_resolve_home_ip", lambda: "203.0.113.1")
-    for p, iface in zip(a.paths, ("eth0", "wlan0")):
+    for p, iface in zip(a.paths, ("eth0", "wlan0")):  # noqa: B905 - py39 has no strict=
         p.interface = iface
         p.state = PathState.UP
         p.loss_pct = 0.0
@@ -280,9 +280,9 @@ def test_reconciler_pid_stable_across_removal_and_recycle(tmp_path):
         home="203.0.113.1",
         remote_for=lambda p: ("203.0.113.1", 51900),
     )
-    pid_a = rec.pid_for("a")
+    pid_a = rec._transport_ids.get("a")
     rec.drop_path("a")
-    assert rec.pid_for("a") is None
+    assert rec._transport_ids.get("a") is None
     # New leg takes recycled pid and forgets old owner.
     paths2 = [_path("c", iface="eth2"), _path("b", iface="eth1")]
     rec.sync(
@@ -292,7 +292,7 @@ def test_reconciler_pid_stable_across_removal_and_recycle(tmp_path):
         home="203.0.113.1",
         remote_for=lambda p: ("203.0.113.1", 51900),
     )
-    assert rec.pid_for("c") == pid_a
+    assert rec._transport_ids.get("c") == pid_a
     assert pid_a in host.forgotten
 
 
