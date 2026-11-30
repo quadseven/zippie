@@ -3,8 +3,7 @@
 An authenticated local operator can enable bearer-token acceptance after the
 certificate migration is complete, and an unauthenticated request cannot. The
 rollback is bounded by a TTL and is visible on /api/status while enabled,
-including across a restart. Certificate authentication keeps working during
-rollback.
+including across a restart.
 """
 
 from __future__ import annotations
@@ -384,13 +383,12 @@ def test_wrong_token_cannot_enable_rollback(fake):
     assert status == 401
 
 
-# ---- cert auth continues during rollback ------------------------------------
+# ---- bearer auth during rollback -------------------------------------------
 
 
-def test_certificate_auth_still_works_during_rollback(served):
+def test_agent_accepts_bearer_during_rollback(served):
     agent, base = served
     agent.bearer_rollback.enable(ttl_s=3600)
-    # Bearer token works with rollback enabled.
     status, _ = _call(
         base,
         "POST",
