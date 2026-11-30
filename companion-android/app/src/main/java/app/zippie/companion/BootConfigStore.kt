@@ -31,8 +31,10 @@ import android.content.SharedPreferences
  * That means the mirror is only ever as fresh as the last time the app was
  * opened. Stated plainly rather than left implicit: it is the one soft edge
  * in an otherwise hard boundary, and it is why [read] falls back to
- * RelayConfiguration's own field defaults - this deployment's real router and
- * home addresses, not placeholders - when nothing has been synced yet.
+ * RelayConfiguration's own field defaults - every host field empty - when
+ * nothing has been synced yet. Those defaults ship blank on purpose: an
+ * unconfigured install is fail-closed and reaches nothing, so the mirror can
+ * never point the relay at a deployment that nobody configured.
  */
 object BootConfigStore {
     private const val STORE_NAME = "zippie_boot"
