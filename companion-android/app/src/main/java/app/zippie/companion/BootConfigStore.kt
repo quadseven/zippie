@@ -39,6 +39,7 @@ object BootConfigStore {
 
     private const val KEY_CONSOLE_LAN = "consoleLanHost"
     private const val KEY_CONSOLE_URL = "consoleUrl"
+    private const val KEY_CONSOLE_SPKI_SHA256 = "consoleSpkiSha256"
     private const val KEY_LISTEN_PORT = "listenPort"
     private const val KEY_DAILY_BUDGET = "dailyBudgetBytes"
     private const val KEY_MONTHLY_BUDGET = "monthlyBudgetBytes"
@@ -69,6 +70,7 @@ object BootConfigStore {
     data class Snapshot(
         val consoleLanHost: String,
         val consoleUrl: String,
+        val consoleSpkiSha256: String = "",
         val listenPort: Int,
         val budget: DataBudget,
         val ledgerRaw: String?,
@@ -85,6 +87,7 @@ object BootConfigStore {
                 listenPort = listenPort,
                 consoleLanHost = consoleLanHost,
                 consoleUrl = consoleUrl,
+                consoleSpkiSha256 = consoleSpkiSha256,
             ).consoleCandidates
 
         /**
@@ -156,6 +159,7 @@ object BootConfigStore {
         val editor = store(context).edit()
             .putString(KEY_CONSOLE_LAN, config.consoleLanHost)
             .putString(KEY_CONSOLE_URL, config.consoleUrl)
+            .putString(KEY_CONSOLE_SPKI_SHA256, config.consoleSpkiSha256)
             .putInt(KEY_LISTEN_PORT, config.listenPort)
             .putLong(KEY_DAILY_BUDGET, config.dailyBudgetBytes)
             .putLong(KEY_MONTHLY_BUDGET, config.monthlyBudgetBytes)
@@ -189,6 +193,8 @@ object BootConfigStore {
                 .ifEmpty { defaults.consoleLanHost },
             consoleUrl = prefs.getString(KEY_CONSOLE_URL, null).orEmpty()
                 .ifEmpty { defaults.consoleUrl },
+            consoleSpkiSha256 = prefs.getString(KEY_CONSOLE_SPKI_SHA256, null).orEmpty()
+                .ifEmpty { defaults.consoleSpkiSha256 },
             listenPort = prefs.getInt(KEY_LISTEN_PORT, defaults.listenPort),
             budget = DataBudget(
                 dailyBytes = prefs.getLong(KEY_DAILY_BUDGET, defaults.dailyBudgetBytes),

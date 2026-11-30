@@ -29,10 +29,11 @@ internal object AnnounceTokenStore {
     }
 
     @Synchronized
-    fun write(current: SharedPreferences, device: SharedPreferences, locked: Boolean, token: String) {
+    fun write(current: SharedPreferences, device: SharedPreferences, locked: Boolean, token: String): Boolean {
         // Do not remove the old copy if the new value was not made durable.
         val saved = device.edit().putString(KEY, token).putBoolean(MIGRATED, true).commit()
         unconfirmed = !saved
         if (saved && !locked) current.edit().remove(KEY).commit()
+        return saved
     }
 }

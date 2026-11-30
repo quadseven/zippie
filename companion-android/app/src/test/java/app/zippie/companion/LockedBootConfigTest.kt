@@ -42,8 +42,9 @@ class LockedBootConfigTest {
             listenPort = 51999,
             homeHost = "home.example",
             homePort = 51902,
-            consoleLanHost = "10.99.0.1:8787",
+            consoleLanHost = "localhost:9443",
             consoleUrl = "https://console.example",
+            consoleSpkiSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             dailyBudgetBytes = 1_000_000L,
             monthlyBudgetBytes = 50_000_000L,
             announceToken = "tok",
@@ -57,6 +58,7 @@ class LockedBootConfigTest {
             "homePort" to original.homePort,
             "consoleLanHost" to original.consoleLanHost,
             "consoleUrl" to original.consoleUrl,
+            "consoleSpkiSha256" to original.consoleSpkiSha256,
             "dailyBudgetBytes" to original.dailyBudgetBytes,
             "monthlyBudgetBytes" to original.monthlyBudgetBytes,
             "announceToken" to original.announceToken,
@@ -68,6 +70,7 @@ class LockedBootConfigTest {
             homePort = mirrored["homePort"] as Int,
             consoleLanHost = mirrored["consoleLanHost"] as String,
             consoleUrl = mirrored["consoleUrl"] as String,
+            consoleSpkiSha256 = mirrored["consoleSpkiSha256"] as String,
             dailyBudgetBytes = mirrored["dailyBudgetBytes"] as Long,
             monthlyBudgetBytes = mirrored["monthlyBudgetBytes"] as Long,
             announceToken = mirrored["announceToken"] as String,
@@ -85,12 +88,14 @@ class LockedBootConfigTest {
     fun `a mirrored config can still announce`() {
         val c = RelayConfiguration(
             listenPort = 51999,
-            consoleLanHost = "10.99.0.1:8787",
+            consoleLanHost = "localhost:9443",
+            consoleSpkiSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             announceToken = "tok",
         )
         assertTrue("no console host - nothing to announce to", c.consoleLanHost.isNotBlank())
         assertTrue("no token - the announce 401s and the leg never forms",
             c.announceToken.isNotBlank())
         assertTrue("no local console candidate", c.consoleCandidates.any { it.isLocal })
+        assertTrue("a configured console and pin allow announcements", c.announceConfig("phone", "Phone") != null)
     }
 }

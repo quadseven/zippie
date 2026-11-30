@@ -26,7 +26,13 @@ class SupervisionRecoveryTest {
         var lastToken: String? = null
         var lastBody: JSONObject? = null
 
-        override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
+        override fun post(
+            url: String,
+            token: String,
+            body: String,
+            timeoutMs: Int,
+            spkiSha256: String,
+        ): ConsoleReply {
             calls++
             lastToken = token
             lastBody = JSONObject(body)
@@ -72,7 +78,7 @@ class SupervisionRecoveryTest {
         val announcedStats = RelayStats(
             listening = true,
             cellularReady = true,
-            announce = "Announced as pixel-6a-ea83, lease 45s.",
+            announce = "Announced as test-phone, lease 45s.",
         )
         val announcedReport = RelayReport(announcedStats, System.currentTimeMillis())
         assertTrue(
@@ -88,7 +94,7 @@ class SupervisionRecoveryTest {
             listening = true,
             cellularReady = true,
             upDatagrams = 150,
-            announce = "Announced as pixel-6a-ea83, lease 45s.",
+            announce = "Announced as test-phone, lease 45s.",
         )
         val report = RelayReport(stats, System.currentTimeMillis())
 
@@ -159,16 +165,17 @@ class SupervisionRecoveryTest {
                 return
             }
             val config = LegAnnouncer.Config(
-                consoleHost = "10.99.0.1:8787", // leak-guard-allow: test-only LAN host for in-memory console post
+                consoleHost = "localhost:8787",
                 token = token,
-                name = "pixel-test",
+                name = "test-phone",
                 label = "Pixel Test",
                 listenPort = 51999,
+                consoleSpkiSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             )
-            announcer.start(config, address = { "10.99.0.150" }) { outcome -> // leak-guard-allow: test-only relay address
+            announcer.start(config, address = { "192.0.2.150" }) { outcome ->
                 announceState = when (outcome) {
                     is LegAnnouncer.Outcome.Announced ->
-                        "Announced as pixel-test, lease ${outcome.leaseRemainingS.toInt()}s."
+                        "Announced as test-phone, lease ${outcome.leaseRemainingS.toInt()}s."
                     is LegAnnouncer.Outcome.Refused ->
                         "The router refused this phone's announcement: ${outcome.reason}"
                     is LegAnnouncer.Outcome.Unreachable ->

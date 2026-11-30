@@ -20,7 +20,7 @@ import java.net.URL
  * LAN address left over cellular and could never arrive. Observed live
  * 2026-08-14 (#168):
  *
- *     failed to connect to /10.20.0.1 (port 8787) from /192.0.0.4 (port 51358)
+ *     failed to connect to the console address on the configured port
  *
  * `192.0.0.4` is the RFC 7335 address Android's clatd puts on the 464XLAT
  * interface for an IPv6-only carrier. That source address IS the bug, in one

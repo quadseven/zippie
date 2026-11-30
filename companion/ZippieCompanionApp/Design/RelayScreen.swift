@@ -1,5 +1,6 @@
 import NetworkExtension
 import SwiftUI
+import VisionKit
 import ZippieCompanionKit
 
 private struct RouterSSIDRow: Identifiable {
@@ -40,11 +41,16 @@ struct RelayScreen: View {
     @State private var homeHost = Settings.homeHost
     @State private var homePort = String(Settings.homePort)
     @State private var listenPort = String(Settings.listenPort)
+    @State private var consoleLanHost = Settings.consoleLANHost
+    @State private var consoleURL = Settings.consoleURL
+    @State private var consoleSpkiSha256 = Settings.consoleSpkiSha256
     @State private var routerSSIDRows: [RouterSSIDRow] = {
         let configured = Settings.routerSSIDs
         return (configured.isEmpty ? [""] : configured).map(RouterSSIDRow.init(name:))
     }()
     @State private var currentSSID: String?
+    @State private var showingConsoleSetup = false
+    @State private var consoleSetupError: String?
 
     @State private var foregroundRelay: CellularRelay?
     @State private var foregroundStats = CellularRelay.Stats()
@@ -59,6 +65,11 @@ struct RelayScreen: View {
     private var running: Bool {
         tunnel.status == .connected || tunnel.status == .connecting
             || tunnel.status == .reasserting
+    }
+
+    private var hasValidConsoleSetup: Bool {
+        ConsoleBootstrap.isValidConsoleLanHost(consoleLanHost) &&
+            ConsoleSPKI.isValid(consoleSpkiSha256)
     }
 
     var body: some View {
@@ -76,6 +87,28 @@ struct RelayScreen: View {
                 currentSSID = await NetworkFacts.current().ssid
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
+        }
+        .sheet(isPresented: $showingConsoleSetup) {
+            ConsoleSetupScanner(
+                onPayload: importConsoleSetup,
+                onFailure: { message in
+                    consoleSetupError = message
+                    showingConsoleSetup = false
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .onChange(of: consoleLanHost) { value in
+            Settings.consoleLANHost = value
+            Task { await bond.refresh() }
+        }
+        .onChange(of: consoleURL) { value in
+            Settings.consoleURL = value
+            Task { await bond.refresh() }
+        }
+        .onChange(of: consoleSpkiSha256) { value in
+            Settings.consoleSpkiSha256 = value
+            Task { await bond.refresh() }
         }
         .task {
             // Polled because there is no cross-process notification when the
@@ -283,6 +316,32 @@ struct RelayScreen: View {
             FieldRow(label: "Port", text: $homePort, keyboard: .numberPad)
             Hairline()
             FieldRow(label: "Listen on", text: $listenPort, keyboard: .numberPad)
+            Hairline()
+            FieldRow(label: "Router console address", text: $consoleLanHost)
+            FieldRow(label: "Console SPKI pin", text: $consoleSpkiSha256)
+            FieldRow(label: "Remote console URL", text: $consoleURL)
+            Note(text: "Use a private IP and HTTPS port. The Base64 SPKI pin authenticates this console.")
+            if homeHost.trimmingCharacters(in: .whitespaces).isEmpty ||
+                !hasValidConsoleSetup {
+                Note(text: "Not configured. Enter a valid private console address and pin, or scan a setup QR code.",
+                     tone: .warning)
+            }
+            Button {
+                guard DataScannerViewController.isSupported else {
+                    consoleSetupError = "This device cannot scan setup QR codes."
+                    return
+                }
+                showingConsoleSetup = true
+            } label: {
+                Label("Scan console setup QR", systemImage: "qrcode.viewfinder")
+                    .font(Kind.caption())
+                    .foregroundStyle(Ink.live)
+                    .padding(.vertical, Space.snug)
+            }
+            .buttonStyle(.plain)
+            if let consoleSetupError {
+                Note(text: consoleSetupError, tone: .warning)
+            }
             Note(text: "Point the router's leg at this phone's wifi address on port "
                + "\(listenPort).")
         }
@@ -454,6 +513,29 @@ struct RelayScreen: View {
         Settings.routerSSIDs = config.routerSSIDs
     }
 
+    private func importConsoleSetup(_ payload: String) {
+        do {
+            let setup = try ConsoleBootstrap(data: Data(payload.utf8))
+            guard Settings.importConsoleSetup(setup) else {
+                consoleSetupError = "The setup token could not be stored on this phone."
+                showingConsoleSetup = false
+                return
+            }
+            homeHost = setup.homeHost
+            homePort = String(setup.homePort)
+            listenPort = String(setup.listenPort)
+            consoleLanHost = setup.consoleLanHost
+            consoleURL = setup.consoleUrl
+            consoleSpkiSha256 = setup.consoleSpkiSha256
+            consoleSetupError = nil
+            showingConsoleSetup = false
+            Task { await bond.refresh() }
+        } catch {
+            consoleSetupError = "This QR code is not a valid console setup."
+            showingConsoleSetup = false
+        }
+    }
+
     private func toggleForeground() {
         if foregroundRunning {
             Task {
@@ -483,6 +565,67 @@ struct RelayScreen: View {
                     startError = "Start failed: \(error.localizedDescription)"
                     foregroundRelay = nil
                 }
+            }
+        }
+    }
+}
+
+private struct ConsoleSetupScanner: UIViewControllerRepresentable {
+    let onPayload: (String) -> Void
+    let onFailure: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPayload: onPayload)
+    }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let scanner = DataScannerViewController(
+            recognizedDataTypes: [.barcode(symbologies: [.qr])],
+            qualityLevel: .balanced,
+            recognizesMultipleItems: false,
+            isHighFrameRateTrackingEnabled: false,
+            isHighlightingEnabled: true
+        )
+        scanner.delegate = context.coordinator
+        DispatchQueue.main.async {
+            guard DataScannerViewController.isAvailable else {
+                onFailure("Camera access is unavailable. Allow camera access and try again.")
+                return
+            }
+            do {
+                try scanner.startScanning()
+            } catch {
+                onFailure("The camera could not start scanning.")
+            }
+        }
+        return scanner
+    }
+
+    func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: DataScannerViewController,
+                                          coordinator: Coordinator) {
+        uiViewController.stopScanning()
+    }
+
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        private let onPayload: (String) -> Void
+        private var didReadPayload = false
+
+        init(onPayload: @escaping (String) -> Void) {
+            self.onPayload = onPayload
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController,
+                         didAdd addedItems: [RecognizedItem],
+                         allItems: [RecognizedItem]) {
+            guard !didReadPayload else { return }
+            for item in addedItems {
+                guard case let .barcode(code) = item,
+                      let payload = code.payloadStringValue else { continue }
+                didReadPayload = true
+                onPayload(payload)
+                return
             }
         }
     }

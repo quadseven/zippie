@@ -61,10 +61,13 @@ class LegAnnouncer(
         val name: String,
         val label: String,
         val listenPort: Int,
+        val consoleSpkiSha256: String = "",
     ) {
         val isUsable: Boolean
             get() = consoleHost.isNotBlank() && token.isNotEmpty() &&
-                name.isNotEmpty() && listenPort in 1..65535
+                name.isNotEmpty() && listenPort in 1..65535 &&
+                ConsoleTlsPin.isValid(consoleSpkiSha256) &&
+                ManagedConfig.validConsoleLanHost(consoleHost) != null
 
         /**
          * REDACTED. A data class prints every field, so one day's debug log
@@ -74,7 +77,7 @@ class LegAnnouncer(
          */
         override fun toString(): String =
             "LegAnnouncer.Config(consoleHost=$consoleHost, token=<redacted>, " +
-                "name=$name, label=$label, listenPort=$listenPort)"
+                "name=$name, label=$label, listenPort=$listenPort, consoleSpkiSha256=<redacted>)"
     }
 
     /**
@@ -158,7 +161,7 @@ class LegAnnouncer(
     private fun send(path: String, body: JSONObject, config: Config): Outcome {
         val url = "https://${config.consoleHost}$path"
         val reply = try {
-            post.post(url, config.token, body.toString(), TIMEOUT_MS)
+            post.post(url, config.token, body.toString(), TIMEOUT_MS, config.consoleSpkiSha256)
         } catch (e: IOException) {
             return Outcome.Unreachable(e.message ?: e.javaClass.simpleName)
         } catch (e: RuntimeException) {
@@ -290,7 +293,7 @@ data class ConsoleReply(val code: Int, val body: String)
 fun interface ConsolePost {
     /** @throws IOException when the router could not be reached at all, which is
      *  a different fact from the router refusing. */
-    fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply
+    fun post(url: String, token: String, body: String, timeoutMs: Int, spkiSha256: String): ConsoleReply
 }
 
 /**
@@ -299,7 +302,13 @@ fun interface ConsolePost {
  * nothing here.
  */
 class HttpConsolePost(private val wifi: WifiRoute? = null) : ConsolePost {
-    override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
+    override fun post(
+        url: String,
+        token: String,
+        body: String,
+        timeoutMs: Int,
+        spkiSha256: String,
+    ): ConsoleReply {
         // ALWAYS OVER WIFI IN PRODUCTION. An announcement goes to the LAN console
         // (`https://<consoleHost>`), and on a cold boot that wifi is unvalidated, so
         // the default network is cellular and this request would leave through
@@ -312,6 +321,7 @@ class HttpConsolePost(private val wifi: WifiRoute? = null) : ConsolePost {
             URL(url).openConnection() as HttpURLConnection
         }
         val connection = opened.apply {
+            ConsoleTlsPin.configure(this, spkiSha256)
             requestMethod = "POST"
             connectTimeout = timeoutMs
             readTimeout = timeoutMs

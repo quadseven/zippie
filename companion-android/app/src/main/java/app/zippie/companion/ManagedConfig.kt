@@ -1,5 +1,9 @@
 package app.zippie.companion
 
+import java.net.URI
+import java.net.InetAddress
+import java.net.UnknownHostException
+
 /**
  * Configuration delivered by the MDM, so a managed phone needs no hands.
  *
@@ -24,14 +28,17 @@ package app.zippie.companion
  * only the token would blank the router address alongside it.
  *
  * So: a key PRESENT and non-blank overrides local storage, because that is the
- * operator's stated policy. A key ABSENT or blank leaves local storage alone.
- * Managed configuration can add and change; it cannot silently subtract.
+ * operator's stated policy. A key ABSENT or blank leaves local storage alone,
+ * except announceToken: a present token key is authoritative, including blank,
+ * and AndroidManagedConfig clears the locally stored token while that policy
+ * key exists. Removing the policy then cannot revive a revoked credential.
  */
 object ManagedConfig {
 
     const val KEY_TOKEN = "announceToken"
     const val KEY_CONSOLE_LAN_HOST = "consoleLanHost"
     const val KEY_CONSOLE_URL = "consoleUrl"
+    const val KEY_CONSOLE_SPKI_SHA256 = "consoleSpkiSha256"
     const val KEY_HOME_HOST = "homeHost"
     const val KEY_HOME_PORT = "homePort"
     const val KEY_LISTEN_PORT = "listenPort"
@@ -44,7 +51,7 @@ object ManagedConfig {
     /** Every key an MDM may set. Kept beside the parser so a key added to one
      *  and not the other is visible in review rather than at runtime. */
     val KEYS = listOf(
-        KEY_TOKEN, KEY_CONSOLE_LAN_HOST, KEY_CONSOLE_URL, KEY_HOME_HOST,
+        KEY_TOKEN, KEY_CONSOLE_LAN_HOST, KEY_CONSOLE_URL, KEY_CONSOLE_SPKI_SHA256, KEY_HOME_HOST,
         KEY_HOME_PORT, KEY_LISTEN_PORT, KEY_AUTO_START,
         KEY_HOME_SCREEN_MODE,
     )
@@ -71,13 +78,16 @@ object ManagedConfig {
         }?.takeIf { it in 1..65535 }
 
         return stored.copy(
-            announceToken = str(KEY_TOKEN) ?: stored.announceToken,
+            announceToken = if (KEY_TOKEN in managed) str(KEY_TOKEN).orEmpty()
+                else stored.announceToken,
             // VALIDATED, not merely trimmed. A pushed value that fails is REFUSED
             // and the previous one kept, because the alternative - storing it and
             // failing later - sends the write token somewhere it should never go.
             consoleLanHost = validConsoleLanHost(str(KEY_CONSOLE_LAN_HOST))
                 ?: stored.consoleLanHost,
             consoleUrl = validConsoleUrl(str(KEY_CONSOLE_URL)) ?: stored.consoleUrl,
+            consoleSpkiSha256 = validConsoleSpkiSha256(str(KEY_CONSOLE_SPKI_SHA256))
+                ?: stored.consoleSpkiSha256,
             homeHost = str(KEY_HOME_HOST) ?: stored.homeHost,
             homePort = int(KEY_HOME_PORT) ?: stored.homePort,
             listenPort = int(KEY_LISTEN_PORT) ?: stored.listenPort,
@@ -102,13 +112,13 @@ object ManagedConfig {
     }
 
     /**
-     * Is this host a private-use address this phone may send the WRITE TOKEN to?
+     * Is this private-use address safe to send the WRITE TOKEN to over pinned TLS?
      *
      * THIS IS A CREDENTIAL BOUNDARY, NOT A TYPO CHECK. consoleLanHost is two
-     * things at once: the address cleartext HTTP is permitted to, and the address
+     * things at once: the address the console certificate is pinned to, and the address
      * announceConfig() sends the router's write token to. An operator who
      * fat-fingers a public address into the MDM console - or an MDM that is
-     * compromised - would have this phone post that token, in the clear, to a
+     * compromised - would have this phone post that token to a
      * stranger's server, while every comment in this app calls that path "the
      * trusted LAN channel".
      *
@@ -119,9 +129,8 @@ object ManagedConfig {
      * AN IP LITERAL, NOT A HOSTNAME. A hostname cannot be judged without
      * resolving it, which is not something a pure function can do and not
      * something worth trusting anyway - a hostname that resolves privately today
-     * can resolve publicly tomorrow. The cleartext exemption in
-     * network_security_config.xml matches literals too, so this costs nothing
-     * that was actually available.
+     * can resolve publicly tomorrow. Certificate pinning authenticates the
+     * server; this check also prevents the token going to a public host.
      */
     fun isPrivateHostLiteral(host: String): Boolean {
         val h = host.trim().removeSurrounding("[", "]").lowercase()
@@ -132,6 +141,7 @@ object ManagedConfig {
         if (v4.size == 4) {
             val o = v4.map { it.toIntOrNull() ?: return false }
             if (o.any { it !in 0..255 }) return false
+            if (o.joinToString(".") != h) return false
             return when {
                 o[0] == 10 -> true                       // 10.0.0.0/8
                 o[0] == 127 -> true                      // loopback
@@ -144,9 +154,18 @@ object ManagedConfig {
 
         // IPv6: unique-local fc00::/7 (fc.. or fd..), link-local fe80::/10, or ::1.
         if (h.contains(":")) {
-            if (h == "::1") return true
-            return h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe8") ||
-                h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb")
+            if ('%' in h) return false
+            val bytes = try {
+                InetAddress.getByName(h).address
+            } catch (_: UnknownHostException) {
+                return false
+            }
+            if (bytes.size != 16) return false
+            val loopback = bytes.dropLast(1).all { it == 0.toByte() } && bytes.last() == 1.toByte()
+            val first = bytes[0].toInt() and 0xff
+            val second = bytes[1].toInt() and 0xff
+            return loopback || (first and 0xfe) == 0xfc ||
+                (first == 0xfe && (second and 0xc0) == 0x80)
         }
         return false
     }
@@ -175,7 +194,21 @@ object ManagedConfig {
     fun validConsoleUrl(value: String?): String? {
         val v = value?.trim().orEmpty()
         if (v.isEmpty()) return null
-        return if (v.startsWith("https://", ignoreCase = true) && v.length > "https://".length) v else null
+        return try {
+            val uri = URI(v)
+            v.takeIf {
+                uri.scheme?.equals("https", ignoreCase = true) == true &&
+                    !uri.host.isNullOrBlank() && uri.rawUserInfo == null
+            }
+        } catch (_: java.net.URISyntaxException) {
+            null
+        }
+    }
+
+    /** Accept only a canonical Base64 SHA-256 digest of a DER SPKI. */
+    fun validConsoleSpkiSha256(value: String?): String? {
+        val pin = value?.trim().orEmpty()
+        return pin.takeIf(ConsoleTlsPin::isValid)
     }
 
     /** For the diagnostics screen: which keys the MDM actually set. Says

@@ -40,7 +40,7 @@ enum Settings {
                     RelayConfiguration.Key.listenPort,
                     RelayConfiguration.Key.routerSSIDs,
                     RelayConfiguration.Key.routerSSID,
-                    "consoleURL"] where shared.object(forKey: key) == nil {
+                    "consoleURL", "consoleLANHost", "consoleSpkiSha256"] where shared.object(forKey: key) == nil {
             if let value = legacy.object(forKey: key) { shared.set(value, forKey: key) }
         }
     }
@@ -95,6 +95,25 @@ enum Settings {
         set { store.set(newValue, forKey: "consoleLANHost") }
     }
 
+    static var consoleSpkiSha256: String {
+        get { store.string(forKey: "consoleSpkiSha256") ?? "" }
+        set { store.set(newValue, forKey: "consoleSpkiSha256") }
+    }
+
+    /// Apply the one-time console QR setup. The token stays in Keychain; the
+    /// address and public SPKI digest are stored as ordinary preferences.
+    @discardableResult
+    static func importConsoleSetup(_ setup: ConsoleBootstrap) -> Bool {
+        guard ConsoleWriteToken.shared.save(setup.announceToken) else { return false }
+        homeHost = setup.homeHost
+        homePort = Int(setup.homePort)
+        listenPort = Int(setup.listenPort)
+        consoleLANHost = setup.consoleLanHost
+        consoleURL = setup.consoleUrl
+        consoleSpkiSha256 = setup.consoleSpkiSha256
+        return true
+    }
+
     /// Where to look for the console, best-first.
     ///
     /// BOTH ADDRESSES ARE NEEDED, and neither is a fallback for the other.
@@ -110,17 +129,21 @@ enum Settings {
     struct ConsoleCandidate {
         let url: String
         let isLocal: Bool
+        let spkiSha256: String?
     }
 
     static var consoleCandidates: [ConsoleCandidate] {
         var out: [ConsoleCandidate] = []
         let lan = consoleLANHost.trimmingCharacters(in: .whitespaces)
         if !lan.isEmpty {
-            out.append(.init(url: "https://\(lan)/api/status", isLocal: true))
+            out.append(.init(url: "https://\(lan)/api/status", isLocal: true,
+                             spkiSha256: consoleSpkiSha256.isEmpty ? nil : consoleSpkiSha256))
         }
         let configured = consoleURL.trimmingCharacters(in: .whitespaces)
-        if !configured.isEmpty, !out.contains(where: { $0.url == configured }) {
-            out.append(.init(url: configured, isLocal: false))
+        if let url = URL(string: configured), url.scheme?.lowercased() == "https",
+           url.host != nil, url.user == nil, url.password == nil,
+           !out.contains(where: { $0.url == configured }) {
+            out.append(.init(url: configured, isLocal: false, spkiSha256: nil))
         }
         return out
     }

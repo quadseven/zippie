@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Security
 
 /// A snapshot of the zippie bond, decoded from the router's /api/status.
 ///
@@ -190,12 +192,31 @@ public enum BondStatusClient {
     /// without the Kit knowing anything about the topology.
     public static func fetch(url: URL,
                              timeout: TimeInterval = 8,
-                             session: URLSession = .shared) async -> Result<BondStatus, BondStatusError> {
+                             session: URLSession? = nil,
+                             spkiSha256: String? = nil) async -> Result<BondStatus, BondStatusError> {
+        guard url.scheme?.lowercased() == "https" else {
+            return .failure(BondStatusError("console connections require HTTPS"))
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalCacheData
+        let activeSession: URLSession
+        let ownsSession: Bool
+        if let spkiSha256 {
+            guard let pinned = ConsoleSPKI.session(for: url, pin: spkiSha256) else {
+                return .failure(BondStatusError("invalid console TLS pin"))
+            }
+            activeSession = pinned
+            ownsSession = true
+        } else {
+            activeSession = session ?? .shared
+            ownsSession = false
+        }
+        defer {
+            if ownsSession { activeSession.finishTasksAndInvalidate() }
+        }
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await activeSession.data(for: req)
             if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                 return .failure(BondStatusError("HTTP \(http.statusCode)"))
             }
@@ -203,5 +224,67 @@ public enum BondStatusClient {
         } catch {
             return .failure(BondStatusError(error.localizedDescription))
         }
+    }
+}
+
+/// Scoped SPKI trust for the private console's self-signed HTTPS certificate.
+public enum ConsoleSPKI {
+    private static let p256SubjectPublicKeyInfoPrefix = Data([
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01,
+        0x07, 0x03, 0x42, 0x00,
+    ])
+
+    public static func isValid(_ pin: String) -> Bool {
+        guard let decoded = Data(base64Encoded: pin), decoded.count == 32 else { return false }
+        return decoded.base64EncodedString() == pin
+    }
+
+    public static func session(for url: URL, pin: String) -> URLSession? {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              isValid(pin) else { return nil }
+        let delegate = ConsoleSPKITrustDelegate(host: host, pin: pin)
+        return URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+    }
+
+    fileprivate static func matches(_ certificate: SecCertificate, pin: String) -> Bool {
+        guard let key = SecCertificateCopyKey(certificate),
+              let attributes = SecKeyCopyAttributes(key) as? [CFString: Any],
+              attributes[kSecAttrKeyType] as? String == (kSecAttrKeyTypeECSECPrimeRandom as String),
+              attributes[kSecAttrKeySizeInBits] as? Int == 256,
+              let point = SecKeyCopyExternalRepresentation(key, nil) as Data?,
+              point.count == 65, point.first == 0x04 else { return false }
+        var subjectPublicKeyInfo = p256SubjectPublicKeyInfoPrefix
+        subjectPublicKeyInfo.append(point)
+        return Data(SHA256.hash(data: subjectPublicKeyInfo)).base64EncodedString() == pin
+    }
+}
+
+private final class ConsoleSPKITrustDelegate: NSObject, URLSessionDelegate {
+    private let host: String
+    private let pin: String
+
+    init(host: String, pin: String) {
+        self.host = host
+        self.pin = pin
+    }
+
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              challenge.protectionSpace.host.caseInsensitiveCompare(host) == .orderedSame,
+              let trust = challenge.protectionSpace.serverTrust,
+              let leaf = SecTrustGetCertificateAtIndex(trust, 0),
+              ConsoleSPKI.matches(leaf, pin: pin),
+              SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, host as CFString)) == errSecSuccess,
+              SecTrustSetAnchorCertificates(trust, [leaf] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+              SecTrustEvaluateWithError(trust, nil) else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
     }
 }

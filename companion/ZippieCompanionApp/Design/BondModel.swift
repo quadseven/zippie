@@ -341,13 +341,16 @@ final class BondModel: ObservableObject {
     /// cancelled as soon as one answers.
     private static func first(of candidates: [Settings.ConsoleCandidate],
                               timeout: TimeInterval) async -> BondStatus? {
-        let urls = candidates.compactMap { URL(string: $0.url) }
-        guard !urls.isEmpty else { return nil }
+        let targets = candidates.compactMap { candidate -> (URL, String?)? in
+            guard let url = URL(string: candidate.url) else { return nil }
+            return (url, candidate.spkiSha256)
+        }
+        guard !targets.isEmpty else { return nil }
         return await withTaskGroup(of: BondStatus?.self) { group in
-            for url in urls {
+            for (url, pin) in targets {
                 group.addTask {
                     if case let .success(s) = await BondStatusClient.fetch(
-                        url: url, timeout: timeout) {
+                        url: url, timeout: timeout, spkiSha256: pin) {
                         return s
                     }
                     return nil
@@ -384,7 +387,8 @@ final class BondModel: ObservableObject {
             // window we pay for.
             let cursor = series.compactMap(\.t).max()
             if case let .success(s) = await BondSeriesClient.fetch(
-                url: url, since: cursor, timeout: 6) {
+                url: url, since: cursor, timeout: 6,
+                spkiSha256: candidate.spkiSha256) {
                 let fresh = s.points ?? []
                 // An empty incremental response means nothing new, NOT that the
                 // history vanished - replacing on empty would blank the chart

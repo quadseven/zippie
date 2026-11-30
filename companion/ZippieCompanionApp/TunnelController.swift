@@ -348,6 +348,7 @@ final class TunnelController: ObservableObject {
     /// returns nil and the extension simply does not announce.
     private func announceSettings(into config: inout RelayConfiguration) {
         config.consoleHost = Settings.consoleLANHost
+        config.consoleSpkiSha256 = Settings.consoleSpkiSha256
         config.announceToken = ConsoleWriteToken.shared.read() ?? ""
 
         // SINCE iOS 16 THIS IS THE MODEL, NOT THE OWNER'S NAME. Apple made

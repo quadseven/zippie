@@ -502,12 +502,31 @@ public enum BondSeriesClient {
     public static func fetch(url: URL,
                              since: Int? = nil,
                              timeout: TimeInterval = 8,
-                             session: URLSession = .shared) async -> Result<BondSeries, BondSeriesError> {
+                             session: URLSession? = nil,
+                             spkiSha256: String? = nil) async -> Result<BondSeries, BondSeriesError> {
+        guard url.scheme?.lowercased() == "https" else {
+            return .failure(BondSeriesError("console connections require HTTPS"))
+        }
         var req = URLRequest(url: requestURL(base: url, since: since))
         req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalCacheData
+        let activeSession: URLSession
+        let ownsSession: Bool
+        if let spkiSha256 {
+            guard let pinned = ConsoleSPKI.session(for: url, pin: spkiSha256) else {
+                return .failure(BondSeriesError("invalid console TLS pin"))
+            }
+            activeSession = pinned
+            ownsSession = true
+        } else {
+            activeSession = session ?? .shared
+            ownsSession = false
+        }
+        defer {
+            if ownsSession { activeSession.finishTasksAndInvalidate() }
+        }
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await activeSession.data(for: req)
             if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                 return .failure(BondSeriesError("HTTP \(http.statusCode)"))
             }

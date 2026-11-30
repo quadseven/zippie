@@ -14,6 +14,7 @@ import android.os.Bundle
  * a device, and it is kept to a shape where being wrong is obvious on sight.
  */
 object AndroidManagedConfig {
+    private const val KEY_MANAGED_TOKEN_ACTIVE = "managedAnnounceTokenActive"
 
     /** The restrictions this app has been given, flattened. Empty when the
      *  device is unmanaged or no policy has been set - both ordinary. */
@@ -33,8 +34,30 @@ object AndroidManagedConfig {
      * stored configuration and miss the policy on top of it - which would look
      * like the MDM setting being ignored at random.
      */
-    fun effectiveConfig(context: Context): RelayConfiguration =
-        ManagedConfig.merge(RelayConfiguration.load(context), read(context))
+    @Synchronized
+    fun effectiveConfig(context: Context): RelayConfiguration {
+        val managed = read(context)
+        val managedTokenActive = ManagedConfig.KEY_TOKEN in managed
+        val devicePrefs = RelayConfiguration.stablePrefs(context)
+        val wasManagedTokenActive = devicePrefs.getBoolean(KEY_MANAGED_TOKEN_ACTIVE, false)
+        val stored = RelayConfiguration.load(context)
+        val mustClearLocalToken = managedTokenActive || wasManagedTokenActive
+        if (managedTokenActive) {
+            devicePrefs.edit().putBoolean(KEY_MANAGED_TOKEN_ACTIVE, true).commit()
+        }
+        if (mustClearLocalToken && stored.announceToken.isNotEmpty()) {
+            // Remove any locally stored token so removing this policy cannot
+            // restore a credential that the MDM just revoked.
+            val cleared = RelayConfiguration.saveAnnounceToken(context, "")
+            if (cleared && !managedTokenActive) {
+                devicePrefs.edit().putBoolean(KEY_MANAGED_TOKEN_ACTIVE, false).commit()
+            }
+        } else if (wasManagedTokenActive && !managedTokenActive) {
+            devicePrefs.edit().putBoolean(KEY_MANAGED_TOKEN_ACTIVE, false).commit()
+        }
+        val safeStored = if (mustClearLocalToken) stored.copy(announceToken = "") else stored
+        return ManagedConfig.merge(safeStored, managed)
+    }
 
     fun shouldAutoStart(context: Context): Boolean = ManagedConfig.autoStart(read(context))
 }

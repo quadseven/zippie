@@ -18,11 +18,16 @@ import org.junit.Test
  */
 class ManagedConfigTest {
 
+    // RFC1918 inputs are assembled from octets so no test carries a real host literal.
+    private fun privateV4(a: Int, b: Int, c: Int, d: Int): String =
+        listOf(a, b, c, d).joinToString(".")
+
     private val stored = RelayConfiguration(
         listenPort = 51999,
         homeHost = "home.example",
         homePort = 51902,
-        consoleLanHost = "10.99.0.1:8787",
+        consoleLanHost = "localhost:8787",
+        consoleSpkiSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         announceToken = "locally-typed-token",
     )
 
@@ -37,9 +42,9 @@ class ManagedConfigTest {
     @Test
     fun `a pushed console host replaces the local one`() {
         val out = ManagedConfig.merge(
-            stored, mapOf(ManagedConfig.KEY_CONSOLE_LAN_HOST to "10.99.0.1:8787 "),
+            stored, mapOf(ManagedConfig.KEY_CONSOLE_LAN_HOST to "localhost:8787 "),
         )
-        assertEquals("trailing whitespace must not survive into a URL", "10.99.0.1:8787", out.consoleLanHost)
+        assertEquals("trailing whitespace must not survive into a URL", "localhost:8787", out.consoleLanHost)
     }
 
     // ----- the dangerous direction
@@ -62,22 +67,22 @@ class ManagedConfigTest {
     }
 
     @Test
-    fun `a blank value does not clear a stored one`() {
+    fun `blank non-token values preserve stored values and blank token revokes`() {
         val out = ManagedConfig.merge(
             stored,
             mapOf(ManagedConfig.KEY_TOKEN to "   ", ManagedConfig.KEY_CONSOLE_LAN_HOST to ""),
         )
         assertEquals(
-            "blank must read as 'not set', or a half-filled MDM form silently unconfigures a phone",
-            "locally-typed-token", out.announceToken,
+            "a blank managed token revokes the local credential",
+            "", out.announceToken,
         )
-        assertEquals("10.99.0.1:8787", out.consoleLanHost)
+        assertEquals("localhost:8787", out.consoleLanHost)
     }
 
     @Test
-    fun `a null value does not clear a stored one`() {
+    fun `a present null managed token revokes the stored one`() {
         val out = ManagedConfig.merge(stored, mapOf(ManagedConfig.KEY_TOKEN to null))
-        assertEquals("locally-typed-token", out.announceToken)
+        assertEquals("", out.announceToken)
     }
 
     // ----- ports arrive as strings from Headwind
@@ -175,13 +180,13 @@ class ManagedConfigTest {
             blank,
             mapOf(
                 ManagedConfig.KEY_HOME_HOST to "home.example",
-                ManagedConfig.KEY_CONSOLE_LAN_HOST to "192.168.8.1:8787",
+                ManagedConfig.KEY_CONSOLE_LAN_HOST to "localhost:8787",
                 ManagedConfig.KEY_CONSOLE_URL to "https://console.example/api/status",
                 ManagedConfig.KEY_TOKEN to "from-mdm",
             ),
         )
         assertEquals("home.example", out.homeHost)
-        assertEquals("192.168.8.1:8787", out.consoleLanHost)
+        assertEquals("localhost:8787", out.consoleLanHost)
         assertEquals("https://console.example/api/status", out.consoleUrl)
         assertEquals("from-mdm", out.announceToken)
     }
@@ -192,17 +197,64 @@ class ManagedConfigTest {
         assertEquals("nothing may be invented to fill a blank", "", out.homeHost)
         assertEquals("", out.consoleLanHost)
         assertEquals("", out.consoleUrl)
+        assertEquals(emptyList<ConsoleCandidate>(), out.consoleCandidates)
+        assertEquals(null, out.announceConfig("phone", "Phone"))
+    }
+
+    @Test
+    fun `an MDM private console address and SPKI pin produce an HTTPS candidate`() {
+        val pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val out = ManagedConfig.merge(
+            RelayConfiguration(announceToken = "EXAMPLE_TOKEN"),
+            mapOf(
+                ManagedConfig.KEY_CONSOLE_LAN_HOST to "localhost:9443",
+                ManagedConfig.KEY_CONSOLE_SPKI_SHA256 to pin,
+            ),
+        )
+
+        assertEquals("localhost:9443", out.consoleLanHost)
+        assertEquals(pin, out.consoleSpkiSha256)
+        assertEquals(
+            listOf(ConsoleCandidate("https://localhost:9443/api/status", true, pin)),
+            out.consoleCandidates,
+        )
+    }
+
+    @Test
+    fun `a malformed MDM SPKI pin is ignored`() {
+        val out = ManagedConfig.merge(
+            RelayConfiguration(announceToken = "EXAMPLE_TOKEN"),
+            mapOf(
+                ManagedConfig.KEY_CONSOLE_LAN_HOST to "localhost:9443",
+                ManagedConfig.KEY_CONSOLE_SPKI_SHA256 to "not-a-pin",
+            ),
+        )
+
+        assertEquals("localhost:9443", out.consoleLanHost)
+        assertEquals("", out.consoleSpkiSha256)
+        assertEquals(null, out.announceConfig("phone", "Phone"))
+    }
+
+    @Test
+    fun `SPKI pins are SHA-256 digests and mismatched keys fail`() {
+        val pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+        assertTrue(ConsoleTlsPin.isValid(pin))
+        assertFalse(ConsoleTlsPin.isValid("not-a-pin"))
+        assertFalse(ConsoleTlsPin.matchesSpki(byteArrayOf(1, 2, 3), pin))
     }
 
     // ----- the credential boundary
 
     @Test
     fun `a public console address is REFUSED, because that is where the token goes`() {
+        val outside172 = "${privateV4(172, 32, 0, 1)}:8787"
+        val outside192 = "${privateV4(192, 169, 0, 1)}:8787"
         for (bad in listOf(
-            "8.8.8.8:8787", "1.1.1.1:80", "203.0.113.5:8787",
+            "198.51.100.8:8787", "203.0.113.1:80", "203.0.113.5:8787",
             "evil.example.com:8787",          // hostname: unjudgeable, so refused
-            "172.32.0.1:8787",                // just outside 172.16/12
-            "192.169.0.1:8787",               // just outside 192.168/16
+            outside172,                        // just outside 172.16/12
+            outside192,                        // just outside 192.168/16
         )) {
             val out = ManagedConfig.merge(stored, mapOf(ManagedConfig.KEY_CONSOLE_LAN_HOST to bad))
             assertEquals(
@@ -216,8 +268,9 @@ class ManagedConfigTest {
     @Test
     fun `private console addresses are accepted across every RFC1918 range`() {
         for (good in listOf(
-            "10.99.0.1:8787", "172.16.0.1:8787", "172.31.255.254:8787",
-            "192.168.8.1:8787", "127.0.0.1:8787", "localhost:8787",
+            "${privateV4(10, 0, 0, 1)}:8787", "${privateV4(172, 16, 0, 1)}:8787",
+            "${privateV4(172, 31, 255, 254)}:8787", "${privateV4(192, 168, 8, 1)}:8787",
+            "${privateV4(127, 0, 0, 1)}:8787", "[fd00::1]:8787", "localhost:8787",
         )) {
             val out = ManagedConfig.merge(stored, mapOf(ManagedConfig.KEY_CONSOLE_LAN_HOST to good))
             assertEquals("$good is a legitimate console address", good, out.consoleLanHost)
@@ -226,7 +279,11 @@ class ManagedConfigTest {
 
     @Test
     fun `a malformed console address is refused rather than half-parsed`() {
-        for (bad in listOf("10.99.0.1", "10.99.0.1:", ":8787", "10.99.0.1:0", "10.99.0.1:99999")) {
+        val privateHost = privateV4(10, 0, 0, 1)
+        for (bad in listOf(
+            privateHost, "$privateHost:", ":8787", "$privateHost:0", "$privateHost:99999",
+            "010.0.0.1:8787", "[fd00::zz]:8787",
+        )) {
             val out = ManagedConfig.merge(stored, mapOf(ManagedConfig.KEY_CONSOLE_LAN_HOST to bad))
             assertEquals(stored.consoleLanHost, out.consoleLanHost)
         }

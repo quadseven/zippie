@@ -10,6 +10,9 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.cert.Certificate
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLPeerUnverifiedException
 
 /**
  * THE COLD-BOOT DEADLOCK (#168).
@@ -17,7 +20,7 @@ import java.net.URL
  * Observed live 2026-08-14. The router and the Pixel powered on together, the
  * Pixel joined the router's wifi, and the app reported:
  *
- *     failed to connect to /10.99.0.1 (port 8787) from /192.0.0.4 (port 51358)
+ *     failed to connect to the configured console address over wifi
  *
  * `192.0.0.4` is the RFC 7335 address Android's clatd puts on the 464XLAT
  * interface for an IPv6-only carrier. The phone dialled the router's LAN address
@@ -51,18 +54,36 @@ class WifiPinnedConsoleTest {
         url: String,
         private val body: String,
         private val code: Int = 200,
-    ) : HttpURLConnection(URL(url)) {
+    ) : HttpsURLConnection(URL(url)) {
         val written = ByteArrayOutputStream()
         override fun connect() {}
         override fun disconnect() {}
         override fun usingProxy() = false
+        override fun getCipherSuite() = "TLS_TEST"
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        override fun getServerCertificates(): Array<Certificate> =
+            throw SSLPeerUnverifiedException("the fake connection has no peer certificate")
         override fun getResponseCode() = code
         override fun getInputStream(): InputStream = body.byteInputStream()
         override fun getOutputStream(): OutputStream = written
     }
 
-    private fun local(url: String) = ConsoleCandidate(url, isLocal = true)
+    private fun local(url: String) = ConsoleCandidate(
+        url,
+        isLocal = true,
+        spkiSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )
     private fun remote(url: String) = ConsoleCandidate(url, isLocal = false)
+
+    @Test
+    fun `no configured console does not open a network connection`() = runBlocking {
+        val wifi = FakeWifi()
+        val (result, proximity) = BondStatusClient.probe(emptyList(), wifi = wifi)
+
+        assertEquals(ConsoleResult.Failed("no console address configured"), result)
+        assertEquals(RouterProximity.UNREACHABLE, proximity)
+        assertTrue("an unconfigured install must not try a network", wifi.opened.isEmpty())
+    }
 
     // ------------------------------------------------------- the reported bug
 
@@ -70,14 +91,14 @@ class WifiPinnedConsoleTest {
     fun `the LAN console is dialled over wifi, not the default network`() = runBlocking {
         val wifi = FakeWifi()
         val (result, proximity) = BondStatusClient.probe(
-            listOf(local("http://10.99.0.1:8787/api/status")),
+            listOf(local("https://localhost:9443/api/status")),
             wifi = wifi,
         )
 
         assertEquals(
             "the LAN console was not dialled over wifi, so on a cold boot it " +
                 "would leave via clat and never arrive",
-            listOf("http://10.99.0.1:8787/api/status"),
+            listOf("https://localhost:9443/api/status"),
             wifi.opened,
         )
         assertTrue("the console should have answered", result is ConsoleResult.Ok)
@@ -104,14 +125,14 @@ class WifiPinnedConsoleTest {
         val wifi = FakeWifi()
         BondStatusClient.probe(
             listOf(
-                local("http://10.99.0.1:8787/api/status"),
-                remote("https://travel-router.example.ts.net/api/status"),
+                local("https://localhost:9443/api/status"),
+                remote("https://console.example.com/api/status"),
             ),
             wifi = wifi,
         )
 
         assertEquals(
-            listOf("http://10.99.0.1:8787/api/status"),
+            listOf("https://localhost:9443/api/status"),
             wifi.opened,
         )
     }
@@ -120,7 +141,7 @@ class WifiPinnedConsoleTest {
     fun `no wifi network is reported, not quietly sent over cellular`() = runBlocking {
         val wifi = FakeWifi(present = false)
         val (result, proximity) = BondStatusClient.probe(
-            listOf(local("http://10.99.0.1:8787/api/status")),
+            listOf(local("https://localhost:9443/api/status")),
             wifi = wifi,
         )
 
@@ -141,13 +162,14 @@ class WifiPinnedConsoleTest {
         val wifi = FakeWifi(body = """{"lease_s":45}""")
         val outcome = LegAnnouncer(HttpConsolePost(wifi)).announce(
             LegAnnouncer.Config(
-                consoleHost = "10.99.0.1:8787",
+                consoleHost = "localhost:9443",
                 token = "tok",
-                name = "pixel-6a-17d0",
-                label = "Pixel 6a (Google Fi)",
+                name = "test-phone",
+                label = "Test phone",
                 listenPort = 51999,
+                consoleSpkiSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             ),
-            "10.99.0.174",
+            "192.0.2.174",
         )
 
         assertEquals(
@@ -158,7 +180,7 @@ class WifiPinnedConsoleTest {
         )
         assertTrue(
             "announced to the wrong place: ${wifi.opened.first()}",
-            wifi.opened.first().startsWith("http://10.99.0.1:8787"),
+            wifi.opened.first().startsWith("https://localhost:9443"),
         )
         assertTrue("expected the announce to be accepted, got $outcome",
             outcome is LegAnnouncer.Outcome.Announced)
@@ -169,13 +191,14 @@ class WifiPinnedConsoleTest {
         val wifi = FakeWifi(present = false)
         val outcome = LegAnnouncer(HttpConsolePost(wifi)).announce(
             LegAnnouncer.Config(
-                consoleHost = "10.99.0.1:8787",
+                consoleHost = "localhost:9443",
                 token = "tok",
-                name = "pixel-6a-17d0",
-                label = "Pixel 6a (Google Fi)",
+                name = "test-phone",
+                label = "Test phone",
                 listenPort = 51999,
+                consoleSpkiSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             ),
-            "10.99.0.174",
+            "192.0.2.174",
         )
 
         val unreachable = outcome as? LegAnnouncer.Outcome.Unreachable
@@ -187,11 +210,17 @@ class WifiPinnedConsoleTest {
     }
 
     @Test
-    fun `an unpinned post still uses the default network, so the seam is real`() {
+    fun `a pinned post still consults wifi, so the route seam is real`() {
         // Guards the test doubles themselves: if HttpConsolePost ignored its
         // WifiRoute entirely, every assertion above would pass vacuously.
         val wifi = FakeWifi()
-        HttpConsolePost(wifi).post("http://10.99.0.1:8787/api/legs", "tok", "{}", 500)
+        HttpConsolePost(wifi).post(
+            "https://localhost:9443/api/legs",
+            "tok",
+            "{}",
+            500,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
         assertFalse("the route was never consulted", wifi.opened.isEmpty())
     }
 }

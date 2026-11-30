@@ -62,6 +62,7 @@ final class LegEditorModel: ObservableObject {
     /// that was read, so an edit can never be sent to a router other than the
     /// one whose values are on screen.
     private var answering: URL?
+    private var answeringPin: String?
     private var baseline: [LegEdit.Field: String] = [:]
 
     private let client: LegEditClient
@@ -91,9 +92,11 @@ final class LegEditorModel: ObservableObject {
         var lastFailure: LegEditError?
         for address in consoles() {
             guard let url = URL(string: address) else { continue }
-            switch await client.snapshot(of: legName, status: url) {
+            let pin = Settings.consoleCandidates.first { $0.url == address }?.spkiSha256
+            switch await client.snapshot(of: legName, status: url, spkiSha256: pin) {
             case .success(let leg):
                 answering = url
+                answeringPin = pin
                 reported = leg
                 adoptBaseline(from: leg)
                 loadError = nil
@@ -108,6 +111,7 @@ final class LegEditorModel: ObservableObject {
         // correction against numbers that may already have moved, and the form
         // is deliberately unavailable until the router can be read again.
         answering = nil
+        answeringPin = nil
         reported = nil
         loadError = lastFailure.map(\.message)
             ?? "No console address is configured. Set one in the Relay tab."
@@ -186,7 +190,8 @@ final class LegEditorModel: ObservableObject {
 
         let asked = edit.fields.keys.sorted { $0.rawValue < $1.rawValue }
         outcome = .working
-        let result = await client.apply(edit, to: legName, console: console, token: stored)
+        let result = await client.apply(edit, to: legName, console: console,
+                                        token: stored, spkiSha256: answeringPin)
 
         switch result {
         case .failure(let error):
@@ -228,7 +233,8 @@ final class LegEditorModel: ObservableObject {
         for field in Self.overridable { edit.clear(field) }
 
         outcome = .working
-        switch await client.apply(edit, to: legName, console: console, token: stored) {
+        switch await client.apply(edit, to: legName, console: console,
+                                  token: stored, spkiSha256: answeringPin) {
         case .failure(let error):
             outcome = .failed(error.message)
         case .success(let confirmation):

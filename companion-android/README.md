@@ -84,11 +84,10 @@ nothing - worth fixing there.
   how iOS arms its on-demand rule. This app decides contribute vs client by
   asking the router's LOCAL console (`RouterProximity`) - evidence, rather than a
   name any cafe could also use - so the scary prompt buys nothing.
-- **Cleartext is permitted to the router's LAN address only**
-  (`res/xml/network_security_config.xml`), not globally.
-  `usesCleartextTraffic="true"` would also permit plain HTTP to a captive portal
-  answering every DNS query with its own address. Move the console and this file
-  must move with `RelayConfiguration.consoleLanHost`.
+- **Every console request uses HTTPS.** A local console with a self-signed
+  certificate is trusted only when its Base64 SHA-256 SPKI pin matches the
+  configured value. The app has no cleartext exception or compiled-in console
+  address.
 - **The carrier name is surfaced** (`TelephonyManager`, no permission needed).
   iOS cannot: Apple removed `CTCarrier`'s name in iOS 16, which is why the two
   iPhone legs are labelled by hand in the router config and keep saying
@@ -172,6 +171,27 @@ the field at the bottom of "This phone"; it is masked, never read back onto the
 screen, and never logged. Saving an empty field clears it. Without a token the
 phone still relays and simply does not announce, which the screen says in as
 many words.
+
+### Console configuration
+
+The shipped values for `homeHost`, `consoleLanHost`, `consoleUrl`,
+`consoleSpkiSha256` and the MDM probe host are empty. Declare the router's
+private `consoleLanHost` as an IP and HTTPS port in the managed app
+restrictions, plus `consoleSpkiSha256`, the Base64 SHA-256 digest of the
+console certificate's DER SubjectPublicKeyInfo. The optional `consoleUrl` is
+an HTTPS URL used to read status away from the local network; it uses normal
+system certificate validation. A console address without a matching pin can
+show status only if its certificate chains to the system trust store, and it
+cannot receive an announcement or write token.
+
+Calculate the SPKI pin from the certificate configured for the console:
+
+```bash
+openssl x509 -in <console-certificate.pem> -pubkey -noout \
+  | openssl pkey -pubin -outform DER \
+  | openssl dgst -sha256 -binary \
+  | base64
+```
 
 ## Data budget
 
@@ -509,8 +529,9 @@ itself, so the phone and the filename agree about which commit and which key:
 
 Then, on the phone: grant the notification permission when asked (the relay runs
 without it, but its notification - the only visible sign it is spending cellular,
-and the only way to stop it from the shade - is hidden), and confirm the router
-console address if it is not `10.99.0.1:8787`.
+and the only way to stop it from the shade - is hidden). A fresh install has no
+console endpoint; configure the managed `consoleLanHost` and `consoleSpkiSha256`
+values before expecting status or announcements.
 
 ## Verified on hardware (2026-09-01, build 157, two Pixel 6a)
 

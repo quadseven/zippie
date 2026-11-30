@@ -64,6 +64,8 @@ data class RelayConfiguration(
      * relay's home transport remains a candidate for later.
      */
     val consoleUrl: String = "",
+    /** SHA-256 of the console certificate's DER SubjectPublicKeyInfo, Base64 encoded. */
+    val consoleSpkiSha256: String = "",
     /** Zero means unlimited - see DataBudget for why inventing a cap would be
      *  wrong. */
     val dailyBudgetBytes: Long = 0,
@@ -93,6 +95,7 @@ data class RelayConfiguration(
         val c = LegAnnouncer.Config(
             consoleHost = consoleLanHost.trim(),
             token = announceToken,
+            consoleSpkiSha256 = consoleSpkiSha256,
             name = name,
             label = label,
             listenPort = listenPort,
@@ -108,6 +111,7 @@ data class RelayConfiguration(
     override fun toString(): String =
         "RelayConfiguration(listenPort=$listenPort, homeHost=$homeHost, homePort=$homePort, " +
             "consoleLanHost=$consoleLanHost, consoleUrl=$consoleUrl, " +
+            "consoleSpkiSha256=${if (consoleSpkiSha256.isEmpty()) "<unset>" else "<redacted>"}, " +
             "dailyBudgetBytes=$dailyBudgetBytes, monthlyBudgetBytes=$monthlyBudgetBytes, " +
             "announceToken=${if (announceToken.isEmpty()) "<unset>" else "<redacted>"})"
 
@@ -119,7 +123,15 @@ data class RelayConfiguration(
     val consoleCandidates: List<ConsoleCandidate>
         get() = buildList {
             val lan = consoleLanHost.trim()
-            if (lan.isNotEmpty()) add(ConsoleCandidate("https://$lan/api/status", isLocal = true))
+            if (lan.isNotEmpty()) {
+                add(
+                    ConsoleCandidate(
+                        "https://$lan/api/status",
+                        isLocal = true,
+                        spkiSha256 = consoleSpkiSha256.takeIf { it.isNotBlank() },
+                    ),
+                )
+            }
             val remote = consoleUrl.trim()
             if (remote.isNotEmpty() && none { it.url == remote }) {
                 add(ConsoleCandidate(remote, isLocal = false))
@@ -151,6 +163,7 @@ data class RelayConfiguration(
         private const val KEY_HOME_PORT = "homePort"
         private const val KEY_CONSOLE_LAN = "consoleLanHost"
         private const val KEY_CONSOLE_URL = "consoleUrl"
+        private const val KEY_CONSOLE_SPKI_SHA256 = "consoleSpkiSha256"
         private const val KEY_DAILY_BUDGET = "dailyBudgetBytes"
         private const val KEY_MONTHLY_BUDGET = "monthlyBudgetBytes"
         /** LegName.KEY, restated so this file does not depend on that object. */
@@ -239,6 +252,7 @@ data class RelayConfiguration(
                 .putInt(KEY_HOME_PORT, current.homePort)
                 .putString(KEY_CONSOLE_LAN, current.consoleLanHost)
                 .putString(KEY_CONSOLE_URL, current.consoleUrl)
+                .putString(KEY_CONSOLE_SPKI_SHA256, current.consoleSpkiSha256)
                 .putLong(KEY_DAILY_BUDGET, current.dailyBudgetBytes)
                 .putLong(KEY_MONTHLY_BUDGET, current.monthlyBudgetBytes)
                 .apply()
@@ -267,6 +281,8 @@ data class RelayConfiguration(
                     .ifEmpty { d.consoleLanHost },
                 consoleUrl = p.getString(KEY_CONSOLE_URL, d.consoleUrl).orEmpty()
                     .ifEmpty { d.consoleUrl },
+                consoleSpkiSha256 = p.getString(KEY_CONSOLE_SPKI_SHA256, d.consoleSpkiSha256).orEmpty()
+                    .ifEmpty { d.consoleSpkiSha256 },
                 dailyBudgetBytes = p.getLong(KEY_DAILY_BUDGET, d.dailyBudgetBytes),
                 monthlyBudgetBytes = p.getLong(KEY_MONTHLY_BUDGET, d.monthlyBudgetBytes),
                 announceToken = AnnounceTokenStore.read(p, stablePrefs(context), storage.isDeviceProtectedStorage),
@@ -279,10 +295,12 @@ data class RelayConfiguration(
          * - and so a future settings screen cannot blank the token by saving a
          * configuration it read before the token was set.
          */
-        fun saveAnnounceToken(context: Context, token: String) {
+        fun saveAnnounceToken(context: Context, token: String): Boolean {
             val storage = storageContext(context)
             val current = storage.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            AnnounceTokenStore.write(current, stablePrefs(context), storage.isDeviceProtectedStorage, token)
+            return AnnounceTokenStore.write(
+                current, stablePrefs(context), storage.isDeviceProtectedStorage, token,
+            )
         }
 
         fun save(context: Context, config: RelayConfiguration) {
@@ -292,6 +310,7 @@ data class RelayConfiguration(
                 .putInt(KEY_HOME_PORT, config.homePort)
                 .putString(KEY_CONSOLE_LAN, config.consoleLanHost)
                 .putString(KEY_CONSOLE_URL, config.consoleUrl)
+                .putString(KEY_CONSOLE_SPKI_SHA256, config.consoleSpkiSha256)
                 .putLong(KEY_DAILY_BUDGET, config.dailyBudgetBytes)
                 .putLong(KEY_MONTHLY_BUDGET, config.monthlyBudgetBytes)
                 .apply()

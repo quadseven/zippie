@@ -47,27 +47,6 @@ targets:
     info:
       path: ZippieCompanionApp/Info.plist
       properties:
-        # The router's console is PLAIN HTTP on the LAN - a device on your own
-        # wifi with no certificate and no name to put one on.
-        # NSAllowsLocalNetworking is the documented exemption for exactly that:
-        # local addresses only, the public internet still held to TLS.
-        #
-        # WHAT WAS ACTUALLY VERIFIED, because the obvious claim did not hold up.
-        # A build WITHOUT this key still fetched plain HTTP from a private
-        # address (10.0.0.45) on the simulator, so this is NOT proven to be
-        # load-bearing for the current `10.20.0.1:8787` default - ATS is
-        # lenient about raw IP literals. It is kept because the setting is
-        # operator-editable: point it at `travel-router.local` or any hostname and ATS
-        # does apply, at which point its absence is a silent connection
-        # failure that reads as "router unreachable". Cheap insurance against
-        # a config change, not a fix for a reproduced failure.
-        #
-        # THIS LIVES HERE RATHER THAN IN AN INFOPLIST_KEY_ SETTING because
-        # NSAppTransportSecurity is a nested dictionary and INFOPLIST_KEY_*
-        # carries flat values only - the flat spelling generated NO key at all,
-        # confirmed by reading the BUILT plist.
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
         # Declare the Bonjour service the companion advertises and browses so
         # the OS permits `_zippie._tcp` local-network discovery. The local
         # network usage string is declared one level up via
@@ -77,6 +56,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.zippie.companion
+        INFOPLIST_KEY_NSCameraUsageDescription: "Scan the console setup QR code to configure this app."
         # EXPLICIT, not inherited. Left unset, the target configs fall back to
         # the project-level PRODUCT_NAME = $(TARGET_NAME), which resolved fine
         # under Xcode 26.6 locally and came out EMPTY under the runner's 26.5:

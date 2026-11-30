@@ -155,9 +155,14 @@ final class LegHistoryModel: ObservableObject {
     /// Static so the task group captures a URL and nothing else - capturing the
     /// model would drag a MainActor object across the concurrency boundary.
     private nonisolated static func fetch(_ url: URL, since: Int?) async -> BondSeries? {
+        let pin = Settings.consoleCandidates.first { candidate in
+            guard let status = URL(string: candidate.url) else { return false }
+            return BondSeriesClient.seriesURL(forStatusURL: status) == url
+        }?.spkiSha256
         if case let .success(series) = await BondSeriesClient.fetch(url: url,
                                                                    since: since,
-                                                                   timeout: 4) {
+                                                                   timeout: 4,
+                                                                   spkiSha256: pin) {
             return series
         }
         return nil

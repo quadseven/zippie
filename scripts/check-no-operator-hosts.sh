@@ -1,65 +1,9 @@
 #!/usr/bin/env bash
-# Operator-specific hosts must not spread further into the shipped apps (#156),
-# and the repo as a whole must not name this estate's networks.
-#
-# TWO PROPERTIES, ONE SCRIPT, DELIBERATELY. They are different questions -
-# "what can someone who receives the APP extract from it" and "what can someone
-# who reads the PUBLIC REPO extract from it" - but they are the same leak
-# family, and a second script would have meant a second place to look, a second
-# copy of the did-this-scan-see-anything control, and a second thing to forget.
-#
-#   PART 1  the shipped-app ratchet. Pinned occurrences, with counts. Unchanged.
-#   PART 2  the tree-wide address allowlist. Added after a publication audit
-#           found that the previous scrub had caught the credentials and missed
-#           the topology: the household /24 was still in ~50 files, the travel
-#           router's hostname in ~100, and three measured CGNAT addresses sat in
-#           test fixtures. All of that is scrubbed now. PART 2 is what stops
-#           the next pull request from putting the ADDRESSES back - and only
-#           the addresses. An address has a shape an allowlist can describe;
-#           the router's hostname is a bare word with none, and this script
-#           cannot list the word without publishing it. The name came back
-#           into twelve places with this script green every time (#38).
-#           Hostnames are caught instead by the leak scan's deny-list layer
-#           (.github/workflows/check.leak-scan.yml): the terms are read at
-#           run time from SSM, never committed, and a hit is redacted. That
-#           layer scans each pull request's diff and text, not the whole
-#           tree, so a name that predates it is not re-found by either check.
-#
-# Both apps once shipped the operator's own infrastructure as compiled-in
-# defaults. Android's were emptied (#157) - homeHost, consoleLanHost, consoleUrl
-# and mdmHost are all "" there now. iOS PARTIALLY moved the same way (#156):
-# RelayConfiguration.fallback.homeHost and DiagnosticsModel.mdmHost are now ""
-# too. homeHost is safe to empty because the Relay tab's "Host" field is a real
-# runtime path to a working value - the same field an unconfigured install
-# needs to show empty and refuse to start. mdmHost has no such field on either
-# platform - it feeds a best-effort diagnostics probe only, and Android already
-# ships the identical always-blank default at its one call site, so emptying
-# iOS's copy is exact parity rather than a new gap.
-#
-# Settings.consoleURL and Settings.consoleLANHost were DELIBERATELY LEFT.
-# Android's equivalents (consoleUrl, consoleLanHost) are reachable through
-# `app_restrictions` (#137) - MDM pushes a real value and the app picks it up.
-# iOS has no managed-configuration channel at all: no Settings.bundle, no
-# app-side field, nothing. `BondModel.refreshBondIfDue` degrades cleanly to
-# "router unreachable" when `Settings.consoleCandidates` is empty, so emptying
-# these would not crash anything - it would just make the console permanently
-# and silently unreachable on EVERY install, forever, with zero path to fix it
-# short of shipping a new binary per deployment. That is worse than the
-# personal-host leak these two rows still represent, so they stay pinned until
-# an iOS configuration channel exists to receive a real value (tracked by
-# #156's still-open decision on how a runtime-chosen console address reaches
-# either platform at all).
-#
-# A RATCHET, NOT A BAN. Banning outright would fail on day one and be disabled
-# within a week. Instead every known occurrence is pinned here WITH ITS COUNT, so
-# the current state passes and anything new fails - including a second occurrence
-# inside a file that is already listed. Deleting rows is progress; adding one
-# requires a deliberate edit that a reviewer will see.
-#
-# TESTS ARE OUT OF SCOPE, deliberately. A host in a test fixture never reaches
-# the binary, and the property being defended is "what someone who receives the
-# app can extract from it". Including tests would bury the five occurrences that
-# matter under forty that do not.
+# Keep the mobile apps' deployment-specific endpoints out of their binaries.
+# The app-default checks below make an unconfigured install inert. The tree-wide
+# address scan also rejects private ranges that this repository does not use.
+# Hostnames in changed source and public text are checked by
+# .github/workflows/check.leak-scan.yml.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -93,18 +37,11 @@ part_two() {
     echo
     echo "  tree-wide: private addresses outside the permitted ranges"
 
-    # The PART 1 files are the shipped-app exception, pinned above with their
-    # counts and their reasons. This script names them too, in ALLOW. Neither
-    # is re-judged here.
-    local pinned
-    pinned=$(echo "$ALLOW" | awk -F'\t' 'NF {print $1}' | sort -u)
-
     local scanned=0 offenders=""
     while IFS= read -r -d '' file; do
         case "$file" in
             scripts/check-no-operator-hosts.sh) continue ;;
         esac
-        if echo "$pinned" | grep -qxF "$file"; then continue; fi
         case "$file" in
             *.png|*.jpg|*.jpeg|*.gif|*.ico|*.pdf|*.jar|*.keystore|*.jks) continue ;;
         esac
@@ -187,19 +124,6 @@ fi
 
 SCOPE=(companion-android/app/src/main companion)
 
-# file<TAB>pattern<TAB>count   -- the pinned truth, smallest set that passes today
-read -r -d '' ALLOW <<'ALLOW' || true
-companion-android/app/src/main/java/app/zippie/companion/BondStatusClient.kt	10.20.0.1	1
-companion-android/app/src/main/java/app/zippie/companion/LegAnnouncer.kt	10.20.0.1	1
-companion-android/app/src/main/java/app/zippie/companion/WifiRoute.kt	10.20.0.1	1
-companion-android/app/src/main/res/values/strings.xml	10.20.0.1	1
-companion-android/app/src/main/res/xml/network_security_config.xml	10.20.0.1	1
-companion/project.yml	10.20.0.1	1
-companion/ZippieCompanionApp/Design/BondScreen.swift	10.20.0.1	1
-companion/ZippieCompanionApp/Settings.swift	10.20.0.1	1
-companion/ZippieCompanionApp/Settings.swift	example-home.invalid	1
-ALLOW
-
 # Every file that ships, tests excluded - see the header.
 shipped() {
     find "${SCOPE[@]}" -type f \
@@ -241,42 +165,29 @@ if [ "$count" -gt 500 ]; then
     exit 1
 fi
 
-actual=$(
-    for pat in '10\.20\.0\.1' 'example-home\.invalid'; do
-        plain=$(echo "$pat" | sed 's/\\//g')
-        # -o | wc -l, NOT grep -c. `grep -c` counts matching LINES, so a
-        # second occurrence appended to a line that already had one slipped
-        # through silently - proven by a test that expected a failure and got a
-        # pass. Occurrences are what the allowlist pins, so occurrences are what
-        # must be counted.
-        shipped | xargs -0 -n1 sh -c '
-            n=$(grep -oE "$1" "$2" 2>/dev/null | wc -l | tr -d " ")
-            [ "$n" -gt 0 ] && printf "%s\t%s\n" "$2" "$n"
-            exit 0
-        ' _ "$pat" \
-            | awk -F'\t' -v p="$plain" '{print $1"\t"p"\t"$2}'
-    done | sort
-)
-expected=$(echo "$ALLOW" | awk -F'\t' 'NF' | sort)
+require_default() {
+    local file="$1" expected="$2"
+    if ! grep -Fq -- "$expected" "$file"; then
+        echo "::error::mobile endpoint default changed in $file; keep deployment values out of the app."
+        exit 1
+    fi
+}
 
-if [ "$actual" = "$expected" ]; then
-    echo "  matches the pinned allowlist ($(echo "$expected" | wc -l | tr -d ' ') entries)"
-    part_two
-    exit 0
+echo "  checking mobile endpoint defaults"
+require_default companion-android/app/src/main/java/app/zippie/companion/RelayConfiguration.kt 'val homeHost: String = ""'
+require_default companion-android/app/src/main/java/app/zippie/companion/RelayConfiguration.kt 'val consoleLanHost: String = ""'
+require_default companion-android/app/src/main/java/app/zippie/companion/RelayConfiguration.kt 'val consoleUrl: String = ""'
+require_default companion-android/app/src/main/java/app/zippie/companion/RelayConfiguration.kt 'val consoleSpkiSha256: String = ""'
+require_default companion-android/app/src/main/java/app/zippie/companion/DiagnosticsMeasurer.kt 'private val mdmHost: String = ""'
+require_default companion/ZippieCompanionKit/Sources/ZippieCompanionKit/RelayConfiguration.swift 'public static let fallback = RelayConfiguration(homeHost: "")'
+require_default companion/ZippieCompanionApp/Settings.swift 'get { store.string(forKey: "consoleURL") ?? "" }'
+require_default companion/ZippieCompanionApp/Settings.swift 'get { store.string(forKey: "consoleLANHost") ?? "" }'
+require_default companion/ZippieCompanionApp/Settings.swift 'get { store.string(forKey: "consoleSpkiSha256") ?? "" }'
+require_default companion/ZippieCompanionApp/Design/DiagnosticsModel.swift 'mdmHost: String = ""'
+if [ -e companion-android/app/src/main/res/xml/network_security_config.xml ]; then
+    echo "::error::the compiled cleartext exception still exists."
+    exit 1
 fi
 
-echo "::error::the set of operator-host occurrences in shipped source changed."
-echo
-echo "  --- pinned ---"
-echo "$expected" | sed 's/^/    /'
-echo "  --- actual ---"
-echo "${actual:-    <none>}" | sed 's/^/    /'
-echo
-echo "REMOVED one? Delete its row from ALLOW in this script. That is the point:"
-echo "the ratchet should tighten as #156 empties the iOS defaults."
-echo
-echo "ADDED one? Do not add a row without reading #156. These strings are"
-echo "extractable from any binary handed to a store and they name the"
-echo "household's infrastructure. Push the value through managed configuration"
-echo "instead - Android already does exactly that."
-exit 1
+echo "  endpoint defaults are blank and the cleartext exception is absent"
+part_two

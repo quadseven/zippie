@@ -187,6 +187,7 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                     // disagree with the "This phone" section on the Relay tab
                     // about what the relay is doing.
                     val fallback = BondLegs.thisPhoneFallback(_state.value.relay, now)
+                    val isUnconfigured = config.consoleCandidates.isEmpty()
                     // WHY IT FAILED, not just that it did (#154). Off the
                     // router's LAN the only path is the tailnet, and a phone
                     // without Tailscale times out exactly like a router that is
@@ -203,12 +204,16 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                     _state.value = _state.value.copy(
                         decision = decision,
                         legs = fallback,
-                        headline = if (decision.reason == UnreachableReason.NO_TAILNET_ROUTE) {
-                            "Not on the tailnet"
-                        } else {
-                            "The router is not answering"
+                        headline = when {
+                            isUnconfigured -> "Not configured"
+                            decision.reason == UnreachableReason.NO_TAILNET_ROUTE -> "Not on the tailnet"
+                            else -> "The router is not answering"
                         },
-                        subhead = "Nothing on this screen can be trusted to be current.",
+                        subhead = if (isUnconfigured) {
+                            "Set the router console address in managed configuration to see bond status."
+                        } else {
+                            "Nothing on this screen can be trusted to be current."
+                        },
                         bondReachable = false,
                         legsHeading = BondLegs.legsHeading(fallback, bondReachable = false),
                         datapath = null,

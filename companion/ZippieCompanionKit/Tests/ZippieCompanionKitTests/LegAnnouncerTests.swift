@@ -5,11 +5,13 @@ import XCTest
 /// that can silently not happen.
 final class LegAnnouncerTests: XCTestCase {
 
-    private func config(host: String = "10.99.0.1:8787",
+    private func config(host: String = "localhost:9443",
                         token: String = "tok",
-                        port: UInt16 = 51999) -> LegAnnouncer.Config {
-        .init(consoleHost: host, token: token, name: "operator-iphone",
-              label: "iPhone (Verizon)", listenPort: port)
+                        port: UInt16 = 51999,
+                        pin: String = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") -> LegAnnouncer.Config {
+        .init(consoleHost: host, token: token, name: "test-phone",
+              label: "Test phone", listenPort: port,
+              consoleSpkiSha256: pin)
     }
 
     private func announcer(_ handler: @escaping (URLRequest) -> (Int, Data)) -> LegAnnouncer {
@@ -36,10 +38,10 @@ final class LegAnnouncerTests: XCTestCase {
                let o = try? JSONSerialization.jsonObject(with: b) as? [String: Any] { seen = o }
             return (200, Data(#"{"lease_s":45}"#.utf8))
         }
-        _ = await a.announce(config(), address: "10.99.0.151")
+        _ = await a.announce(config(), address: "192.0.2.151")
 
-        XCTAssertEqual(seen["name"] as? String, "operator-iphone")
-        XCTAssertEqual(seen["host"] as? String, "10.99.0.151")
+        XCTAssertEqual(seen["name"] as? String, "test-phone")
+        XCTAssertEqual(seen["host"] as? String, "192.0.2.151")
         XCTAssertEqual(seen["port"] as? Int, 51999)
         XCTAssertEqual(seen["label"] as? String, "iPhone (Verizon)")
         XCTAssertNotNil(seen["lease_s"], "no lease requested, so the router would use its default")
@@ -51,8 +53,8 @@ final class LegAnnouncerTests: XCTestCase {
             auth = req.value(forHTTPHeaderField: "Authorization")
             return (200, Data("{}".utf8))
         }
-        _ = await a.announce(config(token: "s3cret"), address: "10.99.0.151")
-        XCTAssertEqual(auth, "Bearer s3cret")
+        _ = await a.announce(config(token: "EXAMPLE_TOKEN"), address: "192.0.2.151")
+        XCTAssertEqual(auth, "Bearer EXAMPLE_TOKEN")
     }
 
     /// The router says exactly which field it refused. Replacing that with a
@@ -61,14 +63,14 @@ final class LegAnnouncerTests: XCTestCase {
         let a = announcer { _ in
             (400, Data(#"{"error":"host must be a private IPv4 address on this LAN"}"#.utf8))
         }
-        let outcome = await a.announce(config(), address: "8.8.8.8")
+        let outcome = await a.announce(config(), address: "203.0.113.8")
         guard case let .refused(msg) = outcome else { return XCTFail("expected refused") }
         XCTAssertTrue(msg.contains("private IPv4"), "lost the router's reason: \(msg)")
     }
 
     func testABadTokenIsReportedAsRefusedNotUnreachable() async {
         let a = announcer { _ in (401, Data(#"{"error":"bad or missing bearer token"}"#.utf8)) }
-        let outcome = await a.announce(config(), address: "10.99.0.151")
+        let outcome = await a.announce(config(), address: "192.0.2.151")
         guard case let .refused(msg) = outcome else { return XCTFail("expected refused") }
         XCTAssertTrue(msg.contains("token"))
     }
@@ -77,7 +79,7 @@ final class LegAnnouncerTests: XCTestCase {
     /// and conflating them sends someone to check the wrong thing.
     func testAnUnreachableRouterIsDistinctFromARefusal() async {
         let a = announcer { _ in (0, Data()) }
-        let outcome = await a.announce(config(), address: "10.99.0.151")
+        let outcome = await a.announce(config(), address: "192.0.2.151")
         if case .unreachable = outcome {} else { XCTFail("expected unreachable, got \(outcome)") }
     }
 
@@ -92,7 +94,7 @@ final class LegAnnouncerTests: XCTestCase {
         }
         await a.withdraw(config())
         XCTAssertEqual(path, "/api/legs/withdraw")
-        XCTAssertEqual(seen["name"] as? String, "operator-iphone")
+        XCTAssertEqual(seen["name"] as? String, "test-phone")
     }
 
     /// The renewal interval must be comfortably inside the lease, or two
@@ -104,8 +106,9 @@ final class LegAnnouncerTests: XCTestCase {
 
     func testAnUnconfiguredAnnouncerRefusesRatherThanCrashing() async {
         let a = announcer { _ in (200, Data("{}".utf8)) }
-        for c in [config(host: ""), config(token: ""), config(port: 0)] {
-            let outcome = await a.announce(c, address: "10.99.0.151")
+        for c in [config(host: ""), config(host: "example.com:9443"), config(token: ""),
+                  config(port: 0), config(pin: "")] {
+            let outcome = await a.announce(c, address: "192.0.2.151")
             if case .refused = outcome {} else { XCTFail("expected refused for \(c)") }
         }
     }

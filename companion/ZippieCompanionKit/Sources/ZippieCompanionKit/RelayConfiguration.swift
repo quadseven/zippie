@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// The three numbers the relay needs, in a form BOTH processes can read.
 ///
@@ -77,6 +78,8 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
     /// the app being closed, and a leg whose lease expires when someone locks
     /// their phone would be worse than the static entry it replaces.
     public var consoleHost: String = ""
+    /// Base64 SHA-256 digest of the console certificate's DER SubjectPublicKeyInfo.
+    public var consoleSpkiSha256: String = ""
     public var announceToken: String = ""
     /// The router's key for this leg. Stable across address changes, which is
     /// what makes a moved phone an update rather than a second leg.
@@ -89,7 +92,8 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
     public var announceConfig: LegAnnouncer.Config? {
         let c = LegAnnouncer.Config(consoleHost: consoleHost, token: announceToken,
                                     name: legName, label: legLabel,
-                                    listenPort: listenPort)
+                                    listenPort: listenPort,
+                                    consoleSpkiSha256: consoleSpkiSha256)
         return c.isUsable ? c : nil
     }
 
@@ -149,6 +153,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
             // leg only appears if someone also left a static entry in
             // zippie.toml, which is the thing announcing replaces.
             "consoleHost": consoleHost,
+            "consoleSpkiSha256": consoleSpkiSha256,
             "announceToken": announceToken,
             "legName": legName,
             "legLabel": legLabel,
@@ -172,6 +177,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
         self.init(homeHost: host.trimmed(), homePort: hp, listenPort: lp,
                   routerSSIDs: ssids)
         consoleHost = (d["consoleHost"] as? String) ?? ""
+        consoleSpkiSha256 = (d["consoleSpkiSha256"] as? String) ?? ""
         announceToken = (d["announceToken"] as? String) ?? ""
         legName = (d["legName"] as? String) ?? ""
         legLabel = (d["legLabel"] as? String) ?? ""
@@ -254,4 +260,95 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
             return nil
         }
     }
+}
+
+/// Version 1 QR payload used to provision an iOS install without MDM.
+public struct ConsoleBootstrap: Sendable, Equatable {
+    public let consoleLanHost: String
+    public let consoleUrl: String
+    public let consoleSpkiSha256: String
+    public let homeHost: String
+    public let homePort: UInt16
+    public let listenPort: UInt16
+    public let announceToken: String
+
+    private struct Payload: Decodable {
+        let version: Int
+        let consoleLanHost: String
+        let consoleUrl: String
+        let consoleSpkiSha256: String
+        let homeHost: String
+        let homePort: Int
+        let listenPort: Int
+        let announceToken: String
+    }
+
+    public init(data: Data) throws {
+        let payload = try JSONDecoder().decode(Payload.self, from: data)
+        guard payload.version == 1,
+              Self.isValidConsoleLanHost(payload.consoleLanHost),
+              Self.validRemoteConsoleUrl(payload.consoleUrl),
+              ConsoleSPKI.isValid(payload.consoleSpkiSha256),
+              !payload.homeHost.trimmed().isEmpty,
+              let homePort = RelayConfiguration.port(payload.homePort),
+              let listenPort = RelayConfiguration.port(payload.listenPort),
+              !payload.announceToken.isEmpty else {
+            throw ConsoleBootstrapError.invalidPayload
+        }
+        self.consoleLanHost = payload.consoleLanHost.trimmed()
+        self.consoleUrl = payload.consoleUrl.trimmed()
+        self.consoleSpkiSha256 = payload.consoleSpkiSha256
+        self.homeHost = payload.homeHost.trimmed()
+        self.homePort = homePort
+        self.listenPort = listenPort
+        self.announceToken = payload.announceToken
+    }
+
+    public func apply(to relay: inout RelayConfiguration) {
+        relay.homeHost = homeHost
+        relay.homePort = homePort
+        relay.listenPort = listenPort
+        relay.consoleHost = consoleLanHost
+        relay.consoleSpkiSha256 = consoleSpkiSha256
+        relay.announceToken = announceToken
+    }
+
+    public static func isValidConsoleLanHost(_ value: String) -> Bool {
+        guard let components = URLComponents(string: "https://" + value.trimmed()),
+              components.user == nil, components.password == nil,
+              components.path.isEmpty, components.query == nil, components.fragment == nil,
+              let host = components.host, let port = components.port,
+              (1...65535).contains(port) else { return false }
+        return isPrivateAddress(host)
+    }
+
+    private static func validRemoteConsoleUrl(_ value: String) -> Bool {
+        if value.isEmpty { return true }
+        guard let components = URLComponents(string: value.trimmed()) else { return false }
+        return components.scheme?.lowercased() == "https" && components.host != nil &&
+            components.user == nil && components.password == nil
+    }
+
+    private static func isPrivateAddress(_ host: String) -> Bool {
+        if host.lowercased() == "localhost" { return true }
+        if host.contains(":") {
+            var address = in6_addr()
+            guard host.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1 else { return false }
+            let bytes = withUnsafeBytes(of: address) { Array($0) }
+            let loopback = bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+            return loopback || (bytes[0] & 0xfe) == 0xfc ||
+                (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80)
+        }
+        var address = in_addr()
+        guard host.withCString({ inet_pton(AF_INET, $0, &address) }) == 1 else { return false }
+        let bytes = withUnsafeBytes(of: address.s_addr) { Array($0) }
+        return bytes[0] == 10 || bytes[0] == 127 ||
+            (bytes[0] == 172 && (16...31).contains(bytes[1])) ||
+            (bytes[0] == 192 && bytes[1] == 168) ||
+            (bytes[0] == 169 && bytes[1] == 254)
+    }
+}
+
+public enum ConsoleBootstrapError: Error, Equatable {
+    case invalidPayload
 }

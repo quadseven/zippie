@@ -370,11 +370,11 @@ public enum LegEditError: Error, Equatable, Sendable {
 public struct LegEditClient: Sendable {
     public typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
-    private let transport: Transport
+    private let transport: Transport?
     private let timeout: TimeInterval
 
     public init(timeout: TimeInterval = 8,
-                transport: @escaping Transport = { try await URLSession.shared.data(for: $0) }) {
+                transport: Transport? = nil) {
         self.transport = transport
         self.timeout = timeout
     }
@@ -396,14 +396,15 @@ public struct LegEditClient: Sendable {
     }
 
     public func snapshot(of leg: String,
-                         status: URL) async -> Result<LegEditSnapshot, LegEditError> {
+                         status: URL,
+                         spkiSha256: String? = nil) async -> Result<LegEditSnapshot, LegEditError> {
         var request = URLRequest(url: status)
         request.timeoutInterval = timeout
         // The whole point of reloading is to see what the router has NOW; a
         // cached body would show the values the edit was supposed to change.
         request.cachePolicy = .reloadIgnoringLocalCacheData
         do {
-            let (data, response) = try await transport(request)
+            let (data, response) = try await perform(request, pin: spkiSha256)
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 return .failure(.unexpectedStatus(http.statusCode, Self.routerMessage(data)))
             }
@@ -418,7 +419,8 @@ public struct LegEditClient: Sendable {
     public func apply(_ edit: LegEdit,
                       to leg: String,
                       console: URL,
-                      token: String) async -> Result<LegEditReceipt, LegEditError> {
+                      token: String,
+                      spkiSha256: String? = nil) async -> Result<LegEditReceipt, LegEditError> {
         guard !edit.isEmpty else { return .failure(.nothingToSend) }
         guard let token = ConsoleWriteToken.normalise(token) else {
             return .failure(.tokenMissing)
@@ -441,7 +443,7 @@ public struct LegEditClient: Sendable {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await transport(request)
+            (data, response) = try await perform(request, pin: spkiSha256)
         } catch {
             return .failure(.unreachable(error.localizedDescription))
         }
@@ -464,6 +466,21 @@ public struct LegEditClient: Sendable {
         case 404: return .failure(.noSuchLeg(leg))
         default:  return .failure(.unexpectedStatus(http.statusCode, Self.routerMessage(data)))
         }
+    }
+
+    private func perform(_ request: URLRequest,
+                         pin: String?) async throws -> (Data, URLResponse) {
+        if let transport { return try await transport(request) }
+        guard request.url?.scheme?.lowercased() == "https" else {
+            throw URLError(.appTransportSecurityRequiresSecureConnection)
+        }
+        guard let pin else { return try await URLSession.shared.data(for: request) }
+        guard let url = request.url,
+              let session = ConsoleSPKI.session(for: url, pin: pin) else {
+            throw URLError(.secureConnectionFailed)
+        }
+        defer { session.finishTasksAndInvalidate() }
+        return try await session.data(for: request)
     }
 
     /// The router puts its reason in `{"error": ...}`. Falling back to the raw

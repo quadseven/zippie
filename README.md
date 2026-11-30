@@ -2,7 +2,7 @@
 
 Self-hosted multipath internet bonding that exits at your own home uplink.
 
-Last checked against the code: 2026-11-01.
+Last checked against the code: 2026-11-30.
 
 Zippie spreads traffic across every link a traveling household has, such as
 Starlink, hotel ethernet, repeated wifi and phones, and reassembles it at one
@@ -100,6 +100,10 @@ endpoint, its UDP ports and one `[[paths]]` entry per link.
 `dashboard_host` must be set under `[agent]`; at top level it is ignored.
 For home-issued phone certificates, see the
 [console authorization setup](docs/architecture.md#router-console-device-authorization).
+The Companion apps start without an endpoint. Android receives its console
+address and SPKI pin through managed configuration; iOS accepts those values
+in the Relay settings or from a console setup QR code. Both use HTTPS for the
+router console.
 
 Nothing ships with the repo: bring a router, a home exit with inbound UDP, and
 USB-C power for phones ([why](docs/hardware.md#powering-phone-legs)).

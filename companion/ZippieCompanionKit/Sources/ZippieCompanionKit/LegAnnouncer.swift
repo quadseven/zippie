@@ -29,18 +29,22 @@ public actor LegAnnouncer {
         public let name: String
         public let label: String
         public let listenPort: UInt16
+        public let consoleSpkiSha256: String
 
         public init(consoleHost: String, token: String, name: String,
-                    label: String, listenPort: UInt16) {
-            self.consoleHost = consoleHost
+                    label: String, listenPort: UInt16, consoleSpkiSha256: String = "") {
+            self.consoleHost = consoleHost.trimmingCharacters(in: .whitespacesAndNewlines)
             self.token = token
             self.name = name
             self.label = label
             self.listenPort = listenPort
+            self.consoleSpkiSha256 = consoleSpkiSha256
         }
 
         public var isUsable: Bool {
-            !consoleHost.isEmpty && !token.isEmpty && !name.isEmpty && listenPort > 0
+            !consoleHost.isEmpty && !token.isEmpty && !name.isEmpty && listenPort > 0 &&
+                ConsoleSPKI.isValid(consoleSpkiSha256) &&
+                ConsoleBootstrap.isValidConsoleLanHost(consoleHost)
         }
     }
 
@@ -56,11 +60,11 @@ public actor LegAnnouncer {
         case unreachable(String)
     }
 
-    private let session: URLSession
+    private let injectedSession: URLSession?
     private var renewTask: Task<Void, Never>?
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    public init(session: URLSession? = nil) {
+        self.injectedSession = session
     }
 
     /// One announcement. `address` is this phone's own LAN address; nil means
@@ -104,8 +108,23 @@ public actor LegAnnouncer {
         // anywhere else it should fail fast rather than hold the relay's queue.
         req.timeoutInterval = 4
 
+        let activeSession: URLSession
+        let ownsSession: Bool
+        if let injectedSession {
+            activeSession = injectedSession
+            ownsSession = false
+        } else if let pinned = ConsoleSPKI.session(for: url, pin: config.consoleSpkiSha256) {
+            activeSession = pinned
+            ownsSession = true
+        } else {
+            return .refused("console TLS pin is not configured")
+        }
+        defer {
+            if ownsSession { activeSession.finishTasksAndInvalidate() }
+        }
+
         do {
-            let (payload, response) = try await session.data(for: req)
+            let (payload, response) = try await activeSession.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else {
                 // The router's own words. It says exactly which field it

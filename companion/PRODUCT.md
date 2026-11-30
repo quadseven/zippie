@@ -69,6 +69,10 @@ zero. The app must never say a comfortable thing it cannot back.
   stale or absent, and both states must render honestly.
 - Two-person internal TestFlight. No onboarding funnel, no marketing surface,
   no accounts.
+- Endpoint defaults are empty. In Relay settings, provide the home transport
+  host, the private router console address and its Base64 SHA-256 SPKI pin.
+  The optional remote console URL must use HTTPS. A setup QR code can provide
+  the same values and the write token; the token is stored in Keychain.
 
 ## Explicitly not this product
 

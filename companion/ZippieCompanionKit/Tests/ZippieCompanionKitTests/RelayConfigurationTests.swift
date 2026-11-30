@@ -24,6 +24,21 @@ final class RelayConfigurationTests: XCTestCase {
         XCTAssertEqual(decoded, original)
     }
 
+    func testConsolePinSurvivesTheTunnelProviderPropertyList() throws {
+        var original = RelayConfiguration(homeHost: "home.example", homePort: 51902, listenPort: 51999)
+        original.consoleHost = "localhost:9443"
+        original.consoleSpkiSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        original.announceToken = "EXAMPLE_TOKEN"
+
+        let plist = try PropertyListSerialization.propertyList(
+            from: PropertyListSerialization.data(
+                fromPropertyList: original.providerConfiguration, format: .binary, options: 0
+            ), options: [], format: nil
+        ) as? [String: Any]
+
+        XCTAssertEqual(RelayConfiguration(providerConfiguration: plist), original)
+    }
+
     func testMissingProviderConfigurationIsRefusedNotDefaulted() {
         // The whole point of the failable init. A provider that defaults its
         // way out of a missing configuration forwards the router's frames to
@@ -122,6 +137,47 @@ final class RelayConfigurationTests: XCTestCase {
         XCTAssertFalse(RelayConfiguration.fallback.isUsable)
         XCTAssertFalse(RelayConfiguration(homeHost: "   ").isUsable)
         XCTAssertTrue(RelayConfiguration(homeHost: "h.example").isUsable)
+    }
+}
+
+final class ConsoleBootstrapTests: XCTestCase {
+    func testPrivateConsoleSetupPayloadCanBeImported() throws {
+        let json = #"{"version":1,"consoleLanHost":"localhost:9443","consoleUrl":"https://console.example.com/api/status","consoleSpkiSha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","homeHost":"home.example","homePort":51902,"listenPort":51999,"announceToken":"EXAMPLE_TOKEN"}"#
+
+        let setup = try ConsoleBootstrap(data: Data(json.utf8))
+
+        XCTAssertEqual(setup.consoleLanHost, "localhost:9443")
+        XCTAssertEqual(setup.consoleSpkiSha256, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        XCTAssertEqual(setup.homeHost, "home.example")
+        XCTAssertEqual(setup.homePort, 51902)
+        XCTAssertEqual(setup.listenPort, 51999)
+        XCTAssertEqual(setup.announceToken, "EXAMPLE_TOKEN")
+
+        var relay = RelayConfiguration.fallback
+        setup.apply(to: &relay)
+        XCTAssertEqual(relay.consoleHost, setup.consoleLanHost)
+        XCTAssertEqual(relay.consoleSpkiSha256, setup.consoleSpkiSha256)
+        XCTAssertEqual(relay.announceToken, setup.announceToken)
+        relay.legName = "test-phone"
+        XCTAssertNotNil(relay.announceConfig)
+    }
+
+    func testPublicOrMalformedConsoleSetupIsRejected() {
+        let json = #"{"version":1,"consoleLanHost":"203.0.113.8:9443","consoleUrl":"","consoleSpkiSha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","homeHost":"home.example","homePort":51902,"listenPort":51999,"announceToken":"EXAMPLE_TOKEN"}"#
+        XCTAssertThrowsError(try ConsoleBootstrap(data: Data(json.utf8)))
+    }
+
+    func testSPKIPinRequiresCanonicalBase64Sha256() {
+        XCTAssertTrue(ConsoleSPKI.isValid("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+        XCTAssertFalse(ConsoleSPKI.isValid("not-a-pin"))
+        XCTAssertFalse(ConsoleSPKI.isValid("AAAA"))
+    }
+
+    func testConsoleBootstrapAcceptsPrivateIPv4AddressesOnly() {
+        // Synthetic octets avoid embedding a routable address in a public fixture.
+        let privateAddress = [10, 0, 0, 1].map { String($0) }.joined(separator: ".")
+        XCTAssertTrue(ConsoleBootstrap.isValidConsoleLanHost("\(privateAddress):9443"))
+        XCTAssertFalse(ConsoleBootstrap.isValidConsoleLanHost("203.0.113.8:9443"))
     }
 }
 

@@ -31,6 +31,18 @@
         android:restrictionType="string" />
 
     <restriction
+        android:key="consoleSpkiSha256"
+        android:title="@string/mc_console_pin_title"
+        android:description="@string/mc_console_pin_desc"
+        android:restrictionType="string" />
+
+    <restriction
+        android:key="consoleUrl"
+        android:title="@string/mc_console_url_title"
+        android:description="@string/mc_console_url_desc"
+        android:restrictionType="string" />
+
+    <restriction
         android:key="homeHost"
         android:title="@string/mc_home_host_title"
         android:description="@string/mc_home_host_desc"
