@@ -14,6 +14,7 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -88,10 +89,10 @@ def served(tmp_path):
 class FakeSeam:
     """The whole of what the console may ask of the agent."""
 
-    def __init__(self) -> None:
+    def __init__(self, state_dir: Path) -> None:
         self.dynamic = DynamicLegs()
         self.pairing = PairingRequests()
-        self.bearer_rollback = BearerRollback("/tmp/nonexistent-bearer-rollback")
+        self.bearer_rollback = BearerRollback(state_dir)
         self.writes: list[tuple[str, dict]] = []
         self.rollback_calls: list[tuple[bool, float]] = []
 
@@ -116,8 +117,7 @@ class FakeSeam:
 
 @pytest.fixture
 def fake(tmp_path):
-    seam = FakeSeam()
-    seam.bearer_rollback = BearerRollback(tmp_path)
+    seam = FakeSeam(tmp_path)
     server = ThreadingHTTPServer(("127.0.0.1", 0), console.make_handler(seam))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -171,8 +171,7 @@ def _fake_with_records(tmp_path, records_path):
     """Fake seam whose handler has device_records set. Runs over plain HTTP;
     no TLS, so no client certificate is ever presented and _device_id is not
     reached - only _migration_complete reads the records file."""
-    seam = FakeSeam()
-    seam.bearer_rollback = BearerRollback(tmp_path)
+    seam = FakeSeam(tmp_path)
     server = ThreadingHTTPServer(
         ("127.0.0.1", 0),
         console.make_handler(seam, device_records=str(records_path)),
@@ -346,6 +345,31 @@ def test_authenticated_operator_can_disable_rollback(fake):
     assert status == 200
     assert body["enabled"] is False
     assert not seam.bearer_rollback.is_enabled()
+
+
+@pytest.mark.parametrize(
+    ("payload", "was_enabled"),
+    [
+        (b'{"enable": true, "ttl_s": "forever"}', False),
+        (b'{"enable": true, "ttl_s": null}', False),
+        (b'{"enable": true, "ttl_s": 1e999}', False),
+        (b'{"enable": true, "ttl_s": "nan"}', False),
+        (b'{"enable": true, "ttl_s": 0}', False),
+        (b'{"enable": true, "ttl_s": -1}', False),
+        (b'{"enable": "false"}', False),
+        (b'{"enable": 1}', False),
+        (b"{}", True),
+    ],
+)
+def test_invalid_rollback_request_preserves_state(fake, payload, was_enabled):
+    seam, base = fake
+    if was_enabled:
+        seam.bearer_rollback.enable()
+    status, _ = _call(
+        base, "POST", "/api/console/bearer-rollback", payload, token=seam.console_token()
+    )
+    assert status == 400
+    assert seam.bearer_rollback.is_enabled() is was_enabled
 
 
 def test_wrong_token_cannot_enable_rollback(fake):

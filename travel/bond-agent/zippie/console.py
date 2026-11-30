@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
 import ssl
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
-from zippie.bearer_rollback import BearerRollback
+from zippie.bearer_rollback import DEFAULT_TTL_S, BearerRollback
 from zippie.config import validate_dashboard_tls
 from zippie.dynamic import DynamicLegs, announce_host
 from zippie.models import AgentConfig
@@ -503,8 +504,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if body is None:
                 self._reject(400, "body must be a JSON object, 1..16384 bytes")
                 return
-            enable = bool(body.get("enable"))
-            ttl_s = float(body.get("ttl_s", 3600))
+            enable = body.get("enable")
+            if not isinstance(enable, bool):
+                self._reject(400, "enable must be a JSON boolean")
+                return
+            ttl_error = "ttl_s must be a finite positive number of seconds"
+            try:
+                ttl_s = float(body.get("ttl_s", DEFAULT_TTL_S))
+            except (TypeError, ValueError, OverflowError):
+                self._reject(400, ttl_error)
+                return
+            if not math.isfinite(ttl_s) or ttl_s <= 0:
+                self._reject(400, ttl_error)
+                return
             if enable:
                 self.seam.bearer_rollback.enable(ttl_s=ttl_s)
             else:
