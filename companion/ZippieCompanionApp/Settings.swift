@@ -67,8 +67,14 @@ enum Settings {
     /// console endpoint was rejected because it adds an authenticated public
     /// surface to a device that has none; routing console traffic through the
     /// relay's home transport remains a candidate for later.
+    ///
+    /// NO DEFAULT. It named one specific deployment's tailnet host on every
+    /// install, extractable from any binary. Empty is the honest starting
+    /// state: this app cannot know where anyone's home is until somebody tells
+    /// it, and the console speaks TLS so a runtime-chosen address can be
+    /// reached without a compiled-in cleartext exemption.
     static var consoleURL: String {
-        get { store.string(forKey: "consoleURL") ?? "https://zippie.ts.example-home.invalid/api/status" }
+        get { store.string(forKey: "consoleURL") ?? "" }
         set { store.set(newValue, forKey: "consoleURL") }
     }
 
@@ -79,8 +85,13 @@ enum Settings {
     /// guess would be right on this network and wrong on a hotel's. A wrong
     /// guess here means polling a stranger's device, so the address is stated
     /// rather than derived.
+    ///
+    /// NO DEFAULT. It named one specific household's router, on every install.
+    /// Empty is the honest starting state; the console speaks TLS so a
+    /// runtime-chosen address can be reached without a compiled-in cleartext
+    /// exemption.
     static var consoleLANHost: String {
-        get { store.string(forKey: "consoleLANHost") ?? "10.20.0.1:8787" }
+        get { store.string(forKey: "consoleLANHost") ?? "" }
         set { store.set(newValue, forKey: "consoleLANHost") }
     }
 
@@ -105,7 +116,7 @@ enum Settings {
         var out: [ConsoleCandidate] = []
         let lan = consoleLANHost.trimmingCharacters(in: .whitespaces)
         if !lan.isEmpty {
-            out.append(.init(url: "http://\(lan)/api/status", isLocal: true))
+            out.append(.init(url: "https://\(lan)/api/status", isLocal: true))
         }
         let configured = consoleURL.trimmingCharacters(in: .whitespaces)
         if !configured.isEmpty, !out.contains(where: { $0.url == configured }) {

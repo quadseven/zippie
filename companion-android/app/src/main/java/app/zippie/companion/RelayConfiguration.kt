@@ -39,10 +39,11 @@ data class RelayConfiguration(
      * from its own (take the wifi IP, replace the last octet with .1) and that
      * guess would be right on this network and wrong in a hotel. A wrong guess
      * means polling a stranger's device, so the address is stated rather than
-     * derived. Cleartext to this host is permitted by
-     * res/xml/network_security_config.xml; change one and the other must follow,
-     * or the fetch fails with a cleartext error that looks like a dead router.
-     * That coupling is the reason this cannot be freely configured yet - see #156.
+     * derived. The console speaks TLS, so a runtime-chosen address can be
+     * reached without a compiled-in cleartext exemption in
+     * network_security_config.xml - that file is gone, and
+     * ManagedConfig.validConsoleLanHost still confines the address to private
+     * range so the write token is never posted to a public host.
      *
      * NO DEFAULT. It named one specific household's router, on every install.
      */
@@ -118,7 +119,7 @@ data class RelayConfiguration(
     val consoleCandidates: List<ConsoleCandidate>
         get() = buildList {
             val lan = consoleLanHost.trim()
-            if (lan.isNotEmpty()) add(ConsoleCandidate("http://$lan/api/status", isLocal = true))
+            if (lan.isNotEmpty()) add(ConsoleCandidate("https://$lan/api/status", isLocal = true))
             val remote = consoleUrl.trim()
             if (remote.isNotEmpty() && none { it.url == remote }) {
                 add(ConsoleCandidate(remote, isLocal = false))

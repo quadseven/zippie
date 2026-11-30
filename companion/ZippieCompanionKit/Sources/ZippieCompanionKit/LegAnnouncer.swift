@@ -91,7 +91,7 @@ public actor LegAnnouncer {
     }
 
     private func post(_ path: String, _ body: [String: Any], _ config: Config) async -> Outcome {
-        guard let url = URL(string: "http://\(config.consoleHost)\(path)"),
+        guard let url = URL(string: "https://\(config.consoleHost)\(path)"),
               let data = try? JSONSerialization.data(withJSONObject: body) else {
             return .refused("could not build the request")
         }

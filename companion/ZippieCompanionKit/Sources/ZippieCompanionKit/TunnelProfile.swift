@@ -152,7 +152,7 @@ public struct TunnelProfile: Sendable {
         return rules
     }
 
-    /// `http://<console>/api/status`, or nil when there is no console to ask.
+    /// `https://<console>/api/status`, or nil when there is no console to ask.
     ///
     /// Built here rather than stored so there is one definition of "where the
     /// router answers", and it is the address the operator already configured
@@ -160,12 +160,16 @@ public struct TunnelProfile: Sendable {
     /// address. Settings.swift makes that argument at length: deriving the
     /// router from your own IP is right on this network and wrong on a hotel's,
     /// and a wrong guess means probing a stranger's device.
+    ///
+    /// The console speaks TLS, so there is no compiled-in cleartext exemption
+    /// in network-security-config any more: that file is gone, and a
+    /// runtime-chosen LAN address is reached over TLS instead.
     static func consoleProbeURL(_ consoleHost: String) -> URL? {
         let trimmed = consoleHost.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
-        // A scheme already present is honoured; a bare host:port is http,
+        // A scheme already present is honoured; a bare host:port is https,
         // which is what the console speaks on the LAN.
-        let base = trimmed.contains("://") ? trimmed : "http://" + trimmed
+        let base = trimmed.contains("://") ? trimmed : "https://" + trimmed
         guard let url = URL(string: base + "/api/status"),
               url.host?.isEmpty == false else { return nil }
         return url
