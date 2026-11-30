@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
+from zippie.bearer_rollback import BearerRollback
 from zippie.config import validate_dashboard_tls
 from zippie.dynamic import DynamicLegs, announce_host
 from zippie.models import AgentConfig
@@ -56,6 +57,7 @@ class ConsoleSeam(Protocol):
 
     dynamic: DynamicLegs
     pairing: PairingRequests
+    bearer_rollback: BearerRollback
 
     def console_token(self) -> str: ...
 
@@ -149,6 +151,32 @@ def _device_id(records_path: str, certificate: bytes) -> str | None:
     ):
         return None
     return identity
+
+
+def _migration_complete(records_path: str) -> bool:
+    """True when every device in the records has migration_status == "migrated"
+    and there is at least one device. An empty record set, or any device still
+    at "not_migrated", means migration is in flight and bearer tokens remain
+    accepted. This is the gate on the final bearer-token refusal: it can only
+    flip to refuse once the records show every device migrated, and only while
+    the rollback path is proven (bearer_rollback enabled).
+    """
+    try:
+        snapshot = json.loads(Path(records_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+        return False
+    devices = snapshot.get("devices")
+    if not isinstance(devices, list) or not devices:
+        return False
+    records = [device for device in devices if isinstance(device, dict)]
+    if not records:
+        return False
+    return all(
+        isinstance(device, dict) and device.get("migration_status") == "migrated"
+        for device in records
+    )
 
 
 # A TLS handshake must not run in the accept loop. Wrapping the LISTENING
@@ -424,6 +452,23 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if legacy_pairing or _token_matches(
             self.headers.get("Authorization"), self.seam.console_token()
         ):
+            # When certificate migration is complete, bearer tokens are refused
+            # unless the rollback path is enabled. During the migration itself
+            # (records absent, empty, or any device not_migrated) bearer tokens
+            # remain accepted so a device that has not yet migrated can still
+            # reach the console. The rollback re-enables bearer acceptance after
+            # completion, bounded by a TTL and reported on /api/status.
+            if (
+                self.device_records
+                and not legacy_pairing
+                and _migration_complete(self.device_records)
+                and not self.seam.bearer_rollback.is_enabled()
+            ):
+                self._reject(
+                    401,
+                    "bearer tokens are refused: certificate migration is complete and no bearer rollback is active",
+                )
+                return None
             return self.client_address[0]
         self._reject(401, "bad or missing bearer token")
         return None
@@ -447,6 +492,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             actor = self._write_actor(legacy_pairing=True)
             if actor is not None:
                 self._pair_ask(actor)
+            return
+        if parsed.path == "/api/console/bearer-rollback":
+            # The rollback control itself is write-protected: an authenticated
+            # operator (certificate or bearer token) enables or disables it.
+            actor = self._write_actor()
+            if actor is None:
+                return
+            body = self._json_body()
+            if body is None:
+                self._reject(400, "body must be a JSON object, 1..16384 bytes")
+                return
+            enable = bool(body.get("enable"))
+            ttl_s = float(body.get("ttl_s", 3600))
+            if enable:
+                self.seam.bearer_rollback.enable(ttl_s=ttl_s)
+            else:
+                self.seam.bearer_rollback.disable()
+            self._ok_json({"enabled": self.seam.bearer_rollback.is_enabled()})
             return
         if parsed.path not in (
             "/api/legs/announce",

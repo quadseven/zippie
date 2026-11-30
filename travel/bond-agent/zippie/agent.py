@@ -30,6 +30,7 @@ from zippie import (
     # real host adapter reads that same module at call time.
     wifi_uci,  # noqa: F401
 )
+from zippie.bearer_rollback import BearerRollback
 from zippie.config import load_config
 from zippie.counters import (
     DEFAULT_SERIES_MAX_RESPONSE_POINTS,
@@ -479,6 +480,10 @@ class BondAgent:
         # Phones on ethernet asking for the console token before they can
         # announce. In memory only - see zippie/pairing.py.
         self.pairing = PairingRequests()
+        # Bearer-token rollback during certificate migration (#344). Persisted
+        # in the state directory so it survives a restart; bounded by a TTL so
+        # it cannot be left on forever and forgotten.
+        self.bearer_rollback = BearerRollback(self.config.state_dir)
         self._transport_links: set[int] = set()
         # Last-logged packet-mode facts, so the control loop reports TRANSITIONS
         # rather than restating the steady state once a tick (#87). Declared
@@ -2890,6 +2895,7 @@ class BondAgent:
                 shaper_applied_kbit=self._shaper_applied_kbit,
                 pid=os.getpid(),
                 config_meta=dict(self.config_meta),
+                bearer_rollback=self.bearer_rollback.state(),
             )
 
     def status_dict(self) -> dict[str, Any]:

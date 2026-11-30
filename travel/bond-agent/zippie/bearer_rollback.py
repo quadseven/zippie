@@ -1,0 +1,116 @@
+"""Bearer-token rollback during certificate migration (#344).
+
+A router-local control that re-enables bearer-token acceptance while the
+certificate migration is in flight or has hit a field failure. The state is
+persisted in the agent's state directory so it survives a restart, and either
+expires after a bounded TTL or is reported on /api/status while enabled.
+
+The console handler is the one caller that changes this state, and only after
+the operator is already authenticated. This module holds and reports the state;
+it never decides whether a request is authenticated.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+DEFAULT_TTL_S = 3600.0  # one hour: bounded, not permanent
+
+
+class BearerRollback:
+    """Persistent rollback state: enabled flag + expiry.
+
+    Stored as JSON in `state_dir/bearer_rollback.json`. Absent or expired means
+    disabled. The file is written atomically (staged then replaced) and kept at
+    0600 because it sits on a router whose filesystem is readable by anything
+    that gets a shell.
+    """
+
+    def __init__(self, state_dir: str | Path, clock=time.time) -> None:
+        self.path = Path(state_dir) / "bearer_rollback.json"
+        self._clock = clock
+
+    # -- reading -----------------------------------------------------------
+
+    def load(self) -> dict[str, object]:
+        """Return the persisted state, or a disabled state when the file is
+        absent, unreadable, or expired. An expired enabled state is persisted
+        back as disabled so a restart does not resurrect it."""
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"enabled": False}
+        if not isinstance(raw, dict):
+            return {"enabled": False}
+        enabled = bool(raw.get("enabled"))
+        expires_at = raw.get("expires_at")
+        if enabled and isinstance(expires_at, (int, float)) and self._clock() > expires_at:
+            self.disable()
+            return {"enabled": False}
+        return {"enabled": enabled, "expires_at": expires_at}
+
+    def is_enabled(self) -> bool:
+        return bool(self.load().get("enabled"))
+
+    def state(self) -> dict[str, object]:
+        """The current state as a dict safe to publish on /api/status.
+
+        Includes an `expired` flag so a reader can tell whether an enabled
+        rollback has already passed its TTL without the process having been
+        restarted to notice. No side effects: the file is read, not written.
+        """
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"enabled": False, "expires_at": None, "expired": False}
+        if not isinstance(raw, dict):
+            return {"enabled": False, "expires_at": None, "expired": False}
+        enabled = bool(raw.get("enabled"))
+        expires_at = raw.get("expires_at")
+        expired = (
+            enabled
+            and isinstance(expires_at, (int, float))
+            and self._clock() > expires_at
+        )
+        return {
+            "enabled": enabled and not expired,
+            "expires_at": expires_at,
+            "expired": expired,
+        }
+
+    # -- writing -----------------------------------------------------------
+
+    def enable(self, ttl_s: float = DEFAULT_TTL_S, reason: str = "") -> None:
+        """Enable rollback for `ttl_s` seconds, persisting the state.
+
+        The TTL is bounded so the rollback cannot be left on forever and
+        forgotten. `reason` is free text the operator supplies; it is not
+        interpreted, only stored and published.
+        """
+        state = {
+            "enabled": True,
+            "expires_at": self._clock() + max(0.0, float(ttl_s)),
+            "reason": str(reason) or "field rollback",
+        }
+        self._write(state)
+        log.info("bearer rollback enabled for %.0f seconds: %s", state["expires_at"] - self._clock(), state["reason"])
+
+    def disable(self) -> None:
+        """Disable rollback and persist the disabled state."""
+        self._write({"enabled": False})
+
+    def _write(self, state: dict[str, object]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        staged = self.path.with_name(self.path.name + ".new")
+        staged.write_text(json.dumps(state), encoding="utf-8")
+        staged.replace(self.path)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError as exc:
+            log.warning("could not set mode on bearer rollback state: %s", exc)
