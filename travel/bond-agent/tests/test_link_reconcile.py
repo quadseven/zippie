@@ -91,7 +91,7 @@ def _wired(tmp_path, monkeypatch):
     t = _RecordingTransport()
     a._transport = t
     monkeypatch.setattr(a, "_resolve_home_ip", lambda: "203.0.113.1")
-    for p, iface in zip(a.paths, ("eth0", "wlan0")):
+    for p, iface in zip(a.paths, ("eth0", "wlan0")):  # noqa: B905 - py39 target
         p.interface = iface
         p.state = PathState.UP
         p.loss_pct = 0.0

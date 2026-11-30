@@ -1190,7 +1190,7 @@ class BondAgent:
 
         carrying: dict[str, tuple[float | None, float | None]] = {}
         for path in self.paths:
-            pid = self._transport_ids.get(path.name)
+            pid = self._link_reconciler.pid_for(path.name)
             if self._leg_activity_facts(path, pid)["contributing"]:
                 carrying[path.name] = (path.rx_bps, path.tx_bps)
 
@@ -1561,8 +1561,8 @@ class BondAgent:
             return
 
         transport = getattr(self, "_transport", None)
-        pid = self._transport_ids.get(path.name)
-        if transport is None or pid is None or pid not in self._transport_links:
+        pid = self._link_reconciler.pid_for(path.name)
+        if transport is None or pid is None or not self._link_reconciler.is_linked(pid):
             # The leg is physically fine but the transport has not adopted it
             # yet. DEGRADED, not DOWN: sync_transport only admits legs that are
             # not DOWN, so calling this DOWN would be self-fulfilling - the leg
@@ -2646,7 +2646,7 @@ class BondAgent:
         """
         verdict = leg_verdict.judge(
             leg_verdict.LegFacts(
-                linked=pid is not None and pid in self._transport_links,
+                linked=pid is not None and self._link_reconciler.is_linked(pid),
                 shed_for_latency=path.shed_for_latency,
                 weight=path.effective_weight,
                 rx_age_s=self._leg_rx_age_s(pid),
@@ -2673,7 +2673,7 @@ class BondAgent:
         (_leg_remote), not recomputed, so `home_via_lan` cannot contradict the
         socket (#258).
         """
-        pid = self._transport_ids.get(path.name)
+        pid = self._link_reconciler.pid_for(path.name)
         lan = net.lan_home_endpoint(path.local_ip, self.config.home.lan_endpoints)
         link_bytes = None
         if link_totals is not None and pid is not None:
@@ -2693,7 +2693,7 @@ class BondAgent:
             lease_s=self.dynamic.remaining(path.name),
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
-            linked=pid is not None and pid in self._transport_links,
+            linked=pid is not None and self._link_reconciler.is_linked(pid),
             link_bytes=link_bytes,
         )
 
@@ -3175,7 +3175,7 @@ class BondAgent:
             # untouched is the only honest response.
             return
         for path in self.paths:
-            pid = self._transport_ids.get(path.name)
+            pid = self._link_reconciler.pid_for(path.name)
             tx, rx = counts.get(pid, (0, 0)) if pid is not None else (0, 0)
             # A FAIR CHANCE FIRST. Flagging on the first datagram would accuse
             # every leg of being dead during the second between its first
@@ -3261,7 +3261,7 @@ class BondAgent:
         transport.send_keepalives()
         self._last_transport_probe_at = now
 
-    def sync_transport(self) -> LinkChange:
+    def sync_transport(self, dynamic_change: DynamicChange | None = None) -> LinkChange:
         """Push the control loop's view of the links into the transport.
 
         Membership is reconciled rather than rebuilt: tearing down and
@@ -3271,6 +3271,9 @@ class BondAgent:
         (zippie/link_reconcile.py, #375). Returns the pass's LinkChange so the
         tick can pass explicit results forward.
         """
+        if dynamic_change is not None:
+            for name in dynamic_change.released:
+                self._link_reconciler.drop_path(name)
         if self._transport is None:
             return LinkChange()
 
@@ -3462,9 +3465,9 @@ class BondAgent:
         # startup from zippie.toml, a dynamic leg has no baseline at all - what
         # reconcile writes each tick IS its baseline, so clearing an override
         # now restores the announced label instead of leaving the old one.
-        # Reconcile returns the legs whose transport link must go and drops
-        # them before the next step reads the leg list (LegRoster.reconcile_dynamic, #375).
-        self.reconcile_dynamic_legs()
+        # Reconcile names legs whose transport link must go; the tick passes that
+        # result forward to sync_transport, which owns the link table (#375).
+        dynamic_change = self.reconcile_dynamic_legs()
         self.apply_leg_overrides()
         # AFTER overrides and BEFORE policy, both deliberately. Overrides carry
         # the cycle day this reads, and apply_policy is what recomputes
@@ -3506,7 +3509,7 @@ class BondAgent:
         # lagging them by one tick, the same ordering apply_auto_cost_class
         # above already follows for the same reason (#41).
         self._update_bond_shaper_rate()
-        self.sync_transport()
+        self.sync_transport(dynamic_change)
         # In the TICK, not inside sync_transport, which returns early in route
         # mode. Resolution health is exactly as interesting there - route mode
         # is where the hijacked lookup was found - and gating it on the packet
