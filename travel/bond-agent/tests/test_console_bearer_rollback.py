@@ -115,8 +115,9 @@ class FakeSeam:
 
 
 @pytest.fixture
-def fake():
+def fake(tmp_path):
     seam = FakeSeam()
+    seam.bearer_rollback = BearerRollback(tmp_path)
     server = ThreadingHTTPServer(("127.0.0.1", 0), console.make_handler(seam))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -171,6 +172,7 @@ def _fake_with_records(tmp_path, records_path):
     no TLS, so no client certificate is ever presented and _device_id is not
     reached - only _migration_complete reads the records file."""
     seam = FakeSeam()
+    seam.bearer_rollback = BearerRollback(tmp_path)
     server = ThreadingHTTPServer(
         ("127.0.0.1", 0),
         console.make_handler(seam, device_records=str(records_path)),

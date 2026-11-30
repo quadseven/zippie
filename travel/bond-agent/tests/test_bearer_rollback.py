@@ -10,8 +10,6 @@ import json
 import time
 from pathlib import Path
 
-import pytest
-
 from zippie.bearer_rollback import BearerRollback, DEFAULT_TTL_S
 
 

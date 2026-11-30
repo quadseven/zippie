@@ -73,11 +73,7 @@ class BearerRollback:
             return {"enabled": False, "expires_at": None, "expired": False}
         enabled = bool(raw.get("enabled"))
         expires_at = raw.get("expires_at")
-        expired = (
-            enabled
-            and isinstance(expires_at, (int, float))
-            and self._clock() > expires_at
-        )
+        expired = enabled and isinstance(expires_at, (int, float)) and self._clock() > expires_at
         return {
             "enabled": enabled and not expired,
             "expires_at": expires_at,
@@ -99,7 +95,11 @@ class BearerRollback:
             "reason": str(reason) or "field rollback",
         }
         self._write(state)
-        log.info("bearer rollback enabled for %.0f seconds: %s", state["expires_at"] - self._clock(), state["reason"])
+        log.info(
+            "bearer rollback enabled for %.0f seconds: %s",
+            state["expires_at"] - self._clock(),
+            state["reason"],
+        )
 
     def disable(self) -> None:
         """Disable rollback and persist the disabled state."""
