@@ -116,7 +116,8 @@ USB-C power for phones ([why](docs/hardware.md#powering-phone-legs)).
   Production version and which phones take it are unverified.
 - iOS: TestFlight only. Last upload run 2026-09-22.
 - Stubbed: the dashboard data-cap bar shows typed-in numbers.
-- Parked: `zippie-clienthome`, which has no running pod.
+- Deployed, no client yet: `zippie-clienthome`, running beside `zippie-home`
+  since 2026-12-01 with one test client; phone clients come with #138.
 - Retired: the Fleet MDM (2026-10-16; `fleet/` is history) and the UniFi UTR as
   primary target. Failing on `main` on 2026-11-01: the nightly device drift
   check and the last agent test run. Cause unverified.
