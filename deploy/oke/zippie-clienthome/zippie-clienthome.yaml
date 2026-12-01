@@ -31,11 +31,11 @@
 #
 #   1. DONE: `clients.json` now comes from a Secret created out of band (one
 #      hand-minted test client). Per-device keys need the pairing ceremony.
-#   2. The GHCR package is PRIVATE, because this repo is. Pulling it needs an
-#      image pull secret in the `zippie` namespace, and there is none - so the
-#      pod would sit in ImagePullBackOff on the credential rather than on a
-#      missing image. That is deploy-side work and is not wired here, because
-#      wiring a pull secret that does not exist would be worse than saying so.
+#   2. DONE: the GHCR package is PRIVATE, so the pod pulls it with the image
+#      pull secret `ghcr` in the `zippie` namespace (see imagePullSecrets
+#      below). It is created out of band from the cluster's GHCR read token,
+#      the same way the other namespaces that pull private GHCR images get
+#      theirs, and is NOT committed.
 #   3. There is nothing on the other end until the phone client ships (#27).
 #
 # The deploy target is `dispatch` only in deploy/oke/targets.tsv, which is what
@@ -89,6 +89,10 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       automountServiceAccountToken: false
+      # The GHCR package is private. The Secret is created out of band and
+      # holds a read-only registry token; see "What is NOT done" item 2.
+      imagePullSecrets:
+        - name: ghcr
       securityContext:
         seccompProfile:
           type: RuntimeDefault
