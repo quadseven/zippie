@@ -21,7 +21,7 @@ coherent, and proves nothing about whether a packet crosses this relay.
 Nothing here builds on the laptop: it has no Android SDK, and its JDK is 26,
 which AGP 8.5 does not accept. The mini is the build host - and since
 `check.android.yml` runs `testDebugUnitTest` plus `assembleDebug` on that same
-mini for every PR, CI is now the thing that proves a change compiles. Work
+mini for every PR that touches the app, CI is now the thing that proves a change compiles. Work
 added after the date above (announcing, 2026-08-08) has been proven that way and
 not by a local build.
 
