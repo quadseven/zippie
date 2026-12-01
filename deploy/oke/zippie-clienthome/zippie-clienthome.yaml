@@ -14,8 +14,7 @@
 #   - `ghcr`, the image pull secret. The GHCR package is private, because
 #     this repo is.
 #
-# There is nothing on the other end until the phone client ships (#138), so
-# /readyz stays unready while /livez answers; that is the expected state.
+# There is nothing on the other end until the phone client ships (#138).
 #
 # deploy/oke/targets.tsv has it at `auto`: with no committed client list, an
 # apply cannot overwrite live pairing state, so the push deploy and the
