@@ -11,6 +11,23 @@ from pathlib import Path
 
 OKE = Path(__file__).resolve().parents[1]
 MANIFEST = OKE / "zippie-clienthome" / "zippie-clienthome.yaml"
+TARGETS = OKE / "targets.tsv"
+
+
+def test_clienthome_is_auto_applied_and_not_marked_parked():
+    """The manifest header and deploy target must describe the live state."""
+    rows = [
+        line.split()
+        for line in TARGETS.read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    clienthome = [row for row in rows if row[0] == "zippie-clienthome"]
+    assert len(clienthome) == 1
+    assert clienthome[0][1] == "auto"
+
+    header = "\n".join(MANIFEST.read_text().splitlines()[:12])
+    assert "PARKED" not in header
+    assert "must not be applied" not in header
 
 
 def test_clients_come_from_a_secret_not_a_committed_configmap():
