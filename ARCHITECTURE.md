@@ -493,7 +493,8 @@ request a token.
             <--pending + a six-digit code, shown on the phone---
   operator  --POST /api/legs/pair/approve {code} (bearer token)->  console
   phone     --POST /api/legs/pair {..., code}------------------>  console
-            <--approved + the token, once, to the same address--
+            <--approved + the token + its own device credential,---
+               once, to the same address
 ```
 
 The operator types the code off the phone, which is what proves they are
@@ -501,6 +502,13 @@ holding it. `/api/status` lists pending requests under `pairing_requests` and
 never carries the code. Requests are keyed by the address that asked, and only
 a private LAN address may ask. `link` is the phone's own claim, so the
 ethernet-only rule limits who is offered the flow. It does not secure anything.
+
+The device credential is the phone's own discovery secret and a client id
+(`zippie/device_keys.py`). The router stores both, keeps the id when the same
+name pairs again, and replaces the secret, so pairing again retires a lost
+phone's key. `GET /api/discovery/roster` needs write authority and serves each
+paired device's one-way discovery key under its stored id, never a secret and
+never a key derived from the console token.
 
 ## 11. The relay, and the phone's own honesty
 
