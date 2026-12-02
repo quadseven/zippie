@@ -17,7 +17,10 @@ def test_clients_come_from_a_secret_not_a_committed_configmap():
     """The client list is mounted from its out-of-band Secret, never committed."""
     text = MANIFEST.read_text()
     assert "kind: ConfigMap" not in text, "client keys must not be committed"
-    assert "kind: Secret" not in text, "the client Secret is created out of band"
+    # The placeholder this replaced was a `clients.json: []` data key. Any
+    # `clients.json:` key in the file is committed client data, whatever kind
+    # of object holds it; the `-clients=` flag path has no trailing colon.
+    assert "clients.json:" not in text, "client data must not be committed"
     assert "secret: {secretName: zippie-clienthome-clients}" in text
 
 
