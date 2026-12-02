@@ -37,7 +37,9 @@ def _agent_with(counts, paths):
 
 
 def _path(name, cost):
-    cfg = PathConfig(name=name, match=PathMatch(type="interface", interface="eth0"), cost_class=cost)
+    cfg = PathConfig(
+        name=name, match=PathMatch(type="interface", interface="eth0"), cost_class=cost
+    )
     p = PathRuntime(name=name, config=cfg)
     p.state = PathState.UP
     p.has_ever_answered = True
@@ -69,7 +71,9 @@ def test_a_metered_leg_is_damped_once_the_free_leg_has_received():
     wire = _path("wire", CostClass.FREE)
     phone = _path("phone", CostClass.METERED)
     cfg = PolicyConfig()
-    before = policy.effective_weight(phone, cfg, free_leg_carrying=policy.free_leg_is_carrying([wire, phone]))
+    before = policy.effective_weight(
+        phone, cfg, free_leg_carrying=policy.free_leg_is_carrying([wire, phone])
+    )
     _agent_with({0: (5000, 4000), 1: (100, 100)}, [wire, phone]).sample_counters()
     carrying = policy.free_leg_is_carrying([wire, phone])
     after = policy.effective_weight(phone, cfg, free_leg_carrying=carrying)
