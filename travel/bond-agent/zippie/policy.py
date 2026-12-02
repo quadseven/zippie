@@ -430,9 +430,10 @@ def metered_legs_while_free(paths: list[PathRuntime]) -> list[str]:
         rank = COST_RANK.get(p.effective_cost_class, 3)
         if rank < COST_RANK[CostClass.METERED]:
             continue
-        # tx_bytes/rx_bytes are lifetime interface counters, so "moved this
-        # pass" is the rate over the last sample interval. None (first sample,
-        # or a recreated interface) is no evidence of movement.
+        # tx_bytes/rx_bytes are lifetime totals, so "moved this pass" is the
+        # rate over the last interval: from sample_counters() in route mode, from
+        # the usage ledger in packet mode. None (no interval measured yet) is no
+        # evidence of movement.
         if not ((p.tx_bps or 0) > 0 or (p.rx_bps or 0) > 0):
             continue
         metered_names.append(p.name)

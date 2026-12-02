@@ -192,3 +192,53 @@ def test_a_metered_leg_idle_since_the_last_pass_is_not_listed(agent_with_paths, 
     assert one_pass() == ["cell"]  # the metered leg moved bytes in this pass
     readings.update({"wg-wan": (1900, 3300)})  # only the free leg moves now
     assert one_pass() == []
+
+
+class _Transport:
+    """The packet transport's per-link counters: pid -> (tx_bytes, rx_bytes)."""
+
+    def __init__(self):
+        self.totals = {1: (5000, 9000), 2: (1000, 2000)}
+
+    def link_bytes(self):
+        return dict(self.totals)
+
+
+def test_packet_mode_rates_from_the_usage_ledger_reach_the_policy(agent_with_paths, monkeypatch):
+    """Packet mode has no per-leg wg interface: sample_counters() reads nothing
+    and must not overwrite the rates the usage ledger set from the transport.
+
+    The free leg's rx_bytes is set by hand here because nothing writes it in
+    packet mode, which is a separate defect in the free-leg condition itself (#488)."""
+    now = {"value": 100.0}
+    monkeypatch.setattr("zippie.agent.time.monotonic", lambda: now["value"])
+    agent = agent_with_paths
+    transport = _Transport()
+    agent._transport_ids = {"cell": 1, "wan": 2}
+
+    def one_pass():
+        now["value"] += 5.0
+        agent.sample_counters()
+        for path in agent.paths:
+            assert path.wg_iface is None
+            path.state, path.never_handshaked = PathState.UP, False
+            if path.name == "wan":
+                path.rx_bytes = 4096
+        agent.apply_policy()
+        # status_dict() needs a whole transport; read what the pass recorded.
+        listed = sorted(agent._metered_while_free_last)
+        # After the pass, as run() does. The transport is attached for this call
+        # only: the ledger needs its counters, the policy pass needs the rest of it.
+        agent._transport = transport
+        agent.accumulate_usage()
+        agent._transport = None
+        return listed
+
+    assert one_pass() == []  # no rate yet
+    transport.totals = {1: (6000, 9500), 2: (1500, 2600)}
+    one_pass()  # the ledger now holds a rate for both legs
+    assert one_pass() == ["cell"]
+    # The metered leg stops; one interval later it is no longer listed.
+    transport.totals = {1: (6000, 9500), 2: (1900, 3300)}
+    one_pass()
+    assert one_pass() == []
