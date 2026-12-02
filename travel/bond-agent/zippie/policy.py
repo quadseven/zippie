@@ -430,7 +430,10 @@ def metered_legs_while_free(paths: list[PathRuntime]) -> list[str]:
         rank = COST_RANK.get(p.effective_cost_class, 3)
         if rank < COST_RANK[CostClass.METERED]:
             continue
-        if p.tx_bytes <= 0 and p.rx_bytes <= 0:
+        # tx_bytes/rx_bytes are lifetime interface counters, so "moved this
+        # pass" is the rate over the last sample interval. None (first sample,
+        # or a recreated interface) is no evidence of movement.
+        if not ((p.tx_bps or 0) > 0 or (p.rx_bps or 0) > 0):
             continue
         metered_names.append(p.name)
 

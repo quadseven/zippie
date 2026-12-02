@@ -63,6 +63,7 @@ def test_metered_while_free_appears_when_free_leg_is_healthy(agent_with_paths, c
         for path in agent_with_paths.paths:
             if path.name == "cell":
                 path.rx_bytes = 1024  # metered leg has bytes
+                path.rx_bps = 8192.0  # and moved some since the last pass
             if path.name == "wan":
                 path.rx_bytes = 4096  # free leg has rx bytes, handshaked
                 path.never_handshaked = False
@@ -104,6 +105,7 @@ def test_metered_while_free_warning_logged_once_when_set_changes(
     for path in agent_with_paths.paths:
         if path.name == "cell":
             path.rx_bytes = 1024  # metered leg has bytes
+            path.rx_bps = 8192.0  # moved since the last pass
         if path.name == "wan":
             path.rx_bytes = 4096  # free leg has rx bytes, handshaked
             path.never_handshaked = False
@@ -148,6 +150,7 @@ def test_metered_while_free_no_warning_when_free_leg_not_carrying(agent_with_pat
             path.never_handshaked = True
         if path.name == "cell":
             path.rx_bytes = 1024  # metered leg still has bytes
+            path.rx_bps = 8192.0
     with caplog.at_level(logging.WARNING, logger="zippie.agent"):
         agent_with_paths.apply_policy()
     metered_warnings = [
@@ -156,3 +159,36 @@ def test_metered_while_free_no_warning_when_free_leg_not_carrying(agent_with_pat
     assert len(metered_warnings) == 0, (
         "Expected no metered_while_free warning when free leg is not carrying"
     )
+
+
+def _counters(monkeypatch, readings):
+    """Fake only the sysfs read: `readings` is {iface: (tx_bytes, rx_bytes)}."""
+    monkeypatch.setattr(
+        "zippie.counters.read_counter",
+        lambda iface, field: readings[iface][0 if field == "tx_bytes" else 1],
+    )
+
+
+def test_a_metered_leg_idle_since_the_last_pass_is_not_listed(agent_with_paths, monkeypatch):
+    """The byte counters are lifetime totals. A metered leg that carried once and
+    then moved nothing has not "moved bytes in the pass"."""
+    now = {"value": 100.0}
+    monkeypatch.setattr("zippie.counters.time.monotonic", lambda: now["value"])
+    for path in agent_with_paths.paths:
+        path.wg_iface = "wg-" + path.name
+    readings = {"wg-cell": (5000, 9000), "wg-wan": (1000, 2000)}
+    _counters(monkeypatch, readings)
+
+    def one_pass():
+        now["value"] += 1.0
+        agent_with_paths.sample_counters()
+        for path in agent_with_paths.paths:
+            path.state, path.never_handshaked = PathState.UP, False
+        agent_with_paths.apply_policy()
+        return agent_with_paths.status_dict()["metered_while_free"]
+
+    one_pass()  # first sample: no interval yet
+    readings.update({"wg-cell": (6000, 9500), "wg-wan": (1500, 2600)})
+    assert one_pass() == ["cell"]  # the metered leg moved bytes in this pass
+    readings.update({"wg-wan": (1900, 3300)})  # only the free leg moves now
+    assert one_pass() == []
