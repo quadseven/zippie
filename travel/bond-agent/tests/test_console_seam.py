@@ -193,6 +193,9 @@ class FakeSeam:
     def discovery_roster(self) -> list[dict[str, Any]]:
         return []
 
+    def issue_device_key(self, name: str) -> dict[str, Any] | None:
+        return None
+
 
 @pytest.fixture
 def fake():
@@ -214,6 +217,7 @@ def test_bond_agent_satisfies_the_seam(tmp_path):
         "status_dict",
         "set_leg_fields",
         "discovery_roster",
+        "issue_device_key",
         "series_payload",
     ):
         assert hasattr(agent, member), member

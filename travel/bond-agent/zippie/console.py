@@ -67,6 +67,8 @@ class ConsoleSeam(Protocol):
 
     def discovery_roster(self) -> list[dict[str, Any]]: ...
 
+    def issue_device_key(self, name: str) -> dict[str, Any] | None: ...
+
 
 def encode_body(raw: bytes, accept_encoding: str | None) -> tuple[bytes, str | None]:
     """Gzip `raw` when the client accepts it and the body is large enough.
@@ -540,9 +542,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._reject(400, "body must be a JSON object, 1..16384 bytes")
             return
         host = self.client_address[0]
-        if self.seam.pairing.collect(host, str(body.get("code") or "")):
-            log.info("pairing complete by=%s", actor)
-            reply = {"pairing": "approved", "token": self.seam.console_token()}
+        collected = self.seam.pairing.collect(host, str(body.get("code") or ""))
+        if collected is not None:
+            log.info("pairing complete name=%r by=%s", collected.name, actor)
+            reply: dict[str, Any] = {"pairing": "approved", "token": self.seam.console_token()}
+            # The phone's own discovery credential (#470). It holds a secret,
+            # so like the token it goes back once, to the address that asked.
+            device = self.seam.issue_device_key(collected.name)
+            if device is not None:
+                reply["device"] = device
             self._ok(json.dumps(reply).encode())
             return
         known = any(r["host"] == host for r in self.seam.pairing.pending())

@@ -37,6 +37,7 @@ from zippie.counters import (
     SeriesStore,
 )
 from zippie.console import encode_json_body as encode_json_body
+from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
 from zippie.dynamic import DynamicLegs
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
@@ -479,6 +480,9 @@ class BondAgent:
         # Phones on ethernet asking for the console token before they can
         # announce. In memory only - see zippie/pairing.py.
         self.pairing = PairingRequests()
+        # Each paired phone's own discovery secret and stable client id.
+        # Persisted, unlike the two above - see zippie/device_keys.py.
+        self.device_keys = DeviceKeys(self.config.state_dir)
         self._transport_links: set[int] = set()
         # Last-logged packet-mode facts, so the control loop reports TRANSITIONS
         # rather than restating the steady state once a tick (#87). Declared
@@ -3502,32 +3506,26 @@ class BondAgent:
         return token
 
     def discovery_roster(self) -> list[dict[str, Any]]:
-        """Return the discovery roster for peer verification.
+        """Each paired device's discovery key under its stored client id.
 
-        Each entry has client_id and key_hex (the discovery key derived from
-        the pairing key). All dynamic legs share the same pairing key (the
-        console token), so they share the same discovery key. Client IDs are
-        assigned sequentially based on dynamic leg names.
+        One entry per device that completed pairing, each from that device's
+        own secret (zippie/device_keys.py, #470). Never a secret, and never a
+        key derived from the console token.
         """
-        token = self.console_token()
-        # Derive discovery key from pairing key (console token).
-        # PeerDiscoveryKey in Go: HMAC-SHA256(pairing_key, "zippie/peer-proof/v1")
-        import hashlib
-        import hmac
+        return self.device_keys.roster()
 
-        pairing_key = token.encode("utf-8")
-        peer_domain = b"zippie/peer-proof/v1"
-        discovery_key = hmac.new(pairing_key, peer_domain, hashlib.sha256).digest()
-        discovery_key_hex = discovery_key.hex()
+    def issue_device_key(self, name: str) -> dict[str, Any] | None:
+        """A fresh discovery credential for the phone that just paired.
 
-        # Assign client IDs to dynamic legs sequentially by name.
-        roster = []
-        dynamic_legs = []
-        with self.dynamic._lock:
-            dynamic_legs = sorted(self.dynamic._legs.values(), key=lambda leg: leg.name)
-        for idx, _ in enumerate(dynamic_legs, start=1):
-            roster.append({"client_id": idx, "key_hex": discovery_key_hex})
-        return roster
+        None when the key store cannot be trusted. Pairing still hands back
+        the console token, as it did before per-device keys existed, so a
+        damaged file costs the phone its proofs and nothing else.
+        """
+        try:
+            return self.device_keys.issue(name)
+        except (DeviceKeyStoreError, OSError, ValueError) as exc:
+            log.error("no discovery key issued name=%r: %s", name, exc)
+            return None
 
     def set_leg_fields(self, name: str, fields: dict[str, Any]) -> dict[str, Any]:
         """Apply an operator edit and make it take effect immediately.
