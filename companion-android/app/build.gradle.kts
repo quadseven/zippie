@@ -216,9 +216,12 @@ dependencies {
     // already arrives transitively through lifecycle-runtime-ktx.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
-    // The gomobile-built datapath. Absent until #2246 produces it, which is
-    // why client mode is a skeleton and the relay path is not.
-    // implementation(files("libs/zippie.aar"))
+    // The gomobile-built Go core (travel/datapath-go/mobile). Not committed:
+    // scripts/bind-datapath-aar.sh builds it from source into app/libs, and
+    // CI runs that before every Gradle build. GoPeerCrypto.kt verifies
+    // discovered peers through it (#470); client mode still
+    // carries nothing through it.
+    implementation(files("libs/zippie.aar"))
 
     testImplementation("junit:junit:4.13.2")
     // org.json ships INSIDE android.jar as method stubs that throw, so a unit

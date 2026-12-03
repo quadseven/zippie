@@ -104,6 +104,16 @@ jobs:
             || { echo "::error::Android SDK not found at the configured ANDROID_HOME"; exit 1; }
           echo "Android SDK present."
 
+      # The app compiles against the gomobile aar of the Go core (#470), bound
+      # from this commit's source; it is gitignored, never a stale copy.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: travel/datapath-go/mobile/go.mod
+          cache-dependency-path: travel/datapath-go/mobile/go.sum
+
+      - name: Bind the Go core aar
+        run: bash companion-android/scripts/bind-datapath-aar.sh
+
       # THE BUNDLE IS BUILT HERE TOO, AND NEVER UPLOADED. Managed Google Play
       # takes only an .aab, and it is the only way the commercial MDM can put
       # the companion on a fully-managed phone. Without this, bundleRelease and
