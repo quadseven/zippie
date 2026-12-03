@@ -20,6 +20,8 @@ security, and none of them is the word "ethernet":
   - THE TOKEN GOES BACK ONCE, TO THE ADDRESS THAT ASKED, presenting the code it
     was given. Requests are keyed by source address, so another device using
     the same name opens a request of its own instead of replacing this one.
+    The same answer carries the phone's own discovery credential, a client id
+    and a secret no other device holds (zippie/device_keys.py, #470).
 
 ETHERNET ONLY, AND THAT IS SCOPE, NOT A SECURITY GATE. `link` is the phone's
 own claim; the router cannot tell a cabled phone from a wifi one behind the
@@ -113,8 +115,12 @@ class PairingRequests:
             req = self._requests.get(host)
             if req is None:
                 req = self._open_locked(host)
-            req.name = name
-            req.label = (label or name)[:64]
+            # Once approved, the name is the one the operator saw. It picks the
+            # device's stored client id at collect (zippie/device_keys.py), so
+            # a rename after approval could take over another device's id.
+            if not req.approved:
+                req.name = name
+                req.label = (label or name)[:64]
             req.expires_at = self._clock() + self.ttl_s
             return req
 
@@ -130,19 +136,19 @@ class PairingRequests:
                     return req
             return None
 
-    def collect(self, host: str, code: str) -> bool:
-        """True ONCE, for an approved request asked again from its own address
-        with its own code. Consumes the request, so a second ask gets nothing.
+    def collect(self, host: str, code: str) -> PairingRequest | None:
+        """The approved request, ONCE, when asked again from its own address
+        with its own code. Consumes the request, so a second ask gets None.
         """
         with self._lock:
             self._expire_locked()
             req = self._requests.get(host)
             if req is None or not req.approved:
-                return False
+                return None
             if not secrets.compare_digest(req.code, str(code)):
-                return False
+                return None
             del self._requests[host]
-            return True
+            return req
 
     def pending(self) -> list[dict[str, Any]]:
         """Live requests for the console. NEVER the code - see the module doc."""

@@ -36,6 +36,7 @@ NOT_IN_LANE = {
     "leak-scan": "reusable scan of the pull request text; needs the GitHub API",
     "app.companion-ios.ci.yml:app": "xcodebuild; open as #421",
     "check.android.yml:unit": "gradle; open as #419",
+    "check.android.yml:verdict": "reads the other jobs' results; nothing to run",
     "check.agent-tests.yml:hubtest": "hub pytest; not yet in the contract",
     "check.agent-tests.yml:hubjs": "hub js; not yet in the contract",
     "check.agent-tests.yml:deploytest": "deploy tooling pytest; not in lane yet",

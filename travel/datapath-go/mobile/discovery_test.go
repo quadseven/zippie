@@ -126,3 +126,32 @@ func TestPeerTXTRefusesABadCredential(t *testing.T) {
 		t.Fatalf("bad endpoint: got %v", err)
 	}
 }
+
+// The router's half of #470, pinned from this side. A phone that pairs is
+// handed a credential in exactly this shape, and the router's roster serves
+// the discovery key below for it (pinned in the bond agent's
+// tests/test_device_discovery_keys.py from the same secret). A proof signed
+// with the credential has to verify against that roster, and the two pinned
+// values keep the Python and Go derivations from drifting apart.
+func TestARouterIssuedCredentialVerifiesAgainstTheRoutersRoster(t *testing.T) {
+	const (
+		issuedSecret    = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+		servedRosterKey = "5f57bb08b8ea8919ae150f638984a0bc6f0a9e5bc850116ca74fdec403309ebd"
+	)
+	secret, err := hex.DecodeString(issuedSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(zippie.PeerDiscoveryKey(secret)); got != servedRosterKey {
+		t.Fatalf("PeerDiscoveryKey drifted from the router's roster: got %s", got)
+	}
+	issued := fmt.Sprintf(`{"client_id":7,"key_hex":%q}`, issuedSecret)
+	txt, err := PeerTXT(issued, testEndpoint)
+	if err != nil {
+		t.Fatalf("PeerTXT on a router-issued credential: %v", err)
+	}
+	roster := fmt.Sprintf(`[{"client_id":7,"key_hex":%q}]`, servedRosterKey)
+	if _, err := VerifyPeer(roster, txt); err != nil {
+		t.Fatalf("VerifyPeer against the router's roster: %v", err)
+	}
+}
