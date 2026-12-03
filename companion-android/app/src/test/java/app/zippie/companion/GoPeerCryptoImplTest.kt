@@ -14,6 +14,11 @@ class GoPeerCryptoImplTest {
     private val roster = """[{"client_id":7,"key_hex":"00"}]"""
     private val txt = """{"id":"7","proof":"p"}"""
 
+    /** Every warning the implementation logs, as message and cause. */
+    private val warnings = mutableListOf<Pair<String, Throwable?>>()
+
+    private fun impl(core: GoCore) = GoPeerCryptoImpl(core) { msg, e -> warnings.add(msg to e) }
+
     private class ScriptedCore(
         private val verify: () -> String,
         private val txt: () -> String = { error("not scripted") },
@@ -29,9 +34,10 @@ class GoPeerCryptoImplTest {
     @Test
     fun aVerifiedAnswerBecomesTheVerifiedPeer() {
         val core = ScriptedCore({ """{"client_id":7,"endpoint":"192.0.2.10:51820"}""" })
-        val result = GoPeerCryptoImpl(core).verifyPeer(roster, txt)
+        val result = impl(core).verifyPeer(roster, txt)
         assertEquals(VerificationResult.Verified(VerifiedPeer(7, "192.0.2.10:51820")), result)
         assertEquals(listOf(roster to txt), core.verifyArgs)
+        assertEquals(emptyList<Pair<String, Throwable?>>(), warnings)
     }
 
     @Test
@@ -49,8 +55,10 @@ class GoPeerCryptoImplTest {
         )
         for ((message, reason) in cases) {
             val core = ScriptedCore({ throw Exception(message) })
-            assertEquals(message, VerificationResult.Refused(reason), GoPeerCryptoImpl(core).verifyPeer(roster, txt))
+            assertEquals("Go error: $message", VerificationResult.Refused(reason), impl(core).verifyPeer(roster, txt))
         }
+        // Typed refusals are normal answers; only the unrecognised error is logged.
+        assertEquals(listOf("something new"), warnings.map { it.second?.message })
     }
 
     @Test
@@ -58,8 +66,9 @@ class GoPeerCryptoImplTest {
         val core = ScriptedCore({ throw UnsatisfiedLinkError("no gojni") })
         assertEquals(
             VerificationResult.Refused(GoPeerCryptoImpl.REASON_CORE_UNAVAILABLE),
-            GoPeerCryptoImpl(core).verifyPeer(roster, txt),
+            impl(core).verifyPeer(roster, txt),
         )
+        assertEquals(1, warnings.size)
     }
 
     @Test
@@ -67,18 +76,21 @@ class GoPeerCryptoImplTest {
         for (answer in listOf("", "{}", """{"client_id":7}""", """{"client_id":7,"endpoint":""}""", """{"client_id":-1,"endpoint":"h:1"}""", "[]")) {
             val core = ScriptedCore({ answer })
             assertEquals(
-                answer,
+                "core answer: $answer",
                 VerificationResult.Refused(GoPeerCryptoImpl.REASON_BAD_ANSWER),
-                GoPeerCryptoImpl(core).verifyPeer(roster, txt),
+                impl(core).verifyPeer(roster, txt),
             )
         }
+        // Each of the six bad answers is logged before it is refused.
+        assertEquals(6, warnings.size)
     }
 
     @Test
     fun peerTxtPassesTheCoreAnswerThroughAndAFailureIsNull() {
         val ok = ScriptedCore({ "" }, { """{"id":"7","proof":"p"}""" })
-        assertEquals("""{"id":"7","proof":"p"}""", GoPeerCryptoImpl(ok).peerTxt("{}", "h:1"))
+        assertEquals("""{"id":"7","proof":"p"}""", impl(ok).peerTxt("{}", "h:1"))
         val bad = ScriptedCore({ "" }, { throw Exception("bad credential") })
-        assertNull(GoPeerCryptoImpl(bad).peerTxt("{}", "h:1"))
+        assertNull(impl(bad).peerTxt("{}", "h:1"))
+        assertEquals(listOf("bad credential"), warnings.map { it.second?.message })
     }
 }
