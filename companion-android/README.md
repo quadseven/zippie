@@ -189,10 +189,12 @@ under `zippie`, which means unlimited on a fresh install.
 
 1. Android SDK with platform 34 + build-tools 34, and JDK 17.
 2. `local.properties` with `sdk.dir=...` (gitignored, per machine).
-3. `./gradlew assembleDebug`
+3. Go, plus NDK 26.3.11579264 in the SDK, then `bash scripts/bind-datapath-aar.sh`
+   to build the gomobile `.aar` into `app/libs/` (gitignored).
+4. `./gradlew assembleDebug`
 
-The gomobile `.aar` is NOT needed to build; it is needed before client mode can
-carry anything (#2246).
+The `.aar` is needed to compile: peer verification calls the Go core through
+it (`GoPeerCrypto.kt`). Client mode does not use it yet.
 
 ## Release builds and signing
 
