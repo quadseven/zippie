@@ -198,6 +198,12 @@ class UsageLedger:
             if pair is None:
                 continue
             tx, rx = pair
+            # Publish the same cumulative view that route mode gets from each
+            # WireGuard interface. Packet mode has no per-leg interface, so
+            # the policy would otherwise never see received bytes on its free
+            # leg and would keep sending a share over metered paths.
+            path.tx_bytes = tx
+            path.rx_bytes = rx
             now_total = tx + rx
             # Rate baseline is recorded FIRST, before the usage early-return
             # below. Setting it after meant the first sighting of a leg never

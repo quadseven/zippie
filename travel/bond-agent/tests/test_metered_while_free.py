@@ -206,10 +206,8 @@ class _Transport:
 
 def test_packet_mode_rates_from_the_usage_ledger_reach_the_policy(agent_with_paths, monkeypatch):
     """Packet mode has no per-leg wg interface: sample_counters() reads nothing
-    and must not overwrite the rates the usage ledger set from the transport.
-
-    The free leg's rx_bytes is set by hand here because nothing writes it in
-    packet mode, which is a separate defect in the free-leg condition itself (#488)."""
+    and must not overwrite the counters or rates the usage ledger set from the
+    transport."""
     now = {"value": 100.0}
     monkeypatch.setattr("zippie.agent.time.monotonic", lambda: now["value"])
     agent = agent_with_paths
@@ -222,8 +220,6 @@ def test_packet_mode_rates_from_the_usage_ledger_reach_the_policy(agent_with_pat
         for path in agent.paths:
             assert path.wg_iface is None
             path.state, path.never_handshaked = PathState.UP, False
-            if path.name == "wan":
-                path.rx_bytes = 4096
         agent.apply_policy()
         # status_dict() needs a whole transport; read what the pass recorded.
         listed = sorted(agent._metered_while_free_last)
@@ -235,6 +231,7 @@ def test_packet_mode_rates_from_the_usage_ledger_reach_the_policy(agent_with_pat
         return listed
 
     assert one_pass() == []  # no rate yet
+    assert agent.paths[1].rx_bytes == 2000
     transport.totals = {1: (6000, 9500), 2: (1500, 2600)}
     one_pass()  # the ledger now holds a rate for both legs
     assert one_pass() == ["cell"]
@@ -242,3 +239,33 @@ def test_packet_mode_rates_from_the_usage_ledger_reach_the_policy(agent_with_pat
     transport.totals = {1: (6000, 9500), 2: (1900, 3300)}
     one_pass()
     assert one_pass() == []
+
+
+def test_packet_receive_counters_enable_free_leg_weighting(agent_with_paths):
+    """The packet transport's received bytes must prove a free leg to policy."""
+    from zippie import policy
+
+    agent = agent_with_paths
+    transport = _Transport()
+    transport.totals = {1: (10_000, 20_000), 2: (10_000, 30_000)}
+    agent._transport_ids = {"cell": 1, "wan": 2}
+    agent._transport = transport
+    for path in agent.paths:
+        path.state = PathState.UP
+        path.never_handshaked = False
+        path.effective_weight = 100
+
+    # Match run(): policy first, then packet counters are accumulated. The
+    # next control pass consumes those counters for the free-leg decision.
+    policy.recompute(agent.paths, agent.config.policy)
+    agent.accumulate_usage()
+
+    free = next(path for path in agent.paths if path.name == "wan")
+    metered = next(path for path in agent.paths if path.name == "cell")
+    assert free.rx_bytes == 30_000
+    damped = policy.effective_weight(metered, agent.config.policy, free_leg_carrying=True)
+    undamped = policy.effective_weight(metered, agent.config.policy)
+    assert damped < undamped
+
+    policy.recompute(agent.paths, agent.config.policy)
+    assert metered.effective_weight == damped
