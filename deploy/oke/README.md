@@ -74,7 +74,7 @@ the deploy path landed, a push to `main` ran green with an empty plan while the
 live pod was still 3 of 7 shipped files behind git. A human noticed; a manual
 `workflow_dispatch` fixed it. Nothing in the pipeline would ever have.
 
-So the workflow also runs on `cron: '17 */6 * * *'` (00:17, 06:17, 12:17, 18:17
+So the workflow also runs on `cron: '23 */6 * * *'` (00:23, 06:23, 12:23, 18:23
 UTC) and, on that trigger, plans **every `auto` row in the table regardless of
 what changed**. A drift *check* was considered and rejected in
 quadseven/zippie#38: an alert nobody actions is a nicer way of being told you
@@ -96,7 +96,7 @@ Six hours is a deliberate pick. It bounds how long drift can stand at a quarter
 of a day against the fortnight it stood in the incident above, and four no-op
 runs a day on a self-hosted runner cost nothing worth counting. Hourly would
 hold the `deploy-oke-manifests` concurrency group ahead of real deploys for no
-benefit. `:17` rather than `:00` because GitHub delays or drops scheduled runs
+benefit. `:23` rather than `:00` because GitHub delays or drops scheduled runs
 at the top of the hour under load.
 
 ### If the schedule stops, something says so
