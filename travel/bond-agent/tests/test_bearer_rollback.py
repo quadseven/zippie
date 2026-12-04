@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from zippie.bearer_rollback import BearerRollback, DEFAULT_TTL_S, MAX_TTL_S
+from zippie.bearer_rollback import BearerRollback, DEFAULT_TTL_S, MAX_REASON_LEN, MAX_TTL_S
 
 
 def _rollback(tmp_path, clock=None):
@@ -105,3 +105,37 @@ def test_state_file_is_not_world_readable(tmp_path):
     r.enable(ttl_s=3600)
     mode = r.path.stat().st_mode & 0o777
     assert mode == 0o600, f"rollback state file mode is {oct(mode)}"
+
+
+def test_reason_is_bounded(tmp_path):
+    r = _rollback(tmp_path)
+    r.enable(ttl_s=3600, reason="x" * (MAX_REASON_LEN * 100))
+    raw = json.loads((tmp_path / "bearer_rollback.json").read_text())
+    assert len(raw["reason"]) == MAX_REASON_LEN
+
+
+def test_expired_state_reads_disabled_when_persist_fails(tmp_path, monkeypatch, caplog):
+    now = [1000.0]
+    r = _rollback(tmp_path, clock=lambda: now[0])
+    r.enable(ttl_s=60)
+    now[0] = 2000.0
+
+    def fail(self):
+        raise OSError("read-only state dir")
+
+    monkeypatch.setattr(BearerRollback, "disable", fail)
+    assert r.load() == {"enabled": False, "expires_at": 1060.0}
+    assert not r.is_enabled()
+    assert "could not persist expired bearer rollback" in caplog.text
+
+
+def test_failed_write_leaves_no_staged_file(tmp_path, monkeypatch):
+    r = _rollback(tmp_path)
+
+    def fail(self, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    with pytest.raises(OSError):
+        r.enable(ttl_s=3600)
+    assert not (tmp_path / "bearer_rollback.json.new").exists()

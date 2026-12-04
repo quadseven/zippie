@@ -21,6 +21,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+MAX_REASON_LEN = 256  # the reason is persisted and published; keep it bounded
 DEFAULT_TTL_S = 3600.0  # one hour: bounded, not permanent
 MAX_TTL_S = 86400.0  # one day: an operator cannot make rollback effectively permanent
 
@@ -43,10 +44,15 @@ class BearerRollback:
     def load(self) -> dict[str, object]:
         """Return the persisted state, or a disabled state when the file is
         absent, unreadable, or expired. An expired enabled state is persisted
-        back as disabled so a restart does not resurrect it."""
+        back as disabled. If that write fails the error is logged and the
+        state is still reported disabled: expiry is computed from the stored
+        `expires_at` on every read, so a failed write cannot resurrect it."""
         state = self.state()
         if state["expired"]:
-            self.disable()
+            try:
+                self.disable()
+            except OSError as exc:
+                log.warning("could not persist expired bearer rollback as disabled: %s", exc)
         return {"enabled": state["enabled"], "expires_at": state["expires_at"]}
 
     def is_enabled(self) -> bool:
@@ -86,7 +92,7 @@ class BearerRollback:
 
         The TTL is bounded so the rollback cannot be left on forever and
         forgotten. `reason` is free text the operator supplies; it is not
-        interpreted, only stored and published.
+        interpreted, only stored and published, truncated to MAX_REASON_LEN.
         """
         if isinstance(ttl_s, bool):
             raise ValueError(f"ttl_s must be between 0 and {MAX_TTL_S} seconds")
@@ -96,7 +102,7 @@ class BearerRollback:
         state = {
             "enabled": True,
             "expires_at": self._clock() + ttl,
-            "reason": str(reason) or "field rollback",
+            "reason": str(reason)[:MAX_REASON_LEN] or "field rollback",
         }
         self._write(state)
         log.info(
@@ -112,8 +118,13 @@ class BearerRollback:
     def _write(self, state: dict[str, object]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         staged = self.path.with_name(self.path.name + ".new")
-        staged.write_text(json.dumps(state), encoding="utf-8")
-        staged.replace(self.path)
+        try:
+            with open(staged, "w", encoding="utf-8") as f:
+                f.write(json.dumps(state))
+            staged.replace(self.path)
+        except OSError:
+            staged.unlink(missing_ok=True)
+            raise
         try:
             os.chmod(self.path, 0o600)
         except OSError as exc:
