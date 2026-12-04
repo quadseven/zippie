@@ -37,20 +37,7 @@ MANIFESTS = [
 
 LABEL_MANIFESTS = [
     (HUB_MANIFEST, "zippie-hub"),
-    # HOME LABELS SHIP SEPARATELY (#406 Risk). Any pod template change to
-    # zippie-home restarts the home end of the live bond, and the manifest
-    # deploy applies it on merge with no gate. The ticket orders the hub first
-    # and the home label removal in a quiet window, so that change is its own
-    # pull request. Strict xfail: it turns red the moment the labels go,
-    # which is the signal to drop this mark.
-    pytest.param(
-        HOME_MANIFEST,
-        "zippie-home",
-        marks=pytest.mark.xfail(
-            strict=True,
-            reason="home label removal ships in its own quiet-window PR (#406)",
-        ),
-    ),
+    (HOME_MANIFEST, "zippie-home"),
 ]
 
 
