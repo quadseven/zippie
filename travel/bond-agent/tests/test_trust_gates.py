@@ -79,7 +79,7 @@ def _blocks(
     }
     # eval on purpose: the input is this repository's own workflow line, which
     # the same pull request could just as well change this test to bypass.
-    return bool(eval(expr.strip(), {"__builtins__": {}}, scope))
+    return bool(eval(expr.strip(), {"__builtins__": {}}, scope))  # noqa: S307
 
 
 @pytest.mark.parametrize("workflow", GATES)
