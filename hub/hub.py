@@ -379,10 +379,9 @@ class PathHealthLog:
         try:
             log_router_health(router_health(name, status, reachable, config_error))
         except Exception:  # noqa: BLE001 - a bug here must not stop the poller
-            try:
-                log.debug("router health log failed", exc_info=True)
-            except Exception:  # noqa: BLE001, S110 - logging itself is what failed; there is nothing left to report the failure with
-                pass
+            # A logging call does not raise: the logging module routes a
+            # handler failure to Handler.handleError, so no inner guard is needed.
+            log.debug("router health log failed", exc_info=True)
 
     def close(self) -> None:
         """Nothing to drain or close: each line is written as it is taken."""
