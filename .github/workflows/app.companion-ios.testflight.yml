@@ -246,9 +246,9 @@ jobs:
           set -euo pipefail
           # The manual cert + profile live on the app target's Release config in
           # project.yml, NOT on this command line: passing
-          # PROVISIONING_PROFILE_SPECIFIER globally applies it to the Datadog SPM
-          # package targets too, which fail with "does not support provisioning
-          # profiles".
+          # PROVISIONING_PROFILE_SPECIFIER globally applies it to SPM package
+          # targets too, which fail with "does not support provisioning
+          # profiles" (first hit with the Datadog SDK, removed in #468).
           xcodebuild archive \
             -project "$PROJECT" \
             -scheme "$SCHEME" \

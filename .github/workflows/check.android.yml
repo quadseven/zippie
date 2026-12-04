@@ -200,6 +200,17 @@ jobs:
           }
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
+      # The app compiles against the gomobile aar of the Go core (#470), so it
+      # is bound from this commit's source before Gradle runs. Same toolchain
+      # and bind as the gomobile job in check.agent-tests.yml.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: travel/datapath-go/mobile/go.mod
+          cache-dependency-path: travel/datapath-go/mobile/go.sum
+
+      - name: Bind the Go core aar
+        run: bash scripts/bind-datapath-aar.sh
+
       - name: Unit tests
         run: |
           set -euo pipefail
