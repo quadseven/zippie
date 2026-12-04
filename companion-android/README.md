@@ -21,7 +21,7 @@ coherent, and proves nothing about whether a packet crosses this relay.
 Nothing here builds on the laptop: it has no Android SDK, and its JDK is 26,
 which AGP 8.5 does not accept. The mini is the build host - and since
 `check.android.yml` runs `testDebugUnitTest` plus `assembleDebug` on that same
-mini for every PR, CI is now the thing that proves a change compiles. Work
+mini for every PR that touches the app, CI is now the thing that proves a change compiles. Work
 added after the date above (announcing, 2026-08-08) has been proven that way and
 not by a local build.
 
@@ -189,10 +189,12 @@ under `zippie`, which means unlimited on a fresh install.
 
 1. Android SDK with platform 34 + build-tools 34, and JDK 17.
 2. `local.properties` with `sdk.dir=...` (gitignored, per machine).
-3. `./gradlew assembleDebug`
+3. Go, plus NDK 26.3.11579264 in the SDK, then `bash scripts/bind-datapath-aar.sh`
+   to build the gomobile `.aar` into `app/libs/` (gitignored).
+4. `./gradlew assembleDebug`
 
-The gomobile `.aar` is NOT needed to build; it is needed before client mode can
-carry anything (#2246).
+The `.aar` is needed to compile: peer verification calls the Go core through
+it (`GoPeerCrypto.kt`). Client mode does not use it yet.
 
 ## Release builds and signing
 

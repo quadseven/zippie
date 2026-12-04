@@ -22,10 +22,16 @@ on:
     paths:
       - 'companion-android/**'
       - '.github/workflows/check.android.yml'
+  # EVERY pull request, no path filter, on purpose: `android verdict` (the last
+  # job) is meant to be a required check, and a required check whose workflow
+  # never starts stays "pending" forever on every PR that touches none of the
+  # paths above. The `changes` job decides instead: an unrelated PR gets a
+  # passing verdict with a skip line and never reaches the mac mini. Same shape
+  # as check.agent-tests.yml. The push filter above stays.
+  #
+  # If you add a path to the push filter, add it to ANDROID_RE in the `changes`
+  # job too, or PRs touching it will stop running the tests.
   pull_request:
-    paths:
-      - 'companion-android/**'
-      - '.github/workflows/check.android.yml'
   workflow_dispatch: {}
 
 permissions:
@@ -36,7 +42,92 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Replaces the pull_request path filter (see `on:`). One answer, `android`:
+  # the PR touches a path the old filter named. A push to main already passed
+  # the push filter, and a manual run asked for the tests, so both are true.
+  #
+  # Runs BEFORE the trust gate, so an unrelated PR costs this one small job and
+  # nothing else. That is safe because it never checks out or runs PR code: it
+  # reads the PR's file list from the API and matches names against a pattern.
+  #
+  # Fails closed: if the list cannot be read, or it holds a different number of
+  # files than the event says the PR changed (the API stops listing at 3000),
+  # the job fails, and `android verdict` fails with it rather than skipping.
+  changes:
+    name: changed paths
+    runs-on: arc-zippie
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      android: ${{ steps.scope.outputs.android }}
+    steps:
+      - name: classify changed files
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_RE: '^(companion-android/|\.github/workflows/check\.android\.yml$)'
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "event is $EVENT, not a pull request: running the android tests"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, re, secrets, urllib.request
+
+          env = os.environ
+          url = f"{env['API_URL']}/repos/{env['REPO']}/pulls/{env['PR_NUMBER']}/files"
+          headers = {
+              "Authorization": f"Bearer {env['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+          }
+          files, page = [], 1
+          while True:
+              req = urllib.request.Request(f"{url}?per_page=100&page={page}", headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  batch = json.load(resp)
+              files.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+          expected = int(env["CHANGED_FILES"])
+          if len(files) != expected:
+              raise SystemExit(
+                  f"::error::listed {len(files)} changed files but the PR reports {expected};"
+                  " cannot classify, failing closed."
+              )
+          # A rename counts on both sides: moving a file out of the app changes it too.
+          names = [f["filename"] for f in files]
+          names += [f["previous_filename"] for f in files if f.get("previous_filename")]
+          # A filename is PR-author text. Workflow commands are switched off
+          # around the listing so a name like "::warning::..." stays a name.
+          token = secrets.token_hex(16)
+          print("files changed by this PR:")
+          print(f"::stop-commands::{token}")
+          for name in names:
+              print(f"  {name}")
+          print(f"::{token}::")
+          pattern = re.compile(env["ANDROID_RE"])
+          android = "true" if any(pattern.search(n) for n in names) else "false"
+          print(f"android={android}")
+          with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"android={android}\n")
+          PY
+
   guard:
+    needs: changes
+    # Skipped, not run, when the PR touches no android path: there is nothing
+    # for it to protect then, and `android verdict` accepts that skip only when
+    # `changes` said android=false.
+    if: ${{ needs.changes.outputs.android == 'true' }}
     name: trust gate (collaborator-only on self-hosted)
     runs-on: arc-zippie
     timeout-minutes: 2
@@ -55,7 +146,10 @@ jobs:
           exit 1
 
   unit:
-    needs: guard
+    # needs: guard is NOT optional. The default success() condition means a
+    # failed or skipped trust gate keeps this job off the mac mini.
+    needs: [changes, guard]
+    if: ${{ needs.changes.outputs.android == 'true' }}
     name: gradle unit tests + debug assemble
     # The mac mini, because it is the machine with the Android SDK and NDK
     # already installed (the gomobile aar bind in check.agent-tests.yml uses
@@ -106,6 +200,17 @@ jobs:
           }
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
+      # The app compiles against the gomobile aar of the Go core (#470), so it
+      # is bound from this commit's source before Gradle runs. Same toolchain
+      # and bind as the gomobile job in check.agent-tests.yml.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: travel/datapath-go/mobile/go.mod
+          cache-dependency-path: travel/datapath-go/mobile/go.sum
+
+      - name: Bind the Go core aar
+        run: bash scripts/bind-datapath-aar.sh
+
       - name: Unit tests
         run: |
           set -euo pipefail
@@ -145,3 +250,47 @@ jobs:
           path: companion-android/app/build/reports/tests/
           retention-days: 7
           if-no-files-found: ignore
+
+  # THE ONE CHECK TO REQUIRE. It always runs, on the Linux runner, and reports
+  # the truth in one name: success only when the PR touched no android path
+  # (with a skip line saying so), or when the trust gate AND the gradle job both
+  # succeeded. Anything else fails, including a failed or skipped trust gate, a
+  # failed or cancelled `changes`, and an answer that is neither true nor false.
+  # A job-level `if:` on the android answer would not do: a skipped job counts
+  # as passing a required check, whatever made it skip.
+  verdict:
+    needs: [changes, guard, unit]
+    if: ${{ always() }}
+    name: android verdict
+    runs-on: arc-zippie
+    timeout-minutes: 2
+    steps:
+      - name: decide the android verdict
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          ANDROID: ${{ needs.changes.outputs.android }}
+          GUARD: ${{ needs.guard.result }}
+          UNIT: ${{ needs.unit.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=$CHANGES android=$ANDROID guard=$GUARD unit=$UNIT"
+          if [ "$CHANGES" != "success" ]; then
+            echo "::error::change detection is '$CHANGES'; it must succeed before this check can pass."
+            exit 1
+          fi
+          case "$ANDROID" in
+            false)
+              echo "::notice::android verdict SKIPPED: no android files changed (companion-android/ or this workflow)."
+              ;;
+            true)
+              if [ "$GUARD" != "success" ] || [ "$UNIT" != "success" ]; then
+                echo "::error::trust gate is '$GUARD' and gradle unit tests are '$UNIT'; both must succeed."
+                exit 1
+              fi
+              echo "android files changed: trust gate and gradle unit tests both passed."
+              ;;
+            *)
+              echo "::error::change detection returned '$ANDROID', expected true or false"
+              exit 1
+              ;;
+          esac

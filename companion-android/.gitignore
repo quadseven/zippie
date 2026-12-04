@@ -2,3 +2,4 @@ local.properties
 .gradle/
 build/
 app/build/
+app/libs/zippie.aar

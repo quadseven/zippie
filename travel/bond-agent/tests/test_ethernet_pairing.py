@@ -80,6 +80,19 @@ def test_a_renewal_keeps_its_code_and_its_approval():
     assert again.approved
 
 
+def test_an_approved_request_keeps_the_name_the_operator_saw():
+    """The name picks the device's stored client id when the approval is
+    collected (#470), so renaming after approval could take over another
+    device's id and retire its secret."""
+    reqs = _requests()
+    code = _ask(reqs, name="pixel-7").code
+    reqs.approve(code)
+    _ask(reqs, name="iphone-15")
+    collected = reqs.collect(PHONE, code)
+    assert collected is not None
+    assert collected.name == "pixel-7"
+
+
 def test_another_address_cannot_collect_an_approval():
     reqs = _requests()
     code = _ask(reqs).code
@@ -250,7 +263,9 @@ def test_the_handshake_end_to_end(served):
 
     status, body = _post(base, "/api/legs/pair", {**ask, "code": code})
     assert status == 200
+    device = body.pop("device")
     assert body == {"pairing": "approved", "token": agent.console_token()}
+    assert device["client_id"] == 1 and len(bytes.fromhex(device["key_hex"])) == 32
 
     status, body = _post(base, "/api/legs/pair", {**ask, "code": code})
     assert body["pairing"] == "pending", "the token was handed out twice"
