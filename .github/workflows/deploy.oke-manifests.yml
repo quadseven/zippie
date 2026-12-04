@@ -441,21 +441,10 @@ jobs:
           #               on every scheduled reconcile whether anything
           #               changed or not (#38).
           # mode=dispatch NEVER applied by a push, and NEVER by the schedule.
-          #               zippie-clienthome is dispatch-only because its
-          #               committed `zippie-clienthome-clients` ConfigMap is a
-          #               PLACEHOLDER (`clients.json: []`) and the manifest
-          #               says so: real client keys are provisioned out of
-          #               band. Auto-applying it would overwrite live pairing
-          #               state with an empty list the first time anyone
-          #               touched that directory - and a schedule would do it
-          #               again every six hours. Its image IS published now
-          #               (#110) and the manifest pins a digest, but the pod
-          #               still could not start: the GHCR package is private,
-          #               and nothing has granted this namespace a pull secret
-          #               for it. See #17.
-          #               Apply it deliberately, via workflow_dispatch with
-          #               target=zippie-clienthome, once it has a Secret
-          #               instead of a placeholder.
+          #               Applied only via workflow_dispatch with target=<name>.
+          #               No row uses it today; zippie-clienthome did until
+          #               its committed placeholder client list was replaced
+          #               by the out-of-band Secret it now mounts (#361).
           #
           # ONE table, read two ways: spec_for() looks a single name up, and
           # the scheduled reconcile enumerates the auto rows FROM THE SAME
@@ -490,8 +479,8 @@ jobs:
             # has changed. So the schedule does not look at the diff at all: it
             # plans every auto row, every time. Non-auto rows are not even
             # candidates here - the mode gate below is a second line, not the
-            # first, so a bug in it still cannot make the schedule apply
-            # zippie-clienthome.
+            # first, so a bug in it still cannot make the schedule apply a
+            # dispatch-only target.
             CANDIDATES=$(printf '%s\n' "$TABLE" | awk '$2 == "auto" { print $1 }')
             SOURCE=schedule
             EXCLUDED=$(printf '%s\n' "$TABLE" | awk '$2 != "auto" { printf "%s ", $1 }')
@@ -527,7 +516,7 @@ jobs:
               continue
             fi
             if [ "$mode" = "dispatch" ] && [ "$SOURCE" != "explicit" ]; then
-              echo "::warning::$name is dispatch-only and was NOT applied. Its committed clients.json is a placeholder that would overwrite live pairing state. Apply it deliberately: workflow_dispatch with target=$name."
+              echo "::warning::$name is dispatch-only and was NOT applied. Apply it deliberately: workflow_dispatch with target=$name."
               continue
             fi
             if [ ! -e "$path" ]; then

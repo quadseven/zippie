@@ -21,15 +21,10 @@
 #
 #   auto      applied on push to main when its files changed, AND on every
 #             scheduled reconcile whether anything changed or not (#38).
-#   dispatch  NEVER applied by a push, and NEVER by the schedule.
-#             zippie-clienthome is dispatch-only because its committed
-#             `zippie-clienthome-clients` ConfigMap is a PLACEHOLDER
-#             (`clients.json: []`). Auto-applying it would overwrite live
-#             pairing state with an empty list the first time anyone touched
-#             that directory - and the schedule would do it again every six
-#             hours. Apply it deliberately, via workflow_dispatch with
-#             target=zippie-clienthome, once it has a Secret instead of a
-#             placeholder.
+#   dispatch  NEVER applied by a push, and NEVER by the schedule. Applied
+#             only via workflow_dispatch with target=<name>. No row uses it
+#             today; zippie-clienthome did until its committed placeholder
+#             client list was replaced by a Secret (#361).
 #   none      NOT deployable, and never will be. Registering an entry here is
 #             as deliberate an act as adding a target: it is the difference
 #             between "this is tooling" and "somebody forgot to wire this up",
@@ -38,7 +33,7 @@
 # `flag` and `path` are unused for mode=none and are written as `-`.
 zippie-home                 auto      -k  deploy/oke/zippie-home
 zippie-hub                  auto      -k  deploy/oke/zippie-hub
-zippie-clienthome           dispatch  -f  deploy/oke/zippie-clienthome/zippie-clienthome.yaml
+zippie-clienthome           auto      -f  deploy/oke/zippie-clienthome/zippie-clienthome.yaml
 targets.tsv                 none      -   -
 tests                       none      -   -
 unreferenced-configmaps.py  none      -   -

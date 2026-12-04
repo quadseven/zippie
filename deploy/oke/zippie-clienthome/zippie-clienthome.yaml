@@ -1,45 +1,24 @@
-# PARKED: this manifest is not deployed and must not be applied until a phone
-# client can reach it. Nothing here is live infrastructure.
-#
-# Why: it is the home end for phone clients, and there is no phone client yet
-# to terminate on it. The image is built and published, but it cannot run
-# (see "What is NOT done" below): no pull secret yet.
-# Unblocked by: legacy no. 27 (the phone client). Until then it is kept, not
-# deleted, and deploy/oke/targets.tsv holds it at dispatch-only.
-#
 # The home end for PHONE CLIENTS, deployed BESIDE the live zippie-home.
 #
-# ============================================================================
-# THIS HAS NEVER RUN. Read this before assuming it is idle infrastructure.
-# ============================================================================
+# Deployed and running since 2026-12-01 (#361). The program is
+# `travel/datapath-go/cmd/zippie-clienthome`; `build.clienthome-image.yml`
+# builds and publishes it on every PR that touches the datapath, and the image
+# below is pinned by the digest that build produces. The binary's flags
+# (-listen -tun -clients -admin) match the args below exactly.
 #
-# Decision, 2026-08-09 (#17): KEEP AND BUILD IT, do not delete. It is the home
-# end for client mode (#27), which is the feature the operator actually wants
-# away from the travel router - "i need to see my current wifi and my cellular
-# connection BONDED and routed via zippie at home". Nothing else in the tree
-# answers a phone client, so deleting this would delete the destination.
+# Two things it needs are created out of band and are NOT committed, because
+# both hold credentials:
 #
-# What is DONE: the program exists (`travel/datapath-go/cmd/zippie-clienthome`),
-# and `build.clienthome-image.yml` both BUILDS and PUBLISHES it on every PR
-# that touches the datapath, so the Dockerfile can no longer rot unnoticed and
-# the image below is a real thing you can pull. Verified 2026-08-10:
-# linux/amd64, read back out of the registry and proven equal to the digest the
-# build produced. The binary's flags (-listen -tun -clients -admin) match the
-# args below exactly, checked 2026-08-09.
+#   - `zippie-clienthome-clients`, the client list (one hand-minted test
+#     client today; per-device keys need the pairing ceremony, #142).
+#   - `ghcr`, the image pull secret. The GHCR package is private, because
+#     this repo is.
 #
-# What is NOT done, so applying this still will not give you a running pod:
+# There is nothing on the other end until the phone client ships (#138).
 #
-#   1. DONE: `clients.json` now comes from a Secret created out of band (one
-#      hand-minted test client). Per-device keys need the pairing ceremony.
-#   2. DONE: the GHCR package is PRIVATE, so the pod pulls it with the image
-#      pull secret `ghcr` in the `zippie` namespace (see imagePullSecrets
-#      below). It is created out of band from the cluster's GHCR read token,
-#      the same way the other namespaces that pull private GHCR images get
-#      theirs, and is NOT committed.
-#   3. There is nothing on the other end until the phone client ships (#27).
-#
-# The deploy target is `dispatch` only in deploy/oke/targets.tsv, which is what
-# keeps an apply from happening by accident.
+# deploy/oke/targets.tsv has it at `auto`: with no committed client list, an
+# apply cannot overwrite live pairing state, so the push deploy and the
+# scheduled reconcile treat it like the other targets.
 #
 # amd64 matters: the nodeSelector below pins to an amd64 node, so an arm64
 # image would schedule and never start.
