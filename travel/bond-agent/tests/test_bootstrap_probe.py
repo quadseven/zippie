@@ -20,6 +20,7 @@ Load-bearing invariants pinned here:
 from __future__ import annotations
 
 import http.client
+import logging
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -220,6 +221,44 @@ def test_missing_dnsmasq_dir_degrades_softly(tmp_path: Path):
     assert probe.active is False
     probe.disarm()
     assert probe.active is False
+
+
+def test_redirect_failure_logs_when_dropin_cleanup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    dnsmasq_dir = tmp_path / "dnsmasq.d"
+    dnsmasq_dir.mkdir()
+    runner = _FakeRunner()
+    probe = BootstrapConnectivityProbe(
+        enabled=True,
+        console_port=0,
+        dnsmasq_dir=dnsmasq_dir,
+        dnsmasq_service="",
+        run_cmd=runner,
+        lan_address="127.0.0.1",
+    )
+    dropin = dnsmasq_dir / "99-zippie-bootstrap-probe.conf"
+    real_unlink = Path.unlink
+
+    def fail_redirect() -> None:
+        raise OSError("redirect unavailable")
+
+    def fail_dropin_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == dropin:
+            raise OSError("read-only directory")
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(probe, "_install_redirect", fail_redirect)
+    monkeypatch.setattr(Path, "unlink", fail_dropin_unlink)
+    with caplog.at_level(logging.WARNING, logger="zippie.bootstrap_probe"):
+        assert probe.sync(any_leg_carrying=False) is False
+
+    assert probe.active is False
+    assert probe._http_server is None
+    assert dropin.exists()
+    assert "could not remove" in caplog.text
+    monkeypatch.undo()
+    real_unlink(dropin)
 
 
 def test_lan_listener_answers_only_probe_paths(tmp_path: Path):
