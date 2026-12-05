@@ -48,7 +48,7 @@ log = logging.getLogger("zippie.bootstrap_probe")
 DEFAULT_PROBE_HOST = "connectivitycheck.gstatic.com"
 DEFAULT_PROBE_IP = "198.18.0.204"
 # OpenWrt's dnsmasq init script configures conf-dir=/tmp/dnsmasq.d on tmpfs.
-DEFAULT_DNSMASQ_DIR = Path("/tmp/dnsmasq.d")  # noqa: S108 -- OpenWrt loads this root-managed tmpfs include directory.
+DEFAULT_DNSMASQ_DIR = Path("/tmp/dnsmasq.d")  # noqa: S108  # OpenWrt init-managed dnsmasq include directory on tmpfs.
 DEFAULT_DNSMASQ_SERVICE = "/etc/init.d/dnsmasq"
 DROPIN_FILENAME = "99-zippie-bootstrap-probe.conf"
 PROBE_CHAIN = "ZIPPIE_PROBE"
@@ -257,8 +257,12 @@ class BootstrapConnectivityProbe:
             self._stop_http_server()
             try:
                 dropin.unlink()
-            except OSError:
-                pass
+            except OSError as remove_exc:
+                log.warning(
+                    "bootstrap probe: could not remove %s after redirect failure: %s",
+                    dropin,
+                    remove_exc,
+                )
             log.warning("bootstrap probe: could not install iptables redirect: %s", exc)
             return
 
