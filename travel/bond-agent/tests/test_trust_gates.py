@@ -25,6 +25,8 @@ APPS = [
     "agent-meta-muse[bot]",
     "agent-openai-dot[bot]",
     "agent-openai-codex-luna[bot]",
+    # The Codex App after its rename (quadseven/infra#9010).
+    "agent-openai-codex[bot]",
 ]
 GEMINI = "agent-google-gemini[bot]"
 
