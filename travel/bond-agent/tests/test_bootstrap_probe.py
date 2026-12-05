@@ -84,6 +84,7 @@ def test_arms_only_android_http_probe_when_no_leg_carries(tmp_path: Path):
         dnsmasq_dir=dnsmasq_dir,
         dnsmasq_service="/etc/init.d/dnsmasq",
         run_cmd=runner,
+        lan_address="127.0.0.1",
     )
 
     assert probe.active is False
@@ -123,6 +124,7 @@ def test_arms_only_android_http_probe_when_no_leg_carries(tmp_path: Path):
         for c in runner.calls
     )
     assert ["/etc/init.d/dnsmasq", "reload"] in runner.calls
+    probe.disarm()
 
 
 def test_sync_is_edge_triggered_and_idempotent(tmp_path: Path):
@@ -135,6 +137,7 @@ def test_sync_is_edge_triggered_and_idempotent(tmp_path: Path):
         dnsmasq_dir=dnsmasq_dir,
         dnsmasq_service="/etc/init.d/dnsmasq",
         run_cmd=runner,
+        lan_address="127.0.0.1",
     )
 
     assert probe.sync(any_leg_carrying=False) is True
@@ -144,6 +147,7 @@ def test_sync_is_edge_triggered_and_idempotent(tmp_path: Path):
     assert probe.sync(any_leg_carrying=False) is False
     assert probe.sync(any_leg_carrying=False) is False
     assert len(runner.calls) == calls_after_arm
+    probe.disarm()
 
 
 def test_disarms_when_leg_carries_and_rearms_if_all_legs_drop(tmp_path: Path):
@@ -156,6 +160,7 @@ def test_disarms_when_leg_carries_and_rearms_if_all_legs_drop(tmp_path: Path):
         dnsmasq_dir=dnsmasq_dir,
         dnsmasq_service="/etc/init.d/dnsmasq",
         run_cmd=runner,
+        lan_address="127.0.0.1",
     )
 
     probe.sync(any_leg_carrying=False)
@@ -176,6 +181,7 @@ def test_disarms_when_leg_carries_and_rearms_if_all_legs_drop(tmp_path: Path):
     assert probe.sync(any_leg_carrying=False) is True
     assert probe.active is True
     assert conf.is_file()
+    probe.disarm()
 
 
 def test_disabled_probe_never_arms_or_runs_commands(tmp_path: Path):
@@ -188,6 +194,7 @@ def test_disabled_probe_never_arms_or_runs_commands(tmp_path: Path):
         dnsmasq_dir=dnsmasq_dir,
         dnsmasq_service="/etc/init.d/dnsmasq",
         run_cmd=runner,
+        lan_address="127.0.0.1",
     )
 
     assert probe.sync(any_leg_carrying=False) is False
@@ -204,13 +211,41 @@ def test_missing_dnsmasq_dir_degrades_softly(tmp_path: Path):
         dnsmasq_dir=tmp_path / "missing",
         dnsmasq_service="/etc/init.d/dnsmasq",
         run_cmd=runner,
+        lan_address="127.0.0.1",
     )
 
-    # Does not raise; console route still tracks bootstrap state safely.
-    probe.sync(any_leg_carrying=False)
-    assert probe.active is True
+    # Without dnsmasq's include directory, do not install a responder that
+    # clients cannot resolve or reach.
+    assert probe.sync(any_leg_carrying=False) is False
+    assert probe.active is False
     probe.disarm()
     assert probe.active is False
+
+
+def test_lan_listener_answers_only_probe_paths(tmp_path: Path):
+    dnsmasq_dir = tmp_path / "dnsmasq.d"
+    dnsmasq_dir.mkdir()
+    probe = BootstrapConnectivityProbe(
+        enabled=True,
+        console_port=0,
+        dnsmasq_dir=dnsmasq_dir,
+        dnsmasq_service="",
+        run_cmd=_FakeRunner(),
+        lan_address="127.0.0.1",
+    )
+
+    assert probe.sync(any_leg_carrying=False) is True
+    assert probe._http_server is not None
+    assert probe._http_server.server_address[0] == "127.0.0.1"
+    port = probe._http_server.server_address[1]
+    status, headers, body = _http_request(port, "GET", "/generate_204")
+    assert status == 204
+    assert body == b""
+    assert headers.get("cache-control") == "no-store"
+    assert _http_request(port, "GET", "/api/status")[0] == 404
+
+    probe.disarm()
+    assert probe._http_server is None
 
 
 def test_clear_probe_artifacts_removes_stale_file_and_chain(tmp_path: Path):
@@ -349,6 +384,7 @@ def test_agent_arms_bootstrap_probe_without_receive_evidence(tmp_path: Path, dat
         dnsmasq_dir=dnsmasq_dir,
         dnsmasq_service="/etc/init.d/dnsmasq",
         run_cmd=runner,
+        lan_address="127.0.0.1",
     )
 
     agent._sync_bootstrap_probe()

@@ -242,23 +242,25 @@ carrying:
 3. The console answers `GET` and `HEAD` for `/generate_204` and `/gen_204` with
    `HTTP/1.1 204 No Content`, empty body, and `Cache-Control: no-store`.
 
-Resulting Android `NetworkMonitor` behavior during bootstrap:
+Expected Android `NetworkMonitor` behavior during bootstrap (not yet observed
+on a handset; confirm it with the `wifi_assoc_diag` capture above):
 
 - **HTTP probe (`http://connectivitycheck.gstatic.com/generate_204`)**: passes
   with `204 No Content`.
 - **HTTPS probe (`https://www.google.com/generate_204`)**: fails, because
   `www.google.com` is intentionally not spoofed and has no WAN route yet.
-- **Classification**: passing HTTP plus failing HTTPS yields
-  `PARTIAL_CONNECTIVITY` (`NETWORK_VALIDATION_RESULT_PARTIAL`), not
-  `VALIDATED` and not `NO_INTERNET`. Android does not trigger
-  `DISABLED_NO_INTERNET_*` auto-join rejection, keeps cellular as the default
-  network for ordinary apps, and leaves Wi-Fi associated so the companion app's
-  Wi-Fi-pinned sockets (D23) announce the cellular leg.
-- **Disarm and upgrade**: as soon as any leg is carrying (`contributing=true`),
+- **Expected classification**: passing HTTP plus failing HTTPS may yield
+  `PARTIAL_CONNECTIVITY` (`NETWORK_VALIDATION_RESULT_PARTIAL`), rather than
+  `VALIDATED` or `NO_INTERNET`. The capture must confirm the classification,
+  whether Android disables auto-join, which network ordinary apps use, and
+  whether Wi-Fi remains associated for the companion app's Wi-Fi-pinned sockets
+  (D23). Do not infer those handset outcomes from the local HTTP response alone.
+- **Expected disarm and upgrade**: as soon as any leg is carrying (`contributing=true`),
   the agent removes the dnsmasq drop-in, deletes the `ZIPPIE_PROBE` chain,
   reloads dnsmasq, and stops answering `204` (failing closed with `404`). The
-  next Android re-probe reaches real `connectivitycheck.gstatic.com` and
-  `www.google.com` over the live bond and upgrades to `VALIDATED`.
+  the next Android re-probe should reach real `connectivitycheck.gstatic.com`
+  and `www.google.com` over the live bond; confirm the resulting validation
+  state in the device capture.
 - **LAN health truth**: `captive.apple.com` is never overridden, so
   `travel/gl-mt3000/lan-health.sh` and Android `DiagnosticsMeasurer` continue to
   report real internet reachability.

@@ -7,7 +7,7 @@ output to distinguish the two failure paths:
     rejected it after HTTP/HTTPS connectivity probes failed (NO_INTERNET).
     Fix: router-side local HTTP 204 bootstrap probe (`bootstrap_connectivity_probe`).
   - NEVER_SCANNED: the handset has Wi-Fi enabled and the SSID configured with
-    NETWORK_SELECTION_ENABLED, yet the SSID is absent from recent scan results.
+    NETWORK_SELECTION_ENABLED, and a captured scan-results section omits it.
     Fix: companion-side NetworkRequest for TRANSPORT_WIFI without
     NET_CAPABILITY_INTERNET while the relay is armed.
   - ASSOCIATED_PARTIAL_OR_UNVALIDATED: the handset is associated to the target
@@ -94,6 +94,7 @@ def _classify_verdict(
     associated: bool,
     ssid_configured: bool,
     ssid_in_scan: bool,
+    scan_results_present: bool,
     no_internet_disabled: bool,
     validation_failed: bool,
     validated: bool,
@@ -115,7 +116,7 @@ def _classify_verdict(
             "Enable router-side local HTTP 204 bootstrap connectivity probe "
             "(policy.bootstrap_connectivity_probe = true) while no leg is carrying.",
         )
-    if ssid_configured and wifi_enabled and not ssid_in_scan:
+    if scan_results_present and ssid_configured and wifi_enabled and not ssid_in_scan:
         return (
             AssocVerdict.NEVER_SCANNED,
             "Handset never scanned the saved SSID. Request router Wi-Fi from the companion "
@@ -203,6 +204,7 @@ def diagnose_wifi_association(
         associated=associated,
         ssid_configured=ssid_configured,
         ssid_in_scan=ssid_in_scan,
+        scan_results_present=bool(scan_section),
         no_internet_disabled=no_internet_disabled,
         validation_failed=validation_failed,
         validated=validated,

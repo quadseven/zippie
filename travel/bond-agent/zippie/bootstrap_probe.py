@@ -5,8 +5,8 @@ handsets that previously validated this SSID probe:
   - HTTP:  http://connectivitycheck.gstatic.com/generate_204
   - HTTPS: https://www.google.com/generate_204
 
-When both probes fail, Android marks the network NETWORK_VALIDATION_RESULT_INVALID,
-tears down the unneeded Wi-Fi association, and disables auto-join with
+When both probes fail, Android can mark the network NETWORK_VALIDATION_RESULT_INVALID,
+tear down the unneeded Wi-Fi association, and disable auto-join with
 DISABLED_NO_INTERNET_TEMPORARY / DISABLED_NO_INTERNET_PERMANENT. The companion
 app then has no Wi-Fi network to pin its announce socket to (D23), creating a
 cold-start deadlock.
@@ -20,11 +20,11 @@ While zero legs are carrying, this module:
      HTTP 204 No Content and Cache-Control: no-store.
 
 With HTTP passing (204) and HTTPS still failing (www.google.com is never
-spoofed), Android classifies the network as PARTIAL_CONNECTIVITY instead of
-NO_INTERNET. Auto-join stays enabled, cellular remains the default network, and
-the Wi-Fi-pinned companion app can announce its leg. The moment any leg carries,
-all artifacts are removed and the console stops answering 204 so the next
-Android re-probe upgrades cleanly to VALIDATED.
+spoofed), Android may classify the network as PARTIAL_CONNECTIVITY instead of
+NO_INTERNET. Confirm association and default-network behavior with a device
+capture; the local probe response alone does not establish either. The moment
+any leg carries, all artifacts are removed and the console stops answering 204
+so the next Android re-probe can test the real endpoints over the live bond.
 
 captive.apple.com is deliberately never overridden so lan-health.sh and
 DiagnosticsMeasurer continue to measure real internet reachability.
@@ -32,9 +32,14 @@ DiagnosticsMeasurer continue to measure real internet reachability.
 
 from __future__ import annotations
 
+import json
+import ipaddress
 import logging
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from zippie import net
 
@@ -43,7 +48,7 @@ log = logging.getLogger("zippie.bootstrap_probe")
 DEFAULT_PROBE_HOST = "connectivitycheck.gstatic.com"
 DEFAULT_PROBE_IP = "198.18.0.204"
 # OpenWrt's dnsmasq init script configures conf-dir=/tmp/dnsmasq.d on tmpfs.
-DEFAULT_DNSMASQ_DIR = Path("/tmp/dnsmasq.d")  # noqa: S108
+DEFAULT_DNSMASQ_DIR = Path("/tmp/dnsmasq.d")  # noqa: S108 -- OpenWrt loads this root-managed tmpfs include directory.
 DEFAULT_DNSMASQ_SERVICE = "/etc/init.d/dnsmasq"
 DROPIN_FILENAME = "99-zippie-bootstrap-probe.conf"
 PROBE_CHAIN = "ZIPPIE_PROBE"
@@ -51,6 +56,59 @@ LAN_IFACE = "br-lan"
 PROBE_PATHS = frozenset({"/generate_204", "/gen_204"})
 
 RunCmd = Callable[..., Any]
+
+
+class _ProbeHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], probe: Any):
+        self.probe = probe
+        super().__init__(address, handler)
+
+
+class _ProbeHTTPHandler(BaseHTTPRequestHandler):
+    """Serve only the connectivity path on the router's LAN address."""
+
+    def _respond(self) -> None:
+        if urlsplit(self.path).path not in PROBE_PATHS or not self.server.probe.active:
+            self.send_error(404)
+            return
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._respond()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._respond()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        log.debug("bootstrap probe HTTP: " + format, *args)
+
+
+def _lan_ipv4_address(iface: str, run_cmd: RunCmd) -> str | None:
+    """Return a global IPv4 address, the destination used by iptables REDIRECT."""
+    try:
+        proc = run_cmd(["ip", "-j", "-4", "addr", "show", "dev", iface], check=False)
+        devices = json.loads(getattr(proc, "stdout", "") or "[]")
+    except (OSError, net.NetError, json.JSONDecodeError, TypeError):
+        return None
+    for device in devices:
+        for address in device.get("addr_info", []):
+            local = address.get("local")
+            if address.get("family") != "inet" or address.get("scope") != "global":
+                continue
+            if not isinstance(local, str):
+                continue
+            try:
+                if not ipaddress.ip_address(local).is_loopback:
+                    return local
+            except ValueError:
+                continue
+    return None
 
 
 def _default_run(args: list[str], *, check: bool = False) -> Any:
@@ -120,6 +178,7 @@ class BootstrapConnectivityProbe:
         dnsmasq_dir: Path = DEFAULT_DNSMASQ_DIR,
         dnsmasq_service: str = DEFAULT_DNSMASQ_SERVICE,
         run_cmd: RunCmd = _default_run,
+        lan_address: str | None = None,
     ) -> None:
         self.enabled = enabled
         self.console_port = console_port
@@ -129,7 +188,10 @@ class BootstrapConnectivityProbe:
         self.dnsmasq_dir = dnsmasq_dir
         self.dnsmasq_service = dnsmasq_service
         self._run_cmd = run_cmd
+        self.lan_address = lan_address
         self._active = False
+        self._http_server: _ProbeHTTPServer | None = None
+        self._http_thread: threading.Thread | None = None
 
     @property
     def active(self) -> bool:
@@ -145,33 +207,62 @@ class BootstrapConnectivityProbe:
             return False
         if want:
             self._arm()
+            return self._active
         else:
             self.disarm()
         return True
 
     def _arm(self) -> None:
-        dropin = self.dnsmasq_dir / DROPIN_FILENAME
-        wrote_dns = False
-        if self.dnsmasq_dir.is_dir():
-            content = (
-                "# Managed by zippie bootstrap probe; removed once a leg carries.\n"
-                f"address=/{self.probe_host}/{self.probe_ip}\n"
+        host = self.lan_address or _lan_ipv4_address(self.lan_iface, self._run_cmd)
+        if host is None:
+            log.warning("bootstrap probe: no global IPv4 address on %s; not arming", self.lan_iface)
+            return
+        if not self.dnsmasq_dir.is_dir():
+            log.warning("bootstrap probe: %s is absent; not arming", self.dnsmasq_dir)
+            return
+        try:
+            server = _ProbeHTTPServer((host, self.console_port), _ProbeHTTPHandler, self)
+        except OSError as exc:
+            log.warning(
+                "bootstrap probe: cannot bind LAN responder on %s:%d: %s",
+                host,
+                self.console_port,
+                exc,
             )
-            try:
-                dropin.write_text(content, encoding="utf-8")
-                wrote_dns = True
-            except OSError as exc:
-                log.warning("bootstrap probe: could not write %s: %s", dropin, exc)
-        else:
-            log.debug("bootstrap probe: %s absent; skipping dnsmasq drop-in", self.dnsmasq_dir)
+            return
+        thread = threading.Thread(
+            target=server.serve_forever,
+            name="zippie-bootstrap-probe",
+            daemon=True,
+        )
+        thread.start()
+        self._http_server = server
+        self._http_thread = thread
+
+        dropin = self.dnsmasq_dir / DROPIN_FILENAME
+        content = (
+            "# Managed by zippie bootstrap probe; removed once a leg carries.\n"
+            f"address=/{self.probe_host}/{self.probe_ip}\n"
+        )
+        try:
+            dropin.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            self._stop_http_server()
+            log.warning("bootstrap probe: could not write %s: %s", dropin, exc)
+            return
 
         try:
             self._install_redirect()
         except (OSError, net.NetError) as exc:
+            self._stop_http_server()
+            try:
+                dropin.unlink()
+            except OSError:
+                pass
             log.warning("bootstrap probe: could not install iptables redirect: %s", exc)
+            return
 
-        if wrote_dns:
-            _reload_dnsmasq(self.dnsmasq_service, self._run_cmd)
+        _reload_dnsmasq(self.dnsmasq_service, self._run_cmd)
 
         self._active = True
         log.info(
@@ -220,6 +311,7 @@ class BootstrapConnectivityProbe:
         """Remove local probe interception and stop answering 204."""
         was_active = self._active
         self._active = False
+        self._stop_http_server()
         clear_probe_artifacts(
             dnsmasq_dir=self.dnsmasq_dir,
             dnsmasq_service=self.dnsmasq_service,
@@ -227,3 +319,12 @@ class BootstrapConnectivityProbe:
         )
         if was_active:
             log.info("bootstrap probe disarmed")
+
+    def _stop_http_server(self) -> None:
+        server, self._http_server = self._http_server, None
+        thread, self._http_thread = self._http_thread, None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=2)
