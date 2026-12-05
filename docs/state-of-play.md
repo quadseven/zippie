@@ -2,7 +2,7 @@
 
 Where this actually stands after the first night of running it against real
 links, as opposed to what the design intends. Everything below was measured on
-the GL-MT3000 ("TravelRouter"). NOTE, 2026-08-08: the Google Fi USB dongle referenced
+the GL-MT3000 travel router. NOTE, 2026-08-08: the cellular USB dongle referenced
 throughout this document is gone and its leg was removed from the config. Read
 any dongle measurement below as history.
 
@@ -25,7 +25,7 @@ router this project runs on day to day.
 and log on 2026-09-01, with the agent 35 h into its uptime: two Android Pixels
 and one iPhone were all announcing on the 15 s / 45 s lease this project
 defines, and the leg carrying the household was an **Android** one -
-`pixel-6a-ea83`, in the bond at weight 48, 0.0% loss, 225 ms, **764 MB
+`android-leg-a`, in the bond at weight 48, 0.0% loss, 225 ms, **764 MB
 received** on its own link counter. A second Android leg had 586 MB against its
 counter. The iPhone leg was `down` at 62.5% loss at the time of reading. The
 README claimed the opposite for 24 days; see the 2026-09-01 update below for
@@ -54,7 +54,7 @@ All of the following was measured on the live router, not inferred.
 **Working:** the packet datapath is the running mode (`datapath: packet`) and
 carries traffic continuously across three legs, one of which is a **phone**:
 an iPhone running the Companion relay announces itself, is leased for 45 s, and
-is bonded like any other uplink (measured 2026-08-07: `iphone-8fe5`, 40 ms RTT,
+is bonded like any other uplink (measured 2026-08-07: `ios-leg`, 40 ms RTT,
 0% loss, 5.1 MB carried). Phones are never configured; a phone that is present
 is a leg and a phone that is absent is not. Tier reserves work. Every one of
 the ten zippie Datadog monitors has been observed evaluating to OK.
@@ -78,8 +78,8 @@ Two items above have moved since 2026-07-30:
 - The Companion relay screen claims "Connected to the router" from a purely
   local fact and can say it when no router has ever dialled the phone (#44).
 - The Go datapath (`travel/datapath-go/`) caps throughput around 5 Mbit/s
-  regardless of leg capacity (infra#2169) and its frames on the wire are
-  still unauthenticated (infra#2172): a keyed header MAC now exists in the Go
+  regardless of leg capacity (an earlier tracker issue) and its frames on the wire are
+  still unauthenticated (another earlier tracker issue): a keyed header MAC now exists in the Go
   datapath but is OFF by default and does nothing until it is enabled a rung
   at a time at both ends - see the ladder in `travel/datapath-go/zippie/auth.go`.
 
@@ -99,21 +99,21 @@ Read off the router's console:
 
 | leg | state | in_bond | weight | loss | rtt | link_rx_bytes | never_handshaked |
 |---|---|---|---|---|---|---|---|
-| `pixel-6a-ea83` (Android) | up | true | 48 | 0.0% | 225 ms | 764,086,708 | false |
-| `pixel-6a-589f` (Android) | degraded | false | 0 | 5.0% | 283 ms | 585,802,062 | false |
-| `iphone-8fe5` (iOS) | down | false | 0 | 62.5% | 224 ms | 2,909,074 | false |
+| `android-leg-a` (Android) | up | true | 48 | 0.0% | 225 ms | 764,086,708 | false |
+| `android-leg-b` (Android) | degraded | false | 0 | 5.0% | 283 ms | 585,802,062 | false |
+| `ios-leg` (iOS) | down | false | 0 | 62.5% | 224 ms | 2,909,074 | false |
 
 By this project's own definition of **carrying** - in the link table AND weight
-above zero AND bytes arriving - `pixel-6a-ea83` was carrying and the iPhone was
+above zero AND bytes arriving - `android-leg-a` was carrying and the iPhone was
 not. The platform the README credited was the one that was down.
 
 Announce cadence agrees at both ends. The router logged, repeatedly and at a
 steady 15 s spacing:
 
-    08:35:18 INFO zippie.agent: leg announced name=pixel-6a-ea83 ...
-    08:35:33 INFO zippie.agent: leg announced name=pixel-6a-ea83 ...
-    08:35:48 INFO zippie.agent: leg announced name=pixel-6a-ea83 ...
-    08:36:03 INFO zippie.agent: leg announced name=pixel-6a-ea83 ...
+    08:35:18 INFO zippie.agent: leg announced name=android-leg-a ...
+    08:35:33 INFO zippie.agent: leg announced name=android-leg-a ...
+    08:35:48 INFO zippie.agent: leg announced name=android-leg-a ...
+    08:36:03 INFO zippie.agent: leg announced name=android-leg-a ...
 
 and the client side sets exactly what CONTEXT.md specifies -
 `LegAnnouncer.RENEW_INTERVAL_MS = 15_000L`, `LEASE_S = 45.0`. The relay stays a
@@ -142,12 +142,12 @@ watchdog and has stranded this router before), then both handsets separately.
 
 **Router cold boot.** `sysrq` at 09:52:59 against 226968 s of uptime. SSH
 answered 24 s after it went down. First announce per leg, off the router's own
-log: `iphone-8fe5` 09:53:10, `pixel-6a-ea83` 09:54:24, `pixel-6a-589f` 09:55:21.
+log: `ios-leg` 09:53:10, `android-leg-a` 09:54:24, `android-leg-b` 09:55:21.
 At t+112 s (the agent's own `uptime: 91s`; it starts about 20 s into boot) the
-Android was carrying the household ALONE - `primary=pixel-6a-ea83`,
-`active=['pixel-6a-ea83']` - before the Fios repeater returned. Settled at
-t+344 s with three legs carrying: `hotspot` w168, `pixel-6a-ea83` w32 at 0.0%
-loss, `pixel-6a-589f` w16 at 7.5%.
+Android was carrying the household ALONE - `primary=android-leg-a`,
+`active=['android-leg-a']` - before the Wi-Fi repeater returned. Settled at
+t+344 s with three legs carrying: `hotspot` w168, `android-leg-a` w32 at 0.0%
+loss, `android-leg-b` w16 at 7.5%.
 
 The second Pixel's 133 s was not an announce failure. That handset was still
 off the LAN at t+112 s and back on it by t+142 s: it was slow to reassociate to
@@ -184,18 +184,18 @@ the ones read again, so the claim does not rest on memory.
 
 **PROVEN** (measured, quoted, 2026-09-01):
 
-- *Announces.* Router log, 15 s cadence, both legs: `pixel-6a-589f` 18:50:51,
-  18:51:06, 18:51:22, 18:51:37, 18:51:52, 18:52:07; `pixel-6a-ea83` 18:50:58,
+- *Announces.* Router log, 15 s cadence, both legs: `android-leg-b` 18:50:51,
+  18:51:06, 18:51:22, 18:51:37, 18:51:52, 18:52:07; `android-leg-a` 18:50:58,
   18:51:13, 18:51:28, 18:51:43, 18:51:58, 18:52:13.
 - *Carries.* Two `/api/status` reads 30 s apart (18:51:44 -> 18:52:14):
-  `pixel-6a-589f` link_rx +53,319 B, link_tx +110,039 B, weight 24, `in_bond`;
-  `pixel-6a-ea83` link_rx +70,779 B, link_tx +344,240 B, weight 32, `in_bond`.
-  On the Google Fi handset the cellular interface's own counters moved with it
+  `android-leg-b` link_rx +53,319 B, link_tx +110,039 B, weight 24, `in_bond`;
+  `android-leg-a` link_rx +70,779 B, link_tx +344,240 B, weight 32, `in_bond`.
+  On the cellular handset the cellular interface's own counters moved with it
   (`/proc/net/dev` `rmnet1` rx +90,956 B / tx +59,223 B in 15 s), so the bytes
   are leaving on the radio, not looping back over Wi-Fi.
 - *Again after an unattended cold boot.* The handset's OWN persisted boot log
   (Diagnostics > BOOT LOG, device-protected storage) for the 11:55:56 boot of
-  `pixel-6a-589f`:
+  `android-leg-b`:
 
       +00011885 11:56:07 [boot] LOCKED_BOOT_COMPLETED: decision started (attempt 1)
       +00012423 11:56:08 [ZippieBoot] LOCKED_BOOT_COMPLETED: started (proximity=LOCAL)
@@ -223,7 +223,7 @@ the ones read again, so the claim does not rest on memory.
 - ~~The `MY_PACKAGE_REPLACED` restart in the manifest.~~ EXERCISED AND
   OBSERVED 2026-09-03, on the 157 -> 195 install. Nobody touched either phone:
   both legs re-announced within seconds of their own package being replaced
-  (`pixel-6a-ea83` 00:05:01, `pixel-6a-589f` 00:05:15, off the router's log)
+  (`android-leg-a` 00:05:01, `android-leg-b` 00:05:15, off the router's log)
   and the router had all three legs `in_bond` and `contributing` immediately
   after.
 
@@ -246,7 +246,7 @@ stranded, and of why:
   reading is right.
 - **The signing certificate matched, and both handsets are now on main.**
   Compared 2026-09-03: the release job and both devices all produce
-  `ecaaf695...`, read off the APK pulled from each phone rather than off a log.
+  the same digest, read off the APK pulled from each phone rather than off a log.
   The release workflow was dispatched for the first time, built 195, and
   `ci/install-to-handsets.sh` put it on both handsets in place over 157 -
   counters kept, nothing uninstalled. The digest is now pinned in
@@ -273,7 +273,7 @@ Measured live, not inferred:
 | Thing | Evidence |
 |---|---|
 | Two tunnels carry traffic simultaneously | `pb0 rx=6988`, `pb1 rx=32508`, multipath route with both nexthops |
-| Per-link egress (no route contention) | `mark 0x6400 -> dev apclix0 src 172.20.10.2`, `mark 0x6401 -> dev eth2 src 26.113.58.202` |
+| Per-link egress (no route contention) | `mark 0x6400 -> dev apclix0 src 192.0.2.10`, `mark 0x6401 -> dev eth2 src 198.51.100.10` |
 | Clients can use the tunnels | 0% loss client-sourced through the bond; before the firewall fix a healthy tunnel carried nothing |
 | Tier reserve | dongle at tier 2 carries **weight 0** while tier 1 is healthy; takes over in **22s** when tier 1 dies; hands back automatically |
 | Dead-link eviction | multi-flow test: evicted after **18.2s** at keepalive=5/threshold=25; loss 18.8% -> 0.2% |
@@ -356,8 +356,8 @@ means SSH and a TOML edit. Making it writable needs POST endpoints **and** auth
 ### 5. Gateway derivation fails on a /29
 
 `net.link_gateway()` derives a peer on /30 and /31 only, because those are the
-only prefixes with an unambiguous peer. The Fi dongle re-DHCPed into
-`26.112.28.60/29` during testing. It now fails **loudly** instead of silently,
+only prefixes with an unambiguous peer. A cellular dongle re-DHCPed into
+`203.0.113.60/29` during testing. It now fails **loudly** instead of silently,
 but a link in a /29 with no default route of its own cannot be pinned.
 
 ### 6. Sub-second failover needs a different signal
@@ -373,7 +373,7 @@ from WireGuard's counters.
 adding streams made it slightly worse. A ceiling that ignores leg count and
 stream count is a shared bottleneck, and this one was four separate pieces of
 per-packet work whose cost grew with the backlog behind it - the same shape as
-#2169, which fixed two instances of it and left four more.
+an earlier fix, which fixed two instances of it and left four more.
 
     Reassembler.tick          min() over every buffered arrival timestamp
     Reassembler._force_skip   min() over every buffered sequence
@@ -489,16 +489,16 @@ describes.
 
 Paths on the device: `ethernet` (eth0, priority 10, free) and `hotspot`
 (`apcli*` glob, priority 20, metered), plus whatever phones announce
-themselves (see the phone-leg note below). `dongle4g` (eth2, Google Fi) was
+themselves (see the phone-leg note below). `dongle4g` (eth2, cellular) was
 REMOVED on 2026-08-08 - the stick is not coming back, and a configured leg
 whose interface never appears is a permanent phantom of exactly the kind #34
-existed to delete. The ethernet peer is `10.66.0.10/32`, provisioned by
+existed to delete. The ethernet peer is `10.0.0.X/32` (a labeled example), provisioned by
 hand at the home end (wg set + `pb-home0.conf` + `server.json` in the
 `zippie-home-state` PVC on the LAN worker node) because `zippie_home.py`
 has no add-path command - worth adding one before the next path.
 
-The router's GL LAN was renumbered 2026-07-30: LAN `10.9.0.1/24`, guest
-`10.9.200.1/24` (infra#2097 site-band scheme; also unbroke the Ethernet WAN,
+The router's GL LAN was renumbered 2026-07-30: LAN `10.0.0.1/24`, guest
+`10.0.200.1/24` (labeled examples; also unbroke the Ethernet WAN,
 which collided with an upstream GL router's identical `192.168.8.0/24`).
 
 ## Next, in order
@@ -516,4 +516,4 @@ which collided with an upstream GL router's identical `192.168.8.0/24`).
 6. `/29` gateway derivation.
 7. Fleet view once a second edge router exists.
 
-Tracking: infra#2065 stays open until this runs unattended in the car.
+Tracking: the umbrella tracker issue stays open until this runs unattended in the car.
