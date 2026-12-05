@@ -1789,16 +1789,25 @@ class BondAgent:
                 path.last_error = path.last_error or "probe failed"
 
     def sample_counters(self) -> None:
-        """Populate per-path byte counters and rates from the wg interfaces.
+        """Populate per-path byte counters and rates from the wg interfaces, or,
+        for a leg with none (packet mode), the byte counters from the transport.
 
         Runs AFTER ensure_tunnels so a path that just came up already has its
         interface, and after probe_paths so the series records the same view
         the console will render. A path with no wg interface yet is left at its
         defaults rather than being invented.
         """
+        link_totals = self._link_totals()
         for path in self.paths:
             iface = path.wg_iface
             if not iface:
+                # Packet mode has no per-leg WireGuard interface (#488): the
+                # transport's own per-link totals are the byte counters there.
+                # Lifetime totals, like the wg counters below. A leg with no
+                # link, or unreadable totals, keeps what it had.
+                pid = getattr(self, "_transport_ids", {}).get(path.name)
+                if link_totals is not None and pid in link_totals:
+                    path.tx_bytes, path.rx_bytes = link_totals[pid]
                 continue
             try:
                 s = self._counters.sample(iface)
