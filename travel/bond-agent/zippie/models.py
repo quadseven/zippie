@@ -599,6 +599,12 @@ class PolicyConfig:
     # weight_rise_window_passes already make recovery earn its way back
     # while degradation is believed at once.
     standdown_recover_after_s: float = 30.0
+    # Cold-start Android HTTP connectivity probe (#18). While zero legs are
+    # carrying, answer http://connectivitycheck.gstatic.com/generate_204
+    # locally with 204 so Android stays in PARTIAL_CONNECTIVITY instead of
+    # marking the SSID NO_INTERNET and dropping Wi-Fi before the companion app
+    # can announce its leg. Disarms automatically once any leg carries.
+    bootstrap_connectivity_probe: bool = True
 
 
 @dataclass(frozen=True)
