@@ -229,9 +229,13 @@ def test_ledger_accrues_from_the_in_memory_counters(tmp_path):
     paths = [_leg("att")]
     counters = MemoryLinkCounters({"att": (500_000_000, 500_000_000)})
     assert ledger.accumulate(paths, counters, now=10.0) == {}
+    assert paths[0].tx_bytes == 500_000_000
+    assert paths[0].rx_bytes == 500_000_000
     counters.totals["att"] = (1_000_000_000, 1_500_000_000)
     assert ledger.accumulate(paths, counters, now=11.0) == {"att": 1_500_000_000}
     assert paths[0].usage_gb == pytest.approx(1.5)
+    assert paths[0].tx_bytes == 1_000_000_000
+    assert paths[0].rx_bytes == 1_500_000_000
     # Throughput from the same deltas, split by direction.
     assert paths[0].tx_bps == pytest.approx(500_000_000 * 8.0)
     assert paths[0].rx_bps == pytest.approx(1_000_000_000 * 8.0)
