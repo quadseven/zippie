@@ -147,6 +147,13 @@ class RelayService : Service() {
     // cellular (#168). SystemWifiRoute needs a Context, which a Service is.
     private val announcer = LegAnnouncer(HttpConsolePost(SystemWifiRoute(this)))
 
+    /**
+     * The provider name for the cellular uplink, resolved OFF the announce path
+     * (IspResolver). Display-only: it never changes routing, cost or weight, and
+     * a phone that cannot resolve one still relays and still announces.
+     */
+    private val ispResolver = IspResolver()
+
     /** True while the announcement renewal loop is actively running. */
     val isAnnouncing: Boolean get() = announcer.isRunning
 
@@ -303,6 +310,9 @@ class RelayService : Service() {
             // RENEWAL of the address, and a phone that moved on DHCP must not
             // leave the router dialling the old endpoint.
             address = { LocalAddress.wifiIPv4(this) },
+            // Read on every renewal: the resolver fills this in when its own
+            // lookup finishes, which is never allowed to hold the lease open.
+            ispName = { ispResolver.name() },
         ) { outcome -> onAnnounced(name, outcome) }
     }
 
@@ -519,6 +529,7 @@ class RelayService : Service() {
             override fun onLost(network: Network) {
                 // Aeroplane mode, no data plan, or the radio dropped. Say so
                 // rather than sitting in a state that looks like "starting".
+                ispResolver.onRoute(null)
                 closeCellular()
                 cellularReady = false
                 lastError = "cellular lost; the relay is not carrying"
@@ -551,6 +562,10 @@ class RelayService : Service() {
             cellSocket = socket
             cellularReady = true
             lastError = null
+            // THE SAME NETWORK the relay carries on, so the public-IP query
+            // leaves by the modem. Its own socket, pinned per query, never a
+            // process-wide binding (IspResolver, CellularDnsRoute).
+            ispResolver.onRoute(CellularDnsRoute(network))
             // THE TRANSITION, not the per-packet drop. `dropped upstream:
             // cellular not ready` sits inside the pump loop, and recording
             // there would write thousands of lines a second to flash. This is
@@ -732,6 +747,9 @@ class RelayService : Service() {
             var sinceSaveMs = 0L
             while (running) {
                 publish()
+                // Discovery rides the heartbeat, not the announce loop, so a
+                // slow DNS lookup can never push a lease renewal late.
+                ispResolver.update()
                 sinceSaveMs += RelayReport.HEARTBEAT_MS
                 if (sinceSaveMs >= LEDGER_SAVE_INTERVAL_MS) {
                     saveLedger()

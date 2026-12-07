@@ -127,8 +127,13 @@ class LegAnnouncer(
     /**
      * One announcement. [address] is this phone's own LAN address; null means we
      * are not on a local network and there is nothing to announce.
+     *
+     * [ispName] is the provider behind the cellular uplink, when one has been
+     * resolved. It is OPTIONAL on the router side (zippie#172), so an unknown
+     * name is left out rather than sent as an empty string: the router shows
+     * nothing for an absent field and would show `""` for an empty one.
      */
-    fun announce(config: Config, address: String?): Outcome {
+    fun announce(config: Config, address: String?, ispName: String? = null): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         if (address.isNullOrEmpty()) {
             // NOT AN ERROR. Off a local network there is no address the router
@@ -143,6 +148,7 @@ class LegAnnouncer(
             // Asked for explicitly rather than left to the router's default, so
             // the two ends cannot drift apart silently.
             .put("lease_s", LEASE_S)
+        if (!ispName.isNullOrBlank()) body.put("isp_name", ispName)
         return send(ANNOUNCE_PATH, body, config)
     }
 
@@ -210,12 +216,18 @@ class LegAnnouncer(
     fun start(
         config: Config,
         address: () -> String?,
+        /**
+         * Read on EVERY renewal, not once: the provider is resolved off this
+         * thread and arrives when it arrives, and a phone that started in a
+         * tunnel would otherwise announce no name for the life of the service.
+         */
+        ispName: () -> String? = { null },
         report: (Outcome) -> Unit,
     ) {
         stop()
         current = config
         running = true
-        worker = Thread({ loop(address, report) }, "zippie-relay-announce").apply {
+        worker = Thread({ loop(address, ispName, report) }, "zippie-relay-announce").apply {
             isDaemon = true
             start()
         }
@@ -239,11 +251,11 @@ class LegAnnouncer(
         if (running) current = config
     }
 
-    private fun loop(address: () -> String?, report: (Outcome) -> Unit) {
+    private fun loop(address: () -> String?, ispName: () -> String?, report: (Outcome) -> Unit) {
         try {
             while (running) {
                 val startedAtMs = System.currentTimeMillis()
-                report(announce(current, address()))
+                report(announce(current, address(), ispName()))
                 // The cadence is measured from the START of the attempt, so a
                 // request that spent its whole timeout does not push the next
                 // renewal out to 19s. The lease is wall-clock; the router does
