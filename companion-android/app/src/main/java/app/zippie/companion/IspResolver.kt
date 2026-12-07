@@ -109,7 +109,10 @@ class IspResolver(
     private val lock = Any()
     private var running = false
     private var pending = false
-    private var lastRefreshMs = Long.MIN_VALUE
+
+    // Counted from construction, so the first interval arithmetic cannot
+    // overflow on a sentinel value.
+    private var lastRefreshMs = clock()
 
     /** The last resolved provider name, or null. Never does DNS itself. */
     fun name(): String? = name
