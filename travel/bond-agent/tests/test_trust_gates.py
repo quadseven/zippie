@@ -27,6 +27,10 @@ APPS = [
     "agent-openai-codex[bot]",
 ]
 GEMINI = "agent-google-gemini[bot]"
+# Datadog Bits Code opens PRs as the Datadog App (operator decision
+# 2026-12-07): admitted like Gemini, outside the signing workflows only,
+# and kept off the persistent mac mini.
+DATADOG = "datadog[bot]"
 
 # The signing workflows do not admit the Gemini App.
 SIGNING = [
@@ -95,6 +99,17 @@ def test_gemini_passes_only_outside_the_signing_workflows(workflow: str) -> None
 
 
 @pytest.mark.parametrize("workflow", GATES)
+def test_datadog_passes_only_outside_the_signing_workflows(workflow: str) -> None:
+    assert _blocks(workflow, DATADOG) == (workflow in SIGNING)
+    # Its own PR only: never from a fork, never pushed or re-run by a stranger.
+    assert _blocks(workflow, DATADOG, head="someone-else/zippie")
+    assert _blocks(workflow, DATADOG, actor="someone-else", triggering=DATADOG)
+    assert _blocks(workflow, DATADOG, triggering="someone-else")
+    # Exact login: a look-alike App is still blocked.
+    assert _blocks(workflow, "datadog-bits[bot]")
+
+
+@pytest.mark.parametrize("workflow", GATES)
 def test_unknown_author_is_blocked(workflow: str) -> None:
     assert _blocks(workflow, "someone-else")
     assert _blocks(workflow, "other-app[bot]")
@@ -118,5 +133,5 @@ def test_fleet_app_prs_stay_off_the_persistent_mac_for_the_mobile_bind() -> None
     text = (WORKFLOWS / "check.agent-tests.yml").read_text(encoding="utf-8")
     job = text.split("\n  gomobile:\n", 1)[1]
     condition = re.search(r"\n    if: (.*)\n", job).group(1)
-    for app in APPS + [GEMINI]:
+    for app in APPS + [GEMINI, DATADOG]:
         assert f"github.event.pull_request.user.login != '{app}'" in condition
