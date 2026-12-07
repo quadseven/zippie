@@ -1794,31 +1794,39 @@ class BondAgent:
                 path.last_error = path.last_error or "probe failed"
 
     def sample_counters(self) -> None:
-        """Populate per-path byte counters and rates from the wg interfaces.
+        """Populate per-path bytes from the active datapath's counters.
 
         Runs AFTER ensure_tunnels so a path that just came up already has its
         interface, and after probe_paths so the series records the same view
-        the console will render. A path with no wg interface yet is left at its
-        defaults rather than being invented.
+        the console will render. Packet mode has no per-leg wg interface; its
+        transport supplies byte totals while the usage ledger supplies rates.
         """
-        for path in self.paths:
-            iface = path.wg_iface
-            if not iface:
-                continue
-            try:
-                s = self._counters.sample(iface)
-            except Exception as exc:  # noqa: BLE001
-                # Telemetry must never take the bond down.
-                log.debug("counter sample %s: %s", iface, exc)
-                continue
-            if s["tx_bytes"] is not None:
-                path.tx_bytes = s["tx_bytes"]
-            if s["rx_bytes"] is not None:
-                path.rx_bytes = s["rx_bytes"]
-            # Assigned even when None - that is the honest "not measured yet"
-            # and stops a stale rate lingering across a failover.
-            path.tx_bps = s["tx_bps"]
-            path.rx_bps = s["rx_bps"]
+        if self.config and self.config.policy.datapath is Datapath.PACKET:
+            counts = self._link_totals()
+            if counts is not None:
+                for path in self.paths:
+                    pid = self._transport_ids.get(path.name)
+                    # A removed link has no current proof of received bytes.
+                    path.tx_bytes, path.rx_bytes = counts.get(pid, (0, 0))
+        else:
+            for path in self.paths:
+                iface = path.wg_iface
+                if not iface:
+                    continue
+                try:
+                    s = self._counters.sample(iface)
+                except Exception as exc:  # noqa: BLE001
+                    # Telemetry must never take the bond down.
+                    log.debug("counter sample %s: %s", iface, exc)
+                    continue
+                if s["tx_bytes"] is not None:
+                    path.tx_bytes = s["tx_bytes"]
+                if s["rx_bytes"] is not None:
+                    path.rx_bytes = s["rx_bytes"]
+                # Assigned even when None - that is the honest "not measured yet"
+                # and stops a stale rate lingering across a failover.
+                path.tx_bps = s["tx_bps"]
+                path.rx_bps = s["rx_bps"]
         try:
             self._series.append(self.paths)
         except Exception as exc:  # noqa: BLE001
