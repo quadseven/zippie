@@ -92,7 +92,10 @@ def test_mac_mini_is_gated_on_the_classifier_and_the_trust_route():
     # runner, so an untrusted PR never reaches arc-zippie for it.
     changes = _job("changes")
     assert "actions/checkout" not in changes
-    assert "runs-on: ${{ needs.route.outputs.runner }}" in changes
+    assert (
+        "runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}"
+        in changes
+    )
     assert "needs: route" in changes
 
 
@@ -101,7 +104,10 @@ def test_verdict_always_runs_on_linux_under_its_exact_name():
     assert "    name: android verdict\n" in verdict
     assert "if: ${{ always() }}" in verdict
     assert "needs: [route, changes, unit]" in verdict
-    assert "runs-on: ${{ needs.route.outputs.runner || 'ubuntu-latest' }}" in verdict
+    assert (
+        "runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}"
+        in verdict
+    )
 
 
 @pytest.mark.parametrize(

@@ -51,7 +51,7 @@ jobs:
   drift:
     needs: route
     name: generated tokens match tokens.json
-    runs-on: ${{ needs.route.outputs.runner }}
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     permissions:
       contents: read
     timeout-minutes: 5

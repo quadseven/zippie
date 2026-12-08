@@ -76,7 +76,7 @@ jobs:
   changes:
     needs: route
     name: changed paths
-    runs-on: ${{ needs.route.outputs.runner }}
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 3
     permissions:
       contents: read
@@ -127,7 +127,7 @@ jobs:
       contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: ${{ needs.route.outputs.runner }}
+      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
       working-directory: travel/bond-agent
       install-cmd: "true"
       ruff: false
@@ -155,7 +155,7 @@ jobs:
       contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: ${{ needs.route.outputs.runner }}
+      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
       working-directory: hub
       # No pyproject in hub/ and none wanted: the hub is stdlib-only on
       # purpose, so there is nothing to sync and nothing to lock.
@@ -191,7 +191,7 @@ jobs:
     needs: [route, changes]
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie hub js
-    runs-on: ${{ needs.route.outputs.runner }}
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     permissions:
       contents: read
     timeout-minutes: 5
@@ -224,7 +224,7 @@ jobs:
       contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: ${{ needs.route.outputs.runner }}
+      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
       working-directory: deploy/oke
       # Stdlib-only operator tooling: no pyproject, nothing to sync.
       install-cmd: "true"
@@ -260,7 +260,7 @@ jobs:
     name: zippie datapath go test
     # Hosted when the route failed too: this job always starts, and then
     # reports the failure below instead of running anything.
-    runs-on: ${{ needs.route.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read

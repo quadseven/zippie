@@ -56,7 +56,7 @@ jobs:
   changes:
     needs: route
     name: changed paths
-    runs-on: ${{ needs.route.outputs.runner }}
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 3
     permissions:
       contents: read
@@ -250,7 +250,7 @@ jobs:
     needs: [route, changes, unit]
     if: ${{ always() }}
     name: android verdict
-    runs-on: ${{ needs.route.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 2
     permissions:
       contents: read
