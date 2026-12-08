@@ -279,18 +279,22 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val context = getApplication<Application>()
             val config = withContext(Dispatchers.IO) { AndroidManagedConfig.effectiveConfig(context) }
-            val outcome = withContext(Dispatchers.IO) {
-                NearbyChooser(HttpLegEdit(SystemWifiRoute(context)))
-                    .choose(config.consoleLanHost, config.announceToken, peer)
+            val note = withContext(Dispatchers.IO) {
+                try {
+                    when (val outcome = NearbyChooser(HttpLegEdit(SystemWifiRoute(context)))
+                        .choose(config.consoleLanHost, config.announceToken, peer)) {
+                        is NearbyChooser.Outcome.Added -> "The router added ${outcome.legName}."
+                        is NearbyChooser.Outcome.Refused -> "The router refused it: ${outcome.reason}"
+                        is NearbyChooser.Outcome.Unreachable ->
+                            "Could not reach the router console, so nothing was sent: ${outcome.reason}"
+                    }
+                } catch (e: RuntimeException) {
+                    // The chooser reports I/O faults; anything else here is a
+                    // fault of ours and is named, not drawn as a dead router.
+                    "The Nearby write failed unexpectedly: ${e.javaClass.simpleName}: ${e.message}"
+                }
             }
-            _state.value = _state.value.copy(
-                nearbyNote = when (outcome) {
-                    is NearbyChooser.Outcome.Added -> "The router added ${outcome.legName}."
-                    is NearbyChooser.Outcome.Refused -> "The router refused it: ${outcome.reason}"
-                    is NearbyChooser.Outcome.Unreachable ->
-                        "Could not reach the router console, so nothing was sent: ${outcome.reason}"
-                },
-            )
+            _state.value = _state.value.copy(nearbyNote = note)
         }
     }
 

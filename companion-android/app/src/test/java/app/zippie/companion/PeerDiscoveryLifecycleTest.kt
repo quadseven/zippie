@@ -124,18 +124,22 @@ class PeerDiscoveryLifecycleTest {
     }
 
     @Test
-    fun `stopping tells the screen its peers are no longer watched`() {
-        var stopped = 0
+    fun `stopping clears the screen's peer list`() {
+        val nearby = NearbyList()
         val watched = PeerDiscoveryLifecycle(
             discovery,
             rosterJson = { NsdPeerDiscoveryTest.ROSTER },
-            onVerified = { _, _ -> },
+            onVerified = { name, peer -> nearby.onVerified(name, peer) },
             onRefused = { _, _ -> },
-            onLost = {},
-            onStopped = { stopped += 1 },
+            onLost = nearby::onLost,
+            onStopped = nearby::clear,
         )
         watched.onStart(owner)
+        source.announce("peer-1", goodTxt)
+        assertEquals(listOf(peerOne), nearby.peers)
+
         watched.onStop(owner)
-        assertEquals(1, stopped)
+
+        assertTrue("a peer outlived the discovery watching it", nearby.peers.isEmpty())
     }
 }

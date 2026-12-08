@@ -138,8 +138,11 @@ final class NearbyListTests: XCTestCase {
         XCTAssertEqual(sent.url?.absoluteString, "http://192.0.2.1:8787/api/legs/peer-7")
         XCTAssertEqual(sent.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
         let body = try XCTUnwrap(sent.httpBody)
+        // The expected body is written out by hand, not taken from
+        // `NearbyLeg.edit`: an oracle that calls the code under test moves with
+        // it and would keep passing after the edit's shape changed.
+        let expected: [String: Any] = ["label": "Nearby peer 7", "enabled": true]
         XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? NSDictionary,
-                       try JSONSerialization.jsonObject(
-                           with: NearbyLeg.edit(for: chosen).body()) as? NSDictionary)
+                       expected as NSDictionary)
     }
 }

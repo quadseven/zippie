@@ -153,13 +153,14 @@ final class BondModel: ObservableObject {
             if case .failure(.unreachable) = result { continue }
             break
         }
-        switch last {
-        case .success(let receipt)?:
+        // The guard above means the loop ran, so this is never nil; saying
+        // nothing is the honest answer if it somehow were.
+        guard let answer = last else { return }
+        switch answer {
+        case .success(let receipt):
             nearbyOutcome = "The router added \(receipt.leg)."
-        case .failure(let error)?:
+        case .failure(let error):
             nearbyOutcome = error.message
-        case nil:
-            nearbyOutcome = "No console address is configured, so there is nowhere to add this peer."
         }
     }
 

@@ -27,6 +27,9 @@ class DiscoveryRoster(
         URL(it).openConnection() as HttpURLConnection
     },
     private val now: () -> Long = System::currentTimeMillis,
+    /** Where a failed read leaves its trace. Silent by default so the class
+     *  stays a plain JVM test; the app wires it to the log. */
+    private val warn: (String, Throwable?) -> Unit = { _, _ -> },
 ) {
 
     @Volatile private var cached: String? = null
@@ -79,10 +82,11 @@ class DiscoveryRoster(
             if (connection.responseCode != 200) return null
             return connection.inputStream.bufferedReader().use { it.readText() }
         } catch (e: IOException) {
-            return null
-        } catch (e: RuntimeException) {
-            // Covers blocked cleartext and a malformed console address; both
-            // mean the roster could not be read, which is an empty roster.
+            // The empty roster is the fallback, not a silence: the trace is
+            // what separates "nothing is paired" from "the router was never
+            // reached". Anything that is not an I/O fault is a bug and is
+            // left to fall loud.
+            warn("roster read from $url failed", e)
             return null
         } finally {
             connection?.disconnect()
