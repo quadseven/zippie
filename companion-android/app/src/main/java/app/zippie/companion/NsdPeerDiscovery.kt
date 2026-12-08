@@ -25,7 +25,7 @@ class NsdPeerDiscovery(
         get() = synchronized(lock) { run != null }
 
     override fun start(
-        rosterJson: String,
+        rosterJson: () -> String,
         onVerified: (String, VerifiedPeer) -> Unit,
         onRefused: (String, String) -> Unit,
         onLost: (String) -> Unit,
@@ -49,7 +49,7 @@ class NsdPeerDiscovery(
 
     /** One start-to-stop run; its state dies with it. */
     private inner class Run(
-        val rosterJson: String,
+        val rosterJson: () -> String,
         val onVerified: (String, VerifiedPeer) -> Unit,
         val onRefused: (String, String) -> Unit,
         val onLost: (String) -> Unit,
@@ -82,8 +82,10 @@ class NsdPeerDiscovery(
                 deliver { onRefused(serviceName, REASON_MALFORMED_TXT) }
                 return
             }
-            // The Go call runs outside the lock; its answer is delivered under it.
-            when (val result = crypto.verifyPeer(rosterJson, txtJson)) {
+            // The Go call runs outside the lock; its answer is delivered under
+            // it. The roster is read here, on the platform's callback thread,
+            // for the same reason: fetching it can touch the network.
+            when (val result = crypto.verifyPeer(rosterJson(), txtJson)) {
                 is VerificationResult.Refused -> deliver { onRefused(serviceName, result.reason) }
                 is VerificationResult.Verified -> deliver {
                     if (verified.putIfAbsent(serviceName, result.peer) == null) onVerified(serviceName, result.peer)

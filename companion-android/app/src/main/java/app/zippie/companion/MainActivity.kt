@@ -22,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -135,6 +136,53 @@ class MainActivity : ComponentActivity() {
                     val model: BondViewModel = viewModel()
                     val state by model.state.collectAsStateWithLifecycle()
 
+                    // NEARBY DISCOVERY, tied to this activity's foreground.
+                    // Verified peers are republished as Compose state so a row
+                    // appears and a vanished one leaves in the same browse
+                    // cycle; the roster is read lazily per verification, off
+                    // the main thread, by the lambda handed to the observer.
+                    val nearby = remember { NearbyList() }
+                    var nearbyPeers by remember { mutableStateOf(emptyList<VerifiedPeer>()) }
+                    val discovery = remember {
+                        NsdPeerDiscovery(AndroidNsdSource(applicationContext), GoPeerCryptoImpl())
+                    }
+                    val roster = remember { DiscoveryRoster(SystemWifiRoute(applicationContext)) }
+                    DisposableEffect(Unit) {
+                        val observer = PeerDiscoveryLifecycle(
+                            discovery = discovery,
+                            rosterJson = {
+                                // A config read that fails must verify nobody, not
+                                // crash the NSD callback: an empty roster is the
+                                // safe direction (DiscoveryRoster).
+                                val cfg = runCatching {
+                                    AndroidManagedConfig.effectiveConfig(this@MainActivity)
+                                }.getOrNull()
+                                if (cfg == null) DiscoveryRoster.EMPTY
+                                else roster.json(cfg.consoleCandidates, cfg.announceToken)
+                            },
+                            onVerified = { name, peer ->
+                                nearby.onVerified(name, peer)
+                                nearbyPeers = nearby.peers
+                            },
+                            onRefused = { name, reason ->
+                                Log.i(TAG, "nearby peer $name refused: $reason")
+                            },
+                            onLost = { name ->
+                                nearby.onLost(name)
+                                nearbyPeers = nearby.peers
+                            },
+                            onStopped = {
+                                nearby.clear()
+                                nearbyPeers = emptyList()
+                            },
+                        )
+                        lifecycle.addObserver(observer)
+                        onDispose {
+                            lifecycle.removeObserver(observer)
+                            discovery.stop()
+                        }
+                    }
+
                     // ONE BOOLEAN, NOT A NAV GRAPH. There are two screens and
                     // the second is a leaf; a navigation library here would be
                     // more moving parts than the thing it navigates.
@@ -232,6 +280,8 @@ class MainActivity : ComponentActivity() {
                                         budgetStandDown = remember {
                                             BootConfigStore.budgetStandDown(this@MainActivity)
                                         },
+                                        nearbyPeers = nearbyPeers,
+                                        onAddNearby = model::chooseNearby,
                                     )
                                     Destination.RELAY -> RelayScreen(
                                         state = state,

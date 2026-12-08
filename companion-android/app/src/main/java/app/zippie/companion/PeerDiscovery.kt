@@ -26,12 +26,16 @@ interface PeerDiscovery {
     /**
      * Starts discovering peers. A call while already running is ignored.
      *
+     * @param rosterJson the console's paired-device roster, read when a proof
+     *   is checked rather than once at start: a pairing made while discovery
+     *   is running must be usable without a restart, and reading it lazily
+     *   keeps the fetch off the caller's (often main) thread.
      * @param onVerified service name and the peer the Go core verified, once per appearance.
      * @param onRefused service name and reason, for logs; never shown as a peer.
      * @param onLost service name of a previously verified peer that went away.
      */
     fun start(
-        rosterJson: String,
+        rosterJson: () -> String,
         onVerified: (String, VerifiedPeer) -> Unit,
         onRefused: (String, String) -> Unit,
         onLost: (String) -> Unit,

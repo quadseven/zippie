@@ -69,6 +69,7 @@ struct BondScreen: View {
                                    labels: model.legLabels)
                 }
                 legs
+                nearby
                 if model.budget != nil { budget }
                 footer
             }
@@ -150,6 +151,50 @@ struct BondScreen: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+        }
+    }
+
+    // MARK: - who else is here
+
+    /// Verified peers on this network, each one row away from becoming a leg.
+    ///
+    /// ONLY VERIFIED PEERS EVER REACH THIS LIST - the discovery service
+    /// publishes nothing else - so a row here is a device that proved it holds
+    /// a paired credential, not merely something that advertised a name. The
+    /// row is the affordance, same as a leg row, and the outcome below it is
+    /// the router's own answer rather than a local guess that the tap worked.
+    private var nearby: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !model.nearbyPeers.isEmpty {
+                SectionHead(title: "Nearby",
+                            note: "Verified zippie devices on this network. Adding one writes a leg through the router's leg-edit call.")
+                ForEach(model.nearbyPeers, id: \.clientID) { peer in
+                    Button {
+                        Task { await model.chooseNearby(peer) }
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: Space.base) {
+                            VStack(alignment: .leading, spacing: Space.hair) {
+                                Text("Peer \(peer.clientID)")
+                                    .font(Kind.label())
+                                    .foregroundStyle(Ink.primary)
+                                Text(peer.endpoint)
+                                    .font(Kind.figure(13))
+                                    .foregroundStyle(Ink.tertiary)
+                            }
+                            Spacer(minLength: Space.snug)
+                            Text("Add")
+                                .font(Kind.label())
+                                .foregroundStyle(Ink.live)
+                        }
+                        .padding(.vertical, Space.snug)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if let outcome = model.nearbyOutcome {
+                Note(text: outcome)
             }
         }
     }

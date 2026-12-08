@@ -122,4 +122,20 @@ class PeerDiscoveryLifecycleTest {
         background()
         assertEquals(0, source.stopCalls)
     }
+
+    @Test
+    fun `stopping tells the screen its peers are no longer watched`() {
+        var stopped = 0
+        val watched = PeerDiscoveryLifecycle(
+            discovery,
+            rosterJson = { NsdPeerDiscoveryTest.ROSTER },
+            onVerified = { _, _ -> },
+            onRefused = { _, _ -> },
+            onLost = {},
+            onStopped = { stopped += 1 },
+        )
+        watched.onStart(owner)
+        watched.onStop(owner)
+        assertEquals(1, stopped)
+    }
 }

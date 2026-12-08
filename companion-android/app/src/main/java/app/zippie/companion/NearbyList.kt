@@ -23,6 +23,15 @@ class NearbyList {
     fun onLost(serviceName: String) {
         synchronized(lock) { byService.remove(serviceName) }
     }
+
+    /**
+     * Forget every peer. For when discovery stops: nothing is watching them
+     * any more, and a list that kept them would draw a peer whose lost event
+     * was delivered to nobody.
+     */
+    fun clear() {
+        synchronized(lock) { byService.clear() }
+    }
 }
 
 /**
