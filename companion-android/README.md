@@ -256,16 +256,19 @@ by a human, and backed up before it signs anything.
      -keystore zippie-companion-release.jks \
      -storetype PKCS12 \
      -alias zippie-companion \
-     -keyalg RSA -keysize 2048 \
+     -keyalg EC -groupname secp256r1 \
      -validity 10000 \
      -dname "CN=Zippie Companion, O=zippie, C=US"
    ```
 
-   `-keysize 2048`, not 4096, for two reasons: it is what Google's own upload
-   key guidance says, and a base64 4096-bit PKCS12 is about 5900 characters,
-   over the 4096-character ceiling on a standard-tier SSM parameter. Measured:
-   2048 gives 2748 bytes raw, 3664 base64. `-validity 10000` is ~27 years; a
-   certificate that expires while the app is installed is a dead upgrade path.
+   EC (P-256), not RSA. The org's post-quantum key-size bar counts RSA
+   below 3072 bits as weak, and RSA-3072's base64
+   PKCS12 overshoots the 4096-character ceiling on a standard-tier SSM
+   parameter (a 4096-bit one is about 5900). P-256 fits with room: measured,
+   an equivalent openssl-minted P-256 PKCS12 is 1147 bytes raw, 1553 base64.
+   apksigner signs v2/v3 at this app's minSdk (29), and both schemes support
+   ECDSA keys. `-validity 10000` is ~27 years; a certificate that expires
+   while the app is installed is a dead upgrade path.
 
 2. **Back it up before it signs anything.** The password goes in 1Password, the
    `.jks` goes somewhere that survives this laptop. This is the step that cannot
