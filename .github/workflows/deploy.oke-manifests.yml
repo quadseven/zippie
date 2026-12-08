@@ -176,32 +176,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Fail-closed trust gate, mirroring check.agent-tests.yml. No checkout:
-  # evaluates PR author trust only, so nothing untrusted runs on a self-hosted
-  # runner.
-  guard:
-    name: trust gate (collaborator-only on self-hosted)
-    runs-on: arc-zippie
-    timeout-minutes: 2
-    steps:
-      # The fleet agent Apps pass on their own PRs by exact login: the head
-      # is a branch of this repo (never a fork), and the account that pushed
-      # (github.actor) and the one that started this run
-      # (github.triggering_actor, so a re-run counts) are each one of those
-      # Apps or the repo owner. test_trust_gates.py pins the list in every
-      # gate; the three signing workflows leave out the Gemini and Datadog Apps.
-      - name: "Block untrusted (non-collaborator) PRs on self-hosted runner"
-        if: ${{ github.event_name == 'pull_request' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && github.event.pull_request.user.login != 'loom-lanes[bot]' && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.event.pull_request.user.login) && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.actor) || github.actor == github.repository_owner) && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.triggering_actor) || github.triggering_actor == github.repository_owner)) }}
-        run: |
-          echo "::error::PR validation restricted to repo collaborators."
-          exit 1
+  # Every job here is trusted-only: the deploy holds an OIDC role and the
+  # cluster, so an untrusted pull request skips this workflow outright.
+  route:
+    # Trusted runs get arc-zippie, every other run a hosted runner with no
+    # secrets. _route.yml holds the only copy of the trusted list.
+    name: trust route
+    uses: ./.github/workflows/_route.yml
+    permissions: {}
 
   # The watchdog on the schedule itself (#38). Deliberately a SEPARATE job with
   # no `needs:` on deploy, in either direction: a broken deploy must not hide a
   # dead cron, and a dead cron must not block the reconcile that would have
   # fixed the cluster. It reports red on its own.
   #
-  # No `needs: guard`: this job never runs on a pull_request, so the code it
+  # No `needs: route`: this job never runs on a pull_request, so the code it
   # checks out is always the default branch's and there is nothing untrusted
   # for the trust gate to gate. It reads two API endpoints with a read-only
   # token and touches no cluster.
@@ -246,7 +235,8 @@ jobs:
   # file missing from configMapGenerator, or unparseable YAML - before it
   # reaches main, where the apply is automatic.
   render:
-    needs: guard
+    needs: route
+    if: ${{ needs.route.outputs.trusted == 'true' }}
     name: render manifests (no cluster)
     runs-on: arc-zippie
     timeout-minutes: 10
@@ -377,9 +367,9 @@ jobs:
     # main only. workflow_dispatch also lands here (a dispatch on main emits
     # the same `ref:refs/heads/main` sub the role trusts); `preview: true`
     # stops after the diff.
-    if: github.event_name != 'pull_request'
+    if: ${{ github.event_name != 'pull_request' && needs.route.outputs.trusted == 'true' }}
     # An unrenderable manifest must never reach an apply.
-    needs: [guard, render]
+    needs: [route, render]
     name: diff then apply against k8s-oke
     runs-on: arc-zippie
     timeout-minutes: 30
