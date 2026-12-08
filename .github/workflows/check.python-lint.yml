@@ -43,7 +43,7 @@ jobs:
       contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@3d7eb0b00e8bfe949783d772ab777100182ab05d
     with:
-      runner: ${{ needs.route.outputs.runner }}
+      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
       install-cmd: "true"
       ruff: true
       ruff-version: "0.15.10"

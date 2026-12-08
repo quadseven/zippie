@@ -82,7 +82,12 @@ TRUSTED_ONLY = {
 }
 PUSH_ONLY = {"deploy.oke-manifests.yml": {"cadence"}}
 
-ROUTED_RUNNER = re.compile(r"\$\{\{ needs\.route\.outputs\.runner(?: \|\| 'ubuntu-latest')? \}\}")
+# Every routed job takes this exact runner: the self-hosted label only when the
+# route also says trusted, so a wrong runner output still lands hosted.
+ROUTED_EXPR = (
+    "needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest'"
+)
+ROUTED_RUNNER = re.compile(re.escape("${{ " + ROUTED_EXPR + " }}"))
 TRUSTED_IF = "needs.route.outputs.trusted == 'true'"
 
 
@@ -106,9 +111,11 @@ def _trusted(
     triggering: str = "",
     head: str = REPO,
     association: str = "CONTRIBUTOR",
+    ref: str = "refs/heads/main",
 ) -> bool:
     github = NS(
         event_name=event,
+        ref=ref,
         repository=REPO,
         repository_owner=OWNER,
         actor=actor or author,
@@ -192,6 +199,38 @@ def test_collaborators_and_loom_lanes_still_pass(workflow: str) -> None:
     for association in ("OWNER", "MEMBER", "COLLABORATOR"):
         assert not _blocks(workflow, "a-collaborator", association=association)
     assert not _blocks(workflow, "loom-lanes[bot]")
+    # The actor allowlist covers these branches too: the collaborator's own
+    # push, the owner or a listed App may push or re-run; nobody else.
+    for association in ("OWNER", "MEMBER", "COLLABORATOR"):
+        assert not _blocks(workflow, "a-collaborator", association=association, actor=OWNER)
+        assert not _blocks(
+            workflow, "a-collaborator", association=association, actor="loom-lanes[bot]"
+        )
+        assert not _blocks(workflow, "a-collaborator", association=association, triggering=APPS[0])
+        assert _blocks(workflow, "a-collaborator", association=association, actor=FREE)
+        assert _blocks(
+            workflow,
+            "a-collaborator",
+            association=association,
+            actor=FREE,
+            triggering="a-collaborator",
+        )
+        assert _blocks(
+            workflow,
+            "a-collaborator",
+            association=association,
+            actor="a-collaborator",
+            triggering=FREE,
+        )
+        assert _blocks(workflow, "a-collaborator", association=association, actor="someone-else")
+        assert _blocks(workflow, "a-collaborator", association=association, triggering=FREE)
+        assert _blocks(
+            workflow, "a-collaborator", association=association, actor="other-collaborator"
+        )
+    assert _blocks(workflow, "a-contributor", association="CONTRIBUTOR")
+    assert _blocks(workflow, "loom-lanes[bot]", actor=FREE)
+    assert _blocks(workflow, "loom-lanes[bot]", triggering="someone-else")
+    assert not _blocks(workflow, "loom-lanes[bot]", triggering=OWNER)
 
 
 def test_a_fork_head_is_untrusted_whoever_opened_it() -> None:
@@ -200,8 +239,17 @@ def test_a_fork_head_is_untrusted_whoever_opened_it() -> None:
 
 
 def test_only_writer_started_events_are_trusted_outside_a_pull_request() -> None:
-    for event in ("push", "schedule", "workflow_dispatch"):
+    for event in ("push", "schedule"):
         assert _trusted("someone-else", event=event)
+    # A manual dispatch counts only on main, and only from the owner or a listed App.
+    for actor in (OWNER, APPS[0], "loom-lanes[bot]"):
+        assert _trusted("unused", event="workflow_dispatch", actor=actor)
+        assert not _trusted(
+            "unused", event="workflow_dispatch", actor=actor, ref="refs/heads/topic"
+        )
+        assert not _trusted("unused", event="workflow_dispatch", actor=actor, ref="refs/tags/main")
+    for actor in (FREE, "someone-else", "a-collaborator"):
+        assert not _trusted("unused", event="workflow_dispatch", actor=actor)
     for event in ("pull_request_target", "issue_comment", "workflow_run", "merge_group"):
         assert not _trusted(APPS[0], event=event)
 
@@ -376,3 +424,24 @@ def test_required_checks_still_fail_closed_when_the_route_fails() -> None:
     verdict = _jobs("check.android.yml")["verdict"]
     assert "TRUSTED: ${{ needs.route.outputs.trusted }}" in verdict
     assert '"$TRUSTED" != "true"' in verdict
+
+
+@pytest.mark.parametrize(
+    "trusted, runner, expected",
+    [
+        ("true", "arc-zippie", "arc-zippie"),
+        ("false", "ubuntu-latest", "ubuntu-latest"),
+        ("false", "arc-zippie", "ubuntu-latest"),
+        ("", "arc-zippie", "ubuntu-latest"),
+        ("True", "arc-zippie", "ubuntu-latest"),
+        ("true", "", "ubuntu-latest"),
+    ],
+)
+def test_routed_runner_is_self_hosted_only_when_trusted(
+    trusted: str, runner: str, expected: str
+) -> None:
+    # The job-level guard: even a wrong runner output cannot put an untrusted
+    # run on arc-zippie.
+    expr = ROUTED_EXPR.replace("&&", " and ").replace("||", " or ")
+    scope = {"needs": NS(route=NS(outputs=NS(trusted=trusted, runner=runner)))}
+    assert eval(expr, {"__builtins__": {}}, scope) == expected  # noqa: S307

@@ -40,7 +40,7 @@ jobs:
     # Linux, not the mac mini: this is grep and find, it needs no SDK, and the
     # mini is the scarce runner. No secret and no cluster either, so an
     # untrusted pull request runs it too, on a hosted runner.
-    runs-on: ${{ needs.route.outputs.runner }}
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     permissions:
       contents: read
     timeout-minutes: 5
