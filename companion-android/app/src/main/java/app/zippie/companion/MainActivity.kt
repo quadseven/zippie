@@ -146,7 +146,12 @@ class MainActivity : ComponentActivity() {
                     val discovery = remember {
                         NsdPeerDiscovery(AndroidNsdSource(applicationContext), GoPeerCryptoImpl())
                     }
-                    val roster = remember { DiscoveryRoster(SystemWifiRoute(applicationContext)) }
+                    val roster = remember {
+                        DiscoveryRoster(
+                            wifi = SystemWifiRoute(applicationContext),
+                            warn = { message, error -> Log.w(TAG, message, error) },
+                        )
+                    }
                     DisposableEffect(Unit) {
                         val observer = PeerDiscoveryLifecycle(
                             discovery = discovery,

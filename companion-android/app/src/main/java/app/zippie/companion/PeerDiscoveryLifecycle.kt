@@ -27,9 +27,9 @@ class PeerDiscoveryLifecycle(
 ) : DefaultLifecycleObserver {
 
     override fun onStart(owner: LifecycleOwner) {
-        // The lambda, not a value: the roster is read per verification, off
-        // this (main) thread, and a pairing made while browsing is then used
-        // without waiting for the next foreground.
+        // The lambda, not a value: discovery calls it when it checks a proof,
+        // so a pairing made while browsing is used without waiting for the
+        // next foreground, and this (main) thread never does the read.
         discovery.start(rosterJson, onVerified, onRefused, onLost)
     }
 

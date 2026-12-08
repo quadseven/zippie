@@ -110,8 +110,9 @@ class NearbyChooser(private val write: LegEditWrite) {
                 Outcome.Refused(reasonIn(reply.body) ?: "HTTP ${reply.code}")
             }
         } catch (e: IOException) {
-            Outcome.Unreachable(e.message ?: e.javaClass.simpleName)
-        } catch (e: RuntimeException) {
+            // The only failure this class understands: the router could not
+            // be reached. Anything else is a bug and falls loud to the
+            // caller rather than wearing a network fault's mask.
             Outcome.Unreachable(e.message ?: e.javaClass.simpleName)
         }
     }

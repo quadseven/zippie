@@ -65,7 +65,7 @@ class NearbyListTest {
     }
 
     @Test
-    fun `clearing forgets every peer when discovery stops`() {
+    fun `clearing forgets every peer`() {
         source.announce("peer-1", goodTxt)
         nearby.clear()
         assertTrue(nearby.peers.isEmpty())
