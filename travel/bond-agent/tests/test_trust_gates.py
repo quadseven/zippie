@@ -132,47 +132,66 @@ def _trusted(
     return eval(_expression().strip(), {"__builtins__": {}}, scope) is True  # noqa: S307
 
 
-@pytest.mark.parametrize("signing", [False, True])
+def _blocks(workflow: str, author: str, **kwargs: str) -> bool:
+    """True when `workflow` keeps this PR off its self-hosted jobs.
+
+    The trusted list a workflow gets is the one its own `route` job asks for,
+    so the signing flag is read from that job, not from this file.
+    """
+    route = _jobs(workflow)["route"]
+    found = re.findall(r"uses: \./\.github/workflows/_route\.yml", route)
+    assert len(found) == 1, f"{workflow}: expected one trust route, found {len(found)}"
+    return not _trusted(author, signing="signing: true" in route, **kwargs)
+
+
+@pytest.mark.parametrize("workflow", ROUTED)
 @pytest.mark.parametrize("app", APPS)
-def test_fleet_app_is_trusted_on_its_own_pr(app: str, signing: bool) -> None:
-    assert _trusted(app, signing=signing)
-    assert _trusted(app, signing=signing, triggering=OWNER)
+def test_fleet_app_passes_on_its_own_pr(workflow: str, app: str) -> None:
+    assert not _blocks(workflow, app)
+    assert not _blocks(workflow, app, triggering=OWNER)
 
 
-@pytest.mark.parametrize("app", [GEMINI, DATADOG])
-def test_gemini_and_datadog_are_trusted_only_outside_the_signing_workflows(app: str) -> None:
-    assert _trusted(app, signing=False)
-    assert not _trusted(app, signing=True)
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_gemini_passes_only_outside_the_signing_workflows(workflow: str) -> None:
+    assert _blocks(workflow, GEMINI) == (workflow in SIGNING)
 
 
-def test_datadog_is_trusted_only_on_its_own_pr() -> None:
-    # Never from a fork, never pushed or re-run by a stranger.
-    assert not _trusted(DATADOG, head="someone-else/zippie")
-    assert not _trusted(DATADOG, actor="someone-else", triggering=DATADOG)
-    assert not _trusted(DATADOG, triggering="someone-else")
-    # Exact login: a look-alike App is still untrusted.
-    assert not _trusted("datadog-bits[bot]")
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_datadog_passes_only_outside_the_signing_workflows(workflow: str) -> None:
+    assert _blocks(workflow, DATADOG) == (workflow in SIGNING)
+    # Its own PR only: never from a fork, never pushed or re-run by a stranger.
+    assert _blocks(workflow, DATADOG, head="someone-else/zippie")
+    assert _blocks(workflow, DATADOG, actor="someone-else", triggering=DATADOG)
+    assert _blocks(workflow, DATADOG, triggering="someone-else")
+    # Exact login: a look-alike App is still blocked.
+    assert _blocks(workflow, "datadog-bits[bot]")
 
 
-@pytest.mark.parametrize("signing", [False, True])
-def test_unknown_authors_and_the_free_lanes_are_untrusted(signing: bool) -> None:
-    for author in ("someone-else", "other-app[bot]", FREE):
-        assert not _trusted(author, signing=signing)
-        assert not _trusted(author, signing=signing, triggering=OWNER)
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_unknown_author_is_blocked(workflow: str) -> None:
+    assert _blocks(workflow, "someone-else")
+    assert _blocks(workflow, "other-app[bot]")
 
 
-def test_app_pr_is_untrusted_from_a_fork_or_an_outside_actor() -> None:
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_free_lanes_are_blocked(workflow: str) -> None:
+    assert _blocks(workflow, FREE)
+    assert _blocks(workflow, FREE, triggering=OWNER)
+
+
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_app_pr_is_blocked_from_a_fork_or_an_outside_actor(workflow: str) -> None:
     app = APPS[0]
-    assert not _trusted(app, head="someone-else/zippie")
-    assert not _trusted(app, actor="someone-else", triggering=app)
-    assert not _trusted(app, triggering="someone-else")
+    assert _blocks(workflow, app, head="someone-else/zippie")
+    assert _blocks(workflow, app, actor="someone-else", triggering=app)
+    assert _blocks(workflow, app, triggering="someone-else")
 
 
-def test_collaborators_and_loom_lanes_are_trusted_on_a_branch_of_this_repo() -> None:
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_collaborators_and_loom_lanes_still_pass(workflow: str) -> None:
     for association in ("OWNER", "MEMBER", "COLLABORATOR"):
-        assert _trusted("a-collaborator", association=association)
-        assert _trusted("a-collaborator", association=association, signing=True)
-    assert _trusted("loom-lanes[bot]")
+        assert not _blocks(workflow, "a-collaborator", association=association)
+    assert not _blocks(workflow, "loom-lanes[bot]")
 
 
 def test_a_fork_head_is_untrusted_whoever_opened_it() -> None:
