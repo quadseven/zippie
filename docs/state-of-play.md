@@ -501,6 +501,58 @@ The router's GL LAN was renumbered 2026-07-30: LAN `10.9.0.1/24`, guest
 `10.9.200.1/24` (infra#2097 site-band scheme; also unbroke the Ethernet WAN,
 which collided with an upstream GL router's identical `192.168.8.0/24`).
 
+## Kept signals for the replacement backend (#407)
+
+This slice records the minimal signal set that earns its place, ahead of the
+backend decision tracked in the private tracker. No backend-specific code
+change is made here; wiring these to whatever replaces Datadog is a later task
+under #204 once a backend is named.
+
+### Kept signals
+
+1. **Path health per link** - `custom.zippie.path.*` series emitted by
+   `travel/bond-agent/zippie/telemetry.py` (`_path_samples`), tagged with
+   `path:<name>`, `state:<state>`, `mode:<mode>`, `carrier:<carrier>`. Source:
+   the agent's own per-link probes (RTT, loss, weight, tx/rx, usage, tier,
+   membership). Reason to keep: it is the only view of an individual leg's
+   health and is what tells whether a demotion was caused by the policy layer
+   or by the radio. Path health is the signal the #774-style stall hunt depends
+   on.
+
+2. **Failover events** - `custom.zippie.addr_loss_withdrawn` (count, tagged
+   interface+path), `addr_monitor_alive` / `addr_monitor_restarts` gauges, and
+   the agent's WARNING+ log records shipped via `telemetry.DatadogLogHandler`.
+   Source: the address-loss callback in the agent (`travel/bond-agent/zippie/agent.py`)
+   and the `addr_monitor`. Reason to keep: address loss is the single event that
+   takes a link out of the bond, and it is the event a monitor must fire on; the
+   agent's own telemetry rides the bond, so this is the only channel that can
+   report its own death from inside the box.
+
+3. **Hub availability** - the hub's outside-observer reading, emitted as one
+   `router_health` structured log line per router per poll cycle by
+   `hub/hub.py` (`router_health`, `log_router_health`): `reachable`,
+   `answering`, `carrying_legs`, `config_error`. Source: the hub polling each
+   router every `POLL_INTERVAL_S` (5 s). Reason to keep: the hub sits at home
+   on mains power and wired internet, outside the thing that fails, so it is the
+   only component that can see a router vanish. Every earlier monitor asked the
+   router to report its own death and was blind to the outage it was meant to
+   catch.
+
+### Metric shape rule
+
+No kept metric carries a per-connection or per-packet tag. Tags are limited to
+the bounded, low-cardinality dimensions already in use: `path`, `state`, `mode`,
+`carrier`, `datapath`, `device`, `router`, `interface`. Per-connection or
+per-packet identifiers (flow ids, connection keys, packet sequence numbers,
+source ports) must never appear as a tag or label on any kept metric; cardinality
+there would repeat the high-cardinality telemetry the replacement backend is
+meant to avoid. This is asserted by the telemetry tests in
+`travel/bond-agent/tests/test_telemetry.py`.
+
+### Backend wiring
+
+Left for #204. This slice makes no backend-specific code change and selects no
+backend; the kept signals and their senders above are the input to that decision.
 ## Next, in order
 
 1. ~~Withdraw the route on interface address loss~~ DONE 2026-07-30, 23 ms
