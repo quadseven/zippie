@@ -1,0 +1,73 @@
+name: _route · trusted runner or hosted runner
+
+# THE ONE PLACE THAT DECIDES WHO REACHES THE SELF-HOSTED RUNNERS. Every check
+# workflow with a `pull_request` trigger calls this first and reads two
+# outputs:
+#
+#   trusted - 'true' only for a run this repo trusts (below), else 'false'.
+#   runner  - 'arc-zippie' when trusted, else 'ubuntu-latest'.
+#
+# Jobs that are plain lint and tests run on `runner`, so an untrusted pull
+# request still gets real CI, on a GitHub-hosted runner with no secrets, no
+# OIDC token and a read-only GITHUB_TOKEN. Jobs that need the mac mini, the
+# cluster or a secret run only when `trusted` is 'true' and skip otherwise.
+# test_trust_gates.py pins both the list and the routing in every workflow.
+#
+# Trusted means one of:
+#   - a push, schedule or manual dispatch (only writers can start those);
+#   - a pull request whose head is a branch of this repo (never a fork) and
+#     whose author is OWNER, MEMBER or COLLABORATOR, or loom-lanes[bot], or a
+#     fleet agent App, when the account that pushed (github.actor) and the one
+#     that started this run (github.triggering_actor, so a re-run counts) are
+#     each one of those Apps or the repo owner.
+# The signing workflows pass `signing: true` and leave out the Gemini and
+# Datadog Apps. Any other event, author or head is untrusted.
+#
+# This job itself runs on a hosted runner and never checks out the pull
+# request, so deciding costs an untrusted run nothing on the self-hosted pool.
+
+on:
+  workflow_call:
+    inputs:
+      signing:
+        description: "Leave the Gemini and Datadog Apps out of the trusted list."
+        type: boolean
+        required: false
+        default: false
+    outputs:
+      trusted:
+        description: "'true' for a trusted run, else 'false'."
+        value: ${{ jobs.route.outputs.trusted }}
+      runner:
+        description: "'arc-zippie' for a trusted run, else 'ubuntu-latest'."
+        value: ${{ jobs.route.outputs.runner }}
+
+permissions: {}
+
+jobs:
+  route:
+    name: decide
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      trusted: ${{ steps.decide.outputs.trusted }}
+      runner: ${{ steps.decide.outputs.runner }}
+    steps:
+      - name: Route trusted runs to arc-zippie, every other run to a hosted runner
+        id: decide
+        env:
+          TRUSTED: ${{ contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) || github.event.pull_request.user.login == 'loom-lanes[bot]' || (contains(fromJSON(inputs.signing && '["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]"]' || '["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.event.pull_request.user.login) && (contains(fromJSON(inputs.signing && '["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]"]' || '["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.actor) || github.actor == github.repository_owner) && (contains(fromJSON(inputs.signing && '["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]"]' || '["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.triggering_actor) || github.triggering_actor == github.repository_owner)))) }}
+        # Fails closed: anything but the exact string 'true' routes hosted.
+        run: |
+          set -euo pipefail
+          if [ "${TRUSTED:-}" = "true" ]; then
+            trusted=true
+            runner=arc-zippie
+          else
+            trusted=false
+            runner=ubuntu-latest
+          fi
+          echo "trusted=$trusted runner=$runner"
+          echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
