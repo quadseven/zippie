@@ -98,4 +98,48 @@ final class NearbyListTests: XCTestCase {
         XCTAssertEqual(NearbyLeg.edit(for: chosen), manual)
         XCTAssertTrue(LegName.isValid(NearbyLeg.name(for: chosen)))
     }
+
+    // MARK: - choosing a row really writes
+
+    /// Captures what the leg-edit client put on the wire.
+    private final class Wire: @unchecked Sendable {
+        var requests: [URLRequest] = []
+
+        func replying(_ status: Int, _ body: String) -> LegEditClient.Transport {
+            { [self] request in
+                requests.append(request)
+                let response = HTTPURLResponse(url: request.url!, statusCode: status,
+                                               httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(body.utf8), response)
+            }
+        }
+    }
+
+    /// Choosing a peer sends the manual edit through the leg-edit path.
+    ///
+    /// This is the test that fails if choosing a row stops adding the leg:
+    /// remove the `apply` call from `NearbyLeg.choose` and no request arrives.
+    func testChoosingAPeerWritesTheManualEditThroughTheLegEditPath() async throws {
+        let wire = Wire()
+        let console = URL(string: "http://192.0.2.1:8787/api/status")!
+        let client = LegEditClient(transport: wire.replying(
+            200, #"{"leg":"peer-7","applied":{"label":"Nearby peer 7","enabled":true}}"#))
+        let chosen = peer(id: 7)
+
+        let result = await NearbyLeg.choose(chosen, console: console,
+                                            token: "tok", client: client)
+
+        guard case .success(let receipt) = result else {
+            return XCTFail("expected the router's receipt, got \(result)")
+        }
+        XCTAssertEqual(receipt.leg, "peer-7")
+        let sent = try XCTUnwrap(wire.requests.first)
+        XCTAssertEqual(sent.httpMethod, "PUT")
+        XCTAssertEqual(sent.url?.absoluteString, "http://192.0.2.1:8787/api/legs/peer-7")
+        XCTAssertEqual(sent.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
+        let body = try XCTUnwrap(sent.httpBody)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? NSDictionary,
+                       try JSONSerialization.jsonObject(
+                           with: NearbyLeg.edit(for: chosen).body()) as? NSDictionary)
+    }
 }
