@@ -37,4 +37,14 @@ object AndroidManagedConfig {
         ManagedConfig.merge(RelayConfiguration.load(context), read(context))
 
     fun shouldAutoStart(context: Context): Boolean = ManagedConfig.autoStart(read(context))
+
+    /**
+     * The opt-out that holds on this phone right now, or null when it may relay.
+     * Muster's value and the owner's switch are read here, every time, so no
+     * caller can act on a stale answer (zippie#522).
+     */
+    fun optOut(context: Context): OptOut? = RelayOptOut.decide(
+        ManagedConfig.musterRelay(read(context)),
+        RelayConfiguration.contributeSwitchOn(context),
+    )
 }

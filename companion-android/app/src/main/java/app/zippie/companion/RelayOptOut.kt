@@ -56,4 +56,10 @@ object RelayOptOut {
         if (!phoneSwitchOn) return OptOut.Phone
         return null
     }
+
+    /** One line for the log: who made the choice. Never a value from muster, only the fact. */
+    fun describe(optOut: OptOut): String = when (optOut) {
+        OptOut.Muster -> "muster has this phone switched off (relay=off)"
+        OptOut.Phone -> "switched off in the app"
+    }
 }
