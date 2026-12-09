@@ -3602,7 +3602,12 @@ class BondAgent:
         # The console reaches the agent only through console.ConsoleSeam, which
         # this class satisfies as it stands (#374).
         _install_dashboard_listeners(
-            self, console.make_handler(self, device_records=self.config.dashboard_device_records)
+            self,
+            console.make_handler(
+                self,
+                device_records=self.config.dashboard_device_records,
+                rollback_state=str(Path(self.config.state_dir) / "bearer-rollback"),
+            ),
         )
 
     def stop_dashboard(self) -> None:

@@ -517,3 +517,31 @@ which collided with an upstream GL router's identical `192.168.8.0/24`).
 7. Fleet view once a second edge router exists.
 
 Tracking: the umbrella tracker issue stays open until this runs unattended in the car.
+
+## Certificate migration bearer rollback
+
+The console keeps bearer access while any router device record is marked
+`not_migrated`. After all active records are migrated, bearer access remains
+available until a local operator records a successful field proof. The local
+operator can enable the persistent rollback with a POST to
+`http://127.0.0.1:8787/api/auth/bearer-rollback` and JSON body
+`{"enabled":true}`. Disable it with `{"enabled":false}`. The control only
+accepts loopback requests; bearer acceptance and the active migration/rollback
+state are shown in `/api/status` as `bearer_rollback`. After completing and
+recording the field procedure below, mark the proof with an authenticated local
+POST to `/api/auth/bearer-rollback/proven` and body `{"proven":true}`. That
+marker persists across restart. An unmigrated active device keeps migration
+open even after proof is recorded.
+
+Field verification, required before calling rollback proven: with all active
+device records migrated and the certificate listener active, confirm a
+registered certificate write succeeds and a token write still succeeds before
+proof is recorded. On the router's local console, POST the enable body using
+the console token from the router's protected token file; confirm the response
+and `/api/status` report rollback enabled, then confirm token and certificate
+writes both succeed. Restart the agent and confirm rollback remains visible and
+enabled. POST the disable body locally and confirm token and certificate writes
+still succeed before proof. Record the date, build, and observed results here,
+then POST the proven body locally. Confirm `/api/status` reports `proven: true`,
+token writes return 401, and registered certificate writes still succeed.
+Not yet field-verified.

@@ -301,6 +301,9 @@ def test_console_authorizes_only_active_home_certificates(tmp_path):
         _record(revoked, "phone-b", status="revoked"),
         _record(foreign, "phone-c"),
     )
+    (tmp_path / "bearer-rollback").write_text(
+        json.dumps({"enabled": False, "exercised": True, "proven": True}), encoding="ascii"
+    )
     agent = _device_agent(tmp_path, ca, records)
     agent.start_dashboard()
     try:
@@ -324,9 +327,8 @@ def test_console_authorizes_only_active_home_certificates(tmp_path):
             failure = failure.reason
         assert isinstance(failure, ssl.SSLError)
         assert _announce(https, token=None, context=_client_context(active)) == 200
-        https_bearer = _announce(https, token=bearer, context=no_cert)
-        http_bearer = _announce(http, token=bearer)
-        assert https_bearer == http_bearer == 200
+        assert _announce(https, token=bearer, context=no_cert) == 401
+        assert _announce(http, token=bearer) == 401
     finally:
         agent.stop_dashboard()
 
@@ -416,6 +418,120 @@ def test_console_fails_closed_when_device_records_are_ambiguous_or_missing(tmp_p
         assert _announce(https, context=context) == 403
         _publish_records(records, active)
         assert _announce(https, context=context) == 200
+    finally:
+        agent.stop_dashboard()
+
+
+def test_local_bearer_rollback_is_authenticated_persistent_and_visible(tmp_path):
+    ca = _test_ca(tmp_path / "home")
+    client = _client(ca, "client")
+    records = tmp_path / "authorized-devices.json"
+    _publish_records(records, _record(client, "phone-a"))
+    agent = _device_agent(tmp_path, ca, records)
+    agent.start_dashboard()
+    https = f"https://127.0.0.1:{agent._https.server_address[1]}"
+    http = f"http://127.0.0.1:{agent._http.server_address[1]}"
+    context = _client_context()
+    certificate = _client_context(client)
+    try:
+        # Record completion alone cannot close migration before a field proof.
+        assert _announce(https, token=agent.console_token(), context=context) == 200
+        assert (
+            _write(https, "/api/auth/bearer-rollback/proven", {"proven": True}, context=context)
+            == 401
+        )
+        assert _announce(https, context=certificate) == 200
+        assert (
+            _write(
+                http,
+                "/api/auth/bearer-rollback",
+                {"enabled": True},
+                token=agent.console_token(),
+            )
+            == 200
+        )
+        assert _announce(https, token=agent.console_token(), context=context) == 200
+        assert _announce(http, token=agent.console_token()) == 200
+        assert _announce(https, context=certificate) == 200
+        assert _get_json(http + "/api/status")[1]["bearer_rollback"]["enabled"] is True
+    finally:
+        agent.stop_dashboard()
+
+    restarted = _device_agent(tmp_path, ca, records)
+    restarted.start_dashboard()
+    try:
+        https = f"https://127.0.0.1:{restarted._https.server_address[1]}"
+        http = f"http://127.0.0.1:{restarted._http.server_address[1]}"
+        assert _announce(https, token=restarted.console_token(), context=context) == 200
+        assert _get_json(http + "/api/status")[1]["bearer_rollback"]["enabled"] is True
+        assert _get_json(http + "/api/status")[1]["bearer_rollback"]["proven"] is False
+        assert (
+            _write(
+                https,
+                "/api/auth/bearer-rollback",
+                {"enabled": False},
+                token=restarted.console_token(),
+            )
+            == 200
+        )
+        assert _announce(https, token=restarted.console_token(), context=context) == 200
+        assert (
+            _write(
+                https,
+                "/api/auth/bearer-rollback/proven",
+                {"proven": True},
+                token=restarted.console_token(),
+            )
+            == 200
+        )
+        assert _announce(https, token=restarted.console_token(), context=context) == 401
+        assert _announce(https, context=certificate) == 200
+        assert (
+            _write(
+                http,
+                "/api/auth/bearer-rollback",
+                {"enabled": True},
+                token=restarted.console_token(),
+            )
+            == 200
+        )
+        assert _announce(https, token=restarted.console_token(), context=context) == 200
+        assert (
+            _write(
+                http,
+                "/api/auth/bearer-rollback",
+                {"enabled": False},
+                token=restarted.console_token(),
+            )
+            == 200
+        )
+        assert _announce(https, token=restarted.console_token(), context=context) == 401
+        assert _announce(https, context=certificate) == 200
+    finally:
+        restarted.stop_dashboard()
+
+
+def test_unmigrated_device_keeps_migration_bearer_acceptance(tmp_path):
+    ca = _test_ca(tmp_path / "home")
+    client = _client(ca, "client")
+    records = tmp_path / "authorized-devices.json"
+    _publish_records(records, _record(client, "phone-a", migration_status="not_migrated"))
+    agent = _device_agent(tmp_path, ca, records)
+    agent.start_dashboard()
+    try:
+        https = f"https://127.0.0.1:{agent._https.server_address[1]}"
+        http = f"http://127.0.0.1:{agent._http.server_address[1]}"
+        assert _announce(https, token=agent.console_token(), context=_client_context()) == 200
+        assert _announce(http, token=agent.console_token()) == 200
+        assert (
+            _write(
+                http,
+                "/api/auth/bearer-rollback/proven",
+                {"proven": True},
+                token=agent.console_token(),
+            )
+            == 409
+        )
     finally:
         agent.stop_dashboard()
 

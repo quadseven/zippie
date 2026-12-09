@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import ipaddress
 import json
 import logging
 import re
@@ -376,6 +377,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     seam: ConsoleSeam
     device_records: str
+    rollback_state: str
     # Which host each leg last CLAIMED, when that differed from where its
     # announce came from (#252). Only for de-duplicating the warning: a
     # phone renews every 15s and one line per renewal would bury it. Set per
@@ -424,12 +426,109 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     return f"device:{identity}"
                 self._reject(403, "client certificate is not authorized")
                 return None
-        if legacy_pairing or _token_matches(
-            self.headers.get("Authorization"), self.seam.console_token()
+        if legacy_pairing or (
+            self._bearer_enabled()
+            and _token_matches(self.headers.get("Authorization"), self.seam.console_token())
         ):
             return self.client_address[0]
         self._reject(401, "bad or missing bearer token")
         return None
+
+    def _records_migrated(self) -> bool:
+        if not self.device_records:
+            return False
+        try:
+            snapshot = json.loads(Path(self.device_records).read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return False
+        if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+            return False
+        devices = snapshot.get("devices")
+        if not isinstance(devices, list) or not devices:
+            return False
+        active = False
+        for record in devices:
+            if not isinstance(record, dict):
+                return False
+            if record.get("status") not in ("active", "revoked"):
+                return False
+            if record.get("migration_status") not in ("migrated", "not_migrated"):
+                return False
+            if record["status"] == "active":
+                active = True
+                if record["migration_status"] != "migrated":
+                    return False
+        return active
+
+    def _rollback_status(self) -> dict[str, bool]:
+        if not self.rollback_state:
+            return {"enabled": False, "exercised": False, "proven": False}
+        try:
+            state = json.loads(Path(self.rollback_state).read_text(encoding="ascii"))
+        except FileNotFoundError:
+            return {"enabled": False, "exercised": False, "proven": False}
+        except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+            log.warning("console could not read bearer rollback state: %s", exc)
+            return {"enabled": False, "exercised": False, "proven": False}
+        if not isinstance(state, dict):
+            return {"enabled": False, "exercised": False, "proven": False}
+        return {
+            "enabled": state.get("enabled") is True,
+            "exercised": state.get("exercised") is True,
+            "proven": state.get("proven") is True,
+        }
+
+    def _rollback_enabled(self) -> bool:
+        return self._rollback_status()["enabled"]
+
+    def _rollback_proven(self) -> bool:
+        return self._rollback_status()["proven"]
+
+    def _migration_active(self) -> bool:
+        return not (self._records_migrated() and self._rollback_proven())
+
+    def _bearer_enabled(self) -> bool:
+        return self._migration_active() or self._rollback_enabled()
+
+    def _set_bearer_rollback(self, *, proven: bool = False) -> None:
+        try:
+            local = ipaddress.ip_address(self.client_address[0]).is_loopback
+        except ValueError:
+            local = False
+        if not local or not _token_matches(
+            self.headers.get("Authorization"), self.seam.console_token()
+        ):
+            self._reject(401, "local operator authentication required")
+            return
+        if not self.rollback_state:
+            self._reject(503, "local bearer rollback is not configured")
+            return
+        current = self._rollback_status()
+        if proven and not self._records_migrated():
+            self._reject(409, "device records do not show migration complete")
+            return
+        if proven and not current["exercised"]:
+            self._reject(409, "bearer rollback has not been enabled")
+            return
+        body = self._json_body()
+        field = "proven" if proven else "enabled"
+        if (
+            body is None
+            or set(body) != {field}
+            or not isinstance(body[field], bool)
+            or (proven and not body[field])
+        ):
+            self._reject(400, f"{field} must be a boolean")
+            return
+        state = Path(self.rollback_state)
+        state.parent.mkdir(parents=True, exist_ok=True)
+        current[field] = body[field]
+        if field == "enabled" and body[field]:
+            current["exercised"] = True
+        temporary = state.with_suffix(".new")
+        temporary.write_text(json.dumps(current) + "\n", encoding="ascii")
+        temporary.replace(state)
+        self._ok_json({"bearer_rollback": current})
 
     def _json_body(self) -> dict | None:
         try:
@@ -446,6 +545,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if parsed.path == "/api/auth/bearer-rollback":
+            self._set_bearer_rollback()
+            return
+        if parsed.path == "/api/auth/bearer-rollback/proven":
+            self._set_bearer_rollback(proven=True)
+            return
         if parsed.path == "/api/legs/pair":
             actor = self._write_actor(legacy_pairing=True)
             if actor is not None:
@@ -713,7 +818,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._serve_dashboard()
             return
         if parsed.path == "/api/status":
-            self._ok_json(self.seam.status_dict())
+            status = self.seam.status_dict()
+            rollback = self._rollback_status()
+            migration_active = not (self._records_migrated() and rollback["proven"])
+            status["bearer_rollback"] = {
+                **rollback,
+                "migration_active": migration_active,
+                "bearer_enabled": migration_active or rollback["enabled"],
+            }
+            self._ok_json(status)
             return
         if parsed.path == "/api/series":
             self._series(parsed.query)
@@ -745,10 +858,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._ok_json(self.seam.series_payload(since))
 
 
-def make_handler(seam: ConsoleSeam, *, device_records: str = "") -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    seam: ConsoleSeam, *, device_records: str = "", rollback_state: str = ""
+) -> type[BaseHTTPRequestHandler]:
     """A request handler class bound to `seam`, shared by every listener."""
     return type(
         "Handler",
         (ConsoleHandler,),
-        {"seam": seam, "claimed_hosts": {}, "device_records": device_records},
+        {
+            "seam": seam,
+            "claimed_hosts": {},
+            "device_records": device_records,
+            "rollback_state": rollback_state,
+        },
     )
