@@ -25,7 +25,6 @@ from zippie import (
     shaper,
     status_doc,
     telemetry,
-    tunnel,
     wifi,
     # Re-exported: tests patch station_info as agent.wifi_uci, and the roster's
     # real host adapter reads that same module at call time.
@@ -50,7 +49,7 @@ from zippie.models import (
     PolicyConfig,
 )
 from zippie.pairing import PairingRequests
-from zippie.route_tunnels import RouteTunnels
+from zippie.route_tunnels import PinResult, RouteTunnels, TunnelReady
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, UsageStore
 from zippie.leg_roster import DynamicChange, LegRoster
@@ -578,7 +577,6 @@ class BondAgent:
         )
         # Route-loss recovery renews are cooldown-guarded per interface so a
         # flapping upstream cannot turn into a DHCP renew storm.
-        self._renew_last: dict[str, float] = {}
         self._renew_cooldown_s = 30.0
         # The tick can escalate to a bounce. Its state is separate from the
         # monitor thread's renews.
@@ -753,8 +751,9 @@ class BondAgent:
         if not legs:
             return
         best = max(legs, key=lambda p: p.effective_weight)
-        gw = self._default_gw(best.interface)
-        if not net.pin_host_route(home_ip, best.interface, gw):
+        gateway = self._default_gw(best.interface)
+        result = self._route_tunnels.pin_packet_endpoint(home_ip, best, gateway)
+        if not result.pinned:
             log.warning("could not pin %s via %s", home_ip, best.interface)
 
     def _packet_datapath_delivering(self) -> bool:
@@ -975,21 +974,25 @@ class BondAgent:
         mtu = self._packet_mtu()
         _, run = self._state_paths()
         conf = run / f"{PACKET_IFACE}.conf"
-        net.write_wg_config(
-            str(conf),
-            private_key=priv,
-            address=addr,
-            dns=self.config.home.dns,
-            peer_public_key=self.config.home.server_public_key,
-            endpoint=f"127.0.0.1:{self.config.policy.transport_port}",
-            allowed_ips=self.config.home.allowed_ips,
-            keepalive=self.config.home.persistent_keepalive,
-            mtu=mtu,
-            table="off",
-            fwmark=None,
-        )
         try:
-            started = tunnel.bring_up_if_needed(conf, PACKET_IFACE, address=addr, mtu=mtu)
+            started = self._route_tunnels.ensure_packet_tunnel(
+                conf,
+                address=addr,
+                mtu=mtu,
+                tunnel_ip=self.config.home.tunnel_ip,
+                settings={
+                    "private_key": priv,
+                    "address": addr,
+                    "dns": self.config.home.dns,
+                    "peer_public_key": self.config.home.server_public_key,
+                    "endpoint": f"127.0.0.1:{self.config.policy.transport_port}",
+                    "allowed_ips": self.config.home.allowed_ips,
+                    "keepalive": self.config.home.persistent_keepalive,
+                    "mtu": mtu,
+                    "table": "off",
+                    "fwmark": None,
+                },
+            )
         except net.NetError as exc:
             log.error("packet-mode tunnel %s failed to come up: %s", PACKET_IFACE, exc)
             raise
@@ -999,14 +1002,8 @@ class BondAgent:
             # no matter what uci says. Never raises - the bond coming up
             # matters more than the queue on it.
             self._ensure_bond_shaped()
-        # The prover must reach the far tunnel address BEFORE the default
-        # route exists - that is the whole point of proving first. A /32 for
-        # the tunnel-inside address via the tunnel device is safe at any time:
-        # it routes nothing a client uses, only the evidence traffic.
-        net.run_or_dry(
-            ["ip", "route", "replace", f"{self.config.home.tunnel_ip}/32", "dev", PACKET_IFACE],
-            check=False,
-        )
+        # The prover's evidence route is installed by the lifecycle adapter,
+        # before this method can make pbz0 the default route.
         # ON CHANGE ONLY, for the same reason - the other half of #87's spam.
         # That the nexthop exists is the design; that it MOVED is news.
         nexthop = (PACKET_IFACE, self.config.policy.transport_port)
@@ -1310,21 +1307,24 @@ class BondAgent:
         return self._resolve_home_ip() or host
 
     def _ensure_path_tunnel(self, idx: int, path: PathRuntime, host: str) -> None:
-        self._route_tunnels.reconcile_leg(
+        ready = self._route_tunnels.ensure_leg(
             idx,
             path,
             host,
             wg_iface=self._wg_iface(path),
             conf_path=self._conf_path,
             tear_down=self._teardown_path,
-            pin_endpoint=self._pin_endpoint_route,
         )
+        if ready is not None:
+            self._pin_endpoint_route(ready.endpoint, ready.path, ready.index)
 
     def _pin_endpoint_route(self, host: str, path: PathRuntime, idx: int) -> None:
-        self._route_tunnels.pin_endpoint(host, path, idx)
+        pinned = self._route_tunnels.pin_endpoint(TunnelReady(host, path, idx))
+        if not pinned.pinned and pinned.gateway is None:
+            self._route_tunnels.heal_uplink(pinned)
 
     def _heal_uplink(self, ifname: str) -> None:
-        self._route_tunnels.heal_uplink(ifname)
+        self._route_tunnels.heal_uplink(PinResult(ifname, False))
 
     @property
     def _heal_state(self) -> dict[str, dict]:
@@ -1360,14 +1360,13 @@ class BondAgent:
         br-lan, tailscale0) are ignored.
         """
         with self._lock:
-            affected = [p for p in self.paths if p.interface == ifname]
-            for p in affected:
-                p.interface = None
-                p.state = PathState.DOWN
-                p.effective_weight = 0
-                p.rtt_ms = None
-                p.loss_pct = 100.0
-                p.last_error = f"uplink {ifname} lost its address"
+            loss = self._route_tunnels.withdraw_uplink(
+                self.paths,
+                ifname,
+                route_lost=False,
+                forget_activity=self.activity.forget,
+            )
+            affected = loss.paths
         if not affected:
             return
         log.warning(
@@ -1411,21 +1410,13 @@ class BondAgent:
         `ifup wan` recoveries on 2026-07-30).
         """
         with self._lock:
-            affected = [
-                p for p in self.paths if p.interface == ifname and p.state != PathState.DOWN
-            ]
-            for p in affected:
-                p.interface = None
-                p.state = PathState.DOWN
-                p.effective_weight = 0
-                p.rtt_ms = None
-                p.loss_pct = 100.0
-                p.last_error = f"uplink {ifname} lost its default route"
-                # Without this, stale rx-counter movement keeps the re-bound
-                # path DEGRADED-carrying for the activity grace window and
-                # masks the dead route (gauntlet round 2, 2026-07-30).
-                if p.wg_iface:
-                    self.activity.forget(p.wg_iface)
+            loss = self._route_tunnels.withdraw_uplink(
+                self.paths,
+                ifname,
+                route_lost=True,
+                forget_activity=self.activity.forget,
+            )
+            affected = loss.paths
         if not affected:
             return
         log.warning(
@@ -1444,10 +1435,7 @@ class BondAgent:
                 self._install_default_route(hops)
             except net.NetError as exc:
                 log.error("failed to reroute after route loss: %s", exc)
-        now = time.monotonic()
-        if now - self._renew_last.get(ifname, -1e9) >= self._renew_cooldown_s:
-            self._renew_last[ifname] = now
-            net.netifd_renew(ifname)
+        self._route_tunnels.renew_lost_route(loss)
         self.telemetry.emit_count(
             "route_loss_withdrawn",
             1,
