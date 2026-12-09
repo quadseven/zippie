@@ -61,6 +61,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// because the lease must be renewed for as long as the RELAY runs, which
     /// outlives the app.
     private let announcer = LegAnnouncer()
+    /// Resolves the phone's ISP name over the cellular uplink and feeds it to
+    /// the announcement lease. Refreshes on its own timer so a slow or failed
+    /// DNS lookup never delays the announce cadence.
+    private let resolver = ISPIdentityResolver(
+        interface: LiveInterfaces.resolved().cellular ?? "")
 
     /// The last verdict this process logged. Touched only from the heartbeat
     /// Task, which is the single writer, so no lock: adding one here would
@@ -237,8 +242,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     // and answers nothing - the exact phantom announcing exists
                     // to remove.
                     if let announce = config.announceConfig {
+                        // Refresh the ISP name on its own timer, independent of
+                        // the announce cadence. The first announce may omit
+                        // isp_name until the first lookup lands.
+                        resolver.start()
                         await self.announcer.start(announce,
-                                                   address: { LocalAddress.wifiIPv4() }) { outcome in
+                                                   address: { LocalAddress.wifiIPv4() },
+                                                   ispName: { self.resolver.ispName }) { outcome in
                             switch outcome {
                             case let .announced(lease):
                                 Self.log.log("announced as a leg, lease \(lease, privacy: .public)s")
@@ -374,6 +384,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if case let .contribute(config, _) = resolveInstalledTunnel(),
            let announce = config.announceConfig {
             Task { await announcer.stop(announce) }
+            resolver.stop()
         }
         heartbeat?.cancel()
         heartbeat = nil

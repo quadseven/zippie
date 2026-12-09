@@ -65,20 +65,27 @@ public actor LegAnnouncer {
 
     /// One announcement. `address` is this phone's own LAN address; nil means
     /// we are not on a local network and there is nothing to announce.
-    public func announce(_ config: Config, address: String?) async -> Outcome {
+    /// `ispName` is the optional provider name for the phone's public IP; it is
+    /// sent only when available, never delaying this announcement.
+    public func announce(_ config: Config, address: String?, ispName: String? = nil)
+        async -> Outcome
+    {
         guard config.isUsable else { return .refused("announcer is not configured") }
         guard let address, !address.isEmpty else {
             // NOT AN ERROR. Off a local network there is no address the router
             // could dial, and announcing a wrong one is worse than silence.
             return .refused("no local address to announce")
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "name": config.name,
             "host": address,
             "port": Int(config.listenPort),
             "label": config.label,
             "lease_s": Self.leaseSeconds,
         ]
+        if let ispName, !ispName.isEmpty {
+            body["isp_name"] = ispName
+        }
         return await post("/api/legs/announce", body, config)
     }
 
@@ -125,13 +132,18 @@ public actor LegAnnouncer {
     // MARK: - keeping the lease alive
 
     /// Announce now, then keep renewing until stopped.
-    public func start(_ config: Config, address: @escaping @Sendable () -> String?,
+    /// `ispName` is read from cache on every renewal, so DNS never blocks the
+    /// announce cadence.
+    public func start(_ config: Config,
+                      address: @escaping @Sendable () -> String?,
+                      ispName: @escaping () -> String? = nil,
                       report: (@Sendable (Outcome) -> Void)? = nil) {
         renewTask?.cancel()
         renewTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                let outcome = await self.announce(config, address: address())
+                let outcome = await self.announce(
+                    config, address: address(), ispName: ispName?())
                 report?(outcome)
                 try? await Task.sleep(nanoseconds: UInt64(Self.renewInterval * 1_000_000_000))
             }
