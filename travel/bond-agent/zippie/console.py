@@ -28,7 +28,7 @@ from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
 from zippie.config import validate_dashboard_tls
-from zippie.dynamic import DynamicLegs, announce_host
+from zippie.dynamic import DynamicLegs, announce_host, withdraw_reason
 from zippie.models import AgentConfig
 from zippie.pairing import PairingRequests
 
@@ -475,14 +475,20 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         if parsed.path.endswith("withdraw"):
             name = str(body.get("name") or "")
+            # The reason is optional and only ever logged and echoed (zippie#522).
+            reason = withdraw_reason(body.get("reason"))
             gone = self.seam.dynamic.withdraw(name)
             log.info(
-                "leg withdrawn name=%r existed=%s by=%s",
+                "leg withdrawn name=%r existed=%s reason=%s by=%s",
                 name or "<unnamed>",
                 gone,
+                reason or "none",
                 actor,
             )
-            payload = json.dumps({"leg": name, "withdrawn": gone}).encode()
+            answer: dict[str, Any] = {"leg": name, "withdrawn": gone}
+            if reason is not None:
+                answer["reason"] = reason
+            payload = json.dumps(answer).encode()
             self._ok(payload)
             return
 

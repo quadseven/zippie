@@ -399,3 +399,45 @@ def test_status_and_roster_compress_when_gzip_accepted(fake, monkeypatch):
         assert plain_status == 200
         assert "content-encoding" not in plain_headers
         assert json.loads(plain_body) == expected
+
+
+def test_a_withdraw_says_why_when_the_phone_knows(fake):
+    seam, base = fake
+    status, _ = _call(
+        base,
+        "POST",
+        "/api/legs/announce",
+        {"name": "phone", "host": PHONE_HOST, "port": 51999},
+        token="fake-token",
+    )
+    assert status == 200
+    status, body = _call(
+        base,
+        "POST",
+        "/api/legs/withdraw",
+        {"name": "phone", "reason": "off_by_choice"},
+        token="fake-token",
+    )
+    assert (status, body) == (200, {"leg": "phone", "withdrawn": True, "reason": "off_by_choice"})
+    assert seam.dynamic.remaining("phone") is None
+
+
+def test_an_unknown_withdraw_reason_is_dropped_and_the_leg_still_leaves(fake):
+    seam, base = fake
+    status, _ = _call(
+        base,
+        "POST",
+        "/api/legs/announce",
+        {"name": "phone", "host": PHONE_HOST, "port": 51999},
+        token="fake-token",
+    )
+    assert status == 200
+    status, body = _call(
+        base,
+        "POST",
+        "/api/legs/withdraw",
+        {"name": "phone", "reason": "failed_radio"},
+        token="fake-token",
+    )
+    assert (status, body) == (200, {"leg": "phone", "withdrawn": True})
+    assert seam.dynamic.remaining("phone") is None
