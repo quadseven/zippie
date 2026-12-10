@@ -117,12 +117,9 @@ name: Deploy - k8s-oke manifests
 #        ordinary repo activity surfaces a dead cron, not just the cron itself.
 #     3. It CANNOT catch total silence on a repo nobody touches: if neither the
 #        schedule nor a push ever runs, nothing evaluates the check. Closing
-#        that needs an off-repo observer. The estate already has one -
-#        `gha-metrics-emitter` in quadseven/infra emits
-#        `gha.workflow_run.count{repo,workflow,event}` to Datadog every minute
-#        - but its ORG_REPOS_DEFAULT does not list zippie (verified
-#        2026-08-09), so there is no zippie data to build a no-data monitor on.
-#        Adding zippie there plus a Datadog monitor is infra-side work.
+#        that needs an off-repo observer, and none exists: Datadog is off
+#        estate-wide, so no workflow-run gauge is sent for zippie and no
+#        no-data monitor watches this reconcile. Case 3 stays an open gap.
 #
 #   GitHub also DISABLES a repo's scheduled workflows after 60 days with no
 #   repository activity, and emails the owner when it does. zippie pushed on
@@ -179,26 +176,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Fail-closed trust gate, mirroring check.agent-tests.yml. No checkout:
-  # evaluates PR author trust only, so nothing untrusted runs on a self-hosted
-  # runner.
-  guard:
-    name: trust gate (collaborator-only on self-hosted)
-    runs-on: arc-zippie
-    timeout-minutes: 2
-    steps:
-      - name: "Block untrusted (non-collaborator) PRs on self-hosted runner"
-        if: ${{ github.event_name == 'pull_request' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && github.event.pull_request.user.login != 'loom-lanes[bot]' }}
-        run: |
-          echo "::error::PR validation restricted to repo collaborators."
-          exit 1
+  # Every job here is trusted-only: the deploy holds an OIDC role and the
+  # cluster, so an untrusted pull request skips this workflow outright.
+  route:
+    # Trusted runs get arc-zippie, every other run a hosted runner with no
+    # secrets. _route.yml holds the only copy of the trusted list.
+    name: trust route
+    uses: ./.github/workflows/_route.yml
+    permissions: {}
 
   # The watchdog on the schedule itself (#38). Deliberately a SEPARATE job with
   # no `needs:` on deploy, in either direction: a broken deploy must not hide a
   # dead cron, and a dead cron must not block the reconcile that would have
   # fixed the cluster. It reports red on its own.
   #
-  # No `needs: guard`: this job never runs on a pull_request, so the code it
+  # No `needs: route`: this job never runs on a pull_request, so the code it
   # checks out is always the default branch's and there is nothing untrusted
   # for the trust gate to gate. It reads two API endpoints with a read-only
   # token and touches no cluster.
@@ -243,7 +235,8 @@ jobs:
   # file missing from configMapGenerator, or unparseable YAML - before it
   # reaches main, where the apply is automatic.
   render:
-    needs: guard
+    needs: route
+    if: ${{ needs.route.outputs.trusted == 'true' }}
     name: render manifests (no cluster)
     runs-on: arc-zippie
     timeout-minutes: 10
@@ -374,9 +367,9 @@ jobs:
     # main only. workflow_dispatch also lands here (a dispatch on main emits
     # the same `ref:refs/heads/main` sub the role trusts); `preview: true`
     # stops after the diff.
-    if: github.event_name != 'pull_request'
+    if: ${{ github.event_name != 'pull_request' && needs.route.outputs.trusted == 'true' }}
     # An unrenderable manifest must never reach an apply.
-    needs: [guard, render]
+    needs: [route, render]
     name: diff then apply against k8s-oke
     runs-on: arc-zippie
     timeout-minutes: 30
@@ -444,21 +437,10 @@ jobs:
           #               on every scheduled reconcile whether anything
           #               changed or not (#38).
           # mode=dispatch NEVER applied by a push, and NEVER by the schedule.
-          #               zippie-clienthome is dispatch-only because its
-          #               committed `zippie-clienthome-clients` ConfigMap is a
-          #               PLACEHOLDER (`clients.json: []`) and the manifest
-          #               says so: real client keys are provisioned out of
-          #               band. Auto-applying it would overwrite live pairing
-          #               state with an empty list the first time anyone
-          #               touched that directory - and a schedule would do it
-          #               again every six hours. Its image IS published now
-          #               (#110) and the manifest pins a digest, but the pod
-          #               still could not start: the GHCR package is private,
-          #               and nothing has granted this namespace a pull secret
-          #               for it. See #17.
-          #               Apply it deliberately, via workflow_dispatch with
-          #               target=zippie-clienthome, once it has a Secret
-          #               instead of a placeholder.
+          #               Applied only via workflow_dispatch with target=<name>.
+          #               No row uses it today; zippie-clienthome did until
+          #               its committed placeholder client list was replaced
+          #               by the out-of-band Secret it now mounts (#361).
           #
           # ONE table, read two ways: spec_for() looks a single name up, and
           # the scheduled reconcile enumerates the auto rows FROM THE SAME
@@ -493,8 +475,8 @@ jobs:
             # has changed. So the schedule does not look at the diff at all: it
             # plans every auto row, every time. Non-auto rows are not even
             # candidates here - the mode gate below is a second line, not the
-            # first, so a bug in it still cannot make the schedule apply
-            # zippie-clienthome.
+            # first, so a bug in it still cannot make the schedule apply a
+            # dispatch-only target.
             CANDIDATES=$(printf '%s\n' "$TABLE" | awk '$2 == "auto" { print $1 }')
             SOURCE=schedule
             EXCLUDED=$(printf '%s\n' "$TABLE" | awk '$2 != "auto" { printf "%s ", $1 }')
@@ -530,7 +512,7 @@ jobs:
               continue
             fi
             if [ "$mode" = "dispatch" ] && [ "$SOURCE" != "explicit" ]; then
-              echo "::warning::$name is dispatch-only and was NOT applied. Its committed clients.json is a placeholder that would overwrite live pairing state. Apply it deliberately: workflow_dispatch with target=$name."
+              echo "::warning::$name is dispatch-only and was NOT applied. Apply it deliberately: workflow_dispatch with target=$name."
               continue
             fi
             if [ ! -e "$path" ]; then

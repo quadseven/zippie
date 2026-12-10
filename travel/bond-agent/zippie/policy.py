@@ -384,6 +384,12 @@ def free_leg_is_carrying(paths: list[PathRuntime]) -> bool:
     * `rx_bytes > 0` - it had `tx +102, rx +0`. Bytes leaving prove only that
       this end tried; bytes ARRIVING prove the far end is really there. Tonight's
       #278 was precisely a leg with healthy tx and rx pinned at zero.
+
+    Received bytes are a lifetime proof within the current counter source, not
+    a requirement for movement in the latest sample. An idle free leg stays
+    eligible while probes still classify it UP; a transport restart or removed
+    link clears that proof. Recent movement is used separately for warnings
+    about metered legs still carrying traffic.
     """
     for p in paths:
         if COST_RANK.get(p.effective_cost_class, 3) != COST_RANK[CostClass.FREE]:

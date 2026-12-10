@@ -152,6 +152,16 @@ data class RelayConfiguration(
         private const val KEY_CONSOLE_URL = "consoleUrl"
         private const val KEY_DAILY_BUDGET = "dailyBudgetBytes"
         private const val KEY_MONTHLY_BUDGET = "monthlyBudgetBytes"
+
+        /** The owner's "Contribute to Zippie" switch (zippie#522). Absent means on, so a
+         *  phone that has never seen the switch relays exactly as it always has. */
+        private const val KEY_CONTRIBUTE = "contribute"
+
+        fun contributeSwitchOn(context: Context): Boolean = prefs(context).getBoolean(KEY_CONTRIBUTE, true)
+
+        fun setContributeSwitch(context: Context, on: Boolean) {
+            prefs(context).edit().putBoolean(KEY_CONTRIBUTE, on).apply()
+        }
         /** LegName.KEY, restated so this file does not depend on that object. */
         private const val LEG_NAME_KEY = "legName"
 

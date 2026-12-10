@@ -96,6 +96,15 @@ sealed class RelayVerdict {
     /** Local sends exist, but the console read failed, so the router's view is unknown. */
     object RouterUnreachable : RelayVerdict()
 
+    /**
+     * Switched off by choice, by the owner in the app or by muster (zippie#522).
+     *
+     * NOT [Off], and NOT [Paused]. Off means nothing has been started yet; this
+     * is a decision that stays made, so the screen must say so, and nothing
+     * downstream may read it as a failed or unreachable phone.
+     */
+    data class OffByChoice(val source: OptOut) : RelayVerdict()
+
     object Carrying : RelayVerdict()
 
     /** The line at the top of the screen and the notification title. */
@@ -119,6 +128,7 @@ sealed class RelayVerdict {
             RouterUnreachable -> "Sending, router not reachable"
             Carrying -> "Carrying"
             is BatteryOptimizationRestricted -> "Battery optimization restricted"
+            is OffByChoice -> "Off by choice"
         }
 
     /** The sentence under it, naming which router when a name is known.
@@ -178,6 +188,14 @@ sealed class RelayVerdict {
                     "landed."
             RouterUnreachable -> "$who could not be reached for a status check."
             is BatteryOptimizationRestricted -> reason
+            is OffByChoice -> when (source) {
+                OptOut.Muster ->
+                    "Muster has switched this phone off, so it is not relaying. " +
+                        "The switch in the app cannot turn it back on."
+                OptOut.Phone ->
+                    "This phone is switched off in the app, so it is not relaying. " +
+                        "Switch Contribute to Zippie on to lend its cellular to the bond."
+            }
             Carrying -> "This phone's cellular is part of the bond."
         }
     }
@@ -222,7 +240,14 @@ sealed class RelayVerdict {
              */
             routerSeesNothing: Boolean = false,
             routerReachable: Boolean = true,
+            /**
+             * The opt-out that holds right now (see [OptOut]). Read FIRST: a
+             * phone switched off by choice reads that, whatever its report says,
+             * because a stopped or stale report is not a reason to look broken.
+             */
+            optOut: OptOut? = null,
         ): RelayVerdict {
+            optOut?.let { return OffByChoice(it) }
             if (report == null) return Off
             if (report.isStale(nowMs)) return NotReporting
 
@@ -289,6 +314,8 @@ sealed class RelayVerdict {
             NotForwarding("up: no route to host"),
             RouterQuiet(40_000),
             BatteryOptimizationRestricted("Android may freeze this relay while the screen is off."),
+            OffByChoice(OptOut.Phone),
+            OffByChoice(OptOut.Muster),
             Carrying,
         )
     }
