@@ -44,7 +44,12 @@ sealed class AutoStartDecision {
             alreadyRunning: Boolean,
             hasUsableConfig: Boolean,
             budgetAllowed: Boolean = true,
+            /** Off by choice (zippie#522). Checked before everything else: a switched-off
+             *  phone starts nothing, whatever the rest of the configuration says. */
+            optedOut: OptOut? = null,
         ): AutoStartDecision = when {
+            optedOut != null ->
+                Stand("opted out: ${RelayOptOut.describe(optedOut)}")
             // NOT "the user has not said no". A phone must never begin relaying
             // because a key was missing - ManagedConfig.autoStart already
             // defaults absent to false and this preserves that.

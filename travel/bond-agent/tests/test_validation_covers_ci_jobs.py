@@ -30,7 +30,7 @@ COVERED = {
 # Jobs the contract does not run, each with the reason. Shrink this, never grow
 # it without a reason a reviewer accepts.
 NOT_IN_LANE = {
-    "trust gate": "guard jobs only decide who may run CI; nothing to run",
+    "trust route": "route jobs only pick the runner for CI; nothing to run",
     "changes": "path filter job; produces outputs only",
     "cadence": "asserts a schedule is firing; needs the GitHub API",
     "leak-scan": "reusable scan of the pull request text; needs the GitHub API",

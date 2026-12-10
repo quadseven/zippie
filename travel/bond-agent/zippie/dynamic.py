@@ -47,6 +47,18 @@ def is_leg_name(name: str) -> bool:
     return bool(_NAME_RE.match(name or ""))
 
 
+# WHY A LEG LEFT, when the phone says so (zippie#522). A phone switched off by its
+# owner or by muster says goodbye with reason "off_by_choice". This is an allow-list:
+# the reason is only ever logged and echoed back, so an unknown one is dropped rather
+# than trusted. A leg that left by choice is not a failed path, and nothing here wakes it.
+WITHDRAW_REASONS = frozenset({"off_by_choice"})
+
+
+def withdraw_reason(value: object) -> str | None:
+    """The reason a phone gave for its goodbye, or None when it gave none this router knows."""
+    return value if isinstance(value, str) and value in WITHDRAW_REASONS else None
+
+
 @dataclass
 class DynamicLeg:
     name: str

@@ -1,13 +1,18 @@
-"""In packet mode the transport's per-link totals are the legs' byte counters (#488).
+"""Packet-mode counter regression cases, including unreadable transport totals."""
 
-Packet mode has no per-leg WireGuard interface, so nothing wrote
-`tx_bytes`/`rx_bytes` there, `free_leg_is_carrying` could never be true, and the
-metered-leg damping (#258) and the metered-while-free warning (#324) were inert
-on the datapath the router ships with.
-"""
+from types import SimpleNamespace
 
 from zippie import policy
-from zippie.models import CostClass, PathConfig, PathMatch, PathRuntime, PathState, PolicyConfig
+
+from zippie.models import (
+    CostClass,
+    Datapath,
+    PathConfig,
+    PathMatch,
+    PathRuntime,
+    PathState,
+    PolicyConfig,
+)
 
 
 class _Transport:
@@ -29,6 +34,7 @@ def _agent_with(counts, paths):
     from zippie import agent as agent_mod
 
     a = object.__new__(agent_mod.BondAgent)
+    a.config = SimpleNamespace(policy=PolicyConfig(datapath=Datapath.PACKET))
     a.paths = paths
     a._transport = _Transport(counts)
     a._transport_ids = {p.name: i for i, p in enumerate(paths)}
@@ -61,13 +67,13 @@ def test_a_free_leg_that_only_sends_is_not():
 
 def test_unreadable_totals_leave_the_leg_as_it_was():
     wire = _path("wire", CostClass.FREE)
-    wire.rx_bytes = 7
+    wire.tx_bytes, wire.rx_bytes = 11, 7
     _agent_with(RuntimeError("no counters"), [wire]).sample_counters()
-    assert wire.rx_bytes == 7
+    assert (wire.tx_bytes, wire.rx_bytes) == (11, 7)
 
 
 def test_a_metered_leg_is_damped_once_the_free_leg_has_received():
-    """The weighting effect this turns on in packet mode."""
+    """The weighting effect supplied by the base-branch routing fix."""
     wire = _path("wire", CostClass.FREE)
     phone = _path("phone", CostClass.METERED)
     cfg = PolicyConfig()
@@ -79,3 +85,11 @@ def test_a_metered_leg_is_damped_once_the_free_leg_has_received():
     after = policy.effective_weight(phone, cfg, free_leg_carrying=carrying)
     assert carrying
     assert after < before
+
+
+def test_removed_link_loses_stale_receive_proof():
+    wire = _path("wire", CostClass.FREE)
+    wire.tx_bytes, wire.rx_bytes = 11, 7
+    _agent_with({}, [wire]).sample_counters()
+    assert (wire.tx_bytes, wire.rx_bytes) == (0, 0)
+    assert not policy.free_leg_is_carrying([wire])

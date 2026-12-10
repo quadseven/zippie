@@ -94,7 +94,10 @@ def cmd_down(args: argparse.Namespace) -> int:
     except Exception:
         net.clear_link_tables([0x6400 + i for i in range(8)], [100 + i for i in range(8)])
     try:
+        from zippie.bootstrap_probe import clear_probe_artifacts
+
         net.clear_firewall()
+        clear_probe_artifacts()
     except Exception as exc:
         failures.append(f"firewall cleanup: {exc}")
 

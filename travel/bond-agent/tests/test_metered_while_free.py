@@ -6,7 +6,8 @@ import pytest
 
 from zippie.agent import BondAgent
 from zippie.config import parse_config
-from zippie.models import PathState
+from zippie.models import Datapath, PathState
+from zippie.policy import free_leg_is_carrying
 
 # ── helper to capture log lines ─────────────────────────────────────────────
 
@@ -63,6 +64,7 @@ def test_metered_while_free_appears_when_free_leg_is_healthy(agent_with_paths, c
         for path in agent_with_paths.paths:
             if path.name == "cell":
                 path.rx_bytes = 1024  # metered leg has bytes
+                path.rx_bps = 8192.0  # and moved some since the last pass
             if path.name == "wan":
                 path.rx_bytes = 4096  # free leg has rx bytes, handshaked
                 path.never_handshaked = False
@@ -104,6 +106,7 @@ def test_metered_while_free_warning_logged_once_when_set_changes(
     for path in agent_with_paths.paths:
         if path.name == "cell":
             path.rx_bytes = 1024  # metered leg has bytes
+            path.rx_bps = 8192.0  # moved since the last pass
         if path.name == "wan":
             path.rx_bytes = 4096  # free leg has rx bytes, handshaked
             path.never_handshaked = False
@@ -148,6 +151,7 @@ def test_metered_while_free_no_warning_when_free_leg_not_carrying(agent_with_pat
             path.never_handshaked = True
         if path.name == "cell":
             path.rx_bytes = 1024  # metered leg still has bytes
+            path.rx_bps = 8192.0
     with caplog.at_level(logging.WARNING, logger="zippie.agent"):
         agent_with_paths.apply_policy()
     metered_warnings = [
@@ -156,3 +160,128 @@ def test_metered_while_free_no_warning_when_free_leg_not_carrying(agent_with_pat
     assert len(metered_warnings) == 0, (
         "Expected no metered_while_free warning when free leg is not carrying"
     )
+
+
+def _counters(monkeypatch, readings):
+    """Fake only the sysfs read: `readings` is {iface: (tx_bytes, rx_bytes)}."""
+    monkeypatch.setattr(
+        "zippie.counters.read_counter",
+        lambda iface, field: readings[iface][0 if field == "tx_bytes" else 1],
+    )
+
+
+def test_a_metered_leg_idle_since_the_last_pass_is_not_listed(agent_with_paths, monkeypatch):
+    """The byte counters are lifetime totals. A metered leg that carried once and
+    then moved nothing has not "moved bytes in the pass"."""
+    now = {"value": 100.0}
+    agent_with_paths.config.policy.datapath = Datapath.ROUTE
+    monkeypatch.setattr("zippie.counters.time.monotonic", lambda: now["value"])
+    for path in agent_with_paths.paths:
+        path.wg_iface = "wg-" + path.name
+    readings = {"wg-cell": (5000, 9000), "wg-wan": (1000, 2000)}
+    _counters(monkeypatch, readings)
+
+    def one_pass():
+        now["value"] += 1.0
+        agent_with_paths.sample_counters()
+        for path in agent_with_paths.paths:
+            path.state, path.never_handshaked = PathState.UP, False
+        agent_with_paths.apply_policy()
+        return agent_with_paths.status_dict()["metered_while_free"]
+
+    one_pass()  # first sample: no interval yet
+    readings.update({"wg-cell": (6000, 9500), "wg-wan": (1500, 2600)})
+    assert one_pass() == ["cell"]  # the metered leg moved bytes in this pass
+    readings.update({"wg-wan": (1900, 3300)})  # only the free leg moves now
+    assert one_pass() == []
+
+
+class _Transport:
+    """The packet transport's per-link counters: pid -> (tx_bytes, rx_bytes)."""
+
+    def __init__(self):
+        self.totals = {1: (5000, 9000), 2: (1000, 2000)}
+
+    def link_bytes(self):
+        return dict(self.totals)
+
+
+def test_packet_mode_rates_from_the_usage_ledger_reach_the_policy(agent_with_paths, monkeypatch):
+    """Transport totals prove the free leg; the ledger supplies recent rates."""
+    now = {"value": 100.0}
+    monkeypatch.setattr("zippie.agent.time.monotonic", lambda: now["value"])
+    agent = agent_with_paths
+    monkeypatch.setattr(agent, "_packet_datapath_delivering", lambda: False)
+    transport = _Transport()
+    agent._transport = transport
+    agent._transport_ids = {"cell": 1, "wan": 2}
+
+    def one_pass():
+        now["value"] += 5.0
+        agent.sample_counters()
+        for path in agent.paths:
+            assert path.wg_iface is None
+            path.state, path.never_handshaked = PathState.UP, False
+        agent.apply_policy()
+        assert free_leg_is_carrying(agent.paths)
+        assert (
+            next(path for path in agent.paths if path.name == "wan").rx_bytes
+            == transport.totals[2][1]
+        )
+        # status_dict() needs a whole transport; read what the pass recorded.
+        listed = sorted(agent._metered_while_free_last)
+        # After the pass, as run() does.
+        agent.accumulate_usage()
+        return listed
+
+    assert one_pass() == []  # no rate yet
+    transport.totals = {1: (6000, 9500), 2: (1500, 2600)}
+    one_pass()  # the ledger now holds a rate for both legs
+    assert one_pass() == ["cell"]
+    # The metered leg stops; one interval later it is no longer listed.
+    transport.totals = {1: (6000, 9500), 2: (1900, 3300)}
+    one_pass()
+    assert one_pass() == []
+
+
+def test_packet_transport_receive_damps_metered_but_send_only_does_not(
+    agent_with_paths, monkeypatch
+):
+    agent = agent_with_paths
+    monkeypatch.setattr(agent, "_packet_datapath_delivering", lambda: False)
+    transport = _Transport()
+    agent._transport = transport
+    agent._transport_ids = {"cell": 1, "wan": 2}
+    cell, wan = agent.paths
+    for path in agent.paths:
+        path.never_handshaked = False
+
+    # Sending alone is no proof of a working free path.
+    transport.totals[2] = (1000, 0)
+    agent.sample_counters()
+    agent.apply_policy()
+    undamped = cell.effective_weight
+    assert wan.tx_bytes == 1000 and wan.rx_bytes == 0
+    assert not free_leg_is_carrying(agent.paths)
+
+    # One received packet proves the path and reduces the metered share.
+    transport.totals[2] = (1000, 2000)
+    agent.sample_counters()
+    agent.apply_policy()
+    damped = cell.effective_weight
+    assert free_leg_is_carrying(agent.paths)
+    assert 0 < damped < undamped
+    assert wan.effective_weight > damped
+
+    # Carrying uses lifetime received bytes while the path remains UP.
+    agent.sample_counters()
+    agent.apply_policy()
+    assert cell.effective_weight == damped
+
+    # A removed transport link must not retain its old receive proof.
+    del transport.totals[2]
+    agent.sample_counters()
+    agent.apply_policy()
+    assert wan.rx_bytes == 0
+    assert not free_leg_is_carrying(agent.paths)
+    assert cell.effective_weight > damped
