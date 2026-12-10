@@ -82,6 +82,18 @@ def find_last_reconcile(
     return None
 
 
+def current_run_is_fresh_proof(event: str | None, deploy_result: str | None) -> bool:
+    """A scheduled run whose reconcile job just succeeded proves the cron fires.
+
+    Without this the first scheduled run after an outage cannot go green: the
+    history it reads is all older than the limit, and the run is excluded from
+    its own evidence, so the check fails in the very run that recovered. Only
+    the `schedule` event counts, because a push or dispatch deploy plans just
+    the changed targets and is not a full reconcile.
+    """
+    return event == "schedule" and deploy_result == "success"
+
+
 def age_hours(run: dict[str, Any], now: datetime) -> float:
     """Hours between a run's creation and `now`.
 
@@ -130,6 +142,15 @@ def main() -> int:
     token = os.environ["RECONCILE_TOKEN"]
     limit = float(os.environ["MAX_AGE_HOURS"])
     current = os.environ.get("GITHUB_RUN_ID")
+
+    if current_run_is_fresh_proof(
+        os.environ.get("GITHUB_EVENT_NAME"), os.environ.get("DEPLOY_RESULT")
+    ):
+        print(
+            "::notice::reconcile is alive - this scheduled run's own reconcile "
+            "job succeeded"
+        )
+        return 0
 
     completed = _api(
         f"/repos/{repo}/actions/workflows/{workflow}/runs"
