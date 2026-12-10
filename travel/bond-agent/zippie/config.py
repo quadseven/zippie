@@ -292,6 +292,7 @@ def parse_config(
         standdown_rtt_ms=float(policy_raw.get("standdown_rtt_ms", 500.0)),
         standdown_enter_after_s=float(policy_raw.get("standdown_enter_after_s", 5.0)),
         standdown_recover_after_s=float(policy_raw.get("standdown_recover_after_s", 30.0)),
+        bootstrap_connectivity_probe=bool(policy_raw.get("bootstrap_connectivity_probe", True)),
     )
 
     paths: list[PathConfig] = []

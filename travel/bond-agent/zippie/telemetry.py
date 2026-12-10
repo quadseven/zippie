@@ -517,10 +517,9 @@ def _path_samples(
         )
     # THE RAW BYTES USAGE IS DERIVED FROM, per leg.
     #
-    # In packet mode there is no per-leg wg interface, so tx_bytes/rx_bytes read
-    # 0 for every leg and path.tx_bps is None - the whole per-leg volume picture
-    # goes dark in the mode the travel router actually runs. Only the transport knows which
-    # link a frame left on, and these are its counters. Published raw because
+    # In packet mode there is no per-leg wg interface. sample_counters copies
+    # the transport's per-link totals into tx_bytes/rx_bytes; link_tx_bytes and
+    # link_rx_bytes expose that same source in the status document. Published raw because
     # the first version of the accounting recorded a 30 MB transfer as 100 KB
     # and there was no way to tell the counter from the delta arithmetic.
     #

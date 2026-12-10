@@ -83,54 +83,65 @@ def test_classifier_matches_the_lane_contract():
     assert f"grep -qE '{_android_re()}'" in contract
 
 
-def test_mac_mini_is_gated_on_the_classifier_and_the_trust_gate():
-    gate = "if: ${{ needs.changes.outputs.android == 'true' }}"
-    guard = _job("guard")
+def test_mac_mini_is_gated_on_the_classifier_and_the_trust_route():
+    gate = "if: ${{ needs.route.outputs.trusted == 'true' && needs.changes.outputs.android == 'true' }}"
     unit = _job("unit")
-    assert "needs: changes" in guard and gate in guard
-    assert "needs: [changes, guard]" in unit and gate in unit
+    assert "needs: [route, changes]" in unit and gate in unit
     assert "mac-mini" in unit
-    # The classifier never checks out or runs PR code: it runs before the gate.
+    # The classifier never checks out or runs PR code, and runs on the routed
+    # runner, so an untrusted PR never reaches arc-zippie for it.
     changes = _job("changes")
     assert "actions/checkout" not in changes
-    assert "runs-on: arc-zippie" in changes and "needs:" not in changes
+    assert (
+        "runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}"
+        in changes
+    )
+    assert "needs: route" in changes
 
 
 def test_verdict_always_runs_on_linux_under_its_exact_name():
     verdict = _job("verdict")
     assert "    name: android verdict\n" in verdict
     assert "if: ${{ always() }}" in verdict
-    assert "needs: [changes, guard, unit]" in verdict
-    assert "runs-on: arc-zippie" in verdict
+    assert "needs: [route, changes, unit]" in verdict
+    assert (
+        "runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}"
+        in verdict
+    )
 
 
 @pytest.mark.parametrize(
-    "changes, android, guard, unit, passes",
+    "changes, android, trusted, unit, passes",
     [
-        # Unrelated PR: logged skip.
-        ("success", "false", "skipped", "skipped", True),
+        # Unrelated PR: logged skip, whoever opened it.
+        ("success", "false", "true", "skipped", True),
+        ("success", "false", "false", "skipped", True),
         # Android PR from a trusted author with green tests.
-        ("success", "true", "success", "success", True),
-        # Untrusted author touching android: the gate fails, unit is skipped.
-        ("success", "true", "failure", "skipped", False),
-        ("success", "true", "success", "failure", False),
-        ("success", "true", "success", "cancelled", False),
-        ("success", "true", "skipped", "skipped", False),
+        ("success", "true", "true", "success", True),
+        # Untrusted author touching android: unit is skipped, verdict fails.
+        ("success", "true", "false", "skipped", False),
+        ("success", "true", "false", "success", False),
+        ("success", "true", "", "skipped", False),
+        ("success", "true", "true", "failure", False),
+        ("success", "true", "true", "cancelled", False),
+        ("success", "true", "true", "skipped", False),
         # Classifier could not compute the diff: fail closed.
-        ("failure", "", "skipped", "skipped", False),
-        ("cancelled", "", "skipped", "skipped", False),
-        ("success", "", "skipped", "skipped", False),
-        ("success", "maybe", "success", "success", False),
+        ("failure", "", "true", "skipped", False),
+        ("cancelled", "", "true", "skipped", False),
+        ("success", "", "true", "skipped", False),
+        ("success", "maybe", "true", "success", False),
     ],
 )
-def test_verdict_passes_only_on_a_real_pass_or_a_logged_skip(changes, android, guard, unit, passes):
+def test_verdict_passes_only_on_a_real_pass_or_a_logged_skip(
+    changes, android, trusted, unit, passes
+):
     result = subprocess.run(
         ["/bin/bash", "-c", _verdict_script()],
         env={
             **os.environ,
             "CHANGES": changes,
             "ANDROID": android,
-            "GUARD": guard,
+            "TRUSTED": trusted,
             "UNIT": unit,
         },
         capture_output=True,

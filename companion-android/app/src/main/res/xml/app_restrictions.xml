@@ -66,4 +66,13 @@
         android:restrictionType="bool"
         android:defaultValue="false" />
 
+    <!-- zippie#522. Only "off" acts: it takes this phone out of relaying and
+         the phone cannot switch it back on. Absent leaves the owner's switch
+         in charge, and "on" never turns a switched-off phone back on. -->
+    <restriction
+        android:key="relay"
+        android:title="@string/mc_relay_title"
+        android:description="@string/mc_relay_desc"
+        android:restrictionType="string" />
+
 </restrictions>

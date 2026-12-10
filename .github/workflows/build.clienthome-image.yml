@@ -3,11 +3,9 @@ name: Build - clienthome image
 # Builds AND PUBLISHES zippie-clienthome. Replaces check.clienthome-image.yml,
 # which built the image and threw it away.
 #
-# THIS DOES NOT DEPLOY ANYTHING. zippie-clienthome is `dispatch` in
-# deploy/oke/targets.tsv on purpose - its committed ConfigMap is a placeholder
-# (`clients.json: []`) and auto-applying it would overwrite live pairing state
-# with an empty list. Publishing an image is not deploying it; nothing here
-# touches the cluster.
+# THIS DOES NOT DEPLOY ANYTHING. Publishing an image is not deploying it;
+# nothing here touches the cluster. The deploy is deploy.oke-manifests.yml,
+# which applies the manifest's digest pin once it reaches main.
 #
 # WHERE IT PUBLISHES, AND WHY IT IS NOT registry.ts.example-home.invalid
 # ------------------------------------------------------------------
@@ -383,8 +381,8 @@ jobs:
           if [ "$pinned" != "$PUBLISHED" ]; then
             # FATAL ON main, ADVISORY ON A PULL REQUEST.
             #
-            # The pin is consumed at DEPLOY time and zippie-clienthome is
-            # dispatch-only, so a mismatch on a feature branch is not a fault -
+            # The pin is consumed at DEPLOY time, from main, so a mismatch on
+            # a feature branch is not a fault -
             # it is the ordinary state of any commit that changed the datapath
             # and has not yet been given the digest its own build produced.
             #

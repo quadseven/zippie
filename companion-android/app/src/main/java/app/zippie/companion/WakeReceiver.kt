@@ -44,6 +44,13 @@ class WakeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
 
+        // OFF BY CHOICE (zippie#522). A phone switched off does no wake work at all,
+        // not even the config mirror below. The debounce above stays first and costs nothing.
+        AndroidManagedConfig.optOut(app)?.let { optOut ->
+            BootLog.record(app, TAG, "wake: ignored - ${RelayOptOut.describe(optOut)}")
+            return
+        }
+
         // The door is unguarded (see the manifest for why the obvious guard is
         // platform-signed and unsatisfiable by any MDM). This is what stops it
         // being a way to spend somebody's battery: the work behind it is
@@ -81,6 +88,7 @@ class WakeReceiver : BroadcastReceiver() {
         val cfg = AndroidManagedConfig.effectiveConfig(app)
         val decision = AutoStartDecision.decide(
             managedAutoStart = AndroidManagedConfig.shouldAutoStart(app),
+            optedOut = AndroidManagedConfig.optOut(app),
             alreadyRunning = RelayStatusStore.report.value != null,
             hasUsableConfig = cfg.consoleLanHost.isNotBlank(),
         )
