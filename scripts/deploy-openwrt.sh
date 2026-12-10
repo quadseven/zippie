@@ -32,6 +32,10 @@
 #                                                 no longer has
 #   scripts/deploy-openwrt.sh <host> --allow-dirty
 #   scripts/deploy-openwrt.sh <host> --no-pretest-rollback
+#   scripts/deploy-openwrt.sh <host> --identity FILE   a freshly flashed router
+#                                                 has no identity values to
+#                                                 preserve; see
+#                                                 docs/rebuild-from-clean-openwrt.md
 #
 # THIS RESTARTS THE BOND on a live travel router. Do not run it against a
 # router someone is currently driving behind.
@@ -62,9 +66,16 @@ ALLOW_DIRTY=0
 # once with a rescue that fired and could not be seen (2026-08-29). Opting out
 # is for a human at the router who can reach it if it goes dark.
 PRETEST=1
+# A file carrying the identity values the repo scrubs, for a router that has
+# none of its own to preserve: one freshly flashed from stock OpenWrt. Same TOML
+# shape as the live config (server_public_key, endpoint, optional lan_endpoints).
+IDENTITY_FILE=""
 
-for arg in "$@"; do
+while [[ $# -gt 0 ]]; do
+  arg="$1"; shift
   case "${arg}" in
+    --identity) [[ $# -gt 0 ]] || { echo "--identity needs a file" >&2; exit 2; }
+                IDENTITY_FILE="$1"; shift ;;
     --dry-run)     DRY_RUN=1 ;;
     --prune)       PRUNE=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
@@ -75,14 +86,22 @@ for arg in "$@"; do
 done
 
 if [[ -z "${HOST}" ]]; then
-  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback]" >&2
+  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE]" >&2
   exit 2
 fi
 
 # What the router needs beyond the agent package itself. Named here rather than
 # in a human's memory: the 2026-08-16 outage was one unrun `enable`, and the only
 # durable fix for "somebody forgets a step" is that the step is in the script.
-REQUIRED_PKGS="${REQUIRED_PKGS:-python3-pynacl curl tailscale}"
+#
+# The list lives in travel/gl-mt3000/packages.list so that the first-boot script
+# that prepares a freshly flashed router installs the same set. Comments and
+# blank lines are skipped.
+PACKAGES_LIST="${REPO_ROOT}/travel/gl-mt3000/packages.list"
+if [[ -z "${REQUIRED_PKGS:-}" ]]; then
+  [[ -f "${PACKAGES_LIST}" ]] || { echo "missing ${PACKAGES_LIST}" >&2; exit 2; }
+  REQUIRED_PKGS="$(grep -vE '^[[:space:]]*(#|$)' "${PACKAGES_LIST}" | tr '\n' ' ')"
+fi
 
 # Shell helpers that live in /etc/zippie. The watchdog is in here, so a stale
 # copy is a router that tears itself down for the wrong reason.
@@ -102,7 +121,10 @@ HELPER_SCRIPTS=(watchdog.sh lan-guard.sh lan-health.sh config-snapshot.sh
 # md5 is spelled differently on macOS and Linux, and this script is run from
 # both a laptop and a CI runner.
 md5_of() {
-  if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | cut -d' ' -f1
+  # RUN IT, NOT JUST FIND IT: a Mac can carry a leftover md5sum built for the
+  # wrong CPU ("Bad CPU type in executable"), which `command -v` reports as
+  # present. Found by the stock-OpenWrt rebuild proof.
+  if md5sum /dev/null >/dev/null 2>&1; then md5sum "$1" | cut -d' ' -f1
   else md5 -q "$1"; fi
 }
 
@@ -110,14 +132,19 @@ md5_of() {
 # same bytes (`config_fingerprint` in agent.py uses hashlib.sha256), because the
 # stamp written here is compared against it to decide `config_matches_deploy`.
 sha256_of() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  if sha256sum /dev/null >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
   else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
 
-ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes "root@${HOST}" "$@"; }
+# ZIPPIE_SSH_OPTS adds ssh options (a port, a key, a known-hosts file) for a
+# target that is not reachable as a bare host on port 22, such as the stock
+# OpenWrt container that docs/rebuild-from-clean-openwrt.md proves this script
+# against. Word-split on purpose; empty means no extra options.
+read -r -a SSH_EXTRA <<< "${ZIPPIE_SSH_OPTS:-}"
+ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTRA[@]}"} "root@${HOST}" "$@"; }
 
 # --------------------------------------------------------------- identify it
 # A deploy you cannot name later is how the drift started. The commit is
@@ -223,6 +250,15 @@ trap 'rm -f "${RENDERED_CONFIG}" "${LIVE_CONFIG}" "${STAMP_LOCAL}"' EXIT
 # An empty file is legitimate - a router that has never had a config - and the
 # renderer below says so per field rather than guessing.
 ssh_run "cat ${REMOTE_CONFIG} 2>/dev/null" > "${LIVE_CONFIG}" || true
+# A clean router has nothing to preserve, so the operator supplies the values
+# from their own secret store. An explicit file wins over the router's copy:
+# naming it is a deliberate act, and a router that already has real values does
+# not need it.
+if [[ -n "${IDENTITY_FILE}" ]]; then
+  [[ -f "${IDENTITY_FILE}" ]] || die "--identity ${IDENTITY_FILE}: no such file. NOTHING was sent."
+  cp "${IDENTITY_FILE}" "${LIVE_CONFIG}"
+  echo "  identity values taken from the --identity file, not from the router"
+fi
 
 say "rendering the router's own identity into the config"
 # `set -e` would exit on a failing renderer BEFORE the die below could say
@@ -462,6 +498,16 @@ fi
 # `date -d "+N minutes"`; it fails, and a crontab line built from the empty
 # result comes out malformed - the real example was `2: * * * /tmp/rollback.sh`,
 # which cron accepts silently and never fires.
+# A FRESHLY FLASHED ROUTER HAS NO PYTHON, and the rollback below is armed with
+# it. Found by running this script against stock OpenWrt (zippie rebuild proof):
+# it died at "could not compute a rollback time" with the router untouched,
+# which is safe but names the wrong problem. This script installs the packages
+# near its end, so a clean router needs scripts/openwrt-first-boot.sh first.
+ssh_run "command -v python3 >/dev/null" \
+  || die "python3 is not installed on ${HOST}. A freshly flashed router needs
+  scripts/openwrt-first-boot.sh base <host> first (docs/rebuild-from-clean-openwrt.md).
+  NOTHING has been changed."
+
 ROLLBACK_MIN="${ZIPPIE_ROLLBACK_MINUTES:-10}"
 # How far ahead the PRE-TEST schedules its deliberate firing. Two minutes, not
 # one: an entry written at hh:mm:59 for hh:mm+1 is a race, and losing it would
@@ -569,7 +615,7 @@ snapshot_for_rollback
 # restart-once.sh ships alongside it and for the same reason: both have to be
 # on the router BEFORE anything is stopped, because both are launched by cron
 # after the ssh session is already gone.
-tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh \
+COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh \
   | ssh_run "tar -C /etc/zippie -xf - && chmod +x /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh && chown root:root /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh" \
   || die "could not install the rollback script. NOTHING has been changed."
 
@@ -655,18 +701,31 @@ if [[ "${PRETEST}" -eq 1 ]]; then
   # to support: not "the script exited", but "the agent came back and the box is
   # still on the network". It is asked over the same ssh path the deploy uses,
   # so a router that answers this answers the deploy too.
-  back=""
-  for _attempt in 1 2 3 4 5 6 7 8 9 10; do
-    back="$(ssh_run "wget -q -O - ${STATUS_URL} 2>/dev/null" | head -c 1 || true)"
-    [[ -n "${back}" ]] && break
-    sleep 3
-  done
-  [[ -n "${back}" ]] \
-    || die "the rollback fired and the agent did not come back within 30s. The
+  # A FIRST INSTALL HAS NO AGENT TO COME BACK. A freshly flashed router has no
+  # package and no init script, so the restore has nothing to restart and
+  # "the agent answered" can never be true. Found by running this script
+  # against stock OpenWrt (zippie rebuild proof): everything above - cron
+  # firing, the marker, logread, the self-disarm - passed, and this one check
+  # then refused a deploy that had nothing wrong with it. Skipped only when
+  # there was demonstrably no agent to restore, and said out loud.
+  if ssh_run "[ -x /etc/init.d/zippie ] && [ -d ${REMOTE_PKG} ]"; then
+    back=""
+    for _attempt in 1 2 3 4 5 6 7 8 9 10; do
+      back="$(ssh_run "wget -q -O - ${STATUS_URL} 2>/dev/null" | head -c 1 || true)"
+      [[ -n "${back}" ]] && break
+      sleep 3
+    done
+    [[ -n "${back}" ]] \
+      || die "the rollback fired and the agent did not come back within 30s. The
   fallback this deploy depends on is the thing that is broken, so NOTHING has
   been changed. Recover the agent by hand before deploying:
       ssh root@${HOST} '/etc/init.d/zippie status; logread | tail -40'"
-  echo "  agent answered after the restore - the rollback path works on this router"
+    echo "  agent answered after the restore - the rollback path works on this router"
+  else
+    echo "  first install: there is no agent on this router to restore, so the"
+    echo "  restart half of the pre-test is skipped (cron, marker, logread and"
+    echo "  self-disarm above were still proven)"
+  fi
 
   # ------------------------------------------------------------------ RE-ARM
   # The firing disarmed the cron line and the restore is done, so from here the
@@ -733,6 +792,32 @@ echo "  match"
 # becomes a dead bond.
 ssh_run "PYTHONPATH=${REMOTE_ROOT} python3 -c 'import zippie.agent, zippie.telemetry'" \
   || die "the deployed package does not import. Agent NOT restarted."
+
+# THE BOOT SERVICE AND THE WRAPPER GO IN BEFORE THE RESTART, NOT AFTER IT. A
+# router that already runs the agent has both, so installing them late looked
+# harmless for as long as every deploy was an update. On a freshly flashed router
+# the restart below has no `/etc/init.d/zippie` to start and no `/usr/bin/zippie`
+# for it to call: found by running this script against stock OpenWrt (zippie
+# rebuild proof), where the agent never started and the verification timed out.
+say "installing the boot service and wrapper"
+# The boot service is part of the router package. A stale init script can
+# bypass safe mode even when the Python package and helpers match the repo.
+INIT_SRC="${REPO_ROOT}/travel/gl-mt3000/zippie.init"
+[[ -f "${INIT_SRC}" ]] || die "missing ${INIT_SRC}"
+ssh_run "cat > /etc/init.d/zippie && chmod +x /etc/init.d/zippie" < "${INIT_SRC}" \
+  || die "could not write /etc/init.d/zippie"
+want=$(md5_of "${INIT_SRC}")
+got=$(ssh_run "md5sum /etc/init.d/zippie 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] || die "/etc/init.d/zippie differs after copy"
+echo "  init script: ${got}"
+
+# The wrapper. `/usr/bin/zippie` is what the init script and every operator
+# invocation actually call.
+if [[ -f "${REPO_ROOT}/travel/gl-mt3000/zippie.wrapper" ]]; then
+  ssh_run "cat > /usr/bin/zippie && chmod +x /usr/bin/zippie" \
+    < "${REPO_ROOT}/travel/gl-mt3000/zippie.wrapper" || die "could not write /usr/bin/zippie"
+  echo "  /usr/bin/zippie installed"
+fi
 
 # ------------------------------------------------------------ the config file
 # THE CONFIG IS PART OF THE DEPLOY. It was not until #228, and that cost was not
@@ -959,24 +1044,6 @@ for f in "${HELPER_SCRIPTS[@]}"; do
   echo "  ${f}: ${got}"
 done
 
-# The boot service is part of the router package. A stale init script can
-# bypass safe mode even when the Python package and helpers match the repo.
-INIT_SRC="${REPO_ROOT}/travel/gl-mt3000/zippie.init"
-[[ -f "${INIT_SRC}" ]] || die "missing ${INIT_SRC}"
-ssh_run "cat > /etc/init.d/zippie && chmod +x /etc/init.d/zippie" < "${INIT_SRC}" \
-  || die "could not write /etc/init.d/zippie"
-want=$(md5_of "${INIT_SRC}")
-got=$(ssh_run "md5sum /etc/init.d/zippie 2>/dev/null | cut -d' ' -f1")
-[[ "${want}" == "${got}" ]] || die "/etc/init.d/zippie differs after copy"
-echo "  init script: ${got}"
-
-# The wrapper. `/usr/bin/zippie` is what the init script and every operator
-# invocation actually call.
-if [[ -f "${REPO_ROOT}/travel/gl-mt3000/zippie.wrapper" ]]; then
-  ssh_run "cat > /usr/bin/zippie && chmod +x /usr/bin/zippie" \
-    < "${REPO_ROOT}/travel/gl-mt3000/zippie.wrapper" || die "could not write /usr/bin/zippie"
-  echo "  /usr/bin/zippie installed"
-fi
 
 # Web root guard against TESTKEY / throwaway APKs (zippie#241).
 # A TESTKEY APK in /www previously reached production handsets over HTTP.
@@ -1027,16 +1094,30 @@ echo "  $(ssh_run "ls /etc/rc.d/ | grep zippie | tr '\n' ' '")"
 # self-severing shape that took the router down twice on 2026-08-24. The setting
 # waits for a restart that somebody else causes.
 say "pinning the wireless BSSID (no reload - it applies at the next radio restart)"
-ssh_run "uci set wireless.mt798111.random_bssid=0
-         uci set wireless.mt798112.random_bssid=0
-         uci commit wireless"
+# ONLY THE RADIOS THAT EXIST. The names below are the vendor firmware's. A router
+# running stock OpenWrt names its radios differently and, on that firmware, has
+# no wireless config at all until the radios are first configured, so setting
+# the option blind died with "uci: Entry not found" (found by running this
+# script against stock OpenWrt, where there are no radios whatever). A radio
+# that is not there is reported and skipped; the BSSID question is then a live
+# check on the real hardware, listed in docs/rebuild-from-clean-openwrt.md.
+bssid_radios=0
 for radio in mt798111 mt798112; do
+  if ! ssh_run "uci -q get wireless.${radio} >/dev/null"; then
+    echo "  ${radio}: no such radio on this router, skipped"
+    continue
+  fi
+  ssh_run "uci set wireless.${radio}.random_bssid=0 && uci commit wireless" \
+    || die "could not set wireless.${radio}.random_bssid"
   got="$(ssh_run "uci -q get wireless.${radio}.random_bssid" || true)"
   [[ "${got}" == "0" ]] \
     || die "wireless.${radio}.random_bssid is '${got}', not 0 - the radio will take a
     new BSSID on every boot and the relay phones may not auto-rejoin (#293)."
   echo "  ${radio}.random_bssid: 0"
+  bssid_radios=$((bssid_radios + 1))
 done
+[[ "${bssid_radios}" -gt 0 ]] \
+  || echo "  no radio matched: the BSSID is NOT pinned on this router (see the rebuild runbook)"
 
 # SQM. A shaper on the bond, so a download cannot bury a DNS lookup.
 #
@@ -1147,10 +1228,10 @@ done
 # create. What matters is that the operator SEES it now rather than discovering
 # it in ninety days when a certificate lapses.
 say "proving muster-refresh.sh can actually run"
-muster_before=$(ssh_run "wc -c < /etc/zippie/state/muster-refresh.log 2>/dev/null || echo 0")
+muster_before=$(ssh_run "[ -f /etc/zippie/state/muster-refresh.log ] && wc -c < /etc/zippie/state/muster-refresh.log || echo 0")
 muster_rc=0
 ssh_run "/etc/zippie/muster-refresh.sh" >/dev/null 2>&1 || muster_rc=$?
-muster_after=$(ssh_run "wc -c < /etc/zippie/state/muster-refresh.log 2>/dev/null || echo 0")
+muster_after=$(ssh_run "[ -f /etc/zippie/state/muster-refresh.log ] && wc -c < /etc/zippie/state/muster-refresh.log || echo 0")
 muster_said=$(ssh_run "tail -1 /etc/zippie/state/muster-refresh.log 2>/dev/null" || true)
 if ssh_run "[ -f /etc/zippie/muster/device.crt ]"; then
   if [[ "${muster_after}" -gt "${muster_before}" ]]; then
@@ -1173,6 +1254,40 @@ else
   echo "  muster-refresh: installed and scheduled; this router is not enrolled yet,
     so it will exit immediately every hour until it is. See docs/adr/0023."
 fi
+
+# --------------------------------------------- do the configured legs exist here?
+# A config can parse, install, and run, and still name interfaces this router
+# does not have. That is exactly what a router flashed from stock OpenWrt does to
+# a config written against the vendor firmware, whose station interfaces have
+# vendor-specific names: the agent starts, /api/status answers, and the leg never
+# binds. Found by running this script against stock OpenWrt. NOT FATAL, because a
+# leg whose radio is not up yet is also normal at this moment; LOUD, because
+# nothing else says it.
+say "checking the configured legs against the router's interfaces"
+LEG_IFACES="$(python3 - "${CONFIG_SRC}" <<'LEGS'
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+with open(sys.argv[1], "rb") as fh:
+    cfg = tomllib.load(fh)
+for path in cfg.get("paths", []):
+    match = path.get("match") or {}
+    if match.get("type") == "interface" and match.get("interface"):
+        print(path.get("name", "?"), match["interface"])
+LEGS
+)"
+ROUTER_IFACES="$(ssh_run "ip -o link show | cut -d: -f2 | tr -d ' ' | cut -d@ -f1" || true)"
+while read -r leg_name leg_iface; do
+  [[ -z "${leg_name}" ]] && continue
+  if grep -qx "${leg_iface}" <<< "${ROUTER_IFACES}"; then
+    echo "  ${leg_name}: ${leg_iface} exists"
+  else
+    echo "  WARNING: leg '${leg_name}' matches interface '${leg_iface}', which this router does not have."
+    echo "           The agent runs and the leg will never bind. Compare: ip -br link; iwinfo"
+  fi
+done <<< "${LEG_IFACES}"
 
 # ------------------------------------------------------------ disarm the switch
 # ONLY HERE. Everything above has proven the running agent is the one just
