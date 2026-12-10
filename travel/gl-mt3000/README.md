@@ -46,6 +46,11 @@ connections. Zippie's multi-tunnel mode exists to avoid exactly that.
 
 ## Full Zippie multipath on OpenWrt
 
+Starting from a router flashed with stock OpenWrt, or rebuilding one after a
+wipe? Use [docs/rebuild-from-clean-openwrt.md](../../docs/rebuild-from-clean-openwrt.md):
+pinned image, first-boot script, deploy, and a repeatable proof. The steps below
+describe the vendor firmware this directory was first written against.
+
 ### 1. Enable SSH, then install packages
 
 This exact set was installed and verified on the live device 2026-07-27
