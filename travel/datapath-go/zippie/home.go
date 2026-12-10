@@ -25,7 +25,7 @@ type HomeConfig struct {
 	// Listen is the REDIRECT TARGET, not the public port. Inbound frames
 	// arrive at a public port and are DNAT'd here; binding the public port
 	// directly receives nothing, because firewalld on that node only passes
-	// unsolicited UDP carrying `ct status dnat` (infra#2134).
+	// unsolicited UDP carrying `ct status dnat`.
 	Listen *net.UDPAddr
 	// Local is the loopback socket facing the real wg server.
 	Local *net.UDPAddr

@@ -970,7 +970,7 @@ def clear_firewall() -> None:
 # dongle for hours on 2026-07-27), while a bare delete removes whichever
 # default happens to be best -- including netifd's, which strands the box with
 # no way back in. Observed live: the router became unreachable and needed a
-# physical power-cycle (infra#2065).
+# physical power-cycle.
 ZIPPIE_ROUTE_METRIC = 1
 
 

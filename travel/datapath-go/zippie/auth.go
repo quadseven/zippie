@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// Authenticating the BOND (infra#2172), as opposed to a phone client.
+// Authenticating the BOND, as opposed to a phone client.
 //
 // THE ATTACK THIS CLOSES. The datapath listens on a public UDP port and a
 // v2 frame is accepted on the strength of two magic bytes, a version byte and

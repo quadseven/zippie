@@ -36,7 +36,7 @@ import (
 )
 
 // clientSpec is one paired phone. Provisioned out of band until the pairing
-// ceremony exists (infra#2251) - which is a UX gap, not a security one: the
+// ceremony exists - which is a UX gap, not a security one: the
 // key is a real credential either way.
 type clientSpec struct {
 	ID   uint32 `json:"id"`

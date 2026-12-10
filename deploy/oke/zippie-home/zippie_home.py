@@ -168,7 +168,7 @@ def reconcile_env_into_meta(meta: dict[str, Any]) -> list[str]:
     regenerates the server keypair and invalidates every provisioned client
     bundle, and nine peers across three clients are provisioned. Configuration
     has to be changeable without going anywhere near key material, which is the
-    same reason infra#2048 moved the conf re-render into `up`.
+    same reason an earlier change moved the conf re-render into `up`.
 
     ABSENT OR EMPTY MEANS "LEAVE IT ALONE", never "use the default". `init`
     takes --ports with an argparse default, so a pod started without the
@@ -282,7 +282,7 @@ def _write_redirect_script(
     ports are NOT in firewalld's open list, so the ONLY reason inbound bond
     traffic is delivered at all is that REDIRECT is a DNAT and trips that third
     rule. Remove the redirect and the port goes dark while every iptables
-    counter still says the packet arrived (infra#2134, epic #2112).
+    counter still says the packet arrived.
 
     Do not "simplify" this by opening the port in firewalld instead: its nft
     table carries the nftables owner flag, so even root gets `Operation not
@@ -312,7 +312,7 @@ def _write_redirect_script(
         "# place, and because iptables matches in order and the old rule sits",
         "# earlier, the old target kept winning: the new listener bound",
         "# successfully and received nothing. Seen live on the 51902 51900 ->",
-        "# 51931 switch (infra#2112). So every rule for a managed port is purged",
+        "# 51931 switch. So every rule for a managed port is purged",
         "# first, making this script declarative about the ports it owns.",
         "purge_port() {",
         "  local p=$1 n",
@@ -411,7 +411,7 @@ def _write_server_conf(
     The interface stanza is DERIVED from server.json and is therefore
     disposable; hand edits to it are discarded, which is the point - it means a
     template change can reach an initialised install without `init --force`,
-    and `--force` REKEYS (infra#2048).
+    and `--force` REKEYS.
 
     keep_peers decides what happens to the [Peer] blocks, and the two callers
     genuinely differ:
@@ -749,7 +749,7 @@ def cmd_up(_args: argparse.Namespace) -> int:
     # wire in one restart instead of two (#36).
     _apply_env_config(meta_path, meta)
 
-    # Re-render the interface stanza from server.json on EVERY up (infra#2048).
+    # Re-render the interface stanza from server.json on EVERY up.
     # init writes the conf once and returns early forever after, so before this
     # a changed ListenPort, PostUp or MASQUERADE interface reached an
     # initialised install only via `init --force` - which REKEYS the server and

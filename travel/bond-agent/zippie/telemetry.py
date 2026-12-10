@@ -150,7 +150,7 @@ class DatadogApiTelemetry:
         # wrong. Measured 2026-08-06 - the router dropped 1591 batches between
         # 16:18Z and 17:48Z, then not one for the following eight hours, and
         # `zippie - the agent is dropping telemetry batches` sat in Alert for
-        # all eight of them (infra#2282).
+        # all eight of them.
         #
         # `_Deltas.delta` returns None on the tick where the counter goes
         # backwards, so an agent restart emits nothing here rather than a
