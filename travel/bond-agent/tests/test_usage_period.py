@@ -1,6 +1,6 @@
 """The billing period usage is counted against, and the roll at its boundary.
 
-THE BUG THIS COMES FROM (quadseven/infra#2301): usage_gb only ever grew. There
+THE BUG THIS COMES FROM: usage_gb only ever grew. There
 was no month boundary anywhere in the agent, so "monthly usage" meant "usage
 since the counter was first written", and because over_soft_limit feeds the
 policy cost ranking, the first leg to cross its cap was demoted FOREVER - a

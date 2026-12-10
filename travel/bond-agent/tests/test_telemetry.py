@@ -677,7 +677,7 @@ class TestDroppedBatchDelta:
     That is not hypothetical. Measured on the travel router 2026-08-06: 1591 batches dropped
     between 16:18Z and 17:48Z, then not one for the following eight hours,
     while `zippie - the agent is dropping telemetry batches` sat in Alert for
-    all eight (infra#2282). The delta is what lets a monitor recover.
+    all eight. The delta is what lets a monitor recover.
     """
 
     def _sink(self, monkeypatch):

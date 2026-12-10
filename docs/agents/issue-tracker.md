@@ -9,7 +9,7 @@ world are documented below so nobody re-litigates from half the story.
 
 ## The repo was recreated on 2026-08-28
 
-`quadseven/zippie` was recreated as a clean repo (`quadseven/infra#2958`:
+`quadseven/zippie` was recreated as a clean repo:
 `git filter-repo` cannot purge GitHub's PR-head refs, so scrubbing history
 meant a new repo). The previous repo is `quadseven/zippie-legacy-private`.
 **Issue and PR numbers restarted.** Any `#N` in text written before
@@ -18,8 +18,8 @@ and #41 as epics - refers to the legacy repo, not this one. The label
 taxonomy did not come across either; it was re-mirrored from infra on
 2026-09-22.
 
-The transition epic, `quadseven/infra#2260`, stays in infra and is still
-open; it tracks the split's remaining infra-side work.
+The transition epic stays in the deployment repository and is still
+open; it tracks the split's remaining deployment-side work.
 
 ## The live epics
 
@@ -43,10 +43,9 @@ new epic, not no parent.
   monitors_zippie*.py`, `dashboard_zippie.py`). Deleting them from infra plans
   a DESTROY of live monitors, not an orphan - the guard comment in that repo's
   `__main__.py` has the safe move procedure if this ever changes. Decision and
-  expiry conditions: `quadseven/infra#2268`.
-- **The AWS OIDC role** (`zippie-oke-deploy`, in infra's
-  `aws-cicd-bootstrap`) and **the ARC runner pool** work
-  (`quadseven/infra#2269`, `#2182`) - that plumbing lives in infra by design.
+  expiry conditions are recorded with that decision.
+- **The AWS OIDC role** and **the ARC runner pool**
+  work - that plumbing lives in the deployment repository by design.
 - **All closed zippie issues** - history was not transferred. Old URLs
   redirect (verified), so `quadseven/infra#NNNN` references in commits, PR
   bodies and Datadog monitor text keep resolving. The transferred epics keep

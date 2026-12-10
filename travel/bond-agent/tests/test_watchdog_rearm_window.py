@@ -12,7 +12,7 @@ and the true in-window count was 0 - while `/api/status` and
 `custom.zippie.watchdog.rearms_used` both reported 2 of a maximum of 2, i.e.
 "the watchdog can no longer bring the bond back". An operator reading that
 during an incident intervenes by hand on a remote router that was about to heal
-itself (infra#2276).
+itself.
 """
 
 from __future__ import annotations

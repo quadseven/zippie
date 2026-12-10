@@ -29,7 +29,7 @@ WHY `up` AND NEVER `init`. `init --force` is the rekey path; it regenerates the
 server keypair and invalidates every provisioned client bundle. Nine peers
 across three clients are provisioned today. Reconciling in `up` keeps
 configuration changes strictly separate from key material, which is the whole
-reason infra#2048 moved the conf re-render there.
+reason an earlier change moved the conf re-render there.
 
 THE DANGEROUS CASE IS THE EMPTY ONE. `init` takes `--ports` with an argparse
 default, so a pod started without the variable would reset live ports to that
