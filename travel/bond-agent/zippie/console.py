@@ -492,6 +492,43 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return None
         return body if isinstance(body, dict) else None
 
+    def _bearer_rollback_control(self) -> None:
+        """Enable or disable the bearer rollback (#344). Only this route."""
+        # The rollback control itself is write-protected: an authenticated
+        # operator (certificate or bearer token) enables or disables it.
+        # The old bearer credential remains valid for this one local
+        # recovery control after migration. Other writes stay gated until
+        # rollback is enabled.
+        actor = self._write_actor(allow_migration_bearer=True)
+        if actor is None:
+            return
+        body = self._json_body()
+        if body is None:
+            self._reject(400, "body must be a JSON object, 1..16384 bytes")
+            return
+        enable = body.get("enable")
+        if not isinstance(enable, bool):
+            self._reject(400, "enable must be a JSON boolean")
+            return
+        ttl_error = f"ttl_s must be finite and between 0 and {MAX_TTL_S} seconds"
+        ttl_value = body.get("ttl_s", DEFAULT_TTL_S)
+        if isinstance(ttl_value, bool) or not isinstance(ttl_value, (int, float)):
+            self._reject(400, ttl_error)
+            return
+        try:
+            ttl_s = float(ttl_value)
+        except (TypeError, ValueError, OverflowError):
+            self._reject(400, ttl_error)
+            return
+        if not math.isfinite(ttl_s) or not 0 < ttl_s <= MAX_TTL_S:
+            self._reject(400, ttl_error)
+            return
+        if enable:
+            self.seam.bearer_rollback.enable(ttl_s=ttl_s)
+        else:
+            self.seam.bearer_rollback.disable()
+        self._ok_json({"enabled": self.seam.bearer_rollback.is_enabled()})
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/api/legs/pair":
@@ -500,40 +537,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._pair_ask(actor)
             return
         if parsed.path == "/api/console/bearer-rollback":
-            # The rollback control itself is write-protected: an authenticated
-            # operator (certificate or bearer token) enables or disables it.
-            # The old bearer credential remains valid for this one local
-            # recovery control after migration. Other writes stay gated until
-            # rollback is enabled.
-            actor = self._write_actor(allow_migration_bearer=True)
-            if actor is None:
-                return
-            body = self._json_body()
-            if body is None:
-                self._reject(400, "body must be a JSON object, 1..16384 bytes")
-                return
-            enable = body.get("enable")
-            if not isinstance(enable, bool):
-                self._reject(400, "enable must be a JSON boolean")
-                return
-            ttl_error = f"ttl_s must be finite and between 0 and {MAX_TTL_S} seconds"
-            ttl_value = body.get("ttl_s", DEFAULT_TTL_S)
-            if isinstance(ttl_value, bool) or not isinstance(ttl_value, (int, float)):
-                self._reject(400, ttl_error)
-                return
-            try:
-                ttl_s = float(ttl_value)
-            except (TypeError, ValueError, OverflowError):
-                self._reject(400, ttl_error)
-                return
-            if not math.isfinite(ttl_s) or not 0 < ttl_s <= MAX_TTL_S:
-                self._reject(400, ttl_error)
-                return
-            if enable:
-                self.seam.bearer_rollback.enable(ttl_s=ttl_s)
-            else:
-                self.seam.bearer_rollback.disable()
-            self._ok_json({"enabled": self.seam.bearer_rollback.is_enabled()})
+            self._bearer_rollback_control()
             return
         if parsed.path not in (
             "/api/legs/announce",
