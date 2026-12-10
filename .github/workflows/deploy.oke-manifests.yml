@@ -210,7 +210,7 @@ jobs:
   # proof of life. Without that, the first scheduled run after an outage fails
   # this check even though it just reconciled the cluster.
   cadence:
-    if: ${{ always() && github.event_name != 'pull_request' }}
+    if: github.event_name != 'pull_request' && always()
     needs: deploy
     name: assert the reconcile schedule is still firing
     runs-on: arc-zippie
