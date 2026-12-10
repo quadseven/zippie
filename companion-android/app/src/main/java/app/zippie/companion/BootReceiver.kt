@@ -88,6 +88,20 @@ class BootReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "ZippieBoot"
 
+        /**
+         * Cancel the pending boot retry or supervision alarm, if one is set (zippie#522).
+         * FLAG_NO_CREATE returns null when nothing is pending, so this is a no-op then.
+         */
+        fun cancelRetry(context: Context) {
+            val pi = PendingIntent.getBroadcast(
+                context, 0,
+                Intent(context, BootReceiver::class.java).apply { action = ACTION_RETRY },
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            ) ?: return
+            context.getSystemService(AlarmManager::class.java)?.cancel(pi)
+            pi.cancel()
+        }
+
         // Named, because [decide] now branches on which pass it is - and a
         // typo'd string literal there would silently stop refreshing the boot
         // mirror while still logging the right-looking source.
@@ -198,6 +212,15 @@ class BootReceiver : BroadcastReceiver() {
     }
 
     private suspend fun decide(context: Context, source: String, attempt: Int) {
+        // OFF BY CHOICE (zippie#522). Returns before anything else, and cancels the
+        // pending retry or supervision alarm, so a phone switched off by the owner or
+        // by muster does no boot work and no wake-ups stay scheduled for it.
+        AndroidManagedConfig.optOut(context)?.let { optOut ->
+            BootLog.record(context, TAG, "$source: not starting - ${RelayOptOut.describe(optOut)}")
+            cancelRetry(context)
+            return
+        }
+
         // A PHONE PROVISIONED BY MDM HAS NEVER BEEN OPENED, and BootConfigStore.sync
         // is otherwise called from MainActivity alone. So an enrolled phone arrives
         // here with an empty mirror, probes RelayConfiguration's DEFAULT addresses

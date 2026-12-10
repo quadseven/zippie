@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from zippie import (
     __version__,
+    bootstrap_probe,
     build,
     console,
     isp,
@@ -628,6 +629,10 @@ class BondAgent:
         # the Datadog series were flat zeroes.
         self._counters = CounterSampler()
         self._series = SeriesStore()
+        self._bootstrap_probe = bootstrap_probe.BootstrapConnectivityProbe(
+            enabled=self.config.policy.bootstrap_connectivity_probe,
+            console_port=self.config.dashboard_port,
+        )
         self._assign_ports()
 
     @property
@@ -1789,31 +1794,39 @@ class BondAgent:
                 path.last_error = path.last_error or "probe failed"
 
     def sample_counters(self) -> None:
-        """Populate per-path byte counters and rates from the wg interfaces.
+        """Populate per-path bytes from the active datapath's counters.
 
         Runs AFTER ensure_tunnels so a path that just came up already has its
         interface, and after probe_paths so the series records the same view
-        the console will render. A path with no wg interface yet is left at its
-        defaults rather than being invented.
+        the console will render. Packet mode has no per-leg wg interface; its
+        transport supplies byte totals while the usage ledger supplies rates.
         """
-        for path in self.paths:
-            iface = path.wg_iface
-            if not iface:
-                continue
-            try:
-                s = self._counters.sample(iface)
-            except Exception as exc:  # noqa: BLE001
-                # Telemetry must never take the bond down.
-                log.debug("counter sample %s: %s", iface, exc)
-                continue
-            if s["tx_bytes"] is not None:
-                path.tx_bytes = s["tx_bytes"]
-            if s["rx_bytes"] is not None:
-                path.rx_bytes = s["rx_bytes"]
-            # Assigned even when None - that is the honest "not measured yet"
-            # and stops a stale rate lingering across a failover.
-            path.tx_bps = s["tx_bps"]
-            path.rx_bps = s["rx_bps"]
+        if self.config and self.config.policy.datapath is Datapath.PACKET:
+            counts = self._link_totals()
+            if counts is not None:
+                for path in self.paths:
+                    pid = self._transport_ids.get(path.name)
+                    # A removed link has no current proof of received bytes.
+                    path.tx_bytes, path.rx_bytes = counts.get(pid, (0, 0))
+        else:
+            for path in self.paths:
+                iface = path.wg_iface
+                if not iface:
+                    continue
+                try:
+                    s = self._counters.sample(iface)
+                except Exception as exc:  # noqa: BLE001
+                    # Telemetry must never take the bond down.
+                    log.debug("counter sample %s: %s", iface, exc)
+                    continue
+                if s["tx_bytes"] is not None:
+                    path.tx_bytes = s["tx_bytes"]
+                if s["rx_bytes"] is not None:
+                    path.rx_bytes = s["rx_bytes"]
+                # Assigned even when None - that is the honest "not measured yet"
+                # and stops a stale rate lingering across a failover.
+                path.tx_bps = s["tx_bps"]
+                path.rx_bps = s["rx_bps"]
         try:
             self._series.append(self.paths)
         except Exception as exc:  # noqa: BLE001
@@ -3559,6 +3572,32 @@ class BondAgent:
         """
         return self._series.to_dict(since, max_points=DEFAULT_SERIES_MAX_RESPONSE_POINTS)
 
+    def bootstrap_probe_active(self) -> bool:
+        """Whether the local Android HTTP 204 bootstrap probe is currently armed."""
+        probe = getattr(self, "_bootstrap_probe", None)
+        return bool(probe and probe.active)
+
+    def _any_leg_carrying(self) -> bool:
+        if self.config.policy.datapath is Datapath.PACKET:
+            for path in self.paths:
+                pid = self._transport_ids.get(path.name)
+                if self._leg_activity_facts(path, pid)["contributing"]:
+                    return True
+            return False
+        return any(
+            path.effective_weight > 0
+            and path.state in {PathState.UP, PathState.DEGRADED}
+            and not path.never_handshaked
+            and (path.rx_bytes > 0 or (path.rx_bps or 0) > 0)
+            for path in self.paths
+        )
+
+    def _sync_bootstrap_probe(self) -> None:
+        probe = getattr(self, "_bootstrap_probe", None)
+        if probe is None:
+            return
+        probe.sync(any_leg_carrying=self._any_leg_carrying())
+
     def start_dashboard(self) -> None:
         # The console reaches the agent only through console.ConsoleSeam, which
         # this class satisfies as it stands (#374).
@@ -3654,6 +3693,7 @@ class BondAgent:
         # same as no signal at all. Cached behind a TTL, so this is a dict
         # lookup on all but one tick in five minutes.
         self._resolve_home_ip()
+        self._sync_bootstrap_probe()
         wd = getattr(self, "_resolver_watchdog", None)
         if wd is not None:
             try:
@@ -3702,6 +3742,9 @@ class BondAgent:
             except Exception as exc:  # noqa: BLE001
                 log.warning("final usage flush failed: %s", exc)
             self.addr_monitor.stop()
+            probe = getattr(self, "_bootstrap_probe", None)
+            if probe is not None:
+                probe.disarm()
             self.stop_dashboard()
 
     def request_stop(self) -> None:

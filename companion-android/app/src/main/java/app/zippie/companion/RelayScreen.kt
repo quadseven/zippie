@@ -5,6 +5,7 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,13 +17,16 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.zippie.companion.design.Hairline as Rule
@@ -57,6 +61,7 @@ fun RelayScreen(
     onStartClient: () -> Unit,
     onSaveToken: (String) -> Unit,
     onRequestExemption: () -> Unit,
+    onContributeChanged: (Boolean) -> Unit,
 ) {
     Column(
         Modifier
@@ -64,6 +69,7 @@ fun RelayScreen(
             .padding(horizontal = Space.margin, vertical = Space.roomy),
     ) {
         SectionTitle("This phone")
+        ContributeSwitch(onContributeChanged)
         RelaySection(state, onStartRelay, onStopRelay, onSaveToken, onRequestExemption)
 
         Spacer(Modifier.height(Space.section))
@@ -112,6 +118,7 @@ private fun RelaySection(
         state.nowMs,
         routerSeesNothing = routerSeesNothing,
         routerReachable = state.bondReachable,
+        optOut = AndroidManagedConfig.optOut(LocalContext.current),
     )
 
     // THE STATE COMES FIRST, matching RelayScreen.swift's `header`. This used
@@ -328,5 +335,39 @@ private fun AnnounceSettings(state: BondUiState, onSaveToken: (String) -> Unit) 
         // Saving an empty field is how a token is REMOVED, which is the only
         // way to stop a phone announcing without uninstalling the app.
         Text(if (typed.isBlank()) "Clear the stored token" else "Save the token")
+    }
+}
+
+/**
+ * The owner's "Contribute to Zippie" switch (zippie#522). Off stops the relay and
+ * all background work until it is switched back on. Muster's `relay=off` holds the
+ * switch off and says so: a switch that will not turn on has to say why.
+ */
+@Composable
+private fun ContributeSwitch(onChanged: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    val optOut = AndroidManagedConfig.optOut(context)
+    var contribute by remember { mutableStateOf(RelayConfiguration.contributeSwitchOn(context)) }
+    val musterHolds = optOut == OptOut.Muster
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Contribute to Zippie", style = Kind.body)
+            Text(
+                when {
+                    musterHolds -> "Set by muster. This phone is off, and the switch cannot turn it on."
+                    optOut == OptOut.Phone -> "Off. This phone does no relay or background work until you switch it on."
+                    else -> "On. This phone lends its cellular to the bond."
+                },
+                style = Kind.body,
+            )
+        }
+        Switch(
+            checked = contribute && !musterHolds,
+            enabled = !musterHolds,
+            onCheckedChange = { next ->
+                contribute = next
+                onChanged(next)
+            },
+        )
     }
 }

@@ -44,7 +44,7 @@ Read out of this repository, not remembered.
 | `ClientConfig` | BUILT and tested in the Kit. PRODUCER WIRED 2026-08-10 (#48): `TunnelController` installs `TunnelProfile(plan:)`, which writes the `client` key. Nothing can mint a `ClientConfig` yet - that is #31. |
 | Go datapath for the phone | BUILT, not wired (#26). |
 | Interface pinning in Go | BUILT. `dial_darwin.go` sets `IP_BOUND_IF` (25 at `IPPROTO_IP`, 125 at `IPPROTO_IPV6`) from the interface INDEX looked up by NAME. |
-| Multi-client home | BUILT IN GO, NOT DEPLOYED. `clients.go` + `clienthome.go` exist, and keep every piece of stream state per client in both directions - stream, epoch, NACK tracker, retransmit ring, reply target (#210). `deploy.oke-manifests.yml` records, verified 2026-08-07, that there is no `zippie-clienthome` workload in the `pathbond` namespace, that the target is dispatch-only, and that its `clients.json` is a committed placeholder. #24 is open. |
+| Multi-client home | BUILT AND DEPLOYED 2026-12-01 (#361). `clients.go` + `clienthome.go` keep every piece of stream state per client in both directions - stream, epoch, NACK tracker, retransmit ring, reply target (#210). The `zippie-clienthome` workload runs in the `zippie` namespace beside `zippie-home`, with its client list from an out-of-band Secret holding one test client. Nothing reaches it until the phone client ships (#138). |
 | Mode decision | BUILT AND ACTED ON since 2026-08-10 (#48). `BondModel` still computes one every five seconds; the Relay tab now hands it to `TunnelController.startTunnel`, which resolves it through `TunnelPlan.decide`. |
 | Pairing ceremony | NOT BUILT (#31). Nothing can mint a client id or key. |
 
@@ -284,13 +284,12 @@ attached to a profile that is now the opposite mode.
 
 ## Two dependencies that bound what client mode can claim
 
-**#24, multi-client home.** Not a caveat, a blocker for validation. Home's Go
-client support exists and is not deployed (see the table). Until it runs with a
-real client Secret there is nothing at the far end, so #27's "egress IP is the
-home residential address" and "a k8s LAN service is reachable" cannot be attempted.
-#31 (pairing) is the other half: nothing can mint the client id and key that
-`ClientConfig` requires, which is why `TunnelPlan` always resolves to
-contribute today.
+**#24, multi-client home.** The home end is built and deployed (2026-12-01,
+#361) beside `zippie-home`; its client list comes from an out-of-band Secret
+with one test client. A phone still cannot use it until #31 (pairing) can mint
+the client id and key that `ClientConfig` requires, which is why `TunnelPlan`
+always resolves to contribute today. The phone-side checks in #27 remain
+unattempted until that client path exists.
 
 **#22, the ~5 Mbit/s ceiling.** Measured on the travel router 2026-08-03: legs raw at 18.2
 and 25.1 Mbit/s, 4.9 Mbit/s through the bond with one stream and 4.1 with
@@ -326,7 +325,9 @@ this branch does not supply one: no device was available.
 3. **A producer for `ClientConfig`** - blocked on #31. THIS IS THE ONE THING
    STOPPING A REAL CLIENT START: every call site passes `client: nil` because
    nothing can mint a client id and key.
-4. **Home that answers** - deploy `zippie-clienthome` with a real Secret (#24).
+4. **Home that answers. DONE 2026-12-01 (#361).** `zippie-clienthome` is
+   deployed with its client list from an out-of-band Secret; phone use still
+   depends on #31.
 5. **The client-shaped on-demand rule (#30)**, and UI that says which way
    traffic flows.
 6. **Leg sleep and the cellular budget** on the client path.

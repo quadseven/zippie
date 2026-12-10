@@ -102,6 +102,7 @@ class RelayWidget : GlanceAppWidget() {
             report = RelayStatusStore.readPersisted(context),
             bond = RelayBondStore.read(context),
             nowMs = System.currentTimeMillis(),
+            optOut = AndroidManagedConfig.optOut(context),
         )
         provideContent {
             val wide = LocalSize.current.width >= MEDIUM_MIN_WIDTH

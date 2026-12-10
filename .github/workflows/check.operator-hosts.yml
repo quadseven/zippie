@@ -27,23 +27,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  guard:
-    name: trust gate (collaborator-only on self-hosted)
-    runs-on: arc-zippie
-    timeout-minutes: 2
-    steps:
-      - name: "Block untrusted (non-collaborator) PRs on self-hosted runner"
-        if: ${{ github.event_name == 'pull_request' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && github.event.pull_request.user.login != 'loom-lanes[bot]' && github.event.pull_request.user.login != 'agent-anthropic-claude-code[bot]' && github.event.pull_request.user.login != 'agent-openai-codex-luna[bot]' && github.event.pull_request.user.login != 'agent-google-gemini[bot]' }}
-        run: |
-          echo "::error::PR validation restricted to repo collaborators."
-          exit 1
+  route:
+    # Trusted runs get arc-zippie, every other run a hosted runner with no
+    # secrets. _route.yml holds the only copy of the trusted list.
+    name: trust route
+    uses: ./.github/workflows/_route.yml
+    permissions: {}
 
   hosts:
-    needs: guard
+    needs: route
     name: operator hosts ratchet
     # Linux, not the mac mini: this is grep and find, it needs no SDK, and the
-    # mini is the scarce runner.
-    runs-on: arc-zippie
+    # mini is the scarce runner. No secret and no cluster either, so an
+    # untrusted pull request runs it too, on a hosted runner.
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    permissions:
+      contents: read
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -58,3 +57,5 @@ jobs:
       # (#342). Plain python3, no pytest, so it needs nothing on the runner.
       - name: README follows the public README standard
         run: python3 travel/bond-agent/tests/test_readme_standard.py
+      - name: No Datadog intake reference in either companion tree
+        run: bash scripts/check-no-datadog-intake.sh

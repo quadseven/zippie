@@ -46,7 +46,7 @@ ARCHITECTURE.md section 10.
 > router's log, bytes moving on both Android legs and on the handset's own
 > cellular interface, and the handset's persisted boot log showing the relay
 > up 12s after an unattended cold boot with `token=present`. An Android leg
-> carried the household alone (`primary=pixel-6a-ea83`). Numbers and method
+> carried the household alone (`primary=android-leg-a`). Numbers and method
 > in docs/state-of-play.md, "Update (2026-09-01)".
 >
 > The four buckets, as of 2026-09-01 evening. DEPLOYED, NEVER EXERCISED: the

@@ -42,22 +42,14 @@ skipped:
 |---|---|---|---|
 | `zippie-home` | `auto` | kustomization dir | push to main when it changed, plus every scheduled reconcile (`kubectl apply -k --server-side --force-conflicts`) |
 | `zippie-hub` | `auto` | bare `zippie-hub.yaml` | push to main when it changed, plus every scheduled reconcile (`kubectl apply -f`, client-side, matching how the live object is managed) |
-| `zippie-clienthome` | `dispatch` | bare `zippie-clienthome.yaml` | **`workflow_dispatch` only** - never a push, never the schedule |
+| `zippie-clienthome` | `auto` | bare `zippie-clienthome.yaml` | push to main when it changed, plus every scheduled reconcile (`kubectl apply -f`) |
 
-`zippie-clienthome` is deliberately not auto-applied: its manifest is PARKED
-(see its header) until it has an image pull path and a phone client to answer.
-Its client list is the `zippie-clienthome-clients` Secret, created out of band
-and never committed; the placeholder ConfigMap is gone from the manifest, so an
-apply can no longer overwrite live pairing state with an empty list. Once the
-header's remaining blockers clear, move it to `auto` in the table.
-
-Its image **is** built and published now, as of quadseven/zippie#110:
-`.github/workflows/build.clienthome-image.yml` publishes
+`zippie-clienthome` runs beside `zippie-home` (#361). Its client list is the
+`zippie-clienthome-clients` Secret and its image pull secret is `ghcr`, both
+created out of band and never committed, so an apply cannot overwrite live
+pairing state. `.github/workflows/build.clienthome-image.yml` publishes
 `ghcr.io/quadseven/zippie-clienthome` with one immutable `sha-<12>` tag per
-commit, and the manifest pins a digest rather than a tag. That closes the build
-half of quadseven/zippie#17; the deploy half is still blocked, on a GHCR pull secret this namespace does not have (the
-package is private because the repo is), and on there being a phone client to
-answer (quadseven/zippie#27).
+commit, and the manifest pins a digest rather than a tag.
 
 Adding a new directory under `deploy/oke/`? Add it to the table in the
 workflow and choose `auto` or `dispatch` deliberately. Until you do, a push
@@ -112,12 +104,11 @@ catalogued cases of exactly that. Three things are wired against it:
    not only the cron itself.
 3. **The gap, stated rather than glossed:** it cannot catch total silence on a
    repo nobody touches. If neither the schedule nor a push ever runs, nothing
-   evaluates the check. Closing that needs an off-repo observer. The estate has
-   one - `gha-metrics-emitter` in `quadseven/infra` emits
-   `gha.workflow_run.count{repo,workflow,event}` to Datadog every minute - but
-   its `ORG_REPOS_DEFAULT` does not list `zippie` (verified 2026-08-09), so
-   there is no zippie data to hang a no-data monitor on yet. That change plus
-   the monitor is infra-side work.
+   evaluates the check. Closing that needs an off-repo observer. Datadog is
+   off across the estate (since 2026-10-05), so the estate's former
+   metrics-emitter path to it is retired too: there is currently no off-repo
+   observer wired for this repo, and choosing one is an infra-side decision
+   that has not been made.
 
 GitHub also disables a repo's scheduled workflows after **60 days with no
 repository activity**, and emails the owner when it does. zippie is pushed to

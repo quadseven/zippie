@@ -111,6 +111,10 @@ class LegAnnouncer(
         const val ANNOUNCE_PATH = "/api/legs/announce"
         const val WITHDRAW_PATH = "/api/legs/withdraw"
 
+        /** Why a phone is leaving on purpose, when it is switched off (zippie#522). The
+         *  router allow-lists this value; anything else is dropped there. */
+        const val WITHDRAW_OFF_BY_CHOICE = "off_by_choice"
+
         private const val MIN_SLEEP_MS = 1_000L
     }
 
@@ -150,9 +154,12 @@ class LegAnnouncer(
      * An explicit goodbye, so a phone that stops relaying on purpose does not
      * linger for a whole lease.
      */
-    fun withdraw(config: Config): Outcome {
+    fun withdraw(config: Config, reason: String? = null): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
-        return send(WITHDRAW_PATH, JSONObject().put("name", config.name), config)
+        val body = JSONObject().put("name", config.name)
+        // Sent only when there is one, so a plain goodbye is byte-for-byte what it was.
+        if (reason != null) body.put("reason", reason)
+        return send(WITHDRAW_PATH, body, config)
     }
 
     private fun send(path: String, body: JSONObject, config: Config): Outcome {
@@ -264,7 +271,7 @@ class LegAnnouncer(
             // request there is NetworkOnMainThreadException. The 45s lease is
             // the backstop if the process is killed before this lands.
             val goodbye = current
-            if (goodbye.isUsable) withdraw(goodbye)
+            if (goodbye.isUsable) withdraw(goodbye, withdrawReason)
         }
     }
 
@@ -272,11 +279,16 @@ class LegAnnouncer(
      * Stop renewing and withdraw. Returns immediately - the withdraw happens on
      * the worker thread (see [loop]).
      */
-    fun stop() {
+    fun stop(reason: String? = null) {
+        // Set before the interrupt, so the worker's goodbye reads it (zippie#522).
+        withdrawReason = reason
         running = false
         worker?.interrupt()
         worker = null
     }
+
+    @Volatile
+    private var withdrawReason: String? = null
 }
 
 /** A reply from the console: the status code and the body, whichever stream it
