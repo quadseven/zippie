@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// THE HEADER MAC, WIRED (infra#2172).
+// THE HEADER MAC, WIRED.
 //
 // The codec tests in auth_test.go prove the construction. These prove it is
 // REACHED - which is the failure mode this repository actually ships. The v3

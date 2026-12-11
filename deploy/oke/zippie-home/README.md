@@ -8,8 +8,8 @@ WAN and NATs the bonded traffic out the house.
 directory, and finishes by byte-comparing the ConfigMaps the running pod mounts
 against the checkout. Read [`../README.md`](../README.md) before editing the
 workflow or adding a manifest - it has the prerequisites and the reason this
-directory was applied by nothing for a fortnight after the repo split
-(infra#2266).
+directory was applied by nothing for a fortnight after the repo split.
+
 
 Runs as a **hostNetwork pod pinned to the node labelled `zippie.dev/home-exit`**,
 chosen over the alternatives for concrete reasons:
@@ -17,7 +17,7 @@ chosen over the alternatives for concrete reasons:
 | candidate | why not |
 |---|---|
 | the home-exit HOST | no `apt`, no `systemd`, no `python3` - `install-home.sh` cannot run |
-| srv-rpi4-01 | the only host that satisfies the installer, and it is being retired (#1987 Phase 2) |
+| a legacy home server | the only host that satisfies the installer, and it is being retired |
 | the Macs | macOS WireGuard is userspace; installer is apt-based |
 | **k8s hostNetwork pod** | **kernel WireGuard confirmed on the node; reuses the deploy path already in git** |
 
@@ -71,7 +71,7 @@ local-path volume stays with it.
 
 `server.json` is the source of truth; `pb-home0.conf` is a rendering of it.
 `up` re-renders the `[Interface]` stanza from `server.json` on every start and
-carries the existing `[Peer]` blocks over verbatim (infra#2048), so a changed
+carries the existing `[Peer]` blocks over verbatim, so a changed
 `ListenPort`, `PostUp` line or MASQUERADE interface reaches an initialised
 install on the next pod restart.
 

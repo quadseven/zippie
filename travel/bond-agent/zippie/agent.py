@@ -2619,7 +2619,7 @@ class BondAgent:
         route outranked the real ones and OUTLIVED the agent: it pinned all
         traffic to a metered 4G dongle, and in the kill-switch case a bare
         `ip route del default` removed netifd's route too and stranded the
-        device entirely (infra#2065).
+        device entirely.
         """
         # Drop the memo: the route we remembered is gone, so the next install
         # must not be skipped as "unchanged".
@@ -2632,7 +2632,7 @@ class BondAgent:
             # WAN, which is the opposite of what a kill switch promises. That
             # is deliberate for now: silently stranding a moving vehicle is
             # worse than leaking the carrier IP, and the honest fix is a
-            # firewall rule (tracked in infra#2065).
+            # firewall rule, tracked separately.
             log.error(
                 "all bonded paths down and mode=killswitch, but only the bonded "
                 "route was withdrawn - traffic will exit via the physical WAN, "

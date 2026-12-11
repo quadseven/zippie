@@ -228,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     frames arrive at a public port and are DNAT'd here. Binding the public port
     directly would receive nothing - firewalld on this node only passes
     unsolicited UDP that carries `ct status dnat` (see zippie_home.py's
-    _write_redirect_script and infra#2134).
+    _write_redirect_script).
     """
     import argparse
     import logging

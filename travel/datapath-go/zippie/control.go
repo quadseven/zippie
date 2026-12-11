@@ -57,7 +57,7 @@ type SyncResult struct {
 	Removed []string `json:"removed"`
 	Rebound []string `json:"rebound"`
 	Updated []string `json:"updated"`
-	// AI-REVIEW(code-review-spec, 2026-08-04, infra#2112): a leg that failed to
+	// AI-REVIEW(code-review-spec, 2026-08-04): a leg that failed to
 	// dial was dropped silently while the reply still said ok.
 	//
 	// Failed is every leg the agent asked for that could not be brought up -
@@ -87,7 +87,7 @@ type resolved struct {
 // interface can fail for reasons no amount of pre-checking predicts. Those legs
 // are reported in SyncResult.Failed rather than silently dropped.
 func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
-	// AI-REVIEW(code-review-spec, 2026-08-04, infra#2112): overlapping syncs
+	// AI-REVIEW(code-review-spec, 2026-08-04): overlapping syncs
 	// double-dialled every leg. One reconcile at a time - each AddLink and
 	// RemoveLink takes t.mu on its own, so t.mu does not span the
 	// read-then-mutate sequence below.

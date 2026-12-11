@@ -558,7 +558,7 @@ def _post(url: str, payload: dict, timeout: float = 20.0) -> dict:
 
 
 # HOW OFTEN THIS ROUTER ASKS MUSTER, in seconds, reported on every
-# configuration fetch (quadseven/muster#77, zippie#113). muster's console uses it
+# configuration fetch (muster#77, zippie#113). muster's console uses it
 # to judge whether the router is inside its own check-in cycle rather than a
 # phone's fifteen minutes. It describes the cron line scripts/deploy-openwrt.sh
 # installs for muster-refresh.sh (hourly, at :23); a test holds the two together.

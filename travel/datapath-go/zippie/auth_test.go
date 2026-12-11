@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// The header MAC, at the codec level (infra#2172). The wiring tests live in
+// The header MAC, at the codec level. The wiring tests live in
 // auth_transport_test.go; these are the guarantees the wiring rests on.
 
 // testSecret is a literal in a TEST BINARY and nowhere else. It is not a

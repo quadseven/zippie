@@ -123,7 +123,7 @@ func orNewEpoch(pinned uint32) (uint32, error) {
 // value. Losing one value out of four billion costs nothing; losing the
 // distinction would silently reintroduce the bug above.
 //
-// AI-REVIEW(code-review-spec, 2026-08-04, infra#2112): this called log.Fatalf.
+// AI-REVIEW(code-review-spec, 2026-08-04): this called log.Fatalf.
 //
 // The error is RETURNED, not fatal. A library that calls log.Fatal takes the
 // process down out of its caller's hands. It must also never be papered over

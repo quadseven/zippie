@@ -35,7 +35,7 @@ func main() {
 	reorder := flag.Duration("reorder-deadline", 0, "how long to hold a gap (default 250ms)")
 	statsEvery := flag.Duration("stats-interval", 60*time.Second, "how often to log counters")
 	control := flag.String("control-socket", "", "travel: unix socket the agent drives links through")
-	// THE ROLLOUT KNOB (infra#2172). Default off, so deploying this binary
+	// THE ROLLOUT KNOB. Default off, so deploying this binary
 	// changes nothing until somebody deliberately moves a rung, at one end at
 	// a time. See auth.go for the ladder and the one rule that governs it.
 	authLevel := flag.String("auth", "off",
