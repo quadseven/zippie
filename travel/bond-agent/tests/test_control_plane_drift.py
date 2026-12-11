@@ -103,3 +103,53 @@ def test_router_without_token_exits_quietly(tmp_path):
     assert result.returncode == 0
     assert len(result.stdout.splitlines()) == 1
     assert "token" in result.stdout.lower()
+
+
+def load_checker():
+    spec = importlib.util.spec_from_file_location("device_drift", CHECKER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_no_url_is_a_usage_error_by_default(monkeypatch):
+    monkeypatch.delenv("ZIPPIE_STATUS_URLS", raising=False)
+    module = load_checker()
+    with patch.object(module, "urlopen") as fetch:
+        try:
+            module.main([])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("an unset URL list must not pass silently")
+    fetch.assert_not_called()
+
+
+def test_the_scheduled_run_reports_an_unset_secret_as_not_configured(monkeypatch):
+    monkeypatch.setenv("ZIPPIE_STATUS_URLS", " ")
+    module = load_checker()
+    output = io.StringIO()
+    with patch.object(module, "urlopen") as fetch, redirect_stdout(output):
+        code = module.main(["--skip-unset"])
+    assert code == 0
+    fetch.assert_not_called()
+    assert "NOT CONFIGURED" in output.getvalue()
+    assert "::warning" in output.getvalue()
+    assert "MATCH" not in output.getvalue()
+
+
+def test_skip_unset_still_fails_on_drift():
+    payload = matching_status()
+    payload["build"]["fingerprint"] = "0" * 16
+    module = load_checker()
+    output = io.StringIO()
+    with patch.object(module, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())):
+        with redirect_stdout(output):
+            code = module.main(["--skip-unset", URL])
+    assert code == 2
+    assert "DRIFT" in output.getvalue()
+
+
+def test_the_scheduled_workflow_passes_skip_unset():
+    text = (ROOT / ".github/workflows/check.device-drift.yml").read_text()
+    assert "check-device-drift.py --skip-unset" in text

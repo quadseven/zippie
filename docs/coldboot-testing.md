@@ -135,7 +135,10 @@ Set `ZIPPIE_STATUS_URLS` to whitespace-separated status URLs (see
 runner with tailnet access and its own `ZIPPIE_STATUS_URLS` repository secret.
 Run it locally with `python3 scripts/check-device-drift.py <status-url> ...`.
 Exit 2 means drift or an invalid status response. An unreachable device is
-reported as `UNREACHABLE` and does not fail the comparison.
+reported as `UNREACHABLE` and does not fail the comparison. The scheduled
+workflow passes `--skip-unset`: with no URL configured it prints `NOT
+CONFIGURED`, raises a warning annotation and exits 0, because nothing was
+compared and nothing drifted.
 
 `travel/gl-mt3000/drift-check.sh` remains installed for optional off-tailnet
 self-reporting. Without `ZIPPIE_GH_TOKEN`, it logs one quiet line and exits 0.
