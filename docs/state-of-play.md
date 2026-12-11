@@ -517,3 +517,35 @@ which collided with an upstream GL router's identical `192.168.8.0/24`).
 7. Fleet view once a second edge router exists.
 
 Tracking: the umbrella tracker issue stays open until this runs unattended in the car.
+
+## Bearer rollback field verification (2026-11-30)
+
+**NOT PROVEN.** The local rollback has not been exercised on a running router.
+Automated tests do not establish that the router's local console, persisted
+state, and restart path work together in the field.
+
+Procedure for the next authorized field verification:
+
+1. While at least one device record is still `not_migrated`, connect to the
+   router's local console without using the bond or home hub. Confirm
+   `/api/status` reports `bearer_rollback.enabled` as false.
+2. Authenticate with the existing operator bearer credential and POST
+   `{"enable":true,"ttl_s":3600}` to `/api/console/bearer-rollback`. Confirm
+   the response reports enabled and `/api/status` includes a future expiry.
+3. Use the bearer credential for a harmless write, such as withdrawing a
+   nonexistent leg, and confirm that it is accepted. Confirm an authorized
+   client certificate still authenticates while rollback is enabled.
+4. Before the expiry, restart the agent under the router's verified rollback
+   timer. Reconnect to the local console and confirm status still reports the
+   rollback enabled with its original expiry; repeat the harmless bearer write.
+5. Record the date, deployed revision, restart outcome, and each check's
+   result here. Mark the rollback proven only after every check succeeds; do
+   not complete the device migration records before this result is recorded.
+6. After proof is recorded and the device records show migration complete,
+   disable rollback and confirm the bearer write is refused. Then use the
+   existing operator bearer credential on the rollback route and confirm the
+   state is enabled again and the harmless bearer write succeeds.
+7. Disable rollback using the authorized client certificate. Confirm the
+   bearer write is refused again and certificate authentication still works.
+
+Result: not run; field proof is pending.

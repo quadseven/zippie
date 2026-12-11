@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
 import ssl
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
+from zippie.bearer_rollback import DEFAULT_TTL_S, MAX_TTL_S, BearerRollback
 from zippie.config import validate_dashboard_tls
 from zippie.dynamic import DynamicLegs, announce_host, withdraw_reason
 from zippie.models import AgentConfig
@@ -57,6 +59,7 @@ class ConsoleSeam(Protocol):
 
     dynamic: DynamicLegs
     pairing: PairingRequests
+    bearer_rollback: BearerRollback
 
     def console_token(self) -> str: ...
 
@@ -153,6 +156,28 @@ def _device_id(records_path: str, certificate: bytes) -> str | None:
     ):
         return None
     return identity
+
+
+def _migration_complete(records_path: str) -> bool:
+    """True when every device in the records has migration_status == "migrated"
+    and there is at least one device. An empty record set, or any device still
+    at "not_migrated", means migration is in flight and bearer tokens remain
+    accepted. This is the gate on the final bearer-token refusal: it can only
+    flip to refuse once the records show every device migrated, and only while
+    the rollback path is proven (bearer_rollback enabled).
+    """
+    try:
+        snapshot = json.loads(Path(records_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+        return False
+    devices = snapshot.get("devices")
+    if not isinstance(devices, list) or not devices:
+        return False
+    if any(not isinstance(device, dict) for device in devices):
+        return False
+    return all(device.get("migration_status") == "migrated" for device in devices)
 
 
 # A TLS handshake must not run in the accept loop. Wrapping the LISTENING
@@ -488,7 +513,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _write_actor(self, *, legacy_pairing: bool = False) -> str | None:
+    def _write_actor(
+        self,
+        *,
+        legacy_pairing: bool = False,
+        allow_migration_bearer: bool = False,
+    ) -> str | None:
         if self.device_records and isinstance(self.connection, ssl.SSLSocket):
             certificate = self.connection.getpeercert(binary_form=True)
             if certificate:
@@ -500,6 +530,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if legacy_pairing or _token_matches(
             self.headers.get("Authorization"), self.seam.console_token()
         ):
+            # When certificate migration is complete, bearer tokens are refused
+            # unless the rollback path is enabled. During the migration itself
+            # (records absent, empty, or any device not_migrated) bearer tokens
+            # remain accepted so a device that has not yet migrated can still
+            # reach the console. The rollback re-enables bearer acceptance after
+            # completion, bounded by a TTL and reported on /api/status.
+            if (
+                self.device_records
+                and not legacy_pairing
+                and not allow_migration_bearer
+                and _migration_complete(self.device_records)
+                and not self.seam.bearer_rollback.is_enabled()
+            ):
+                self._reject(
+                    401,
+                    "bearer tokens are refused: certificate migration is complete and no bearer rollback is active",
+                )
+                return None
             return self.client_address[0]
         self._reject(401, "bad or missing bearer token")
         return None
@@ -517,12 +565,52 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return None
         return body if isinstance(body, dict) else None
 
+    def _bearer_rollback_control(self) -> None:
+        """Enable or disable the bearer rollback (#344). Only this route."""
+        # The rollback control itself is write-protected: an authenticated
+        # operator (certificate or bearer token) enables or disables it.
+        # The old bearer credential remains valid for this one local
+        # recovery control after migration. Other writes stay gated until
+        # rollback is enabled.
+        actor = self._write_actor(allow_migration_bearer=True)
+        if actor is None:
+            return
+        body = self._json_body()
+        if body is None:
+            self._reject(400, "body must be a JSON object, 1..16384 bytes")
+            return
+        enable = body.get("enable")
+        if not isinstance(enable, bool):
+            self._reject(400, "enable must be a JSON boolean")
+            return
+        ttl_error = f"ttl_s must be finite and between 0 and {MAX_TTL_S} seconds"
+        ttl_value = body.get("ttl_s", DEFAULT_TTL_S)
+        if isinstance(ttl_value, bool) or not isinstance(ttl_value, (int, float)):
+            self._reject(400, ttl_error)
+            return
+        try:
+            ttl_s = float(ttl_value)
+        except (TypeError, ValueError, OverflowError):
+            self._reject(400, ttl_error)
+            return
+        if not math.isfinite(ttl_s) or not 0 < ttl_s <= MAX_TTL_S:
+            self._reject(400, ttl_error)
+            return
+        if enable:
+            self.seam.bearer_rollback.enable(ttl_s=ttl_s)
+        else:
+            self.seam.bearer_rollback.disable()
+        self._ok_json({"enabled": self.seam.bearer_rollback.is_enabled()})
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/api/legs/pair":
             actor = self._write_actor(legacy_pairing=True)
             if actor is not None:
                 self._pair_ask(actor)
+            return
+        if parsed.path == "/api/console/bearer-rollback":
+            self._bearer_rollback_control()
             return
         if parsed.path not in (
             "/api/legs/announce",

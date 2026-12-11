@@ -303,6 +303,11 @@ def test_console_authorizes_only_active_home_certificates(tmp_path):
     )
     agent = _device_agent(tmp_path, ca, records)
     agent.start_dashboard()
+    # Certificate migration is complete (all records migrated), so bearer tokens
+    # are refused unless the bearer rollback is enabled. Enable it here so the
+    # bearer assertions below still hold - this is the field rollback the ticket
+    # provides (#344).
+    agent.bearer_rollback.enable(ttl_s=3600)
     try:
         https = f"https://127.0.0.1:{agent._https.server_address[1]}"
         http = f"http://127.0.0.1:{agent._http.server_address[1]}"
