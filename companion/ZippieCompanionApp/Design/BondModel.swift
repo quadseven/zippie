@@ -43,6 +43,10 @@ final class BondModel: ObservableObject {
     /// Verified peers discovered on the local network. Updated from
     /// PeerDiscoveryService events; only verified peers are published.
     @Published private(set) var nearbyPeers: [VerifiedPeer] = []
+    /// The router's answer to the last "add this peer" tap, in its own words
+    /// where it gave any. Nil until something was chosen, and never a success
+    /// this phone has not been told about by the router.
+    @Published private(set) var nearbyOutcome: String?
     /// Maps the Bonjour service name to the verified peer, so a vanished
     /// event (which only carries the service name) can remove the right peer.
     private var nearbyPeerByServiceName: [String: VerifiedPeer] = [:]
@@ -123,6 +127,41 @@ final class BondModel: ObservableObject {
         report = RelayStatusStore.read(from: defaults)
         await refreshBondIfDue()
         rebuild()
+    }
+
+    /// Add a nearby peer as a leg, through the same leg-edit path a manual
+    /// save uses.
+    ///
+    /// The outcome is the router's, not this phone's optimism: a 404 (the
+    /// router holds no leg by that name yet) reads exactly as the router said
+    /// it. Candidates are tried best-first like every other console read here,
+    /// stopping at the first answer that is not "could not reach it".
+    func chooseNearby(_ peer: VerifiedPeer) async {
+        let consoles = Settings.consoleCandidates.compactMap { URL(string: $0.url) }
+        guard !consoles.isEmpty else {
+            nearbyOutcome = "No console address is configured, so there is nowhere to add this peer."
+            return
+        }
+        guard let token = ConsoleWriteToken.shared.read() else {
+            nearbyOutcome = LegEditError.tokenMissing.message
+            return
+        }
+        var last: Result<LegEditReceipt, LegEditError>?
+        for console in consoles {
+            let result = await NearbyLeg.choose(peer, console: console, token: token)
+            last = result
+            if case .failure(.unreachable) = result { continue }
+            break
+        }
+        // The guard above means the loop ran, so this is never nil; saying
+        // nothing is the honest answer if it somehow were.
+        guard let answer = last else { return }
+        switch answer {
+        case .success(let receipt):
+            nearbyOutcome = "The router added \(receipt.leg)."
+        case .failure(let error):
+            nearbyOutcome = error.message
+        }
     }
 
     /// Ask the router what the bond looks like, and work out where we are.

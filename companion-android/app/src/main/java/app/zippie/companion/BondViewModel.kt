@@ -67,6 +67,10 @@ data class BondUiState(
     /** The heading above the connection rows, pre-computed by [BondLegs] so
      *  the screen never has to guess at scope on its own. */
     val legsHeading: String = "What this phone carried",
+    /** The router's answer to the last Nearby "Add" tap, in its own words
+     *  where it gave any. Null until something was chosen; never a success the
+     *  router did not send. */
+    val nearbyNote: String? = null,
 )
 
 class BondViewModel(app: Application) : AndroidViewModel(app) {
@@ -261,6 +265,37 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
             WidgetBondSnapshot(status, System.currentTimeMillis()),
             rawPayload,
         )
+    }
+
+    /**
+     * Add a verified nearby peer as a leg, through the same console
+     * leg-edit call a manual edit uses.
+     *
+     * The note that lands in the state is the router's answer, not this
+     * phone's optimism: an unknown leg comes back as its 404 sentence, in the
+     * router's own words.
+     */
+    fun chooseNearby(peer: VerifiedPeer) {
+        viewModelScope.launch {
+            val context = getApplication<Application>()
+            val config = withContext(Dispatchers.IO) { AndroidManagedConfig.effectiveConfig(context) }
+            val note = withContext(Dispatchers.IO) {
+                try {
+                    when (val outcome = NearbyChooser(HttpLegEdit(SystemWifiRoute(context)))
+                        .choose(config.consoleLanHost, config.announceToken, peer)) {
+                        is NearbyChooser.Outcome.Added -> "The router added ${outcome.legName}."
+                        is NearbyChooser.Outcome.Refused -> "The router refused it: ${outcome.reason}"
+                        is NearbyChooser.Outcome.Unreachable ->
+                            "Could not reach the router console, so nothing was sent: ${outcome.reason}"
+                    }
+                } catch (e: RuntimeException) {
+                    // The chooser reports I/O faults; anything else here is a
+                    // fault of ours and is named, not drawn as a dead router.
+                    "The Nearby write failed unexpectedly: ${e.javaClass.simpleName}: ${e.message}"
+                }
+            }
+            _state.value = _state.value.copy(nearbyNote = note)
+        }
     }
 
     /**

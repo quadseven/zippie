@@ -22,6 +22,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -69,6 +70,8 @@ fun StatusScreen(
     onRefresh: () -> Unit,
     onOpenDiagnostics: () -> Unit = {},
     budgetStandDown: BootConfigStore.BudgetStandDown? = null,
+    nearbyPeers: List<VerifiedPeer> = emptyList(),
+    onAddNearby: (VerifiedPeer) -> Unit = {},
 ) {
     Column(
         Modifier
@@ -144,6 +147,27 @@ fun StatusScreen(
             }
         }
 
+        // WHO ELSE IS HERE. Only verified peers ever reach this list, so a row
+        // is a device that proved it holds a paired credential. Adding one goes
+        // through the console leg-edit call, and the note below the rows is the
+        // router's answer rather than a local guess that the tap worked.
+        if (nearbyPeers.isNotEmpty()) {
+            Spacer(Modifier.height(Space.section))
+            SectionTitle(
+                "Nearby",
+                "Verified zippie devices on this network. Adding one writes a leg " +
+                    "through the router's leg-edit call.",
+            )
+            nearbyPeers.forEachIndexed { index, peer ->
+                if (index > 0) Rule()
+                NearbyRow(peer, onAdd = { onAddNearby(peer) })
+            }
+        }
+        state.nearbyNote?.let {
+            Spacer(Modifier.height(Space.tight))
+            Footnote(it)
+        }
+
         // WHAT IT COST. A distinct headline stat, matching BondScreen.swift's
         // "Session total" - not folded into the byte counts on the Relay tab,
         // which answer a different question (day/month spend against a cap).
@@ -165,6 +189,29 @@ fun StatusScreen(
         }
         Spacer(Modifier.height(12.dp))
         OutlinedButton(onClick = onRefresh, colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink.live)) { Text("Refresh now") }
+    }
+}
+
+/**
+ * One verified nearby peer, and the one action it offers.
+ *
+ * The endpoint is shown because it is the only thing that distinguishes two
+ * peers with similar ids on a list someone is about to write a leg from.
+ */
+@Composable
+private fun NearbyRow(peer: VerifiedPeer, onAdd: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = Space.snug),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Peer ${peer.clientId}", style = Kind.label, color = Ink.primary)
+            Text(peer.endpoint, style = Kind.figure(13), color = Ink.tertiary)
+        }
+        Spacer(Modifier.width(Space.tight))
+        TextButton(onClick = onAdd) {
+            Text("Add", style = Kind.label, color = Ink.live)
+        }
     }
 }
 

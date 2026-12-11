@@ -29,7 +29,7 @@ class NearbyListTest {
         crypto.accepted["2:good"] = peerTwo
         discovery = NsdPeerDiscovery(source, crypto)
         discovery.start(
-            NsdPeerDiscoveryTest.ROSTER,
+            { NsdPeerDiscoveryTest.ROSTER },
             onVerified = nearby::onVerified,
             onRefused = { _, _ -> },
             onLost = nearby::onLost,
@@ -61,6 +61,13 @@ class NearbyListTest {
 
         source.lost("peer-1")
 
+        assertTrue(nearby.peers.isEmpty())
+    }
+
+    @Test
+    fun `clearing forgets every peer`() {
+        source.announce("peer-1", goodTxt)
+        nearby.clear()
         assertTrue(nearby.peers.isEmpty())
     }
 

@@ -34,7 +34,7 @@ class NsdPeerDiscoveryTest {
 
     private fun start() {
         discovery.start(
-            ROSTER,
+            { ROSTER },
             onVerified = { _, peer -> verified.add(peer) },
             onRefused = { name, reason -> refused.add(name to reason) },
             onLost = { lost.add(it) },
@@ -191,7 +191,7 @@ class NsdPeerDiscoveryTest {
         val inCallback = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
         discovery.start(
-            ROSTER,
+            { ROSTER },
             onVerified = { _, _ -> },
             onRefused = { _, _ ->
                 inCallback.countDown()
@@ -219,6 +219,23 @@ class NsdPeerDiscoveryTest {
         start()
         start()
         assertEquals(1, source.discoverCalls)
+    }
+
+    @Test
+    fun `the roster is read for each proof rather than captured at start`() {
+        // A pairing made while discovery runs must be usable without a
+        // restart, which is only true if the roster is read at verification.
+        val reads = mutableListOf<Int>()
+        discovery.start(
+            { reads += reads.size; ROSTER },
+            onVerified = { _, _ -> },
+            onRefused = { _, _ -> },
+            onLost = {},
+        )
+        source.announce("peer-1", goodTxt)
+        source.announce("peer-2", mapOf("id" to "2", "proof" to "good"))
+
+        assertEquals(2, reads.size)
     }
 
     companion object {
