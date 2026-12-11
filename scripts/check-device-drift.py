@@ -66,8 +66,23 @@ def check_device(label: str, url: str, code: str, config: str) -> bool:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("urls", nargs="*", help="Device /api/status URLs")
+    parser.add_argument(
+        "--skip-unset",
+        action="store_true",
+        help="exit 0 with a warning, not a usage error, when no status URL is configured",
+    )
     args = parser.parse_args(argv)
     urls = args.urls or os.environ.get("ZIPPIE_STATUS_URLS", "").split()
+    if not urls and args.skip_unset:
+        # Nothing was compared, so no drift was found or ruled out. Say so as a
+        # warning on the run rather than fail it: an unset secret is a setup
+        # gap, not a device out of step with main.
+        print("NOT CONFIGURED: no status URL is set, so no device was compared")
+        print(
+            "::warning title=Device drift not checked::ZIPPIE_STATUS_URLS is empty, "
+            "so no device was compared with main"
+        )
+        return 0
     if not urls:
         parser.error("supply status URLs or set ZIPPIE_STATUS_URLS")
     try:
