@@ -59,9 +59,9 @@ being a DPC exempts anything. The route that survives for a DPC of our own is
 [`docs/android-device-management.md`](../../docs/android-device-management.md),
 which lays out every door and which are shut.
 
-It moved out of this repo entirely:
-tracked in quadseven/infra, in progress as of this writing
-(quadseven/infra#2428, with the removal of the zippie-side copy in
+It moved out of this repo entirely, and is tracked in the
+deployment repository, in progress as of this writing, with the
+removal of the zippie-side copy in
 quadseven/zippie#123). See that PR and its README for the current manifest and
 namespace.
 

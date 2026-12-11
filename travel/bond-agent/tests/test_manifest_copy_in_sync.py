@@ -128,8 +128,8 @@ def _kustomization_pkg_files() -> set:
 def test_pkg_dir_is_exactly_what_is_shipped_and_guarded():
     """Every .py in zippie-pkg/ must be BOTH shipped and drift-guarded.
 
-    `agent.py` and `policy.py` used to sit in this directory in neither list
-    (quadseven/infra#2277). They were never mounted into the pod - the
+    `agent.py` and `policy.py` used to sit in this directory in neither list.
+    They were never mounted into the pod - the
     ConfigMap carries only the `files:` entries above, and `zippie_home.py`
     imports nothing from the package - so they were deleted rather than
     shipped. `agent.py` had already drifted from canonical by two changes

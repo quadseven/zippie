@@ -1,4 +1,4 @@
-# XcodeGen spec for the Zippie companion iOS app (ADR 0020, infra#2112).
+# XcodeGen spec for the Zippie companion iOS app (ADR 0020).
 #
 # The .xcodeproj is GENERATED, not committed (see .gitignore) - a hand-edited
 # pbxproj is unreviewable and merge-hostile. Regenerate with:

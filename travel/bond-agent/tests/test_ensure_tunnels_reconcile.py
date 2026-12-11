@@ -5,7 +5,7 @@ it so. Until now its branches were only reachable through the end-to-end smoke
 test, which drives the whole agent and cannot say WHICH decision produced an
 outcome. These tests pin each branch on its own so the reconcile body can be
 split into named helpers without anyone having to trust that it still behaves
-the same (quadseven/infra#2060).
+the same.
 
 Every assertion here describes behaviour that already shipped. If one of them
 starts failing, the refactor changed something real.
