@@ -21,6 +21,7 @@ import re
 import secrets
 import ssl
 import threading
+import time
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -172,8 +173,78 @@ def _device_id(records_path: str, certificate: bytes) -> str | None:
 # deliberately left untouched.
 _TLS_HANDSHAKE_TIMEOUT_S = 10.0
 
+# How long one socket read or write in a request may wait. The console runs
+# inside the bond agent, so a connection it keeps is a file descriptor and a
+# thread taken from the process that opens leg sockets and runs ip, wg and tc.
+# With no timeout, a client that opened TCP and sent nothing, or sent half a
+# request, kept both for as long as it liked (#534).
+_REQUEST_TIMEOUT_S = 10.0
 
-class _TLSHTTPServer(ThreadingHTTPServer):
+# How many connections one listener holds at once. The timeout alone frees a
+# connection only after it expires, so a client opening them faster than that
+# could still use up every descriptor the agent has. A phone renews its leg
+# every 15 s, so ordinary use needs a handful of these, not dozens.
+_MAX_CONNECTIONS = 32
+
+
+class _ConsoleHTTPServer(ThreadingHTTPServer):
+    """A console listener that holds at most `max_connections` at once.
+
+    A connection past the limit is closed as soon as it is accepted, before a
+    thread is started for it. Refusing is the right answer under that load: a
+    phone retries its announce on its next renewal, and the agent keeps its
+    descriptors for the bond.
+    """
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        handler: type[BaseHTTPRequestHandler],
+        max_connections: int | None = None,
+    ) -> None:
+        limit = _MAX_CONNECTIONS if max_connections is None else max_connections
+        self._slots = threading.BoundedSemaphore(limit)
+        self._limit = limit
+        self._refused = 0
+        self._refusal_logged_at: float | None = None
+        super().__init__(address, handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self._note_refusal(client_address)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def _note_refusal(self, client_address: Any) -> None:
+        # At most one warning a minute, carrying the count, not one per
+        # refused connection: whatever fills the console would otherwise fill
+        # the log as well. Called only from the accept loop's thread.
+        self._refused += 1
+        now = time.monotonic()
+        if self._refusal_logged_at is not None and now - self._refusal_logged_at < 60:
+            return
+        self._refusal_logged_at = now
+        log.warning(
+            "console is holding %d connections, its limit; refused %d, the latest from %s",
+            self._limit,
+            self._refused,
+            client_address[0],
+        )
+        self._refused = 0
+
+
+class _TLSHTTPServer(_ConsoleHTTPServer):
     """HTTPS listener that handshakes per connection, off the accept loop."""
 
     def __init__(
@@ -182,10 +253,11 @@ class _TLSHTTPServer(ThreadingHTTPServer):
         handler: type[BaseHTTPRequestHandler],
         tls_context: ssl.SSLContext,
         handshake_timeout: float = _TLS_HANDSHAKE_TIMEOUT_S,
+        max_connections: int | None = None,
     ) -> None:
         self._tls_context = tls_context
         self._handshake_timeout = handshake_timeout
-        super().__init__(address, handler)
+        super().__init__(address, handler, max_connections)
 
     def get_request(self) -> tuple[Any, Any]:
         # Plain accept: the socket is NOT wrapped, so this returns as soon as
@@ -198,8 +270,10 @@ class _TLSHTTPServer(ThreadingHTTPServer):
             addr,
         )
 
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        # Runs in the per-connection thread that ThreadingMixIn just spawned.
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        # Runs in the per-connection thread that ThreadingMixIn just spawned,
+        # which closes the request and frees its connection slot afterwards
+        # whichever way this returns.
         try:
             request.do_handshake()
         except (OSError, ssl.SSLError) as exc:
@@ -207,9 +281,8 @@ class _TLSHTTPServer(ThreadingHTTPServer):
             # fault. Logged at debug because anything scanning the LAN produces
             # these and they must not drown the log the operator reads.
             log.debug("console TLS handshake from %s failed: %s", client_address, exc)
-            self.shutdown_request(request)
             return
-        super().process_request_thread(request, client_address)
+        super().finish_request(request, client_address)
 
 
 def _open_dashboard_listeners(
@@ -222,7 +295,7 @@ def _open_dashboard_listeners(
     # Hold both sockets in an ExitStack until both are ready. If either bind or
     # TLS wrapping fails, neither half of the migration is left open.
     with ExitStack() as servers:
-        http = servers.enter_context(ThreadingHTTPServer((host, config.dashboard_port), handler))
+        http = servers.enter_context(_ConsoleHTTPServer((host, config.dashboard_port), handler))
         https = None
         if tls_context is not None:
             https = servers.enter_context(
@@ -750,5 +823,12 @@ def make_handler(seam: ConsoleSeam, *, device_records: str = "") -> type[BaseHTT
     return type(
         "Handler",
         (ConsoleHandler,),
-        {"seam": seam, "claimed_hosts": {}, "device_records": device_records},
+        {
+            "seam": seam,
+            "claimed_hosts": {},
+            "device_records": device_records,
+            # StreamRequestHandler applies this to the connection's socket, so
+            # every read and write of a request is bounded (#534).
+            "timeout": _REQUEST_TIMEOUT_S,
+        },
     )
