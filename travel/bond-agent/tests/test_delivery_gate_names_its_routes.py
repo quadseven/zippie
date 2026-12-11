@@ -13,6 +13,7 @@ from __future__ import annotations
 import inspect
 
 from zippie.agent import BondAgent
+from zippie.route_tunnels import NetRouteTunnelHost, RouteTunnels
 
 
 def _doc() -> str:
@@ -24,16 +25,18 @@ def _doc() -> str:
 def test_delivery_gate_doc_names_the_home_endpoint_pin_method():
     doc = _doc()
     assert "_pin_packet_endpoint" in doc
-    # And that method really is the one that pins the home address.
-    assert "pin_host_route" in inspect.getsource(BondAgent._pin_packet_endpoint)
+    # The agent selects the path; the lifecycle host performs the route write.
+    assert "pin_packet_endpoint" in inspect.getsource(BondAgent._pin_packet_endpoint)
+    assert "pin_host_route" in inspect.getsource(NetRouteTunnelHost.pin_packet_endpoint)
 
 
 def test_delivery_gate_doc_names_the_prover_route_method():
     doc = _doc()
     assert "_ensure_packet_tunnel" in doc
-    # And that method really installs the tunnel-inside /32 the prover uses.
-    src = inspect.getsource(BondAgent._ensure_packet_tunnel)
-    assert 'tunnel_ip}/32", "dev", PACKET_IFACE' in src
+    # The lifecycle adapter installs the tunnel-inside /32 the prover uses.
+    assert "ensure_packet_tunnel" in inspect.getsource(BondAgent._ensure_packet_tunnel)
+    assert "install_packet_route(tunnel_ip)" in inspect.getsource(RouteTunnels.ensure_packet_tunnel)
+    assert 'f"{tunnel_ip}/32"' in inspect.getsource(NetRouteTunnelHost.install_packet_route)
 
 
 def test_delivery_gate_doc_does_not_credit_the_pin_with_reaching_home():
