@@ -10,7 +10,7 @@ not**. Nothing here is applied by hand, and nothing here is applied by
 
 These manifests moved out of `quadseven/infra` on 2026-08-06 (infra#2255) and
 their deploy path did not come with them. `sync.k8s-manifests` only watches
-`production/oke/manifests/**` in that repo, so from the split until infra#2266
+`path/to/**` in that repo, so from the split until the deploy path was restored
 every merged change here was applied to **nothing**, while the kustomization's
 own comment still said "auto-applied by sync.k8s-manifests".
 

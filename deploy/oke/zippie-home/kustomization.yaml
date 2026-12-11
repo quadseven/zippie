@@ -10,9 +10,9 @@
 # Apply: kubectl apply -k deploy/oke/zippie-home/
 #
 # Auto-applied on push to main by .github/workflows/deploy.oke-manifests.yml.
-# It said "auto-applied by sync.k8s-manifests" until infra#2266, and that had
+# It said "auto-applied by sync.k8s-manifests" until the deploy path was restored, and that had
 # been FALSE since the 2026-08-06 repo split: sync.k8s-manifests lives in
-# quadseven/infra and only watches production/oke/manifests/** there, so this
+# quadseven/infra and only watches path/to/** there, so this
 # directory was applied by nothing for a fortnight while the comment said
 # otherwise. See deploy/oke/README.md.
 #
