@@ -46,6 +46,11 @@ connections. Zippie's multi-tunnel mode exists to avoid exactly that.
 
 ## Full Zippie multipath on OpenWrt
 
+Starting from a router flashed with stock OpenWrt, or rebuilding one after a
+wipe? Use [docs/rebuild-from-clean-openwrt.md](../../docs/rebuild-from-clean-openwrt.md):
+pinned image, first-boot script, deploy, and a repeatable proof. The steps below
+describe the vendor firmware this directory was first written against.
+
 ### 1. Enable SSH, then install packages
 
 This exact set was installed and verified on the live device 2026-07-27
@@ -276,7 +281,7 @@ to a Pi 5 and use the MT3000 as AP only.
 
 ## Surveyed on the real device (2026-07-27)
 
-Read-only survey of the live unit ("TravelRouter", GL-MT3000, firmware 4.8.1, OpenWrt
+Read-only survey of the live unit (GL-MT3000, firmware 4.8.1, OpenWrt
 21.02-SNAPSHOT, target mediatek/mt7981, kernel 5.4.211), reached over GoodCloud
 remote SSH. These supersede the assumptions this file previously carried.
 
@@ -292,11 +297,11 @@ Live interface map (`iwinfo`), showing AP and Client concurrent on BOTH radios:
 
 ```
 apcli0    ESSID: unknown          Mode: Client  ch 3    PHY ra0     <- idle, free slot
-apclix0   ESSID: "_17"            Mode: Client  ch 149  PHY rax0    <- phone hotspot
-ra0       ESSID: "TravelRouter"           Mode: Master  ch 3    PHY ra0
-ra1       ESSID: "TravelRouter-iot"           Mode: Master  ch 3    PHY ra0
-rax0      ESSID: "GL-MT3000-000"  Mode: Master  ch 149  PHY rax0
-rax1      ESSID: "HT_AP3"         Mode: Master  ch 149  PHY rax0
+apclix0   ESSID: "example-hotspot"  Mode: Client  ch 149  PHY rax0    <- phone hotspot
+ra0       ESSID: "example-router"           Mode: Master  ch 3    PHY ra0
+ra1       ESSID: "example-router-iot"       Mode: Master  ch 3    PHY ra0
+rax0      ESSID: "example-ap-1"   Mode: Master  ch 149  PHY rax0
+rax1      ESSID: "example-ap-2"   Mode: Master  ch 149  PHY rax0
 ```
 
 **The AP-inherits-the-station-channel rule above is confirmed, not theoretical:**
@@ -306,8 +311,8 @@ rax1      ESSID: "HT_AP3"         Mode: Master  ch 149  PHY rax0
 Live routing table - a working two-path setup already exists:
 
 ```
-default via 172.20.10.1  dev apclix0 metric 20   <- phone hotspot (5 GHz station)
-default via 26.98.216.66 dev eth2    metric 30   <- USB 4G dongle
+default via 192.0.2.1    dev apclix0 metric 20   <- phone hotspot (5 GHz station)
+default via 198.51.100.1 dev eth2    metric 30   <- USB 4G dongle
 ```
 
 With `apcli0` idle, that is **three** usable paths today: 5 GHz station, 2.4 GHz
@@ -354,8 +359,8 @@ tunnels against. **The client half is proven; the home exit is what remains.**
 Live path set on the test bed (phone hotspot + USB 4G dongle, both cellular):
 
 ```
-apclix0  172.20.10.2   ssid=_17   <- matched by SSID
-eth2     26.98.216.65             <- matched by interface
+apclix0  192.0.2.2     ssid=example-hotspot   <- matched by SSID
+eth2     198.51.100.2             <- matched by interface
 apcli0   (idle)                   <- a third path slot, free
 ```
 

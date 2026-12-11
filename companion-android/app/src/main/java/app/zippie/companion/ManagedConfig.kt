@@ -37,6 +37,9 @@ object ManagedConfig {
     const val KEY_LISTEN_PORT = "listenPort"
     const val KEY_AUTO_START = "autoStartRelay"
 
+    /** Muster's opt-out for this phone (zippie#522). Only "off" acts; see RelayOptOut. */
+    const val KEY_RELAY = "relay"
+
     /** Offer this phone as a home screen (#222). Absent means no - see
      *  HomeScreenRole for why the default must be off. */
     const val KEY_HOME_SCREEN_MODE = "homeScreenMode"
@@ -46,8 +49,11 @@ object ManagedConfig {
     val KEYS = listOf(
         KEY_TOKEN, KEY_CONSOLE_LAN_HOST, KEY_CONSOLE_URL, KEY_HOME_HOST,
         KEY_HOME_PORT, KEY_LISTEN_PORT, KEY_AUTO_START,
-        KEY_HOME_SCREEN_MODE,
+        KEY_HOME_SCREEN_MODE, KEY_RELAY,
     )
+
+    /** The muster value for `relay`, or null when muster set nothing usable. */
+    fun musterRelay(managed: Map<String, Any?>): String? = RelayOptOut.musterValue(managed[KEY_RELAY])
 
     /**
      * Apply MDM-set values on top of what is stored locally.

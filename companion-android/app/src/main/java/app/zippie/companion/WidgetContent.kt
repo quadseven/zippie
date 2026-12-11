@@ -135,11 +135,13 @@ data class WidgetContent(
             bond: WidgetBondSnapshot? = null,
             routerSeesNothing: Boolean = false,
             routerReachable: Boolean = true,
+            optOut: OptOut? = null,
         ): WidgetContent {
             val verdict = RelayVerdict.evaluate(
                 report, nowMs,
                 routerSeesNothing = routerSeesNothing,
                 routerReachable = routerReachable,
+                optOut = optOut,
             )
             return WidgetContent(
                 headline = verdict.headline,
@@ -183,6 +185,9 @@ data class WidgetContent(
             // DOWN, not IDLE. Android may freeze this relay with the screen
             // off, so any "carrying" the counters suggest cannot be trusted.
             is RelayVerdict.BatteryOptimizationRestricted -> Tone.DOWN
+            // Not a fault. The owner or muster switched this phone off (zippie#522), so
+            // it reads as idle, never as a broken phone on the glance surface.
+            is RelayVerdict.OffByChoice -> Tone.IDLE
         }
 
         /**
@@ -209,7 +214,7 @@ data class WidgetContent(
             bond: WidgetBondSnapshot?,
             nowMs: Long,
         ): List<Leg> = when (verdict) {
-            RelayVerdict.Off, RelayVerdict.NotReporting -> emptyList()
+            RelayVerdict.Off, RelayVerdict.NotReporting, is RelayVerdict.OffByChoice -> emptyList()
             else -> {
                 val rows = freshBondRows(bond, nowMs)
                 if (rows.isNotEmpty()) rows else legsOfThisPhone(verdict)

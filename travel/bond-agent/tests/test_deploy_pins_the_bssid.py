@@ -41,7 +41,11 @@ def body() -> str:
 
 @pytest.mark.parametrize("radio", RADIOS)
 def test_both_radios_are_pinned(body: str, radio: str) -> None:
-    assert f"uci set wireless.{radio}.random_bssid=0" in body, (
+    # The radios are walked in a loop so that one a router does not have is
+    # skipped (stock OpenWrt names its radios differently): the loop's own list
+    # names each radio, and the set inside it is parameterised.
+    assert "uci set wireless.${radio}.random_bssid=0" in body
+    assert re.search(rf"for radio in [^\n]*\b{radio}\b", body), (
         f"{radio} is not pinned; it will take a new BSSID on every boot"
     )
 
@@ -86,6 +90,18 @@ def test_a_failed_pin_stops_the_deploy(body: str) -> None:
     """Silence is the failure mode this whole script is written against."""
     # Anchored on the CODE, not the first mention. The comment above it is long,
     # and a window measured from there tests the prose rather than the script.
-    idx = body.index("uci set wireless.mt798111.random_bssid=0")
+    idx = body.index("uci set wireless.${radio}.random_bssid=0")
     window = body[idx : idx + 1200]
     assert "die" in window, "a random_bssid that did not stick must fail the deploy, not be logged"
+
+
+def test_a_radio_the_router_does_not_have_is_skipped_not_fatal(body: str) -> None:
+    """A stock OpenWrt router has no radio named for the vendor firmware.
+
+    Setting the option blind died with `uci: Entry not found` and the deploy
+    never finished (found by the stock-OpenWrt rebuild proof). A radio that is
+    absent is reported and skipped; one that is present still fails the deploy
+    if the value does not stick.
+    """
+    assert "no such radio on this router, skipped" in body
+    assert "uci -q get wireless.${radio} >/dev/null" in body

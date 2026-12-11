@@ -188,6 +188,15 @@ class RelayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // OFF BY CHOICE (zippie#522). Answered after the foreground start above, which
+        // Android requires, and before anything that touches the network or the radio.
+        // A running relay that is now opted out (muster set relay=off) stops here too.
+        AndroidManagedConfig.optOut(this)?.let { optOut ->
+            BootLog.record(this, "relay", "service stopped: ${RelayOptOut.describe(optOut)}")
+            BootReceiver.cancelRetry(this)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (running) {
             // #237: If the relay started before unlock, it was running with an empty token
             // and could not announce. A subsequent start command (from BOOT_COMPLETED
@@ -915,7 +924,11 @@ class RelayService : Service() {
         // is NetworkOnMainThreadException. Without the goodbye the leg would
         // linger for up to its 45s lease, and the router would keep dialling a
         // phone that has stopped relaying.
-        announcer.stop()
+        // Off by choice (zippie#522): say so in the goodbye, so the router does not read the
+        // leg's departure as a failure. Read here, on the main thread, from prefs and restrictions only.
+        announcer.stop(
+            reason = if (AndroidManagedConfig.optOut(this) != null) LegAnnouncer.WITHDRAW_OFF_BY_CHOICE else null,
+        )
         saveLedger()
         networkCallback?.let { callback ->
             try {
@@ -973,8 +986,17 @@ class RelayService : Service() {
     private fun registerRestrictionsReceiver() {
         if (restrictionsReceiver != null) return
         val r = RestrictionsChangedReceiver { updated ->
-            config = updated
-            startAnnouncing()
+            // A muster change that opts this phone out ends a running relay now, not at the
+            // next restart (zippie#522). Nothing else here stops the service: an unrelated
+            // restriction edit must not tear down a carrying leg.
+            if (AndroidManagedConfig.optOut(this) != null) {
+                BootLog.record(this, "relay", "restrictions changed: opted out, stopping")
+                BootReceiver.cancelRetry(this)
+                stopSelf()
+            } else {
+                config = updated
+                startAnnouncing()
+            }
         }
         restrictionsReceiver = r
         registerReceiver(r, IntentFilter(Intent.ACTION_APPLICATION_RESTRICTIONS_CHANGED))

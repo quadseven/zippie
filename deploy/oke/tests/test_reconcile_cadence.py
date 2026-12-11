@@ -114,6 +114,21 @@ def test_age_is_measured_in_hours_from_the_run_timestamp():
     assert cadence.age_hours(_run(1, "2026-08-18T01:00:00Z"), now) == pytest.approx(6.0)
 
 
+def test_a_scheduled_run_with_a_good_reconcile_is_its_own_proof():
+    """The first scheduled run after an outage must be able to go green."""
+    assert cadence.current_run_is_fresh_proof("schedule", "success")
+    assert not cadence.current_run_is_fresh_proof("schedule", "failure")
+    assert not cadence.current_run_is_fresh_proof("schedule", "skipped")
+    assert not cadence.current_run_is_fresh_proof("push", "success")
+    assert not cadence.current_run_is_fresh_proof("workflow_dispatch", "success")
+    assert not cadence.current_run_is_fresh_proof(None, None)
+
+
+def test_the_cadence_job_is_handed_the_deploy_result():
+    text = WORKFLOW.read_text()
+    assert "DEPLOY_RESULT: ${{ needs.deploy.result }}" in text
+
+
 def test_the_watched_job_name_matches_the_workflow():
     """A rename in the workflow without one here would make every run look
     unreconciled - the same silent-failure shape, one layer down."""

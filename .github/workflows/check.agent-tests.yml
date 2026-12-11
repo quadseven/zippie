@@ -56,24 +56,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Fail-closed trust gate, mirroring the other self-hosted check workflows.
-  # No checkout: evaluates PR author trust only.
-  guard:
-    name: trust gate (collaborator-only on self-hosted)
-    runs-on: arc-zippie
-    timeout-minutes: 2
-    steps:
-      # The fleet agent Apps pass on their own PRs by exact login: the head
-      # is a branch of this repo (never a fork), and the account that pushed
-      # (github.actor) and the one that started this run
-      # (github.triggering_actor, so a re-run counts) are each one of those
-      # Apps or the repo owner. test_trust_gates.py pins the list in every
-      # gate; the three signing workflows leave out the Gemini and Datadog Apps.
-      - name: "Block untrusted (non-collaborator) PRs on self-hosted runner"
-        if: ${{ github.event_name == 'pull_request' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && github.event.pull_request.user.login != 'loom-lanes[bot]' && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.event.pull_request.user.login) && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.actor) || github.actor == github.repository_owner) && (contains(fromJSON('["agent-anthropic-claude-code[bot]","agent-meta-muse[bot]","agent-openai-dot[bot]","agent-openai-codex[bot]","agent-google-gemini[bot]","datadog[bot]"]'), github.triggering_actor) || github.triggering_actor == github.repository_owner)) }}
-        run: |
-          echo "::error::PR validation restricted to repo collaborators."
-          exit 1
+  # An untrusted pull request runs the Linux suites below on a hosted runner
+  # and skips the mac mini.
+  route:
+    # Trusted runs get arc-zippie, every other run a hosted runner with no
+    # secrets. _route.yml holds the only copy of the trusted list.
+    name: trust route
+    uses: ./.github/workflows/_route.yml
+    permissions: {}
 
   # Replaces the pull_request path filter (see `on:`). Two answers:
   #   agent    - the PR touches any path the old filter named. Gates every job
@@ -84,10 +74,12 @@ jobs:
   # Fails closed: if the diff cannot be computed the job fails, and gotest
   # (which requires this job to succeed) fails with it, rather than skipping.
   changes:
-    needs: guard
+    needs: route
     name: changed paths
-    runs-on: arc-zippie
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 3
+    permissions:
+      contents: read
     outputs:
       agent: ${{ steps.scope.outputs.agent }}
       datapath: ${{ steps.scope.outputs.datapath }}
@@ -128,12 +120,14 @@ jobs:
           echo "datapath=$datapath" >> "$GITHUB_OUTPUT"
 
   pytest:
-    needs: changes
+    needs: [route, changes]
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie agent pytest
+    permissions:
+      contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: arc-zippie
+      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
       working-directory: travel/bond-agent
       install-cmd: "true"
       ruff: false
@@ -154,12 +148,14 @@ jobs:
       timeout-minutes: 6
 
   hubtest:
-    needs: changes
+    needs: [route, changes]
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie hub pytest
+    permissions:
+      contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: arc-zippie
+      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
       working-directory: hub
       # No pyproject in hub/ and none wanted: the hub is stdlib-only on
       # purpose, so there is nothing to sync and nothing to lock.
@@ -192,10 +188,12 @@ jobs:
   # execute JS actions, but it is not on PATH, so relying on it would be a
   # coin flip that reads as a passing job when it lands wrong.
   hubjs:
-    needs: changes
+    needs: [route, changes]
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie hub js
-    runs-on: arc-zippie
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    permissions:
+      contents: read
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -219,12 +217,14 @@ jobs:
   # caught by running it against production - it would just quietly move a
   # live ConfigMap into the "referenced by NOTHING" list.
   deploytest:
-    needs: changes
+    needs: [route, changes]
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie deploy tooling pytest
+    permissions:
+      contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: arc-zippie
+      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
       working-directory: deploy/oke
       # Stdlib-only operator tooling: no pyproject, nothing to sync.
       install-cmd: "true"
@@ -249,17 +249,21 @@ jobs:
   #
   # REQUIRED CHECK on main (#120). So this job must REPORT on every PR, and
   # report the truth. It always starts (`!cancelled()`), fails outright unless
-  # the trust gate and the change detection both succeeded, and when the PR
+  # the trust route and the change detection both succeeded, and when the PR
   # touches no datapath file it succeeds in seconds with a log line saying the
   # tests were skipped and why. It deliberately does NOT use a job-level `if:`
   # on the datapath answer: a skipped job counts as passing a required check,
-  # and so would one skipped because `guard` or `changes` failed.
+  # and so would one skipped because `route` or `changes` failed.
   gotest:
-    needs: [guard, changes]
+    needs: [route, changes]
     if: ${{ !cancelled() }}
     name: zippie datapath go test
-    runs-on: arc-zippie
+    # Hosted when the route failed too: this job always starts, and then
+    # reports the failure below instead of running anything.
+    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: travel/datapath-go
@@ -268,20 +272,21 @@ jobs:
     # this job runs on, proven on both arm64 and amd64 with CGO_ENABLED=1: a
     # clean test passes under -race, a deliberately racy one reports
     # "WARNING: DATA RACE". Set here at job scope so it also covers `go vet`
-    # harmlessly and both `go test` steps below.
+    # harmlessly and both `go test` steps below. ubuntu-latest ships gcc,
+    # so the hosted route runs -race as well.
     env:
       CGO_ENABLED: 1
     steps:
       # These two run before checkout, so they cannot use the job's default
       # working directory, which does not exist yet.
-      - name: require the trust gate and change detection
+      - name: require the trust route and change detection
         working-directory: ${{ runner.temp }}
         env:
-          GUARD: ${{ needs.guard.result }}
+          ROUTE: ${{ needs.route.result }}
           CHANGES: ${{ needs.changes.result }}
         run: |
-          if [ "$GUARD" != "success" ] || [ "$CHANGES" != "success" ]; then
-            echo "::error::trust gate is '$GUARD' and change detection is '$CHANGES'; both must succeed before this check can pass."
+          if [ "$ROUTE" != "success" ] || [ "$CHANGES" != "success" ]; then
+            echo "::error::trust route is '$ROUTE' and change detection is '$CHANGES'; both must succeed before this check can pass."
             exit 1
           fi
       - name: decide whether the datapath changed
@@ -343,18 +348,18 @@ jobs:
         run: go test ./zippie/ -run 'Fuzz' -count=1
 
   gomobile:
-    # needs: guard is NOT optional here. The trust gate exists to keep
-    # non-collaborator PRs off self-hosted runners, and this job runs on the
-    # mac mini - the machine holding the Apple Distribution identity and the CI
+    # The trusted check is NOT optional here. The route exists to keep
+    # untrusted PRs off self-hosted runners, and this job runs on the mac
+    # mini - the machine holding the Apple Distribution identity and the CI
     # signing keychain. It is the WORST runner in the fleet to leave ungated,
     # and it was, until a commit security review caught it.
-    # Transitively on guard: `changes` needs it, so a blocked PR never gets here.
-    needs: changes
-    # The fleet agent Apps' PRs stay off the persistent mac mini.
-    if: ${{ needs.changes.outputs.agent == 'true' && github.event.pull_request.user.login != 'agent-anthropic-claude-code[bot]' && github.event.pull_request.user.login != 'agent-openai-codex[bot]' && github.event.pull_request.user.login != 'agent-google-gemini[bot]' && github.event.pull_request.user.login != 'agent-meta-muse[bot]' && github.event.pull_request.user.login != 'agent-openai-dot[bot]' && github.event.pull_request.user.login != 'datadog[bot]' }}
+    needs: [route, changes]
+    # Trusted runs only, and the fleet agent Apps' PRs stay off the
+    # persistent mac mini too.
+    if: ${{ needs.route.outputs.trusted == 'true' && needs.changes.outputs.agent == 'true' && github.event.pull_request.user.login != 'agent-anthropic-claude-code[bot]' && github.event.pull_request.user.login != 'agent-openai-codex[bot]' && github.event.pull_request.user.login != 'agent-google-gemini[bot]' && github.event.pull_request.user.login != 'agent-meta-muse[bot]' && github.event.pull_request.user.login != 'agent-openai-dot[bot]' && github.event.pull_request.user.login != 'datadog[bot]' }}
     name: zippie datapath mobile bind (xcframework + aar)
     # The mac mini: the ONLY machine with both Xcode and the Android SDK/NDK.
-    # A hosted runner cannot do this and there are none in this org anyway.
+    # A hosted Linux runner cannot do this.
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
     timeout-minutes: 45
     defaults:

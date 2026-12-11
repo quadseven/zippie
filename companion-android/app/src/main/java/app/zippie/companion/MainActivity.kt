@@ -240,6 +240,7 @@ class MainActivity : ComponentActivity() {
                                         onStartClient = ::startClientMode,
                                         onSaveToken = model::saveAnnounceToken,
                                         onRequestExemption = ::requestBatteryExemption,
+                                        onContributeChanged = ::setContribute,
                                     )
                                 }
                             }
@@ -299,6 +300,7 @@ class MainActivity : ComponentActivity() {
         val cfg = AndroidManagedConfig.effectiveConfig(context)
         val decision = AutoStartDecision.decide(
             managedAutoStart = AndroidManagedConfig.shouldAutoStart(context),
+            optedOut = AndroidManagedConfig.optOut(context),
             alreadyRunning = RelayStatusStore.report.value != null,
             // A relay with no console cannot announce, so it would forward into
             // the void and report itself healthy. Refusing says more.
@@ -325,6 +327,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startContributing() {
+        // OFF BY CHOICE (zippie#522). Refused here, not started and stopped again. The
+        // screen already shows "Off by choice" and who holds it.
+        AndroidManagedConfig.optOut(this)?.let { optOut ->
+            BootLog.record(this, TAG, "start refused: ${RelayOptOut.describe(optOut)}")
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -337,6 +345,23 @@ class MainActivity : ComponentActivity() {
 
     private fun startRelayService() {
         startForegroundService(Intent(this, RelayService::class.java))
+    }
+
+    /**
+     * The owner's switch (zippie#522). On starts relaying as a tap on Start does, and
+     * Off stops it AND cancels the boot retry or supervision alarm, so no wake work
+     * stays scheduled for a phone that was switched off.
+     */
+    private fun setContribute(on: Boolean) {
+        RelayConfiguration.setContributeSwitch(this, on)
+        if (on) {
+            BootLog.record(this, TAG, "contribute: switched on")
+            startContributing()
+            return
+        }
+        BootLog.record(this, TAG, "contribute: switched off")
+        BootReceiver.cancelRetry(this)
+        stopContributing()
     }
 
     private fun stopContributing() {

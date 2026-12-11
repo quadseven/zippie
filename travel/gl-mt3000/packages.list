@@ -1,0 +1,27 @@
+# Packages the router needs from the OpenWrt feeds, one per line.
+#
+# Single source of truth for two readers: scripts/openwrt-first-boot.sh installs
+# them on a freshly flashed router (python3 has to be there before the deploy can
+# do anything at all), and scripts/deploy-openwrt.sh re-checks them on every
+# deploy. A package named in only one place is how a rebuilt router ends up
+# missing it.
+#
+# Python is split into small packages on OpenWrt. `python3-light` alone is not
+# enough: the agent imports logging and urllib, the dashboard pulls in email, and
+# the dashboard dies on `LookupError: unknown encoding: idna` without codecs.
+python3-light
+python3-logging
+python3-urllib
+python3-email
+python3-codecs
+python3-openssl
+python3-pynacl
+curl
+tailscale
+wireguard-tools
+kmod-wireguard
+ip-full
+iwinfo
+nextdns
+sqm-scripts
+kmod-sched-cake
