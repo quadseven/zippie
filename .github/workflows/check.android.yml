@@ -165,12 +165,14 @@ jobs:
       - name: Install Android NDK 26.3.11579264
         # The aar bind pins this NDK release, and the hosted images carry
         # newer ones only, so it is installed from the SDK's own package
-        # manager when it is missing.
+        # manager when it is missing. `yes` answers the license prompt through
+        # a process substitution, not a pipe: under pipefail its broken pipe
+        # would fail the step once sdkmanager exits.
         run: |
           set -euo pipefail
           : "${ANDROID_HOME:?ANDROID_HOME is not set on this runner}"
           if [ ! -d "$ANDROID_HOME/ndk/26.3.11579264" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264" > /dev/null
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264" < <(yes 2> /dev/null) > /dev/null
           fi
           test -d "$ANDROID_HOME/ndk/26.3.11579264"
 
