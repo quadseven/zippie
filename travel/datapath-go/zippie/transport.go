@@ -408,6 +408,15 @@ func (t *Transport) readLocal() {
 	}
 }
 
+func containsPathID(ids []uint8, target uint8) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
 // sendBuiltFramesLocked forwards the scheduler output. Requires t.mu.
 func (t *Transport) sendBuiltFramesLocked(payload []byte, ids []uint8, frames [][]byte) {
 	firstEncoded, firstSent := -1, -1
@@ -424,15 +433,34 @@ func (t *Transport) sendBuiltFramesLocked(payload []byte, ids []uint8, frames []
 		return
 	}
 	seq := frameSeq(frames[firstEncoded])
+	recordedPath := ids[firstEncoded]
+	sentIDs := ids
 	if firstSent >= 0 {
-		// Only remember what actually went out; a NACK for a packet that
-		// never left is unanswerable anyway.
-		t.retransmit.Record(seq, payload, ids[firstSent])
+		recordedPath = ids[firstSent]
+	} else {
+		for _, backupID := range t.scheduler.carryingPaths(nil) {
+			if containsPathID(ids, backupID) {
+				continue
+			}
+			wire := Frame{
+				Seq:     seq,
+				PathID:  backupID,
+				Payload: payload,
+				Flags:   0,
+				Epoch:   t.cfg.Epoch,
+			}.PackAuth(t.signIdent(), t.auth)
+			if t.sendOnLocked(backupID, wire) {
+				recordedPath = backupID
+				sentIDs = []uint8{backupID}
+				break
+			}
+		}
 	}
+	t.retransmit.Record(seq, payload, recordedPath)
 	if t.fecEnc != nil {
 		// An encoded frame still goes into FEC if the socket could not send it.
 		// This keeps the group consecutive and lets parity recover that frame.
-		t.sendParityLocked(seq, payload, ids)
+		t.sendParityLocked(seq, payload, sentIDs)
 	}
 }
 
@@ -699,6 +727,25 @@ func pickResendPath(healthy []uint8, avoid uint8) (uint8, bool) {
 	return 0, false
 }
 
+func orderResendPaths(healthy []uint8, avoid uint8) []uint8 {
+	if len(healthy) == 0 {
+		return nil
+	}
+	candidates := make([]uint8, 0, len(healthy))
+	hasAvoid := false
+	for _, id := range healthy {
+		if id == avoid {
+			hasAvoid = true
+			continue
+		}
+		candidates = append(candidates, id)
+	}
+	if hasAvoid {
+		candidates = append(candidates, avoid)
+	}
+	return candidates
+}
+
 func (t *Transport) answerNackLocked(seq uint64) {
 	payload, avoid, ok := t.retransmit.OnNack(seq)
 	if !ok {
@@ -709,17 +756,24 @@ func (t *Transport) answerNackLocked(seq uint64) {
 	// a leg the scheduler had already marked dead, and a UDP write to a dead
 	// cellular leg usually succeeds locally and simply vanishes. Python has
 	// filtered through scheduler.healthy_paths since the original.
-	target, found := pickResendPath(t.scheduler.HealthyPaths(nil), avoid)
-	if !found {
-		return
-	}
+	//
 	// FlagRetransmit says on the wire that this is an ANSWER, not the
 	// original arriving late - see FlagRetransmit and the leg-progress gate
 	// in retransmit.go (#108). An unmarked resend is indistinguishable from
 	// the original, which is the one distinction a receiving Go end needs to
 	// avoid crediting the wrong leg with forward progress.
-	t.sendOnLocked(target, Frame{Seq: seq, PathID: target, Payload: payload,
-		Flags: FlagRetransmit, Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth))
+	for _, target := range orderResendPaths(t.scheduler.carryingPaths(nil), avoid) {
+		wire := Frame{
+			Seq:     seq,
+			PathID:  target,
+			Payload: payload,
+			Flags:   FlagRetransmit,
+			Epoch:   t.cfg.Epoch,
+		}.PackAuth(t.signIdent(), t.auth)
+		if t.sendOnLocked(target, wire) {
+			return
+		}
+	}
 }
 
 // sendParityLocked folds one just-sent data frame into the FEC group and, once
