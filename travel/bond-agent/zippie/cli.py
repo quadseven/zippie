@@ -10,7 +10,9 @@ from pathlib import Path
 
 from zippie import __version__, net
 from zippie.agent import run_agent
-from zippie.config import load_client_bundle, load_config
+from zippie.config import load_client_bundle, load_config, load_toml
+
+log = logging.getLogger("zippie.cli")
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -174,6 +176,39 @@ def _write_keys_json(keys_path, paths_cfg: list[dict], raw: dict) -> None:
     os.chmod(keys_path, 0o600)
 
 
+def _inspect_existing_toml(
+    toml_path: Path, bundle_key_names: set[str]
+) -> tuple[bool, list[str], str]:
+    """Decide whether an existing zippie.toml has real user paths to preserve.
+
+    Returns (keep_paths, existing_path_names, replace_reason).
+    Placeholder configs (empty server_public_key, no [[paths]], unparseable
+    TOML, or zero path-name overlap with the imported bundle's keys) are
+    replaced instead of preserved so a pre-copied example config cannot leave
+    paths keyless.
+    """
+    try:
+        data = load_toml(toml_path)
+    except (ValueError, OSError) as exc:
+        log.warning("could not parse existing %s (%s); replacing paths from bundle", toml_path, exc)
+        return False, [], "unparseable existing config"
+
+    server_key = str((data.get("home") or {}).get("server_public_key") or "").strip()
+    raw_paths = data.get("paths") or data.get("path") or []
+    existing_names = [
+        str(p.get("name", "")).strip()
+        for p in raw_paths
+        if isinstance(p, dict) and str(p.get("name", "")).strip()
+    ]
+    if not existing_names:
+        return False, [], ""
+    if not server_key:
+        return False, existing_names, "empty server_public_key"
+    if bundle_key_names and not (set(existing_names) & bundle_key_names):
+        return False, existing_names, "no path names matched imported keys"
+    return True, existing_names, ""
+
+
 def cmd_import(args: argparse.Namespace) -> int:
     bundle_path = Path(args.bundle)
     agent_cfg, raw = load_client_bundle(bundle_path)
@@ -189,6 +224,9 @@ def cmd_import(args: argparse.Namespace) -> int:
     bundle_copy = dest_dir / "client.json"
 
     paths_cfg = raw.get("config", {}).get("paths") or raw.get("client", {}).get("paths") or []
+    bundle_key_names = {p["name"] for p in paths_cfg if p.get("private_key") and p.get("name")}
+    client_raw = raw.get("client", {})
+    has_legacy_key = bool(client_raw.get("private_key") and "paths" not in client_raw)
 
     # `[home]` (endpoint, ports, server_public_key) is SERVER identity - it
     # comes from the bundle and is never hand-edited. `[[paths]]` SSIDs are
@@ -202,9 +240,16 @@ def cmd_import(args: argparse.Namespace) -> int:
     # writes nothing. Unbreakable loop, and the message blames the bundle.
     #
     # So: always refresh the server-identity block, preserve hand-edited paths
-    # unless --force. Rekeying the server now actually propagates (#2048).
+    # unless --force or the existing file is an unconfigured placeholder.
+    # Rekeying the server now actually propagates (#2048).
     existing_toml = toml_path.read_text(encoding="utf-8") if toml_path.exists() else ""
-    keep_existing_paths = bool(existing_toml) and not args.force
+    keep_existing_paths = False
+    preserved_path_names: list[str] = []
+    replace_reason = ""
+    if existing_toml and not args.force:
+        keep_existing_paths, preserved_path_names, replace_reason = _inspect_existing_toml(
+            toml_path, bundle_key_names
+        )
 
     server_block = [
         "[home]",
@@ -234,18 +279,23 @@ def cmd_import(args: argparse.Namespace) -> int:
         "",
     ]
 
+    kept_existing_paths = False
     if keep_existing_paths:
         # Splice: new server identity + the operator's existing [[paths]].
         # Everything from the first [[paths]] header on is theirs.
         idx = existing_toml.find("[[paths]]")
         kept = existing_toml[idx:] if idx != -1 else ""
-        lines = server_block + ([kept.rstrip("\n"), ""] if kept else [])
-        if not kept:
+        if kept:
+            lines = server_block + [kept.rstrip("\n"), ""]
+            kept_existing_paths = True
+        else:
             # An existing toml with no [[paths]] is a half-written config.
             # Fall through to generating them rather than leaving the device
             # with a valid server block and no paths to bind.
             lines = server_block + _paths_toml(paths_cfg)
     else:
+        if replace_reason:
+            print(f"replacing placeholder [[paths]] in {toml_path} ({replace_reason})")
         lines = server_block + _paths_toml(paths_cfg)
 
     toml_path.write_text("\n".join(lines), encoding="utf-8")
@@ -262,6 +312,14 @@ def cmd_import(args: argparse.Namespace) -> int:
     print(f"imported client → {dest_dir}")
     print(f"  config: {toml_path}")
     print(f"  keys:   {keys_path}")
+    if kept_existing_paths and not has_legacy_key:
+        missing_keys = [name for name in preserved_path_names if name not in bundle_key_names]
+        if missing_keys:
+            print(
+                f"WARNING: preserved path(s) in {toml_path} have no key in {keys_path}: "
+                + ", ".join(missing_keys),
+                file=sys.stderr,
+            )
     print("edit SSIDs in zippie.toml, then: sudo zippie up")
     _ = agent_cfg
     return 0

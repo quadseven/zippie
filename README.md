@@ -26,18 +26,22 @@ Ubuntu at home, Raspberry Pi OS or Debian on the road. Unverified: neither
 installer was run for this check, and the live exit does not use them.
 
 ```bash
+# Home server: forward UDP 51820-51823 at the home gateway.
 git clone https://github.com/quadseven/zippie && cd zippie
-
-# Home server. Forward UDP 51820 at the home gateway.
 sudo scripts/install-home.sh
 sudo zippie-home init --public-endpoint home.example.com
-sudo zippie-home up
+sudo systemctl enable --now zippie-home
 sudo zippie-home add-client travel-pi
+# Copy /var/lib/zippie-home/clients/travel-pi.client.json to the travel host.
 
-# Travel client
+# Travel client: clone on the travel host, import, configure, and enable.
+git clone https://github.com/quadseven/zippie && cd zippie
 sudo scripts/install-travel.sh
 sudo zippie import /path/to/travel-pi.client.json
-sudo zippie up
+# Edit SSIDs in /etc/zippie/zippie.toml and PSKs in /etc/zippie/wifi-secrets.json.
+sudo systemctl enable --now zippie
+# Open the loopback-only dashboard over SSH:
+# ssh -N -L 8787:127.0.0.1:8787 <user>@<travel-host>
 ```
 
 The GL-MT3000 is the primary target. See
@@ -58,14 +62,16 @@ flowchart LR
 The agent in `travel/bond-agent/` watches each leg and sends packets across
 them. WireGuard encrypts once, above the bond; the home end reorders packets,
 recovers losses and passes them to its WireGuard server. It uses Noise_IK.
-Keys live in `/var/lib/zippie/`. [ARCHITECTURE.md](ARCHITECTURE.md) follows one
-packet end to end.
+WireGuard keys live in `/etc/zippie/keys.json` and runtime state lives in
+`/var/lib/zippie/`. [ARCHITECTURE.md](ARCHITECTURE.md) follows one packet end
+to end.
 
 `prefer` mode (default) uses one path and `aggregate` mode uses all healthy
 ones; the live router runs aggregate. See
 [docs/path-selection.md](docs/path-selection.md).
 [docs/openmptcprouter.md](docs/openmptcprouter.md) covers the optional
-OpenMPTCProuter route. The agent serves the dashboard on `:8787/`.
+OpenMPTCProuter route. The agent binds the dashboard loopback-only on
+`http://127.0.0.1:8787/`, reached over an SSH tunnel.
 
 ## Run and test locally
 
