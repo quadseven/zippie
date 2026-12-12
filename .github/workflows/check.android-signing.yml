@@ -90,6 +90,19 @@ jobs:
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           "$JAVA_HOME_17_X64/bin/java" -version
 
+      - name: Cache Gradle downloads
+        # A fresh hosted runner fetches every plugin and dependency from the
+        # public Maven repositories, which answer 429 under load. The cache
+        # keeps a run from asking for what an earlier run already fetched.
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('companion-android/**/*.gradle.kts', 'companion-android/gradle/wrapper/gradle-wrapper.properties', 'companion-android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Install Android NDK 26.3.11579264
         # The aar bind pins this NDK release, and the hosted images carry
         # newer ones only, so it is installed from the SDK's own package
