@@ -208,8 +208,15 @@ grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$VERIFY_OUT"
 # No `| head -1`: apksigner prints this line once, and piping into head under
 # `set -o pipefail` is how a script starts failing on SIGPIPE for a reason
 # nobody can find later.
-CERT_DIGEST="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$VERIFY_OUT")"
-[ -n "$CERT_DIGEST" ] || { cat "$VERIFY_OUT" >&2; fail "apksigner printed no certificate digest"; }
+#
+# The label differs by build-tools release: older apksigner prints
+# "Signer #1 certificate SHA-256 digest:", newer ones print
+# "V2 Signer: certificate SHA-256 digest:" when v2 is the only scheme. Either
+# way exactly one 64-hex digest must come out: two lines (two signers, or
+# both labels) or anything else fails rather than picking one.
+CERT_DIGEST="$(sed -En 's/^(Signer #1|V2 Signer:) certificate SHA-256 digest: //p' "$VERIFY_OUT")"
+[[ "$CERT_DIGEST" =~ ^[0-9a-f]{64}$ ]] \
+    || { cat "$VERIFY_OUT" >&2; fail "apksigner printed no single certificate digest"; }
 
 # ---------------------------------------------------------------------------
 # Is this the key the fleet already trusts?
