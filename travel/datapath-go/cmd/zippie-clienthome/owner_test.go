@@ -340,10 +340,14 @@ func TestOwnerTableBoundedUnderManySourceIPs(t *testing.T) {
 		o.note(ipv4(src, server), 2)
 	}
 
-	wantSize := 1 + defaultMaxEntriesPerClient
+	if defaultMaxEntriesPerClient != 64 {
+		t.Fatalf("defaultMaxEntriesPerClient = %d, want 64", defaultMaxEntriesPerClient)
+	}
+
+	wantSize := 65 // 1 for Client 1 + 64 per-client cap
 	if o.size() != wantSize {
-		t.Fatalf("owner.size() = %d, want %d (1 for Client 1 + %d per-client cap)",
-			o.size(), wantSize, defaultMaxEntriesPerClient)
+		t.Fatalf("owner.size() = %d, want %d (1 for Client 1 + 64 per-client cap)",
+			o.size(), wantSize)
 	}
 
 	// Client 1's active entry must still be intact.
