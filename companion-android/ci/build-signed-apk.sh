@@ -209,7 +209,7 @@ grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$VERIFY_OUT"
 # `set -o pipefail` is how a script starts failing on SIGPIPE for a reason
 # nobody can find later.
 CERT_DIGEST="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$VERIFY_OUT")"
-[ -n "$CERT_DIGEST" ] || fail "apksigner printed no certificate digest"
+[ -n "$CERT_DIGEST" ] || { cat "$VERIFY_OUT" >&2; fail "apksigner printed no certificate digest"; }
 
 # ---------------------------------------------------------------------------
 # Is this the key the fleet already trusts?
