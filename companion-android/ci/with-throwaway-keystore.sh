@@ -67,17 +67,20 @@ fi
 
 # -storepass:env / -keypass:env, never -storepass <value>: a password on the
 # command line is readable by any process that can run `ps`.
-# RSA 2048 matches Google's own guidance for an upload key, and it is what the
-# real key should use as well - see the README for the reason (an SSM standard
-# tier parameter tops out at 4096 characters and a base64 4096-bit PKCS12 is
-# about 5900).
+# EC P-256, not RSA: the org's post-quantum key-size bar counts RSA below
+# 3072 bits as weak, RSA-3072's base64 PKCS12 will not fit a standard-tier
+# SSM parameter's 4096 characters, and P-256 does - measured, 1553
+# characters for an equivalent openssl-minted PKCS12.
+# apksigner signs v2/v3 at this app's minSdk, which supports ECDSA keys.
+# The real key should use the same algorithm - see the README for the
+# ceremony.
 keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
     -storetype PKCS12 \
     -storepass:env ZIPPIE_KEYSTORE_PASSWORD \
     -keypass:env ZIPPIE_KEY_PASSWORD \
     -alias "$ZIPPIE_KEY_ALIAS" \
-    -keyalg RSA -keysize 2048 \
+    -keyalg EC -groupname secp256r1 \
     -validity 365 \
     -dname "CN=Zippie Companion THROWAWAY CI KEY, OU=DO NOT SHIP, O=zippie, C=US"
 
