@@ -378,6 +378,24 @@ def test_trusted_jobs_need_the_route(workflow: str) -> None:
         assert "route" in _needs(_jobs(workflow)[name]), f"{workflow}: {name} does not need route"
 
 
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_untrusted_pr_never_lands_on_arc_zippie(workflow: str) -> None:
+    # The only self-hosted labels in a routed workflow belong to trusted-only
+    # or push-only jobs.
+    for name, job in _jobs(workflow).items():
+        runs_on = _runs_on(job)
+        if "arc-zippie" in runs_on or "self-hosted" in runs_on:
+            assert name in TRUSTED_ONLY[workflow] | PUSH_ONLY.get(workflow, set()), (
+                f"{workflow}: {name}"
+            )
+
+
+def test_no_check_workflow_names_a_self_hosted_label() -> None:
+    for workflow in HOSTED:
+        text = _code((WORKFLOWS / workflow).read_text(encoding="utf-8"))
+        assert "arc-zippie" not in text and "self-hosted" not in text, workflow
+
+
 @pytest.mark.parametrize("workflow", sorted(HOSTED))
 def test_hosted_jobs_see_no_secret_no_oidc_and_a_read_only_token(workflow: str) -> None:
     assert "write" not in _workflow_permissions(workflow)

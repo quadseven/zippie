@@ -338,8 +338,8 @@ jobs:
 
   gomobile:
     # A GitHub-hosted macOS runner (#538): the bind needs Xcode for the iOS
-    # framework and the Android NDK for the aar, and the hosted macOS image
-    # carries both. It needs no secret, so every PR that touches the agent
+    # framework and the Android NDK for the aar. The hosted macOS image
+    # carries Xcode and the SDK, and the job installs the pinned NDK. It needs no secret, so every PR that touches the agent
     # paths runs it, trusted or not; until #538 it ran only on the mac mini,
     # and only for trusted non-agent PRs, to keep strangers off that machine.
     needs: changes
@@ -386,6 +386,18 @@ jobs:
           test -d "$RUNNER_TEMP/Zippie.xcframework/ios-arm64"
           grep -rq "NewClient" "$RUNNER_TEMP/Zippie.xcframework" \
             || { echo "::error::xcframework exports no NewClient"; exit 1; }
+
+      - name: Install Android NDK 26.3.11579264
+        # The aar bind pins this NDK release, and the hosted images carry
+        # newer ones only, so it is installed from the SDK's own package
+        # manager when it is missing.
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?ANDROID_HOME is not set on this runner}"
+          if [ ! -d "$ANDROID_HOME/ndk/26.3.11579264" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264" > /dev/null
+          fi
+          test -d "$ANDROID_HOME/ndk/26.3.11579264"
 
       - name: Bind the Android aar
         # NDK 26.3.11579264 by name, the version the app bind pins in

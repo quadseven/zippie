@@ -45,8 +45,8 @@ concurrency:
 jobs:
   release-apk:
     # A GitHub-hosted Linux runner (#538). The hosted image carries the
-    # Android SDK with apksigner, aapt2 and zipalign, the NDK release the aar
-    # bind pins and JDK 17 with keytool. The key is made inside the job and
+    # Android SDK with apksigner, aapt2 and zipalign and JDK 17 with keytool;
+    # the job installs the NDK release the aar bind pins. The key is made inside the job and
     # no secret is read, so every PR on these paths runs it, trusted or not.
     # Until #538 it ran on the mac mini for trusted runs only.
     name: signed release APK (throwaway key)
@@ -78,6 +78,18 @@ jobs:
         with:
           go-version-file: travel/datapath-go/mobile/go.mod
           cache-dependency-path: travel/datapath-go/mobile/go.sum
+
+      - name: Install Android NDK 26.3.11579264
+        # The aar bind pins this NDK release, and the hosted images carry
+        # newer ones only, so it is installed from the SDK's own package
+        # manager when it is missing.
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?ANDROID_HOME is not set on this runner}"
+          if [ ! -d "$ANDROID_HOME/ndk/26.3.11579264" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264" > /dev/null
+          fi
+          test -d "$ANDROID_HOME/ndk/26.3.11579264"
 
       - name: Bind the Go core aar
         # NDK 26.3.11579264 by name: the hosted image points ANDROID_NDK_HOME
