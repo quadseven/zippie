@@ -2,7 +2,7 @@
 
 Self-hosted multipath internet bonding that exits at your own home uplink.
 
-Last checked against the code: 2026-11-01.
+Last checked against the code: 2026-12-12.
 
 Zippie spreads traffic across every link a traveling household has, such as
 Starlink, hotel ethernet, repeated wifi and phones, and reassembles it at one
@@ -79,8 +79,7 @@ reads the same URLs from `ZIPPIE_STATUS_URLS`.
 ## How to test
 
 These are the core pull request checks, from the repo root. AGENTS.md lists the
-rest. On macOS, 14 `test_transport.py` tests fail because Python there has no
-`SO_BINDTODEVICE`; CI runs Linux and is the judge.
+rest. They pass on macOS too; CI runs Linux and is the judge.
 
 ```bash
 uvx ruff@0.15.10 check . && uvx ruff@0.15.10 format --check .
@@ -119,8 +118,8 @@ USB-C power for phones ([why](docs/hardware.md#powering-phone-legs)).
 - Deployed, no client yet: `zippie-clienthome`, running beside `zippie-home`
   since 2026-12-01 with one test client; phone clients come with #138.
 - Retired: the Fleet MDM (2026-10-16; `fleet/` is history) and the UniFi UTR as
-  primary target. Failing on `main` on 2026-11-01: the nightly device drift
-  check and the last agent test run. Cause unverified.
+  primary target. The nightly device drift check and the agent tests were
+  green on `main` on 2026-12-12.
 
 Open work: [goal issue](https://github.com/quadseven/zippie/issues/205).
 Measurements: [docs/state-of-play.md](docs/state-of-play.md). Conventions:
@@ -142,8 +141,8 @@ uploads to Google Play, so a Play release is a manual console upload.
 
 ## Contributing
 
-Changes land through a pull request. `zippie datapath go test` and
-`Grug - Chief` are the required checks; review by `grug-tribe[bot]` and the leak
+Changes land through a pull request. `zippie datapath go test`,
+`android verdict` and `Grug - Chief` are the required checks; review by `grug-tribe[bot]` and the leak
 scan also run. Read [AGENTS.md](AGENTS.md) first: this repository is public,
 and the router's only uplink is the bond itself.
 
