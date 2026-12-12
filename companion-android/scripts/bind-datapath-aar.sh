@@ -3,8 +3,9 @@
 # the gomobile library the app compiles against (GoPeerCrypto.kt calls its
 # VerifyPeer and PeerTXT). Same bind as the gomobile job in
 # check.agent-tests.yml. Needs Go, JDK 17 and the Android SDK with NDK
-# 26.3.11579264, which the mac mini runner has; the aar is gitignored and
-# rebuilt from this commit's source on every CI run.
+# 26.3.11579264, which the hosted CI runners and the mac mini both have (CI
+# sets ANDROID_NDK_HOME to it explicitly); the aar is gitignored and rebuilt
+# from this commit's source on every CI run.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"

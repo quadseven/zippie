@@ -1,7 +1,8 @@
 """check.android.yml reports `android verdict` on every pull request.
 
-The workflow runs on every PR so its verdict can be a required check, while the
-mac mini stays reserved for PRs that touch the app. These tests pin the three
+The workflow runs on every PR so its verdict can be a required check, while
+gradle runs only for PRs that touch the app. Every job runs on a GitHub-hosted
+runner, trusted or not (#538). These tests pin the three
 parts that make that safe: no PR path filter, a classifier that matches exactly
 the push filter, and a verdict that passes only on a real pass or a logged skip.
 
@@ -83,65 +84,52 @@ def test_classifier_matches_the_lane_contract():
     assert f"grep -qE '{_android_re()}'" in contract
 
 
-def test_mac_mini_is_gated_on_the_classifier_and_the_trust_route():
-    gate = "if: ${{ needs.route.outputs.trusted == 'true' && needs.changes.outputs.android == 'true' }}"
+def test_gradle_is_gated_on_the_classifier_and_runs_hosted():
+    gate = "if: ${{ needs.changes.outputs.android == 'true' }}"
     unit = _job("unit")
-    assert "needs: [route, changes]" in unit and gate in unit
-    assert "mac-mini" in unit
-    # The classifier never checks out or runs PR code, and runs on the routed
-    # runner, so an untrusted PR never reaches arc-zippie for it.
+    assert "needs: changes" in unit and gate in unit
+    assert "runs-on: ubuntu-latest" in unit
+    assert "route" not in unit
+    # The classifier never checks out or runs PR code.
     changes = _job("changes")
     assert "actions/checkout" not in changes
-    assert (
-        "runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}"
-        in changes
-    )
-    assert "needs: route" in changes
+    assert "runs-on: ubuntu-latest" in changes
+    assert "needs:" not in changes
 
 
 def test_verdict_always_runs_on_linux_under_its_exact_name():
     verdict = _job("verdict")
     assert "    name: android verdict\n" in verdict
     assert "if: ${{ always() }}" in verdict
-    assert "needs: [route, changes, unit]" in verdict
-    assert (
-        "runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}"
-        in verdict
-    )
+    assert "needs: [changes, unit]" in verdict
+    assert "runs-on: ubuntu-latest" in verdict
 
 
 @pytest.mark.parametrize(
-    "changes, android, trusted, unit, passes",
+    "changes, android, unit, passes",
     [
-        # Unrelated PR: logged skip, whoever opened it.
-        ("success", "false", "true", "skipped", True),
-        ("success", "false", "false", "skipped", True),
-        # Android PR from a trusted author with green tests.
-        ("success", "true", "true", "success", True),
-        # Untrusted author touching android: unit is skipped, verdict fails.
-        ("success", "true", "false", "skipped", False),
-        ("success", "true", "false", "success", False),
-        ("success", "true", "", "skipped", False),
-        ("success", "true", "true", "failure", False),
-        ("success", "true", "true", "cancelled", False),
-        ("success", "true", "true", "skipped", False),
+        # Unrelated PR: logged skip.
+        ("success", "false", "skipped", True),
+        # Android PR with green tests, whoever opened it.
+        ("success", "true", "success", True),
+        # Android PR whose tests did not pass.
+        ("success", "true", "failure", False),
+        ("success", "true", "cancelled", False),
+        ("success", "true", "skipped", False),
         # Classifier could not compute the diff: fail closed.
-        ("failure", "", "true", "skipped", False),
-        ("cancelled", "", "true", "skipped", False),
-        ("success", "", "true", "skipped", False),
-        ("success", "maybe", "true", "success", False),
+        ("failure", "", "skipped", False),
+        ("cancelled", "", "skipped", False),
+        ("success", "", "skipped", False),
+        ("success", "maybe", "success", False),
     ],
 )
-def test_verdict_passes_only_on_a_real_pass_or_a_logged_skip(
-    changes, android, trusted, unit, passes
-):
+def test_verdict_passes_only_on_a_real_pass_or_a_logged_skip(changes, android, unit, passes):
     result = subprocess.run(
         ["/bin/bash", "-c", _verdict_script()],
         env={
             **os.environ,
             "CHANGES": changes,
             "ANDROID": android,
-            "TRUSTED": trusted,
             "UNIT": unit,
         },
         capture_output=True,

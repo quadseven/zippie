@@ -26,8 +26,8 @@ on:
   # job) is meant to be a required check, and a required check whose workflow
   # never starts stays "pending" forever on every PR that touches none of the
   # paths above. The `changes` job decides instead: an unrelated PR gets a
-  # passing verdict with a skip line and never reaches the mac mini. Same shape
-  # as check.agent-tests.yml. The push filter above stays.
+  # passing verdict with a skip line and never starts gradle. Same shape as
+  # check.agent-tests.yml. The push filter above stays.
   #
   # If you add a path to the push filter, add it to ANDROID_RE in the `changes`
   # job too, or PRs touching it will stop running the tests.
@@ -46,17 +46,17 @@ jobs:
   # the PR touches a path the old filter named. A push to main already passed
   # the push filter, and a manual run asked for the tests, so both are true.
   #
-  # Runs on the routed runner, so an untrusted PR never lands on arc-zippie.
-  # It never checks out or runs PR code either: it reads the PR's file list
-  # from the API and matches names against a pattern.
+  # Every job here runs on a GitHub-hosted runner for every pull request,
+  # trusted or not (#538): none reads a secret, so there is no trust route.
+  # This one never checks out or runs PR code either: it reads the PR's file
+  # list from the API and matches names against a pattern.
   #
   # Fails closed: if the list cannot be read, or it holds a different number of
   # files than the event says the PR changed (the API stops listing at 3000),
   # the job fails, and `android verdict` fails with it rather than skipping.
   changes:
-    needs: route
     name: changed paths
-    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
       contents: read
@@ -123,57 +123,24 @@ jobs:
               out.write(f"android={android}\n")
           PY
 
-  route:
-    # Trusted runs get arc-zippie, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
-    name: trust route
-    uses: ./.github/workflows/_route.yml
-    permissions: {}
-    with:
-      signing: true
-
   unit:
-    # The trusted check is NOT optional: this is the mac mini, and an
-    # untrusted PR skips it. `android verdict` then fails for that PR.
-    needs: [route, changes]
-    if: ${{ needs.route.outputs.trusted == 'true' && needs.changes.outputs.android == 'true' }}
+    # A GitHub-hosted Linux runner (#538). The hosted image carries the
+    # Android SDK, the NDK release the aar bind pins and JDK 17, and the job
+    # reads no secret, so every PR that touches the app runs it, trusted or
+    # not. Until #538 it ran on the mac mini for trusted runs only, and
+    # `android verdict` failed for everyone else.
+    needs: changes
+    if: ${{ needs.changes.outputs.android == 'true' }}
     name: gradle unit tests + debug assemble
-    # The mac mini, because it is the machine with the Android SDK and NDK
-    # already installed (the gomobile aar bind in check.agent-tests.yml uses
-    # the same paths). Putting this on the Linux runner would mean installing
-    # and maintaining a second SDK for no gain.
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 30
     defaults:
       run:
         working-directory: companion-android
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-
-      - name: Resolve the Android SDK location
-        # Computed at run time, never written into this file. A job-level
-        # `env:` is a LITERAL string - `$HOME` does not expand there - and a
-        # hardcoded absolute path would publish the runner account's name into
-        # a public repo. Honors the runner's own .env if it exports
-        # ANDROID_HOME, else falls back to the standard macOS location under
-        # whatever $HOME the runner user happens to have.
-        run: |
-          set -euo pipefail
-          # Masked first: anything written to $GITHUB_ENV is echoed in the
-          # `env:` group of EVERY subsequent step, so a home path put there
-          # leaks once per step - the same trap a repo *variable* would be.
-          echo "::add-mask::$HOME"
-          # VALIDATE the ambient value, never overwrite it. The runner's own
-          # .env exports a neutral ANDROID_HOME; re-deriving one here would
-          # clobber it and publish whatever path we computed.
-          # NOTE: no apostrophe in this message. Bash parses the `word` in
-          # ${VAR:?word} for quoting even inside double quotes, so a lone
-          # apostrophe is an unterminated single quote and the whole script
-          # dies with "unexpected EOF" before it ever runs.
-          : "${ANDROID_HOME:?ANDROID_HOME is not set - the self-hosted runner .env must export it}"
-          test -d "$ANDROID_HOME" \
-            || { echo "::error::Android SDK not found at the configured ANDROID_HOME"; exit 1; }
-          echo "Android SDK present."
 
       - name: Verify the SDK is actually present
         # BEFORE gradle, not after. A missing SDK surfaces from gradle as a
@@ -196,7 +163,12 @@ jobs:
           cache-dependency-path: travel/datapath-go/mobile/go.sum
 
       - name: Bind the Go core aar
-        run: bash scripts/bind-datapath-aar.sh
+        # NDK 26.3.11579264 by name: the hosted image points ANDROID_NDK_HOME
+        # at its own default NDK, a different release from the one the bind
+        # pins, so it is set for this step rather than inherited.
+        run: |
+          set -euo pipefail
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264" bash scripts/bind-datapath-aar.sh
 
       - name: Unit tests
         run: |
@@ -238,19 +210,18 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # THE ONE CHECK TO REQUIRE. It always runs, on the Linux runner, and reports
-  # the truth in one name: success only when the PR touched no android path
-  # (with a skip line saying so), or when the run is trusted AND the gradle job
-  # succeeded. Anything else fails, including an untrusted PR that touches
-  # android (the tests need the mac mini), a failed `route` or `changes`, and
-  # an answer that is neither true nor false.
+  # THE ONE CHECK TO REQUIRE. It always runs, on a hosted Linux runner, and
+  # reports the truth in one name: success only when the PR touched no android
+  # path (with a skip line saying so), or when the gradle job succeeded.
+  # Anything else fails, including a failed `changes` and an answer that is
+  # neither true nor false.
   # A job-level `if:` on the android answer would not do: a skipped job counts
   # as passing a required check, whatever made it skip.
   verdict:
-    needs: [route, changes, unit]
+    needs: [changes, unit]
     if: ${{ always() }}
     name: android verdict
-    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
       contents: read
@@ -259,11 +230,10 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           ANDROID: ${{ needs.changes.outputs.android }}
-          TRUSTED: ${{ needs.route.outputs.trusted }}
           UNIT: ${{ needs.unit.result }}
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES android=$ANDROID trusted=$TRUSTED unit=$UNIT"
+          echo "changes=$CHANGES android=$ANDROID unit=$UNIT"
           if [ "$CHANGES" != "success" ]; then
             echo "::error::change detection is '$CHANGES'; it must succeed before this check can pass."
             exit 1
@@ -273,15 +243,11 @@ jobs:
               echo "::notice::android verdict SKIPPED: no android files changed (companion-android/ or this workflow)."
               ;;
             true)
-              if [ "$TRUSTED" != "true" ]; then
-                echo "::error::this PR changes android files and its author is not trusted; the gradle tests run only on the trusted mac mini, so a trusted author must take the change over."
-                exit 1
-              fi
               if [ "$UNIT" != "success" ]; then
                 echo "::error::gradle unit tests are '$UNIT'; they must succeed."
                 exit 1
               fi
-              echo "android files changed: trusted run and gradle unit tests passed."
+              echo "android files changed: gradle unit tests passed."
               ;;
             *)
               echo "::error::change detection returned '$ANDROID', expected true or false"

@@ -29,21 +29,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  route:
-    # Trusted runs get arc-zippie, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
-    name: trust route
-    uses: ./.github/workflows/_route.yml
-    permissions: {}
-
   ruff:
-    needs: route
     name: ruff (check + format)
     permissions:
       contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@3d7eb0b00e8bfe949783d772ab777100182ab05d
     with:
-      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+      runner: ubuntu-latest
       install-cmd: "true"
       ruff: true
       ruff-version: "0.15.10"

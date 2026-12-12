@@ -10,28 +10,26 @@
 #           OFF. Proves the SwiftUI target still compiles and the generated
 #           project is valid, without needing certificates.
 #
+# Both run on a GitHub-hosted macOS runner (#538): neither needs a secret,
+# a certificate or our network, and hosted minutes are free on a public repo.
+#
 # TestFlight is deliberately NOT here. That is a separate, manually-triggered
-# workflow on the Mac mini runner, matching the macchina Companion rule that a
-# human promotes builds rather than a merge doing it.
+# workflow on the Mac mini runner, because it signs with the distribution
+# identity in that machine's CI keychain, matching the macchina Companion rule
+# that a human promotes builds rather than a merge doing it.
 name: zippie companion
 
 # THE `kit` JOB NOW GATES EVERY PR. The `app` job does not - see below.
 #
-# This file used to be dispatch-only, on the grounds that "the macOS runner is
-# registered to quadseven/macchina ONLY, and a repo-scoped runner cannot serve
-# another repository - so infra has no macOS runner". THAT PREMISE IS NO LONGER
-# TRUE, verified 2026-08-10: the `gomobile` job in check.agent-tests.yml runs on
-# the identical label set `[self-hosted, macOS, ARM64, mac-mini]` and has
-# succeeded on zippie PRs all week. A macOS runner does serve this repo.
-#
-# The cost of leaving it dispatch-only was concrete rather than theoretical:
+# This file used to be dispatch-only, on the grounds that no macOS runner
+# served this repository. The cost of leaving it dispatch-only was concrete rather than theoretical:
 # quadseven/zippie#97 changed the relay verdict and added 18 tests, and NOTHING
 # in CI ran them. 244 Swift tests existed and gated nothing, which is the same
 # shape as the mobile bind module's five tests (#26) - a suite that looks like
 # coverage and is not wired to anything.
 #
-# `paths:` keeps it off PRs that cannot affect it, so the mac mini is not woken
-# for a router-only change.
+# `paths:` keeps it off PRs that cannot affect it, so a router-only change
+# does not start a macOS runner.
 on:
   pull_request:
     paths:
@@ -44,55 +42,33 @@ on:
       - '.github/workflows/app.companion-ios.ci.yml'
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 concurrency:
   group: companion-ios-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Same route the Android workflows carry, and for the same reason: this
-  # workflow triggers on `pull_request` and its jobs run on the self-hosted
-  # macOS runner, which sits inside the home network. Without it, going
-  # public means a fork PR executes arbitrary code there. The route itself
-  # runs on a hosted runner, and both jobs below skip unless it says
-  # trusted, so an untrusted PR never reaches that machine at all.
-  route:
-    # Trusted runs get arc-zippie, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
-    name: trust route
-    uses: ./.github/workflows/_route.yml
-    permissions: {}
-    with:
-      signing: true
-
+  # Every job runs on a GitHub-hosted macOS runner for every pull request on
+  # these paths, trusted or not: no job reads a secret, so there is no trust
+  # route. Until #538 both ran on the mac mini, and only for trusted runs.
   kit:
-    # The mac mini: trusted runs only. An untrusted pull request skips this.
-    needs: route
-    if: ${{ needs.route.outputs.trusted == 'true' }}
     name: kit tests
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
-    timeout-minutes: 10
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v4
-      # XCTest SHIPS WITH XCODE, NOT WITH THE COMMAND LINE TOOLS, and
-      # `xcode-select -p` on this mac mini points at
-      # /Library/Developer/CommandLineTools. Without this the whole suite fails
-      # to COMPILE with `error: no such module 'XCTest'` on every test file -
-      # which reads like a broken checkout rather than a toolchain selection.
-      #
-      # Found by turning this job on: it passes locally, where full Xcode is
-      # selected, and failed on its first real run here. The `app` job below
-      # already had this step; `kit` never needed it while it was
-      # dispatch-only and nobody dispatched it.
-      #
-      # Same shape as the gomobile job in check.agent-tests.yml, which carries
-      # the identical fix for the identical reason on the identical machine.
-      - name: locate Xcode
+      # XCTest SHIPS WITH XCODE, NOT WITH THE COMMAND LINE TOOLS. The hosted
+      # image selects a full Xcode by default; print it so a compile failure
+      # (`no such module 'XCTest'`) names the toolchain it used.
+      - name: show the selected Xcode
         run: |
           set -euo pipefail
-          # find, not ls: a glob through ls mangles unusual filenames (SC2012).
-          XAPP=$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort | head -1)
-          [ -n "$XAPP" ] || { echo "::error::no Xcode.app found - run 'xcodes install'"; exit 1; }
-          echo "DEVELOPER_DIR=$XAPP/Contents/Developer" >> "$GITHUB_ENV"
+          xcode-select -p
+          xcodebuild -version
       - name: swift test
         working-directory: companion/ZippieCompanionKit
         run: |
@@ -104,35 +80,32 @@ jobs:
             || { echo "::error::no tests actually executed"; exit 1; }
 
   app:
-    # The mac mini: trusted runs only. An untrusted pull request skips this.
-    needs: route
-    if: ${{ needs.route.outputs.trusted == 'true' }}
     name: app builds
     # RUNS ON EVERY PR now that it builds what it links (#94). Until then this
     # job was dispatch-only because the tunnel target links
     # Frameworks/Zippie.xcframework, which is gitignored and which no step
     # built - so xcodebuild only succeeded when a leftover framework happened
-    # to be in the mac mini's workspace, and CI could be green against a
+    # to be in the runner's workspace, and CI could be green against a
     # framework that did not match the Go source.
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
-    timeout-minutes: 20
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v4
       - name: locate toolchain
+        # The hosted image selects a full Xcode by default. xcodegen is not
+        # on it, so it is installed here.
         run: |
           set -euo pipefail
-          # find, not ls: a glob through ls mangles unusual filenames (SC2012).
-          XAPP=$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort | head -1)
-          [ -n "$XAPP" ] || { echo "::error::no Xcode.app found - run 'xcodes install'"; exit 1; }
-          echo "DEVELOPER_DIR=$XAPP/Contents/Developer" >> "$GITHUB_ENV"
-          # Explicit if/else rather than A && B || C, which is not if-then-else:
-          # C also runs when A is true but B fails (SC2015).
-          if [ -x "$HOME/bin/xcodegen" ]; then
-            XG="$HOME/bin/xcodegen"
-          else
-            XG=$(command -v xcodegen)
+          xcode-select -p
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
           fi
+          XG=$(command -v xcodegen)
           [ -n "$XG" ] || { echo "::error::xcodegen not found on runner"; exit 1; }
+          xcodegen --version
           echo "XCODEGEN=$XG" >> "$GITHUB_ENV"
       # BUILD THE FRAMEWORK THIS RUN LINKS (#94).
       #
@@ -141,8 +114,8 @@ jobs:
       # built from source rather than committed. The consequence nobody had
       # closed: no step here built it, so xcodebuild succeeded only when a
       # leftover from some earlier manual build happened to be in the
-      # workspace. On this runner that leftover was dated 2026-08-06. A clean
-      # checkout failed, and a change to the Go datapath could not break the
+      # workspace. On the old self-hosted runner that leftover was dated
+      # 2026-08-06. A clean checkout failed, and a change to the Go datapath could not break the
       # app build, because the app build was not using it.
       #
       # Removing it first is the point, not tidiness: it turns "a framework is
