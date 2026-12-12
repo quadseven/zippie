@@ -353,9 +353,9 @@ func TestAForgedFrameCannotMoveTheReplyTargetAtTheRequireRung(t *testing.T) {
 	}
 	waitFor(t, "the first frame out", func() bool { return tap.count() >= 1 })
 
-	tr.mu.Lock()
-	before := tr.links[1].remote.String()
-	tr.mu.Unlock()
+	tr.linkMu.RLock()
+	before := tr.links[1].remote.Load().String()
+	tr.linkMu.RUnlock()
 
 	// The attacker: a different socket, a well-formed v2 frame, and the epoch
 	// in the clear. This used to be enough on its own.
@@ -368,9 +368,9 @@ func TestAForgedFrameCannotMoveTheReplyTargetAtTheRequireRung(t *testing.T) {
 	}
 	waitFor(t, "the rejection", func() bool { return tr.Stats.MACRejected.Load() >= 1 })
 
-	tr.mu.Lock()
-	after := tr.links[1].remote.String()
-	tr.mu.Unlock()
+	tr.linkMu.RLock()
+	after := tr.links[1].remote.Load().String()
+	tr.linkMu.RUnlock()
 	if after != before {
 		t.Fatalf("an unauthenticated datagram moved the reply target from %s to %s", before, after)
 	}

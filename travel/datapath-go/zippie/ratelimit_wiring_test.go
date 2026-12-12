@@ -113,7 +113,10 @@ func TestAnUncappedLinkIsNotThrottled(t *testing.T) {
 	defer tr.Close()
 	tr.AddLink(LinkEndpoint{PathID: 1, Remote: peer.LocalAddr().(*net.UDPAddr), Weight: 100})
 
-	if l := tr.links[1]; l.limiter != nil {
+	tr.linkMu.RLock()
+	lim := tr.links[1].limiter.Load()
+	tr.linkMu.RUnlock()
+	if lim != nil {
 		t.Fatal("an uncapped link was given a rate limiter")
 	}
 	if tr.Stats.RateLimited.Load() != 0 {

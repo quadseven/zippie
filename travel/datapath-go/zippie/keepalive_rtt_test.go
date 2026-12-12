@@ -35,8 +35,8 @@ import (
 // RTT reaches the agent through StatsSnapshot - and these tests are in-package,
 // so they take the transport's own lock and read the field.
 func linkRTT(tr *Transport, id uint8) time.Duration {
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	tr.linkMu.RLock()
+	defer tr.linkMu.RUnlock()
 	return tr.linkRTT[id]
 }
 
@@ -164,9 +164,9 @@ func TestOutstandingProbesDoNotGrowWithoutBound(t *testing.T) {
 	}
 	waitFor(t, "the probes", func() bool { return tap.count() >= 1 })
 
-	tr.mu.Lock()
+	tr.linkMu.RLock()
 	outstanding := len(tr.kaSent[1])
-	tr.mu.Unlock()
+	tr.linkMu.RUnlock()
 	if outstanding > 16 {
 		t.Fatalf("%d unanswered probes retained after 200 sends", outstanding)
 	}
