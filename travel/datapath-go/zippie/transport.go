@@ -762,6 +762,9 @@ func (t *Transport) answerNackLocked(seq uint64) {
 	// in retransmit.go (#108). An unmarked resend is indistinguishable from
 	// the original, which is the one distinction a receiving Go end needs to
 	// avoid crediting the wrong leg with forward progress.
+	// Every failed attempt is already counted inside sendOnLocked (SendErrors
+	// on socket write failure, RateLimited on cap refusal); do not double-count
+	// if all candidates fail or if no carrying paths are healthy during outage.
 	for _, target := range orderResendPaths(t.scheduler.carryingPaths(nil), avoid) {
 		wire := Frame{
 			Seq:     seq,

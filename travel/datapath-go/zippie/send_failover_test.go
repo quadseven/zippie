@@ -99,8 +99,12 @@ func TestSendFailoverOnRateLimitedLinkUpdatesFECPaths(t *testing.T) {
 	tr.sendBuiltFramesLocked(payload1, ids1, frames1)
 	tr.mu.Unlock()
 
-	if got := tr.Stats.RateLimited.Load(); got == 0 {
-		t.Fatal("RateLimited = 0, want > 0")
+	// Both data frames (517 bytes each) were scheduled to capped link 1 (weight
+	// 1000 vs 1) after its 1000-byte bucket was drained, so both were refused
+	// and failed over to link 2. The K=2 FEC parity frame then chose link 1
+	// (0 group frames carried vs 2 on link 2) and was also refused: 2 + 1 = 3.
+	if got := tr.Stats.RateLimited.Load(); got != 3 {
+		t.Fatalf("RateLimited = %d, want 3", got)
 	}
 
 	wire2 := drainWire(t, tap2, 150*time.Millisecond)

@@ -136,8 +136,13 @@ def test_rate_limited_link_fails_over_without_gaps():
         frame = Frame.unpack(new_frames[0][0])
         delivered.extend(reassembler.push(frame))
 
-    assert t.stats.rate_limited > 0
-    assert len(lte_sock.sent) > 0
+    # Equal weights (10/10) schedule 5 of 10 frames onto eth0 and 5 onto lte.
+    # On a frozen clock, eth0's 8 kbps bucket (1000-byte capacity) admits 1
+    # 517-byte frame (17-byte header + 500-byte payload, leaving 483 bytes)
+    # and refuses the remaining 4, which all fail over to lte (5 + 4 = 9).
+    assert t.stats.rate_limited == 4
+    assert len(eth0_sock.sent) == 1
+    assert len(lte_sock.sent) == 9
     assert all(Frame.unpack(wire).path_id == 1 for wire, _ in lte_sock.sent)
     assert delivered == sent_payloads
     assert reassembler.stats.delivered == len(sent_payloads)
