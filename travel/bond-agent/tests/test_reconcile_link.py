@@ -103,49 +103,94 @@ def _make_agent(tmp_path: Path, interface: str = "apclix0") -> BondAgent:
     return agent
 
 
-def test_transient_enodev_on_add_link_retries_and_attaches(tmp_path: Path) -> None:
-    """First sync_transport() hits ENODEV; pid must not enter _transport_links
-    and must attach cleanly on the next pass."""
-    agent = _make_agent(tmp_path, interface="apclix0")
-    created: list[_FakeSocket] = []
-    fail_once = {"remaining": 1}
+class _RecordingSocketFactory:
+    def __init__(self, fail_device: str | None = None, fail_count: int = 0) -> None:
+        self._fail_device = fail_device
+        self._remaining_failures = fail_count
+        self.created: list[_FakeSocket] = []
 
-    def socket_factory(device: str | None = None, bind: tuple[str, int] | None = None):
-        if device == "apclix0" and fail_once["remaining"] > 0:
-            fail_once["remaining"] -= 1
+    def __call__(
+        self, device: str | None = None, bind: tuple[str, int] | None = None
+    ) -> _FakeSocket:
+        if device == self._fail_device and self._remaining_failures > 0:
+            self._remaining_failures -= 1
             raise OSError(errno.ENODEV, "No such device")
         sock = _FakeSocket(device, bind)
-        created.append(sock)
+        self.created.append(sock)
         return sock
 
+    def created_devices(self) -> list[str | None]:
+        return [sock.device for sock in self.created]
+
+
+def _make_harness(
+    tmp_path: Path,
+    interface: str = "apclix0",
+    *,
+    fail_device: str | None = None,
+    fail_count: int = 0,
+) -> tuple[BondAgent, Transport, _RecordingSocketFactory]:
+    agent = _make_agent(tmp_path, interface=interface)
+    factory = _RecordingSocketFactory(fail_device=fail_device, fail_count=fail_count)
     transport = Transport(
         ("127.0.0.1", 51830),
-        socket_factory=socket_factory,
+        socket_factory=factory,
         selector_factory=_FakeSelector,
     )
     agent._transport = PythonDatapath(transport)
+    return agent, transport, factory
 
-    # First pass: socket bind fails with ENODEV.
-    agent.sync_transport()
-    pid = agent._transport_ids["wifi"]
-    assert pid == 0
+
+def _assert_unattached(agent: BondAgent, transport: Transport) -> None:
     assert agent._transport_links == set()
     assert agent._link_remotes == {}
     assert agent._link_devices == {}
     assert transport._socks == {}
     assert transport._links == {}
-    assert [s.device for s in created] == [None]
+
+
+def _assert_attached(
+    agent: BondAgent,
+    transport: Transport,
+    *,
+    pid: int,
+    device: str,
+    remote: tuple[str, int],
+) -> _FakeSocket:
+    assert agent._transport_links == {pid}
+    assert agent._link_remotes == {pid: remote}
+    assert agent._link_devices == {pid: device}
+    assert set(transport._socks.keys()) == {pid}
+    assert transport._links[pid].device == device
+    sock = transport._socks[pid]
+    assert sock.device == device
+    assert sock.closed is False
+    return sock
+
+
+def test_transient_enodev_on_add_link_retries_and_attaches(tmp_path: Path) -> None:
+    """First sync_transport() hits ENODEV; pid must not enter _transport_links
+    and must attach cleanly on the next pass."""
+    agent, transport, factory = _make_harness(
+        tmp_path, interface="apclix0", fail_device="apclix0", fail_count=1
+    )
+
+    # First pass: socket bind fails with ENODEV.
+    agent.sync_transport()
+    assert agent._transport_ids["wifi"] == 0
+    _assert_unattached(agent, transport)
+    assert factory.created_devices() == [None]
 
     # Second pass: device is ready, link attaches cleanly.
     agent.sync_transport()
-    assert agent._transport_links == {0}
-    assert agent._link_remotes == {0: ("203.0.113.9", 51902)}
-    assert agent._link_devices == {0: "apclix0"}
-    assert set(transport._socks.keys()) == {0}
-    assert transport._links[0].device == "apclix0"
-    assert transport._socks[0].device == "apclix0"
-    assert transport._socks[0].closed is False
-    assert [s.device for s in created] == [None, "apclix0"]
+    _assert_attached(
+        agent,
+        transport,
+        pid=0,
+        device="apclix0",
+        remote=("203.0.113.9", 51902),
+    )
+    assert factory.created_devices() == [None, "apclix0"]
 
     transport.close()
 
@@ -153,41 +198,31 @@ def test_transient_enodev_on_add_link_retries_and_attaches(tmp_path: Path) -> No
 def test_interface_swap_rebuilds_socket_on_new_device(tmp_path: Path) -> None:
     """Swapping path.interface from apclix0 to apcli0 closes the stale socket
     and binds a new socket on apcli0."""
-    agent = _make_agent(tmp_path, interface="apclix0")
-    created: list[_FakeSocket] = []
-
-    def socket_factory(device: str | None = None, bind: tuple[str, int] | None = None):
-        sock = _FakeSocket(device, bind)
-        created.append(sock)
-        return sock
-
-    transport = Transport(
-        ("127.0.0.1", 51830),
-        socket_factory=socket_factory,
-        selector_factory=_FakeSelector,
-    )
-    agent._transport = PythonDatapath(transport)
+    agent, transport, factory = _make_harness(tmp_path, interface="apclix0")
 
     # Initial attach on apclix0.
     agent.sync_transport()
-    old_sock = transport._socks[0]
-    assert old_sock.device == "apclix0"
-    assert old_sock.closed is False
-    assert transport._links[0].device == "apclix0"
-    assert agent._link_devices == {0: "apclix0"}
+    old_sock = _assert_attached(
+        agent,
+        transport,
+        pid=0,
+        device="apclix0",
+        remote=("203.0.113.9", 51902),
+    )
 
     # Swap interface to apcli0 and reconcile.
     agent.paths[0].interface = "apcli0"
     agent.sync_transport()
-    new_sock = transport._socks[0]
+    new_sock = _assert_attached(
+        agent,
+        transport,
+        pid=0,
+        device="apcli0",
+        remote=("203.0.113.9", 51902),
+    )
     assert old_sock.closed is True
     assert new_sock is not old_sock
-    assert new_sock.device == "apcli0"
-    assert new_sock.closed is False
-    assert transport._links[0].device == "apcli0"
-    assert agent._link_devices == {0: "apcli0"}
-    assert agent._transport_links == {0}
-    assert [s.device for s in created] == [None, "apclix0", "apcli0"]
+    assert factory.created_devices() == [None, "apclix0", "apcli0"]
 
     transport.close()
 
@@ -196,52 +231,36 @@ def test_interface_swap_with_transient_oserror_drops_stale_and_recovers(tmp_path
     """Swapping apclix0 -> apcli0 when apcli0 transiently raises ENODEV must
     drop the stale apclix0 socket, leave pid out of _transport_links, and bind
     apcli0 on the following pass."""
-    agent = _make_agent(tmp_path, interface="apclix0")
-    created: list[_FakeSocket] = []
-    fail_apcli0 = {"remaining": 1}
-
-    def socket_factory(device: str | None = None, bind: tuple[str, int] | None = None):
-        if device == "apcli0" and fail_apcli0["remaining"] > 0:
-            fail_apcli0["remaining"] -= 1
-            raise OSError(errno.ENODEV, "No such device")
-        sock = _FakeSocket(device, bind)
-        created.append(sock)
-        return sock
-
-    transport = Transport(
-        ("127.0.0.1", 51830),
-        socket_factory=socket_factory,
-        selector_factory=_FakeSelector,
+    agent, transport, factory = _make_harness(
+        tmp_path, interface="apclix0", fail_device="apcli0", fail_count=1
     )
-    agent._transport = PythonDatapath(transport)
 
     # Initial attach on apclix0.
     agent.sync_transport()
-    old_sock = transport._socks[0]
-    assert old_sock.device == "apclix0"
-    assert old_sock.closed is False
-    assert agent._transport_links == {0}
-    assert agent._link_devices == {0: "apclix0"}
+    old_sock = _assert_attached(
+        agent,
+        transport,
+        pid=0,
+        device="apclix0",
+        remote=("203.0.113.9", 51902),
+    )
 
     # Swap to apcli0; rebuild hits transient ENODEV.
     agent.paths[0].interface = "apcli0"
     agent.sync_transport()
     assert old_sock.closed is True
-    assert agent._transport_links == set()
-    assert agent._link_remotes == {}
-    assert agent._link_devices == {}
-    assert transport._socks == {}
-    assert transport._links == {}
+    _assert_unattached(agent, transport)
 
     # Next pass: apcli0 is ready and attaches cleanly.
     agent.sync_transport()
-    new_sock = transport._socks[0]
-    assert new_sock.device == "apcli0"
-    assert new_sock.closed is False
-    assert transport._links[0].device == "apcli0"
-    assert agent._transport_links == {0}
-    assert agent._link_remotes == {0: ("203.0.113.9", 51902)}
-    assert agent._link_devices == {0: "apcli0"}
-    assert [s.device for s in created] == [None, "apclix0", "apcli0"]
+    new_sock = _assert_attached(
+        agent,
+        transport,
+        pid=0,
+        device="apcli0",
+        remote=("203.0.113.9", 51902),
+    )
+    assert new_sock is not old_sock
+    assert factory.created_devices() == [None, "apclix0", "apcli0"]
 
     transport.close()
