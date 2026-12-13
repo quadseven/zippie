@@ -1254,10 +1254,16 @@ class Transport:
 
     def _send_nack(self, seq: int) -> None:
         """Ask the far end for a missing sequence, on any healthy link."""
-        frame = self._pack(
-            Frame(seq=seq, path_id=0, payload=b"", flags=FLAG_NACK, epoch=self._epoch)
-        )
         for path_id in self._healthy_path_ids():
+            frame = self._pack(
+                Frame(
+                    seq=seq,
+                    path_id=path_id,
+                    payload=b"",
+                    flags=FLAG_NACK,
+                    epoch=self._epoch,
+                )
+            )
             if self._send_on(path_id, frame):
                 return
 

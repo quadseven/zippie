@@ -283,6 +283,89 @@ class TestRetransmit:
         t._on_link_data(Frame(seq=999999, path_id=0, payload=b"", flags=FLAG_NACK).pack())
         assert t.stats.nacks_received == 1  # counted, not crashed
 
+    def test_send_nack_uses_active_path_id_and_preserves_dead_path_remote(self):
+        """A NACK sent over backup path 1 must carry path_id=1 so a roaming
+        home transport roams and credits path 1 without hijacking path 0."""
+        travel_primary_addr = ("198.51.100.1", 40000)
+        travel_backup_addr = ("203.0.113.2", 50001)
+        home_addr = ("198.51.100.10", 51931)
+
+        travel, travel_socks = _transport()
+        travel.add_link(LinkEndpoint(0, "wan0", None, home_addr))
+        travel.add_link(LinkEndpoint(1, "wan1", None, home_addr))
+        travel.set_link_health(0, False)
+
+        travel._send_nack(42)
+
+        assert len(travel_socks[1].sent) == 0
+        assert len(travel_socks[2].sent) == 1
+        wire, dest = travel_socks[2].sent[0]
+        assert dest == home_addr
+        nack_frame = Frame.unpack(wire)
+        assert nack_frame.seq == 42
+        assert nack_frame.path_id == 1
+        assert nack_frame.payload == b""
+        assert nack_frame.flags == FLAG_NACK
+        assert nack_frame.epoch == travel._epoch
+
+        home, home_socks = _transport(roam=True, wg_peer=("127.0.0.1", 51900))
+        home.add_link(LinkEndpoint(0, "wan", None, travel_primary_addr, 100, listen=home_addr))
+        home.set_link_health(0, False)
+        home_sock = next(s for s in home_socks if s.bind == home_addr)
+
+        home_sock.deliver(wire, addr=travel_backup_addr)
+        home.run_once()
+
+        assert home._links[0].remote == travel_primary_addr
+        assert [p.path_id for p in home.scheduler.healthy_paths] == [1]
+        assert home._links[1].remote == travel_backup_addr
+        assert home.stats.nacks_received == 1
+        travel.close()
+        home.close()
+
+    def test_send_nack_repacks_with_fallback_path_id_after_send_error(self):
+        """When sending a NACK on path 0 fails with OSError, the fallback send
+        on path 1 must repack the frame with path_id=1."""
+        home_addr = ("198.51.100.10", 51931)
+        travel, travel_socks = _transport()
+        travel.add_link(LinkEndpoint(0, "wan0", None, home_addr))
+        travel.add_link(LinkEndpoint(1, "wan1", None, home_addr))
+        travel_socks[1].fail = True
+
+        travel._send_nack(77)
+
+        assert len(travel_socks[1].sent) == 0
+        assert len(travel_socks[2].sent) == 1
+        wire, dest = travel_socks[2].sent[0]
+        assert dest == home_addr
+        nack_frame = Frame.unpack(wire)
+        assert nack_frame.seq == 77
+        assert nack_frame.path_id == 1
+        assert nack_frame.payload == b""
+        assert nack_frame.flags == FLAG_NACK
+        assert nack_frame.epoch == travel._epoch
+        travel.close()
+
+    def test_send_nack_skips_packing_when_no_paths_are_healthy(self, monkeypatch):
+        home_addr = ("198.51.100.10", 51931)
+        travel, travel_socks = _transport()
+        travel.add_link(LinkEndpoint(0, "wan0", None, home_addr))
+        travel.set_link_health(0, False)
+
+        pack_calls = []
+        orig_pack = travel._pack
+
+        def spy_pack(frame):
+            pack_calls.append(frame)
+            return orig_pack(frame)
+
+        monkeypatch.setattr(travel, "_pack", spy_pack)
+        travel._send_nack(99)
+
+        assert pack_calls == []
+        assert travel_socks[1].sent == []
+        travel.close()
+
 
 class TestLoopResilience:
     def test_the_loop_survives_an_exception(self):
