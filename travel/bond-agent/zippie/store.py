@@ -45,6 +45,7 @@ import math
 import os
 import socket
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -496,22 +497,59 @@ class LegStore:
 
     def __init__(self, state_dir: str | Path) -> None:
         self.path = Path(state_dir) / "legs.json"
+        self._cache_lock = threading.Lock()
+        self._cache_key: tuple[int, int, int] | None = None
+        self._cache_data: dict[str, dict[str, Any]] | None = None
+
+    @staticmethod
+    def _clone_legs(legs: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        return {k: dict(v) if isinstance(v, dict) else v for k, v in legs.items()}
+
+    def _clear_cache(self) -> None:
+        with self._cache_lock:
+            self._cache_key = None
+            self._cache_data = None
 
     def load(self) -> dict[str, dict[str, Any]]:
         try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            self._clear_cache()
+            return {}
+        except OSError as exc:
+            self._clear_cache()
+            log.error("legs.json unreadable (%s); OVERRIDES ARE NOT APPLIED", exc)
+            return {}
+
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with self._cache_lock:
+            if self._cache_key == key and self._cache_data is not None:
+                return self._clone_legs(self._cache_data)
+
+        try:
             raw = json.loads(self.path.read_text())
         except FileNotFoundError:
+            self._clear_cache()
             return {}
         except (OSError, ValueError) as exc:
             # Loud, because unlike usage this is unrecoverable human input and
             # silently ignoring it would apply the wrong caps.
+            self._clear_cache()
             log.error("legs.json unreadable (%s); OVERRIDES ARE NOT APPLIED", exc)
             return {}
+
         legs = raw.get("legs") if isinstance(raw, dict) else None
-        return legs if isinstance(legs, dict) else {}
+        parsed = legs if isinstance(legs, dict) else {}
+        cached = self._clone_legs(parsed)
+        with self._cache_lock:
+            self._cache_key = key
+            self._cache_data = cached
+        return self._clone_legs(cached)
 
     def save(self, legs: dict[str, dict[str, Any]]) -> None:
+        self._clear_cache()
         _atomic_write(self.path, json.dumps({"version": 1, "legs": legs}, indent=2))
+        self._clear_cache()
 
     def update(self, name: str, fields: dict[str, Any]) -> dict[str, Any]:
         """Merge fields into one leg's entry and persist. Returns the entry.
