@@ -461,8 +461,18 @@ func (t *Transport) readLocal() {
 	}
 }
 
-// sendBuiltFrames forwards the framed packets, records retransmit state, and
-// emits FEC parity if enabled. Called unlocked from readLocal.
+func containsPathID(ids []uint8, target uint8) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
+// sendBuiltFrames forwards the framed packets, fails over to backup links on
+// send failure, records retransmit state, and emits FEC parity if enabled.
+// Called unlocked from readLocal.
 func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte) {
 	firstEncoded, firstSent := -1, -1
 	for i, id := range ids {
@@ -478,17 +488,40 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 		return
 	}
 	seq := frameSeq(frames[firstEncoded])
+	recordedPath := ids[firstEncoded]
+	sentIDs := ids
 	if firstSent >= 0 {
-		// Only remember what actually went out; a NACK for a packet that
-		// never left is unanswerable anyway.
-		t.retxMu.Lock()
-		t.retransmit.Record(seq, payload, ids[firstSent])
-		t.retxMu.Unlock()
+		recordedPath = ids[firstSent]
+	} else {
+		t.linkMu.RLock()
+		candidates := t.scheduler.carryingPaths(nil)
+		t.linkMu.RUnlock()
+		ident := t.signIdent()
+		for _, backupID := range candidates {
+			if containsPathID(ids, backupID) {
+				continue
+			}
+			wire := Frame{
+				Seq:     seq,
+				PathID:  backupID,
+				Payload: payload,
+				Flags:   0,
+				Epoch:   t.cfg.Epoch,
+			}.PackAuth(ident, t.auth)
+			if t.sendOn(backupID, wire) {
+				recordedPath = backupID
+				sentIDs = []uint8{backupID}
+				break
+			}
+		}
 	}
+	t.retxMu.Lock()
+	t.retransmit.Record(seq, payload, recordedPath)
+	t.retxMu.Unlock()
 	if t.fecEnc != nil {
 		// An encoded frame still goes into FEC if the socket could not send it.
 		// This keeps the group consecutive and lets parity recover that frame.
-		t.sendParity(seq, payload, ids)
+		t.sendParity(seq, payload, sentIDs)
 	}
 }
 
@@ -850,6 +883,25 @@ func pickResendPath(healthy []uint8, avoid uint8) (uint8, bool) {
 	return 0, false
 }
 
+func orderResendPaths(healthy []uint8, avoid uint8) []uint8 {
+	if len(healthy) == 0 {
+		return nil
+	}
+	candidates := make([]uint8, 0, len(healthy))
+	hasAvoid := false
+	for _, id := range healthy {
+		if id == avoid {
+			hasAvoid = true
+			continue
+		}
+		candidates = append(candidates, id)
+	}
+	if hasAvoid {
+		candidates = append(candidates, avoid)
+	}
+	return candidates
+}
+
 // answerNack resends a NACKed sequence on a healthy path other than the one
 // that lost it. Acquires retxMu and linkMu separately and runs crypto and I/O
 // unlocked.
@@ -866,20 +918,29 @@ func (t *Transport) answerNack(seq uint64) {
 	// cellular leg usually succeeds locally and simply vanishes. Python has
 	// filtered through scheduler.healthy_paths since the original.
 	t.linkMu.RLock()
-	healthy := t.scheduler.HealthyPaths(nil)
+	carrying := t.scheduler.carryingPaths(nil)
 	t.linkMu.RUnlock()
-	target, found := pickResendPath(healthy, avoid)
-	if !found {
-		return
-	}
 	// FlagRetransmit says on the wire that this is an ANSWER, not the
 	// original arriving late - see FlagRetransmit and the leg-progress gate
 	// in retransmit.go (#108). An unmarked resend is indistinguishable from
 	// the original, which is the one distinction a receiving Go end needs to
 	// avoid crediting the wrong leg with forward progress.
-	wire := Frame{Seq: seq, PathID: target, Payload: payload,
-		Flags: FlagRetransmit, Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
-	t.sendOn(target, wire)
+	// Every failed attempt is already counted inside sendOn (SendErrors
+	// on socket write failure, RateLimited on cap refusal); do not double-count
+	// if all candidates fail or if no carrying paths are healthy during outage.
+	ident := t.signIdent()
+	for _, target := range orderResendPaths(carrying, avoid) {
+		wire := Frame{
+			Seq:     seq,
+			PathID:  target,
+			Payload: payload,
+			Flags:   FlagRetransmit,
+			Epoch:   t.cfg.Epoch,
+		}.PackAuth(ident, t.auth)
+		if t.sendOn(target, wire) {
+			return
+		}
+	}
 }
 
 // sendParity folds one just-sent data frame into the FEC group and, once

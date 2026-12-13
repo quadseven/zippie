@@ -1211,20 +1211,45 @@ class Transport:
         # already had -- once per packet, on the hot path. See datapath.frame_seq.
         seq = frame_seq(frames[0])
         sent = 0
+        first_sent_path: int | None = None
         for path_id, wire in zip(targets, frames):
             if self._send_on(path_id, wire):
                 sent += 1
-        if sent:
-            if client_bytes is not None:
-                self.stats.client_payload_tx_bytes += client_bytes
-            # Only remember what actually went out; a NACK for a packet that
-            # never left is unanswerable anyway.
-            self.retransmit.record(seq, payload, targets[0])
+                if first_sent_path is None:
+                    first_sent_path = path_id
+        if sent == 0:
+            attempted = set(targets)
+            for backup_id in self._carrying_path_ids():
+                if backup_id in attempted:
+                    continue
+                wire = self._pack(
+                    Frame(
+                        seq=seq,
+                        path_id=backup_id,
+                        payload=payload,
+                        flags=0,
+                        epoch=self._epoch,
+                    )
+                )
+                if self._send_on(backup_id, wire):
+                    sent = 1
+                    first_sent_path = backup_id
+                    break
+        if sent and client_bytes is not None:
+            self.stats.client_payload_tx_bytes += client_bytes
+        recorded_path = first_sent_path if first_sent_path is not None else targets[0]
+        self.retransmit.record(seq, payload, recorded_path)
         return sent
 
     def _healthy_path_ids(self) -> list[int]:
         with self._adaptive_lock:
             return [path.path_id for path in self.scheduler.healthy_paths]
+
+    def _carrying_path_ids(self) -> list[int]:
+        with self._adaptive_lock:
+            healthy = self.scheduler.healthy_paths
+            carrying = [path for path in healthy if path.weight > 0] or healthy
+            return [path.path_id for path in carrying]
 
     def _send_nack(self, seq: int) -> None:
         """Ask the far end for a missing sequence, on any healthy link."""
@@ -1241,22 +1266,22 @@ class Transport:
             return
         payload, avoid = answer
         # Resending down the link that just lost it turns one loss into three.
-        healthy = self._healthy_path_ids()
-        candidates = [path_id for path_id in healthy if path_id != avoid]
-        if not candidates:
-            candidates = healthy
-        if not candidates:
-            return
-        wire = self._pack(
-            Frame(
-                seq=seq,
-                path_id=candidates[0],
-                payload=payload,
-                flags=FLAG_RETRANSMIT,
-                epoch=self._epoch,
+        carrying = self._carrying_path_ids()
+        candidates = [path_id for path_id in carrying if path_id != avoid]
+        if avoid in carrying:
+            candidates.append(avoid)
+        for path_id in candidates:
+            wire = self._pack(
+                Frame(
+                    seq=seq,
+                    path_id=path_id,
+                    payload=payload,
+                    flags=FLAG_RETRANSMIT,
+                    epoch=self._epoch,
+                )
             )
-        )
-        self._send_on(candidates[0], wire)
+            if self._send_on(path_id, wire):
+                return
 
     def _on_link_data(
         self, raw: bytes, path_id: int | None = None, addr: tuple[str, int] | None = None
