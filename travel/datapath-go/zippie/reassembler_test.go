@@ -357,6 +357,111 @@ func TestTransportTickForgetsAbandonedGapsBeforeNackDue(t *testing.T) {
 	}
 }
 
+func assertDeliveredStats(t *testing.T, r *Reassembler, wantDelivered, wantBytes uint64) {
+	t.Helper()
+	if r.Stats.Delivered != wantDelivered || r.Stats.DeliveredBytes != wantBytes {
+		t.Fatalf("delivered stats = (%d, %d bytes), want (%d, %d bytes)",
+			r.Stats.Delivered, r.Stats.DeliveredBytes, wantDelivered, wantBytes)
+	}
+}
+
+func assertGapState(t *testing.T, r *Reassembler, wantDepth uint64, wantMissing ...uint64) {
+	t.Helper()
+	if got := r.GapDepth(); got != wantDepth {
+		t.Fatalf("GapDepth() = %d, want %d", got, wantDepth)
+	}
+	missing := r.MissingSince(nil)
+	if len(missing) != len(wantMissing) {
+		t.Fatalf("MissingSince() = %v, want %v", missing, wantMissing)
+	}
+	for i, w := range wantMissing {
+		if missing[i] != w {
+			t.Fatalf("MissingSince()[%d] = %d, want %d", i, missing[i], w)
+		}
+	}
+}
+
+func TestPushInOrderFastPathInvariants(t *testing.T) {
+	nowCalls := 0
+	r := NewReassembler(150 * time.Millisecond)
+	r.now = func() time.Time {
+		nowCalls++
+		return time.Unix(1000, 0)
+	}
+
+	// First frame and steady-state in-order frame skip r.buf and r.now().
+	inBuf := []byte("alpha")
+	got := r.Push(Frame{Seq: 10, Payload: inBuf, Epoch: 1}, nil)
+	assertPayloads(t, got, "alpha")
+	if &got[0][0] != &inBuf[0] {
+		t.Fatal("in-order payload should alias f.Payload without copying")
+	}
+	assertBuffered(t, r, 0)
+	assertDeliveredStats(t, r, 1, 5)
+	assertGapState(t, r, 0)
+	if nowCalls != 0 {
+		t.Fatalf("in-order first frame called now() %d times, want 0", nowCalls)
+	}
+
+	got = r.Push(Frame{Seq: 11, Payload: []byte("bravo!"), Epoch: 1}, nil)
+	assertPayloads(t, got, "bravo!")
+	assertBuffered(t, r, 0)
+	assertDeliveredStats(t, r, 2, 11)
+	assertGapState(t, r, 0)
+	if nowCalls != 0 {
+		t.Fatalf("in-order steady-state frame called now() %d times, want 0", nowCalls)
+	}
+
+	// Out-of-order frame copies f.Payload so reusing the caller buffer is safe.
+	oooBuf := []byte("delta")
+	got = r.Push(Frame{Seq: 13, Payload: oooBuf, Epoch: 1}, nil)
+	assertPayloads(t, got)
+	copy(oooBuf, "XXXXX")
+	assertBuffered(t, r, 1)
+	assertGapState(t, r, 1, 12)
+	if nowCalls != 1 {
+		t.Fatalf("out-of-order frame called now() %d times, want 1", nowCalls)
+	}
+
+	// Gap-closing in-order frame delivers directly and drains buffered seq 13.
+	gapBuf := []byte("charlie")
+	got = r.Push(Frame{Seq: 12, Payload: gapBuf, Epoch: 1}, nil)
+	assertPayloads(t, got, "charlie", "delta")
+	if &got[0][0] != &gapBuf[0] {
+		t.Fatal("gap-closing in-order payload should alias f.Payload")
+	}
+	assertBuffered(t, r, 0)
+	assertDeliveredStats(t, r, 4, 23)
+	assertGapState(t, r, 0)
+	if nowCalls != 1 {
+		t.Fatalf("gap-closing in-order frame called now() %d times, want 1", nowCalls)
+	}
+}
+
+func TestPushInOrderZeroAllocs(t *testing.T) {
+	r := NewReassembler(150 * time.Millisecond)
+	payload := make([]byte, 1263)
+	out := make([][]byte, 0, 4)
+
+	// Warm up stream state and dedupe map.
+	seq := uint64(0)
+	for i := 0; i < 16; i++ {
+		out = r.Push(Frame{Seq: seq, Payload: payload, Epoch: 1}, out[:0])
+		seq++
+	}
+
+	allocs := testing.AllocsPerRun(1000, func() {
+		out = r.Push(Frame{Seq: seq, Payload: payload, Epoch: 1}, out[:0])
+		seq++
+	})
+	if allocs != 0 {
+		t.Fatalf("in-order Push allocated %.2f allocs/op, want 0", allocs)
+	}
+	if len(out) != 1 || len(out[0]) != 1263 {
+		t.Fatalf("last Push returned len=%d payload=%d, want len=1 payload=1263", len(out), len(out[0]))
+	}
+}
+
 func BenchmarkReassemblerTick(b *testing.B) {
 	depths := []int{0, 64, 256, 512, 2048}
 	for _, depth := range depths {
