@@ -123,6 +123,50 @@ final class RelayConfigurationTests: XCTestCase {
         XCTAssertFalse(RelayConfiguration(homeHost: "   ").isUsable)
         XCTAssertTrue(RelayConfiguration(homeHost: "h.example").isUsable)
     }
+
+    func testIdentifiersDefaultWhenInfoPlistKeysAreAbsentOrInvalid() {
+        XCTAssertEqual(
+            RelayConfiguration.resolveAppGroupIdentifier(infoDictionary: nil),
+            "group.app.zippie.companion"
+        )
+        XCTAssertEqual(
+            RelayConfiguration.resolveTunnelBundleIdentifier(infoDictionary: nil),
+            "app.zippie.companion.tunnel"
+        )
+        XCTAssertEqual(
+            RelayConfiguration.resolveAppGroupIdentifier(infoDictionary: [
+                "ZippieAppGroupIdentifier": "   ",
+            ]),
+            "group.app.zippie.companion"
+        )
+        XCTAssertEqual(
+            RelayConfiguration.resolveAppGroupIdentifier(infoDictionary: [
+                "ZippieAppGroupIdentifier": "$(ZIPPIE_APP_GROUP_ID)",
+            ]),
+            "group.app.zippie.companion"
+        )
+        XCTAssertEqual(
+            RelayConfiguration.resolveTunnelBundleIdentifier(infoDictionary: [
+                "ZippieTunnelBundleIdentifier": "$(ZIPPIE_APP_BUNDLE_ID).tunnel",
+            ]),
+            "app.zippie.companion.tunnel"
+        )
+    }
+
+    func testIdentifiersUseTrimmedInfoPlistOverridesForSelfBuilds() {
+        let info: [String: Any] = [
+            "ZippieAppGroupIdentifier": "  group.com.example.companion  ",
+            "ZippieTunnelBundleIdentifier": "  com.example.companion.tunnel  ",
+        ]
+        XCTAssertEqual(
+            RelayConfiguration.resolveAppGroupIdentifier(infoDictionary: info),
+            "group.com.example.companion"
+        )
+        XCTAssertEqual(
+            RelayConfiguration.resolveTunnelBundleIdentifier(infoDictionary: info),
+            "com.example.companion.tunnel"
+        )
+    }
 }
 
 final class RelayStatusStoreTests: XCTestCase {

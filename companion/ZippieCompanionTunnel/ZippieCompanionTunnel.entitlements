@@ -22,7 +22,7 @@
     </array>
     <key>com.apple.security.application-groups</key>
     <array>
-        <string>group.app.zippie.companion</string>
+        <string>$(ZIPPIE_APP_GROUP_ID)</string>
     </array>
 </dict>
 </plist>
