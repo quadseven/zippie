@@ -278,6 +278,21 @@ func NewFECDecoder() *FECDecoder {
 	}
 }
 
+// ResetStream forgets cached payloads from a previous stream while preserving
+// preallocated slot buffers and cumulative Stats counters. Called on peer
+// restart (epoch takeover) when sequence numbers restart at zero.
+func (d *FECDecoder) ResetStream() {
+	clear(d.index)
+	d.next = 0
+	d.have = d.have[:0]
+	d.scratch = d.scratch[:0]
+	for i := range d.slots {
+		d.slots[i].used = false
+		d.slots[i].seq = 0
+		d.slots[i].buf = d.slots[i].buf[:0]
+	}
+}
+
 // Observe remembers one received data payload. Called for every data frame, so
 // it copies into a reused slot rather than keeping the caller's read buffer,
 // which is overwritten by the next datagram.

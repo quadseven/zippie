@@ -537,7 +537,7 @@ func (t *Transport) acceptEpochLocked(f Frame) bool {
 	known := t.havePeerEpoch && f.Epoch == t.peerEpoch
 	if !known {
 		idle := t.lastGoodFrame.IsZero() || time.Since(t.lastGoodFrame) > epochTakeoverIdle
-		if !t.havePeerEpoch || (!f.IsKeepalive() && !f.IsNack() && idle) {
+		if !t.havePeerEpoch || (!f.IsKeepalive() && !f.IsNack() && !f.IsParity() && idle) {
 			if t.havePeerEpoch {
 				log.Printf("peer restarted (epoch %d -> %d); resetting stream",
 					t.peerEpoch, f.Epoch)
@@ -548,6 +548,9 @@ func (t *Transport) acceptEpochLocked(f Frame) bool {
 				// forward a stale one would sit above every sequence of
 				// the new stream and wave every gap through (#108).
 				t.nacks.ResetStream()
+				if t.fecDec != nil {
+					t.fecDec.ResetStream()
+				}
 			}
 			t.peerEpoch, t.havePeerEpoch = f.Epoch, true
 			known = true
