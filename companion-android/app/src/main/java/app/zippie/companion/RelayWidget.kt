@@ -1,6 +1,7 @@
 package app.zippie.companion
 
 import android.content.Context
+import android.os.PowerManager
 import android.util.Log
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -282,6 +283,77 @@ internal object WidgetPalette {
  * decided inside `WidgetContent.from`, at the moment of the read, so a tile
  * redrawn late reads a late-but-honest answer rather than a stale one.
  */
+internal enum class WidgetRefreshSource { RELAY, BOND }
+
+/**
+ * Widget-visible fingerprint for a relay report so [WidgetRefreshGate] can
+ * skip redundant launcher redraws when only invisible fields (like timestamps
+ * or byte counters inside an unchanged verdict) moved.
+ */
+internal data class WidgetRelayKey(
+    val headline: String,
+    val detail: String,
+    val tone: WidgetContent.Tone,
+)
+
+internal object WidgetRefreshKey {
+    fun forRelay(report: RelayReport, nowMs: Long): WidgetRelayKey {
+        val verdict = RelayVerdict.evaluate(report, nowMs)
+        return WidgetRelayKey(
+            headline = verdict.headline,
+            detail = verdict.detail(),
+            tone = WidgetContent.toneOf(verdict),
+        )
+    }
+}
+
+/**
+ * Pure decision gate for [RelayWidgetRefresh]: skips redraws while the screen
+ * is off or when widget-visible state has not changed, throttles repeated
+ * redraws by [minIntervalMs], and always admits `force = true` (clean stop).
+ */
+internal class WidgetRefreshGate(
+    private val minIntervalMs: Long = 30_000L,
+) {
+    private var lastRequestMs: Long? = null
+    private var lastRelayKey: Any? = null
+    private var lastBondKey: Any? = null
+
+    @Synchronized
+    fun shouldRefresh(
+        source: WidgetRefreshSource,
+        visibleKey: Any?,
+        isInteractive: Boolean,
+        nowMs: Long,
+        force: Boolean = false,
+    ): Boolean {
+        if (force) {
+            updateKey(source, visibleKey)
+            lastRequestMs = nowMs
+            return true
+        }
+        if (!isInteractive) return false
+        if (!isKeyChanged(source, visibleKey)) return false
+        val last = lastRequestMs
+        if (last != null && nowMs - last < minIntervalMs && nowMs >= last) return false
+        updateKey(source, visibleKey)
+        lastRequestMs = nowMs
+        return true
+    }
+
+    private fun isKeyChanged(source: WidgetRefreshSource, key: Any?): Boolean = when (source) {
+        WidgetRefreshSource.RELAY -> key != lastRelayKey
+        WidgetRefreshSource.BOND -> key != lastBondKey
+    }
+
+    private fun updateKey(source: WidgetRefreshSource, key: Any?) {
+        when (source) {
+            WidgetRefreshSource.RELAY -> lastRelayKey = key
+            WidgetRefreshSource.BOND -> lastBondKey = key
+        }
+    }
+}
+
 internal object RelayWidgetRefresh {
     private const val TAG = "RelayWidgetRefresh"
     private const val MIN_INTERVAL_MS = 30_000L
@@ -293,23 +365,23 @@ internal object RelayWidgetRefresh {
     // rather than in a field initialiser on the caller's thread.
     private val widget by lazy { RelayWidget() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
-    @Volatile
-    private var lastRequestMs = 0L
+    private val gate = WidgetRefreshGate(MIN_INTERVAL_MS)
 
     /**
-     * @param force skip the throttle. Only for a clean stop, where the tile is
-     *   currently holding a record that no longer exists and any delay is a
-     *   claim the relay is still carrying.
+     * @param force skip screen-interactivity, state-change, and interval gates.
+     *   Only for a clean stop, where the tile is currently holding a record
+     *   that no longer exists and any delay is a claim the relay is still
+     *   carrying.
      */
-    fun request(context: Context, force: Boolean = false) {
+    fun request(
+        context: Context,
+        force: Boolean = false,
+        source: WidgetRefreshSource = WidgetRefreshSource.RELAY,
+        visibleKey: Any? = null,
+    ) {
         val now = System.currentTimeMillis()
-        // Unsynchronised on purpose: this is a rate limiter, not a lock. Two
-        // racing callers may both get through and issue one extra redraw, which
-        // costs the launcher a frame and nothing else; making it correct would
-        // mean putting a lock on the relay's heartbeat thread.
-        if (!force && now - lastRequestMs < MIN_INTERVAL_MS) return
-        lastRequestMs = now
+        val interactive = if (force) true else isScreenInteractive(context)
+        if (!gate.shouldRefresh(source, visibleKey, interactive, now, force)) return
         val app = context.applicationContext
         scope.launch {
             try {
@@ -318,5 +390,13 @@ internal object RelayWidgetRefresh {
                 Log.w(TAG, "home-screen widget refresh failed", e)
             }
         }
+    }
+
+    private fun isScreenInteractive(context: Context): Boolean = try {
+        val pm = context.getSystemService(PowerManager::class.java)
+        pm?.isInteractive ?: true
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "could not read screen interactivity", e)
+        true
     }
 }

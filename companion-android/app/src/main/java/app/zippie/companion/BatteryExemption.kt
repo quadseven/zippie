@@ -91,3 +91,39 @@ sealed class BatteryExemption {
             (exemption as? AtRisk)?.reason
     }
 }
+
+/**
+ * Caches the platform's battery-exemption boolean so [RelayService] does not
+ * make a `PowerManager` Binder IPC call on every 2-second heartbeat.
+ *
+ * Refreshed explicitly on service start and automatically once
+ * [refreshIntervalMs] elapses (or if the wall clock steps backwards).
+ */
+internal class BatteryExemptionCache(
+    private val refreshIntervalMs: Long = DEFAULT_REFRESH_INTERVAL_MS,
+    private val read: () -> Boolean,
+) {
+    private var cached: Boolean = true
+    private var lastReadAtMs: Long? = null
+
+    @Synchronized
+    fun get(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val last = lastReadAtMs
+        if (last == null || nowMs - last >= refreshIntervalMs || nowMs < last) {
+            return refresh(nowMs)
+        }
+        return cached
+    }
+
+    @Synchronized
+    fun refresh(nowMs: Long = System.currentTimeMillis()): Boolean {
+        cached = read()
+        lastReadAtMs = nowMs
+        return cached
+    }
+
+    companion object {
+        const val DEFAULT_REFRESH_INTERVAL_MS: Long = 60_000L
+    }
+}
+

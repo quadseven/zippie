@@ -446,5 +446,27 @@ final class CallSiteWiringTests: XCTestCase {
                     "the provider is assembling content somewhere other than the tested function")
     }
 
+    func testRelayReporterUsesChangeGatedFlushPolicy() throws {
+        let tunnel = try source("ZippieCompanionTunnel/PacketTunnelProvider.swift")
+        assertCalls(tunnel, "RelayStatusFlushPolicy()",
+                    "the tunnel reporter is no longer using the tested change-gated flush policy")
+        assertCalls(tunnel, "RelayStatusStore.writeIfNeeded(",
+                    "the tunnel reporter is writing UserDefaults unconditionally on every heartbeat")
+    }
+
+    func testAppGatesForegroundPollingAndCachesLocalAddress() throws {
+        let app = try source("ZippieCompanionApp/ZippieCompanionApp.swift")
+        assertCalls(app, "@Environment(\\.scenePhase)",
+                    "the app is not observing scenePhase to pause background polling")
+        assertCalls(app, "bond.setSceneActive(",
+                    "scenePhase changes do not reach BondModel")
+
+        let model = try source("ZippieCompanionApp/Design/BondModel.swift")
+        assertCalls(model, "ForegroundPollingGate()",
+                    "BondModel is not using the tested foreground polling gate")
+        assertCalls(model, "LocalAddressCache(",
+                    "BondModel is not caching LocalAddress.localIPv4() off the 1 Hz tick")
+    }
+
 }
 

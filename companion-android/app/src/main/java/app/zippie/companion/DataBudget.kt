@@ -183,3 +183,41 @@ object BudgetLedgerCodec {
         return BudgetLedger.restore(budget, dayUsed, monthUsed, dayStamp, monthStamp)
     }
 }
+
+/**
+ * The fields of [BudgetLedger] whose changes require persisting to storage.
+ */
+internal data class LedgerSnapshot(
+    val dayUsed: Long,
+    val monthUsed: Long,
+    val budgetExhausted: Boolean,
+)
+
+/**
+ * Dirty-check gate for [RelayService.saveLedger] so idle 30-second ticks skip
+ * redundant `SharedPreferences.apply()` writes when counters and exhaustion
+ * state have not changed.
+ */
+internal class LedgerSaveGate {
+    private var lastPersisted: LedgerSnapshot? = null
+
+    @Synchronized
+    fun seed(snapshot: LedgerSnapshot) {
+        lastPersisted = snapshot
+    }
+
+    @Synchronized
+    fun shouldPersist(current: LedgerSnapshot): Boolean =
+        current != lastPersisted
+
+    @Synchronized
+    fun markPersisted(snapshot: LedgerSnapshot) {
+        lastPersisted = snapshot
+    }
+
+    @Synchronized
+    fun reset() {
+        lastPersisted = null
+    }
+}
+
