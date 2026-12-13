@@ -253,6 +253,20 @@ func TestNackTrackerNextDeadline(t *testing.T) {
 		t.Fatalf("gate-held NextDeadline = (%v, %v), want (%v, true)", dl, ok, t0.Add(150*time.Millisecond))
 	}
 
+	// When slowLeg advances via Resolve to a sequence still <= minSeq before Due
+	// refreshes legWatch, legWatch is stale (mark.seq != seq), yet both
+	// nextGatedDeadline and NextDeadline must still return valid deadlines.
+	now = t0.Add(70 * time.Millisecond)
+	n.Resolve(25, 1, true)
+	wantStall := now.Add(150*time.Millisecond + time.Nanosecond)
+	if gdl, gok := n.nextGatedDeadline(30); !gok || !gdl.Equal(wantStall) {
+		t.Fatalf("stale legWatch nextGatedDeadline = (%v, %v), want (%v, true)", gdl, gok, wantStall)
+	}
+	dl, ok = n.NextDeadline()
+	if !ok || !dl.Equal(t0.Add(150*time.Millisecond)) {
+		t.Fatalf("stale legWatch NextDeadline = (%v, %v), want (%v, true)", dl, ok, t0.Add(150*time.Millisecond))
+	}
+
 	// When slowLeg advances past 30, NextDeadline becomes immediate (now).
 	now = t0.Add(80 * time.Millisecond)
 	n.Resolve(35, 1, true)

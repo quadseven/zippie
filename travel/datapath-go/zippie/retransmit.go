@@ -392,6 +392,11 @@ func (n *NackTracker) nextGatedDeadline(minSeq uint64) (time.Time, bool) {
 					earliestStall, haveStall = stallAt, true
 				}
 			}
+		} else if seq <= minSeq {
+			stallAt := now.Add(n.maxDelay + time.Nanosecond)
+			if !haveStall || stallAt.Before(earliestStall) {
+				earliestStall, haveStall = stallAt, true
+			}
 		}
 		if !haveGate || seq < gate {
 			gate, haveGate = seq, true
