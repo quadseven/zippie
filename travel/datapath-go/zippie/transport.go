@@ -518,8 +518,12 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 		}
 	}
 	t.retxMu.Lock()
+	wasEmpty := t.retransmit.Len() == 0
 	t.retransmit.Record(seq, payload, recordedPath)
 	t.retxMu.Unlock()
+	if wasEmpty {
+		t.signalWake()
+	}
 	if t.fecEnc != nil {
 		// An encoded frame still goes into FEC if the socket could not send it.
 		// This keeps the group consecutive and lets parity recover that frame.
@@ -626,6 +630,7 @@ func (t *Transport) readLink(l *link) {
 	defer t.wg.Done()
 	buf := make([]byte, 65535)
 	plain := make([]byte, 0, 65535)
+	var fecBuf []byte
 	out := make([][]byte, 0, 8)
 	for {
 		n, addr, err := l.conn.ReadFromUDP(buf)
@@ -750,6 +755,11 @@ func (t *Transport) readLink(l *link) {
 			seq, payload, ok := t.recoverLocked(f)
 			needWake := false
 			if ok {
+				// Copy out of t.fecDec.scratch before Push: on the in-order
+				// fast path Push returns a slice aliasing f.Payload, which must
+				// stay valid after t.rxMu.Unlock() while deliver writes to the
+				// local socket.
+				fecBuf = append(fecBuf[:0], payload...)
 				// Resolve BEFORE anything else: the gap that was about to be NACKed
 				// is closed, and a NACK for a sequence FEC already repaired is a
 				// round trip spent on a packet that is sitting in the buffer.
@@ -762,7 +772,7 @@ func (t *Transport) readLink(l *link) {
 				// attribute progress to the wrong one, exactly the mistake
 				// FLAG_RETRANSMIT exists to avoid (#108).
 				t.nacks.Resolve(seq, 0, false)
-				out = t.reassembler.Push(Frame{Seq: seq, Epoch: f.Epoch, Payload: payload}, out[:0])
+				out = t.reassembler.Push(Frame{Seq: seq, Epoch: f.Epoch, Payload: fecBuf}, out[:0])
 				if missing := t.reassembler.MissingSince(nil); len(missing) > 0 {
 					t.nacks.NoteGap(missing)
 				}
@@ -1123,6 +1133,14 @@ func (t *Transport) tickOnceDeadline(out [][]byte, due []uint64) ([][]byte, []ui
 	due = t.nacks.Due(due[:0])
 	deadline, hasDeadline := t.nextDeadlineLocked()
 	t.rxMu.Unlock()
+	if t.retransmit != nil {
+		t.retxMu.Lock()
+		t.retransmit.Sweep()
+		if rd, ok := t.retransmit.NextDeadline(); ok && (!hasDeadline || rd.Before(deadline)) {
+			deadline, hasDeadline = rd, true
+		}
+		t.retxMu.Unlock()
+	}
 	return out, due, deadline, hasDeadline
 }
 

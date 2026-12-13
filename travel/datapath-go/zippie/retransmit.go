@@ -648,11 +648,13 @@ type RetransmitStats struct {
 	Refused      uint64
 }
 
-type retained struct {
+type retransmitSlot struct {
+	seq     uint64
 	payload []byte
 	path    uint8
 	at      time.Time
 	resends int
+	active  bool
 }
 
 // RetransmitBuffer keeps recently sent payloads so a NACK can be answered.
@@ -663,8 +665,11 @@ type retained struct {
 type RetransmitBuffer struct {
 	ttl   time.Duration
 	max   int
-	items map[uint64]retained
-	order []uint64
+	slots []retransmitSlot
+	head  int
+	tail  int
+	count int
+	items map[uint64]int
 
 	// maxResendsPerSeq mirrors the Python config field of the same name. See
 	// MaxResendsPerSeq.
@@ -693,55 +698,148 @@ const (
 )
 
 func NewRetransmitBuffer(ttl time.Duration, max int) *RetransmitBuffer {
+	if max < 0 {
+		max = 0
+	}
+	mapHint := max
+	if mapHint > 1024 {
+		mapHint = 1024
+	}
 	return &RetransmitBuffer{
 		ttl:              ttl,
 		max:              max,
 		maxResendsPerSeq: MaxResendsPerSeq,
-		items:            make(map[uint64]retained, 1024),
-		order:            make([]uint64, 0, 1024),
+		slots:            make([]retransmitSlot, max),
+		items:            make(map[uint64]int, mapHint),
 		now:              time.Now,
 	}
 }
 
-func (b *RetransmitBuffer) Record(seq uint64, payload []byte, path uint8) {
-	cp := make([]byte, len(payload))
-	copy(cp, payload)
-	b.items[seq] = retained{payload: cp, path: path, at: b.now()}
-	b.order = append(b.order, seq)
-	for len(b.order) > b.max {
-		drop := b.order[0]
-		b.order = b.order[1:]
-		if _, ok := b.items[drop]; ok {
-			delete(b.items, drop)
-			b.Stats.Expired++
+// Len returns the number of active entries currently held in the buffer.
+func (b *RetransmitBuffer) Len() int { return len(b.items) }
+
+func (b *RetransmitBuffer) advanceHead() {
+	for b.count > 0 && !b.slots[b.head].active {
+		b.slots[b.head].payload = nil
+		b.head++
+		if b.head >= b.max {
+			b.head = 0
 		}
+		b.count--
 	}
 }
 
-// OnNack returns the payload to resend and the path to AVOID. ok is false when
-// the sequence is no longer held, which is normal rather than an error: the
-// far end may ask for something that has already aged out.
+func (b *RetransmitBuffer) Record(seq uint64, payload []byte, path uint8) {
+	if b.max <= 0 {
+		return
+	}
+	if oldIdx, exists := b.items[seq]; exists {
+		b.slots[oldIdx].active = false
+	}
+	if b.count == b.max {
+		oldest := &b.slots[b.head]
+		if oldest.active {
+			delete(b.items, oldest.seq)
+			oldest.active = false
+			b.Stats.Expired++
+		}
+		b.head++
+		if b.head >= b.max {
+			b.head = 0
+		}
+		b.count--
+	}
+	slot := &b.slots[b.tail]
+	slot.seq = seq
+	slot.payload = append(slot.payload[:0], payload...)
+	slot.path = path
+	slot.at = b.now()
+	slot.resends = 0
+	slot.active = true
+	b.items[seq] = b.tail
+	b.tail++
+	if b.tail >= b.max {
+		b.tail = 0
+	}
+	b.count++
+}
+
+// Sweep evicts all entries whose age has reached or exceeded ttl and clears
+// their payload slice references so idle memory can be reclaimed by GC.
+// Entries already expired inside OnNack are skipped without double-counting.
+func (b *RetransmitBuffer) Sweep() int {
+	if b.count == 0 {
+		return 0
+	}
+	now := b.now()
+	swept := 0
+	for b.count > 0 {
+		slot := &b.slots[b.head]
+		if !slot.active {
+			slot.payload = nil
+			b.head++
+			if b.head >= b.max {
+				b.head = 0
+			}
+			b.count--
+			continue
+		}
+		if now.Sub(slot.at) < b.ttl {
+			break
+		}
+		delete(b.items, slot.seq)
+		slot.active = false
+		slot.payload = nil
+		b.Stats.Expired++
+		swept++
+		b.head++
+		if b.head >= b.max {
+			b.head = 0
+		}
+		b.count--
+	}
+	return swept
+}
+
+// NextDeadline returns the earliest time at which Sweep will expire an active
+// entry, or false when the buffer has no active entries.
+func (b *RetransmitBuffer) NextDeadline() (time.Time, bool) {
+	b.advanceHead()
+	if b.count == 0 {
+		return time.Time{}, false
+	}
+	return b.slots[b.head].at.Add(b.ttl), true
+}
+
+// OnNack returns a copy of the payload to resend and the path to AVOID. ok is
+// false when the sequence is no longer held, which is normal rather than an
+// error: the far end may ask for something that has already aged out.
 func (b *RetransmitBuffer) OnNack(seq uint64) (payload []byte, avoid uint8, ok bool) {
-	it, present := b.items[seq]
+	idx, present := b.items[seq]
 	if !present {
 		b.Stats.Unanswerable++
 		return nil, 0, false
 	}
-	if b.now().Sub(it.at) > b.ttl {
+	slot := &b.slots[idx]
+	if b.now().Sub(slot.at) > b.ttl {
 		delete(b.items, seq)
+		slot.active = false
+		slot.payload = nil
 		b.Stats.Expired++
 		b.Stats.Unanswerable++
+		b.advanceHead()
 		return nil, 0, false
 	}
 	// The port carried the Refused counter but NOT the cap that sets it: this
 	// field was declared and never incremented, while Python has refused the
 	// third answer since the original implementation. Restoring parity.
-	if it.resends >= b.maxResendsPerSeq {
+	if slot.resends >= b.maxResendsPerSeq {
 		b.Stats.Refused++
 		return nil, 0, false
 	}
-	it.resends++
-	b.items[seq] = it
+	slot.resends++
 	b.Stats.Resent++
-	return it.payload, it.path, true
+	cp := make([]byte, len(slot.payload))
+	copy(cp, slot.payload)
+	return cp, slot.path, true
 }

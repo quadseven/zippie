@@ -378,7 +378,11 @@ func (h *MultiClientHome) nextReply(clientID uint32, packet []byte) (uint64, *ne
 	}
 	seq := cs.outSeq
 	cs.outSeq++
+	wasEmpty := cs.ring.Len() == 0
 	cs.ring.Record(seq, packet, 0)
+	if wasEmpty {
+		h.signalWake()
+	}
 	return seq, cs.replyAddr, true
 }
 
@@ -402,6 +406,7 @@ func (h *MultiClientHome) tick() []clientTick {
 		// A gap the deadline just gave up on is not worth a NACK any more.
 		cs.nacks.ForgetBefore(cs.reassembler.nextSeq)
 		due := cs.nacks.Due(nil)
+		cs.ring.Sweep()
 		if len(released) > 0 || len(due) > 0 {
 			ticks = append(ticks, clientTick{clientID: id, released: released,
 				due: due, target: cs.replyAddr})
@@ -426,6 +431,7 @@ func (h *MultiClientHome) NextDeadline() (time.Time, bool) {
 	for _, cs := range h.clients {
 		consider(cs.reassembler.NextDeadline())
 		consider(cs.nacks.NextDeadline())
+		consider(cs.ring.NextDeadline())
 	}
 	return earliest, have
 }

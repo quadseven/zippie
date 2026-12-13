@@ -319,3 +319,105 @@ func TestClientHomeNextDeadlineAndWake(t *testing.T) {
 		t.Fatal("ClientHome must have no deadline after gap is abandoned")
 	}
 }
+
+func TestIdleTransportSweepsRetransmitBufferViaNextDeadline(t *testing.T) {
+	tr, err := New(Config{
+		LocalBind:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		Classifier: DefaultClassifierConfig(),
+		Epoch:      15,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(tr.Close)
+
+	// Use a short TTL so the idle timer sweep can be verified quickly.
+	tr.retxMu.Lock()
+	tr.retransmit.ttl = 40 * time.Millisecond
+	tr.retxMu.Unlock()
+
+	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("sink listen: %v", err)
+	}
+	t.Cleanup(func() { sink.Close() })
+	if err := tr.AddLink(LinkEndpoint{
+		PathID: 1, Name: "leg1", Remote: sink.LocalAddr().(*net.UDPAddr), Weight: 100,
+	}); err != nil {
+		t.Fatalf("AddLink: %v", err)
+	}
+	go tr.Run()
+
+	payload := []byte("idle-sweep-payload")
+	wire := Frame{Seq: 1, PathID: 1, Epoch: 15, Payload: payload}.Pack()
+	tr.sendBuiltFrames(payload, []uint8{1}, [][]byte{wire})
+
+	tr.retxMu.Lock()
+	initialLen := tr.retransmit.Len()
+	tr.retxMu.Unlock()
+	if initialLen != 1 {
+		t.Fatalf("retransmit Len() = %d after send, want 1", initialLen)
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		tr.retxMu.Lock()
+		n := tr.retransmit.Len()
+		expired := tr.retransmit.Stats.Expired
+		_, hasDL := tr.retransmit.NextDeadline()
+		tr.retxMu.Unlock()
+		if n == 0 && expired == 1 && !hasDL {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	tr.retxMu.Lock()
+	t.Fatalf("idle Transport did not sweep RetransmitBuffer: len=%d expired=%d",
+		tr.retransmit.Len(), tr.retransmit.Stats.Expired)
+}
+
+func TestClientHomeSweepsRetransmitRingViaNextDeadline(t *testing.T) {
+	reg := NewClientRegistry()
+	id, err := NewSealedIdentity(9, []byte("abcdef0123456789"))
+	if err != nil {
+		t.Fatalf("NewSealedIdentity: %v", err)
+	}
+	reg.Add(id)
+
+	home, err := NewClientHome(reg, 100, PacketHandlerFunc(func(uint32, []byte) {}))
+	if err != nil {
+		t.Fatalf("NewClientHome: %v", err)
+	}
+	now := time.Unix(3000, 0)
+	home.home.now = func() time.Time { return now }
+
+	from := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41000}
+	home.Accept(Frame{Seq: 0, PathID: 0, Epoch: 1, Payload: []byte("hello")}.PackAs(id), from)
+
+	if _, _, err := home.Reply(9, []byte("reply-payload")); err != nil {
+		t.Fatalf("Reply: %v", err)
+	}
+	select {
+	case <-home.Wake():
+	default:
+		t.Fatal("Reply into empty client retransmit ring must signal ClientHome.Wake")
+	}
+	dl, ok := home.NextDeadline()
+	if !ok || !dl.Equal(time.Unix(3002, 0)) {
+		t.Fatalf("NextDeadline = (%v, %v), want (%v, true)", dl, ok, time.Unix(3002, 0))
+	}
+
+	now = now.Add(2*time.Second + time.Millisecond)
+	home.Tick()
+	if _, ok := home.NextDeadline(); ok {
+		t.Fatal("ClientHome must have no deadline after retransmit ring is swept")
+	}
+	home.home.mu.Lock()
+	cs := home.home.clients[9]
+	ringLen := cs.ring.Len()
+	expired := cs.ring.Stats.Expired
+	home.home.mu.Unlock()
+	if ringLen != 0 || expired != 1 {
+		t.Fatalf("client ring = (len=%d expired=%d), want (0, 1)", ringLen, expired)
+	}
+}

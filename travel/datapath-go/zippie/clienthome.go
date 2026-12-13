@@ -36,6 +36,9 @@ import (
 // The clientID travels WITH the packet rather than being implied by the
 // handler, because return traffic has to find its way back to the right phone
 // and nothing in a raw IP packet says which one it came from.
+//
+// Implementations must consume or copy packet before returning: in-order
+// payloads may alias the caller's read buffer.
 type PacketHandler interface {
 	HandlePacket(clientID uint32, packet []byte)
 }

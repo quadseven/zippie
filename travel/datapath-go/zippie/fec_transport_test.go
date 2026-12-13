@@ -521,3 +521,112 @@ func TestParityFrameIsNeverDeliveredAsPayloadWhenFECIsOff(t *testing.T) {
 			"cannot interpret must still be counted")
 	}
 }
+
+func newDualLinkFECReceiver(t *testing.T, groupSize int) (*net.UDPConn, *net.UDPConn, *net.UDPConn, *Transport) {
+	t.Helper()
+	wgConn, wgAddr := wiretap(t)
+	tr, err := New(Config{
+		LocalBind:       &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		ReorderDeadline: 200 * time.Millisecond,
+		Roam:            true,
+		WGPeer:          wgAddr,
+		Epoch:           77,
+		FEC:             FECConfig{GroupSize: groupSize},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(tr.Close)
+
+	conns := make([]*net.UDPConn, 2)
+	for i := 0; i < 2; i++ {
+		probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("probe %d: %v", i, err)
+		}
+		legAddr := probe.LocalAddr().(*net.UDPAddr)
+		probe.Close()
+		if err := tr.AddLink(LinkEndpoint{
+			PathID: uint8(i), Name: fmt.Sprintf("leg%d", i), Remote: legAddr, Weight: 100, Listen: legAddr,
+		}); err != nil {
+			t.Fatalf("AddLink %d: %v", i, err)
+		}
+		c, err := net.DialUDP("udp4", nil, legAddr)
+		if err != nil {
+			t.Fatalf("DialUDP %d: %v", i, err)
+		}
+		t.Cleanup(func() { c.Close() })
+		conns[i] = c
+	}
+	go tr.Run()
+	return conns[0], conns[1], wgConn, tr
+}
+
+// TestConcurrentFECRecoveryNoDataRace exercises concurrent parity frames
+// arriving on two separate links (two readLink goroutines) where each recovery
+// hits Reassembler.Push's in-order fast path. Without copying out of
+// FECDecoder.scratch under rxMu, one goroutine's OnParity overwrites scratch
+// while the other goroutine's deliver writes it to the local socket.
+func TestConcurrentFECRecoveryNoDataRace(t *testing.T) {
+	leg0, leg1, wgConn, tr := newDualLinkFECReceiver(t, 2)
+	const groups = 40
+
+	// Anchor stream at seq 0 so subsequent missing base sequences hit Push's
+	// in-order fast path when recovered by parity.
+	anchor := bytes.Repeat([]byte{0xaa}, 64)
+	sendFrame(t, leg0, Frame{Seq: 0, PathID: 0, Epoch: 77, Payload: anchor})
+	gotAnchor := drainWire(t, wgConn, 100*time.Millisecond)
+	if len(gotAnchor) != 1 || !bytes.Equal(gotAnchor[0], anchor) {
+		t.Fatalf("anchor delivery failed: got %d frames", len(gotAnchor))
+	}
+
+	want := make(map[byte][]byte, groups*2)
+	parFrames := make([]Frame, 0, groups)
+	for g := 0; g < groups; g++ {
+		base := uint64(1 + g*2)
+		p0 := bytes.Repeat([]byte{byte(1 + g*2)}, 256)
+		p1 := bytes.Repeat([]byte{byte(2 + g*2)}, 256)
+		want[p0[0]] = p0
+		want[p1[0]] = p1
+		par := encodeGroup(t, base, [][]byte{p0, p1}, []uint8{0})
+		// Deliver only the second member of each group; first member is "lost".
+		sendFrame(t, leg0, Frame{Seq: base + 1, PathID: 0, Epoch: 77, Payload: p1})
+		parFrames = append(parFrames, Frame{
+			Seq: par.BaseSeq, PathID: uint8(g % 2), Flags: FlagParity, Epoch: 77, Payload: par.Payload,
+		})
+	}
+
+	// Allow all out-of-order data frames to be observed by fecDec before
+	// firing parity frames concurrently across both links.
+	time.Sleep(30 * time.Millisecond)
+	done := make(chan struct{}, 2)
+	sendParityHalf := func(conn *net.UDPConn, parityMod int) {
+		defer func() { done <- struct{}{} }()
+		for i, pf := range parFrames {
+			if i%2 == parityMod {
+				sendFrame(t, conn, pf)
+			}
+		}
+	}
+	go sendParityHalf(leg0, 0)
+	go sendParityHalf(leg1, 1)
+	<-done
+	<-done
+
+	delivered := drainWire(t, wgConn, 250*time.Millisecond)
+	if len(delivered) == 0 {
+		t.Fatal("expected FEC-recovered payloads to be delivered")
+	}
+	for i, p := range delivered {
+		if len(p) != 256 {
+			t.Fatalf("delivered[%d] len = %d, want 256", i, len(p))
+		}
+		exp, ok := want[p[0]]
+		if !ok || !bytes.Equal(p, exp) {
+			t.Fatalf("delivered[%d] corrupted (first byte 0x%02x)", i, p[0])
+		}
+	}
+	if rec := tr.StatsSnapshot()["fec"].(map[string]uint64)["recovered"]; rec == 0 {
+		t.Fatal("expected non-zero FEC recovered count")
+	}
+}

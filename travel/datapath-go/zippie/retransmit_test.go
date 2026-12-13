@@ -1,7 +1,9 @@
 package zippie
 
 import (
+	"bytes"
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -393,5 +395,142 @@ func BenchmarkForgetBefore(b *testing.B) {
 				seq++
 			}
 		})
+	}
+}
+
+func assertRetxState(t *testing.T, b *RetransmitBuffer, wantLen int, wantExpired uint64) {
+	t.Helper()
+	if b.Len() != wantLen || b.Stats.Expired != wantExpired {
+		t.Fatalf("retransmit state = (len=%d expired=%d), want (%d, %d)",
+			b.Len(), b.Stats.Expired, wantLen, wantExpired)
+	}
+}
+
+func assertRetxNoDeadline(t *testing.T, b *RetransmitBuffer) {
+	t.Helper()
+	if dl, ok := b.NextDeadline(); ok {
+		t.Fatalf("NextDeadline = (%v, true), want no deadline", dl)
+	}
+}
+
+func TestRetransmitBufferRingEvictionAndReuse(t *testing.T) {
+	now := time.Unix(1000, 0)
+	b := NewRetransmitBuffer(2*time.Second, 4)
+	b.now = func() time.Time { return now }
+
+	assertRetxNoDeadline(t, b)
+
+	b.Record(1, []byte("aaaa"), 0)
+	now = now.Add(100 * time.Millisecond)
+	b.Record(2, []byte("bbbb"), 1)
+	b.Record(3, []byte("cccc"), 0)
+	b.Record(4, []byte("dddd"), 1)
+
+	assertRetxState(t, b, 4, 0)
+	if dl, ok := b.NextDeadline(); !ok || !dl.Equal(time.Unix(1002, 0)) {
+		t.Fatalf("NextDeadline = (%v, %v), want (%v, true)", dl, ok, time.Unix(1002, 0))
+	}
+
+	// Recording seq 5 wraps the 4-slot ring and evicts seq 1.
+	slot0Ptr := &b.slots[0].payload[0]
+	b.Record(5, []byte("eeee"), 2)
+	assertRetxState(t, b, 4, 1)
+	if &b.slots[0].payload[0] != slot0Ptr {
+		t.Fatal("wrapped slot 0 should reuse existing payload backing array")
+	}
+	if _, _, ok := b.OnNack(1); ok {
+		t.Fatal("evicted seq 1 must not be answerable")
+	}
+	got, avoid, ok := b.OnNack(5)
+	if !ok || avoid != 2 || !bytes.Equal(got, []byte("eeee")) {
+		t.Fatalf("OnNack(5) = (%q, %d, %v), want (\"eeee\", 2, true)", got, avoid, ok)
+	}
+
+	// Duplicate Record for seq 5 into a full 4-slot ring evicts oldest seq 2
+	// and replaces seq 5 without double-counting Expired on Sweep.
+	b.Record(5, []byte("ffff"), 3)
+	assertRetxState(t, b, 3, 2)
+	now = time.Unix(1005, 0)
+	if swept := b.Sweep(); swept != 3 {
+		t.Fatalf("Sweep() = %d, want 3", swept)
+	}
+	assertRetxState(t, b, 0, 5)
+	assertRetxNoDeadline(t, b)
+}
+
+func heapAllocAfterGC() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
+}
+
+func fillRetransmitBuffer(b *RetransmitBuffer, count, payloadSize int) {
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	for seq := uint64(0); seq < uint64(count); seq++ {
+		b.Record(seq, payload, 0)
+	}
+}
+
+func TestRetransmitBufferSweepReleasesMemoryAndCountsExpiredOnce(t *testing.T) {
+	now := time.Unix(2000, 0)
+	b := NewRetransmitBuffer(2*time.Second, 4096)
+	b.now = func() time.Time { return now }
+
+	fillRetransmitBuffer(b, 4096, 1263)
+	assertRetxState(t, b, 4096, 0)
+
+	// Advance past the 2s TTL and lazily expire 10 entries via OnNack first.
+	now = now.Add(3 * time.Second)
+	for i := uint64(0); i < 10; i++ {
+		if _, _, ok := b.OnNack(i * 100); ok {
+			t.Fatalf("expired seq %d should not be answered", i*100)
+		}
+	}
+	if b.Stats.Expired != 10 || b.Stats.Unanswerable != 10 {
+		t.Fatalf("pre-sweep stats = (expired=%d unanswerable=%d), want (10, 10)",
+			b.Stats.Expired, b.Stats.Unanswerable)
+	}
+
+	beforeHeap := heapAllocAfterGC()
+	swept := b.Sweep()
+	afterHeap := heapAllocAfterGC()
+
+	if swept != 4086 {
+		t.Fatalf("Sweep() = %d, want 4086", swept)
+	}
+	assertRetxState(t, b, 0, 4096)
+	assertRetxNoDeadline(t, b)
+
+	// 4086 * 1263 bytes is ~5.16 MB; expect at least 3 MB released after GC.
+	const minReleased = 3 << 20
+	if beforeHeap <= afterHeap || beforeHeap-afterHeap < minReleased {
+		t.Fatalf("Sweep + GC released too little heap: before=%d after=%d freed=%d (want >= %d)",
+			beforeHeap, afterHeap, int64(beforeHeap)-int64(afterHeap), minReleased)
+	}
+	runtime.KeepAlive(b)
+}
+
+func BenchmarkRetransmitBufferRecord(b *testing.B) {
+	now := time.Unix(1000, 0)
+	rb := NewRetransmitBuffer(2*time.Second, 4096)
+	rb.now = func() time.Time { return now }
+	payload := make([]byte, 1263)
+
+	// Warm all 4096 ring slots so steady-state Record reuses slot slices.
+	for seq := uint64(0); seq < 4096; seq++ {
+		rb.Record(seq, payload, 1)
+	}
+
+	seq := uint64(4096)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rb.Record(seq, payload, 1)
+		seq++
 	}
 }
