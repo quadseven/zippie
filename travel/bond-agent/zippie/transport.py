@@ -985,6 +985,11 @@ class Transport:
         """
         return pack_auth(frame, self._identity, self._auth)
 
+    def _should_skip_home_probe(self, path_id: int) -> bool:
+        return self._home_downstream and (
+            path_id not in self._link_rx_bytes or not self._heard_recently(path_id)
+        )
+
     def send_keepalives(self) -> None:
         """Probe every link, including the ones currently marked unhealthy.
 
@@ -997,9 +1002,7 @@ class Transport:
         for path_id in list(paths):
             # Home's path 0 starts with the listen address as a placeholder.
             # Probe only paths that have recently sent a frame upstream.
-            if self._home_downstream and (
-                path_id not in self._link_rx_bytes or not self._heard_recently(path_id)
-            ):
+            if self._should_skip_home_probe(path_id):
                 continue
             with self._adaptive_lock:
                 self._ka_probe += 1
