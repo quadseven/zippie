@@ -262,8 +262,9 @@ type FECDecoder struct {
 	have []int
 
 	// scratch is the reconstruction buffer. Reused, so a repair costs no
-	// allocation; the caller must consume the result before the next OnParity,
-	// which the reassembler does because Push copies.
+	// allocation; the caller must consume or copy the result before releasing
+	// the decoder lock or calling OnParity again, because Reassembler.Push
+	// returns slices aliasing f.Payload on its in-order fast path.
 	scratch []byte
 
 	Stats FECStats

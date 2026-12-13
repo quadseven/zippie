@@ -462,6 +462,61 @@ func TestPushInOrderZeroAllocs(t *testing.T) {
 	}
 }
 
+func pushInOrderRange(t *testing.T, r *Reassembler, start, end uint64, epoch uint32) {
+	t.Helper()
+	payload := []byte("p")
+	out := make([][]byte, 0, 4)
+	for seq := start; seq < end; seq++ {
+		out = r.Push(Frame{Seq: seq, Payload: payload, Epoch: epoch}, out[:0])
+		if len(out) != 1 {
+			t.Fatalf("seq %d delivered %d frames, want 1", seq, len(out))
+		}
+	}
+}
+
+func assertSeenMembership(t *testing.T, r *Reassembler, seq uint64, want bool) {
+	t.Helper()
+	if _, ok := r.seen[seq]; ok != want {
+		t.Fatalf("r.seen[%d] = %v, want %v", seq, ok, want)
+	}
+}
+
+func TestSeenRingWrapAroundAndReset(t *testing.T) {
+	r := NewReassembler(150 * time.Millisecond)
+
+	// Fill the 8192-entry dedupe ring completely.
+	pushInOrderRange(t, r, 0, 8192, 1)
+	basePtr := &r.seenRing[0]
+	baseCap := cap(r.seenRing)
+
+	// Push 500 more frames past the 8192 window to force wrap-around.
+	pushInOrderRange(t, r, 8192, 8692, 1)
+	if &r.seenRing[0] != basePtr || cap(r.seenRing) != baseCap {
+		t.Fatalf("seenRing reallocated on wrap: cap=%d (was %d)", cap(r.seenRing), baseCap)
+	}
+	if len(r.seenRing) != 8192 || len(r.seen) != 8192 || r.seenHead != 500 {
+		t.Fatalf("ring state = (len=%d seen=%d head=%d), want (8192, 8192, 500)",
+			len(r.seenRing), len(r.seen), r.seenHead)
+	}
+	assertSeenMembership(t, r, 0, false)
+	assertSeenMembership(t, r, 499, false)
+	assertSeenMembership(t, r, 500, true)
+	if got := push(r, 8691, "dup"); len(got) != 0 || r.Stats.DuplicatesDropped != 1 {
+		t.Fatalf("seq 8691 duplicate check failed: len=%d dups=%d", len(got), r.Stats.DuplicatesDropped)
+	}
+
+	// ResetStream clears cursor and length without reallocating the backing array.
+	r.ResetStream()
+	if len(r.seenRing) != 0 || cap(r.seenRing) != baseCap || r.seenHead != 0 {
+		t.Fatalf("post-reset ring = (len=%d cap=%d head=%d), want (0, %d, 0)",
+			len(r.seenRing), cap(r.seenRing), r.seenHead, baseCap)
+	}
+	pushInOrderRange(t, r, 0, 1, 2)
+	if &r.seenRing[0] != basePtr {
+		t.Fatal("post-reset Push should reuse seenRing backing array")
+	}
+}
+
 func BenchmarkReassemblerTick(b *testing.B) {
 	depths := []int{0, 64, 256, 512, 2048}
 	for _, depth := range depths {

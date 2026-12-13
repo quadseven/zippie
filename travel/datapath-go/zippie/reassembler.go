@@ -83,12 +83,13 @@ type Reassembler struct {
 	arrivalHead  int
 	seqHeap      []uint64
 
-	// Dedupe ring. A map plus a FIFO of insertion order, bounded so a long
-	// session cannot grow without limit. The window is far larger than any
-	// realistic reorder depth, so evicting the oldest cannot cause a false
-	// "new".
+	// Dedupe ring. A map plus a fixed-capacity circular ring of insertion order,
+	// bounded so a long session cannot grow without limit or reallocate on wrap.
+	// The window is far larger than any realistic reorder depth, so evicting the
+	// oldest cannot cause a false "new".
 	seen     map[uint64]struct{}
 	seenRing []uint64
+	seenHead int
 
 	// Gap bookkeeping, kept incrementally. The Python version recomputed the
 	// missing set on every packet, which was O(gap depth) per packet and
@@ -124,12 +125,20 @@ func (r *Reassembler) remember(seq uint64) bool {
 		return false
 	}
 	r.seen[seq] = struct{}{}
-	r.seenRing = append(r.seenRing, seq)
-	if len(r.seenRing) > r.dedupeWindow {
-		drop := r.seenRing[0]
-		r.seenRing = r.seenRing[1:]
-		delete(r.seen, drop)
+	if r.dedupeWindow <= 0 {
+		return true
 	}
+	if len(r.seenRing) < r.dedupeWindow {
+		r.seenRing = append(r.seenRing, seq)
+		return true
+	}
+	drop := r.seenRing[r.seenHead]
+	r.seenRing[r.seenHead] = seq
+	r.seenHead++
+	if r.seenHead >= len(r.seenRing) {
+		r.seenHead = 0
+	}
+	delete(r.seen, drop)
 	return true
 }
 
@@ -148,6 +157,7 @@ func (r *Reassembler) ResetStream() {
 	r.clearBufIndexes()
 	r.seen = make(map[uint64]struct{}, 8192)
 	r.seenRing = r.seenRing[:0]
+	r.seenHead = 0
 	r.haveStream = false
 	r.nextSeq = 0
 	r.gapHighWater, r.gapScannedTo, r.haveHighWater = 0, 0, false
