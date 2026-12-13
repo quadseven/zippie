@@ -512,22 +512,13 @@ class LegStore:
 
     def load(self) -> dict[str, dict[str, Any]]:
         try:
-            st = self.path.stat()
-        except FileNotFoundError:
-            self._clear_cache()
-            return {}
-        except OSError as exc:
-            self._clear_cache()
-            log.error("legs.json unreadable (%s); OVERRIDES ARE NOT APPLIED", exc)
-            return {}
-
-        key = (st.st_mtime_ns, st.st_size, st.st_ino)
-        with self._cache_lock:
-            if self._cache_key == key and self._cache_data is not None:
-                return self._clone_legs(self._cache_data)
-
-        try:
-            raw = json.loads(self.path.read_text())
+            with self.path.open("r", encoding="utf-8") as fh:
+                st = os.fstat(fh.fileno())
+                key = (st.st_mtime_ns, st.st_size, st.st_ino)
+                with self._cache_lock:
+                    if self._cache_key == key and self._cache_data is not None:
+                        return self._clone_legs(self._cache_data)
+                raw = json.load(fh)
         except FileNotFoundError:
             self._clear_cache()
             return {}

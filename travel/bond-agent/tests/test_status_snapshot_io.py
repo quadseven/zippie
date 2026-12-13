@@ -280,20 +280,19 @@ def test_leg_store_load_caches_by_stat_and_isolates_copies(tmp_path, monkeypatch
     store = LegStore(tmp_path)
     store.update("cell", {"tier": 1, "carrier": "Example Mobile"})
 
-    read_count = 0
-    real_read_text = Path.read_text
+    parse_count = 0
+    real_json_load = json.load
 
-    def _counting_read_text(self: Path, *args, **kwargs):
-        nonlocal read_count
-        if self == store.path:
-            read_count += 1
-        return real_read_text(self, *args, **kwargs)
+    def _counting_json_load(fp, *args, **kwargs):
+        nonlocal parse_count
+        parse_count += 1
+        return real_json_load(fp, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+    monkeypatch.setattr(json, "load", _counting_json_load)
 
     first = store.load()
     second = store.load()
-    assert read_count == 1
+    assert parse_count == 1
     assert first == {"cell": {"tier": 1, "carrier": "Example Mobile"}}
     assert second == {"cell": {"tier": 1, "carrier": "Example Mobile"}}
 
@@ -301,7 +300,7 @@ def test_leg_store_load_caches_by_stat_and_isolates_copies(tmp_path, monkeypatch
     first["cell"]["tier"] = 99
     first["injected"] = {"tier": 5}
     third = store.load()
-    assert read_count == 1
+    assert parse_count == 1
     assert third == {"cell": {"tier": 1, "carrier": "Example Mobile"}}
 
 
