@@ -267,8 +267,7 @@ async function testClickAndReselectNoop() {
   byId.tip.hidden = false;
   const fetchesBeforeClick = seriesFetches;
   tabLatency.dispatch('click', {});
-  await pollFn();
-  check('click updates state without forcing focus', tabSnapshot(), {
+  check('click updates state and header without forcing focus or polling', tabSnapshot(), {
     selected: ['false', 'true', 'false'],
     tabindex: ['-1', '0', '-1'],
     panelLabel: 'tab-rtt',
@@ -276,7 +275,7 @@ async function testClickAndReselectNoop() {
     glabel: 'best link',
   });
   check('click on new tab hides open tooltip', byId.tip.hidden, true);
-  check('click on new tab triggers one api/series fetch', seriesFetches - fetchesBeforeClick, 1);
+  check('click on new tab does not refetch api/series', seriesFetches - fetchesBeforeClick, 0);
 
   byId.tip.hidden = false;
   const fetchesBeforeReselect = seriesFetches;
