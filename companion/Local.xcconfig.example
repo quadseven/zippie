@@ -1,0 +1,10 @@
+// Copy this file to Local.xcconfig (gitignored) before running `xcodegen generate`.
+// Replace the placeholder values below with your own Apple Developer Team ID
+// and reverse-DNS bundle identifier prefix.
+
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+ZIPPIE_BUNDLE_ID_PREFIX = com.example
+
+// Derived defaults (override explicitly only if needed):
+// ZIPPIE_APP_BUNDLE_ID = $(ZIPPIE_BUNDLE_ID_PREFIX).companion
+// ZIPPIE_APP_GROUP_ID = group.$(ZIPPIE_APP_BUNDLE_ID)

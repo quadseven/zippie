@@ -1,0 +1,6 @@
+// Optional local overrides for external developers building from source.
+// Copy Local.xcconfig.example to Local.xcconfig (gitignored) to set your own
+// Apple Team ID, bundle ID prefix, and App Group ID without editing tracked
+// files. CI and operator TestFlight runs omit Local.xcconfig and inherit the
+// defaults defined in project.yml.
+#include? "Local.xcconfig"

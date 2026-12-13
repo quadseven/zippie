@@ -2,7 +2,7 @@
 
 Self-hosted multipath internet bonding that exits at your own home uplink.
 
-Last checked against the code: 2026-12-12.
+Last checked against the code: 2026-12-13.
 
 Zippie spreads traffic across every link a traveling household has, such as
 Starlink, hotel ethernet, repeated wifi and phones, and reassembles it at one
@@ -14,7 +14,10 @@ identity lives in [muster](https://github.com/quadseven/muster).
 - Keeps connections up when a link dies. Address-loss failover measured in the
   tens of milliseconds on 2026-09-01; a captive portal or half-dead wifi waits
   for the probes.
-- A phone running the Companion app on the router's wifi becomes a leg when
+- Phones can join as cellular legs with zero app install via Wi-Fi hotspot
+  or USB tethering (`RNDIS/NCM`; see
+  [travel/gl-mt3000/README.md](travel/gl-mt3000/README.md)), or by running a
+  self-built Companion app on the router's wifi so the phone becomes a leg when
   present and stops being one when absent, on both iPhone and Android.
 - Bonded uplink is limited by the sum of travel links. Downlink is also limited
   by the home uplink and server NIC.
@@ -54,14 +57,21 @@ sudo systemctl enable --now zippie
 The GL-MT3000 is the primary target and acts as both the bond client and LAN
 Wi-Fi AP. See [travel/gl-mt3000/README.md](travel/gl-mt3000/README.md) and
 [docs/laptop-bonding-guide.md](docs/laptop-bonding-guide.md) to enable the AP,
-connect a laptop, and verify the home exit IP and carrying legs.
+connect a laptop, and verify the home exit IP and carrying legs. To add a phone
+cellular leg without installing an app, connect the phone via Wi-Fi hotspot or
+USB tethering (`RNDIS/NCM`) using the radio and USB port layout in
+[travel/gl-mt3000/README.md](travel/gl-mt3000/README.md). For dynamic phone leg
+announcement and budget tracking, build the Companion app from source
+([companion/README.md](companion/README.md) for iOS,
+[companion-android/README.md](companion-android/README.md) for Android) and
+follow [docs/phone-setup.md](docs/phone-setup.md).
 
 ## How it works
 
 ```mermaid
 flowchart LR
   L[Starlink, ethernet, wifi] --> C
-  PH[Phone running Companion] --> C
+  PH[Phone: Wi-Fi hotspot, USB tether RNDIS/NCM, or Companion] --> C
   C[Agent on the travel router] -->|WireGuard inside the bond| S[Home exit]
   S -->|NAT| NET[Internet]
   C --> D[Status dashboard]
@@ -69,8 +79,12 @@ flowchart LR
 ```
 
 The agent in `travel/bond-agent/` watches each leg and sends packets across
-them. WireGuard encrypts once, above the bond; the home end reorders packets,
-recovers losses and passes them to its WireGuard server. It uses Noise_IK.
+them. Phones can supply a leg with zero app install over Wi-Fi hotspot or USB
+tethering (`RNDIS/NCM`; see
+[travel/gl-mt3000/README.md](travel/gl-mt3000/README.md)), or over the router's
+LAN Wi-Fi with the Companion app. WireGuard encrypts once, above the bond; the
+home end reorders packets, recovers losses and passes them to its WireGuard
+server. It uses Noise_IK.
 WireGuard keys live in `/etc/zippie/keys.json` and runtime state lives in
 `/var/lib/zippie/`. [ARCHITECTURE.md](ARCHITECTURE.md) follows one packet end
 to end.
@@ -127,11 +141,16 @@ USB-C power for phones ([why](docs/hardware.md#powering-phone-legs)).
 - Live: the GL-MT3000 travel router, plus `zippie-home` and `zippie-hub` as
   pods in a private Kubernetes cluster (both 1/1 on 2026-11-01). The exit pod
   uses host networking, so `home/bond-server/` systemd setup is not what runs.
-- Android: Zippie Companion (`app.zippie.companion`) is in Google Play
-  Production, last updated 2026-08-18, per the operator. `app.muster.agent` is
-  also registered. Neither has a public store page (404 on 2026-11-01). The
-  Production version and which phones take it are unverified.
-- iOS: TestFlight only. Last upload run 2026-09-22.
+- Android: operator binaries for Zippie Companion (`app.zippie.companion`) live
+  in private managed Google Play Production (last updated 2026-08-18, per the
+  operator; no public store page, 404 on 2026-11-01). `app.muster.agent` is
+  also registered privately. External users build and sideload the Android
+  Companion app from source ([companion-android/README.md](companion-android/README.md)),
+  or use Wi-Fi hotspot / USB tethering (`RNDIS/NCM`) with no app install.
+- iOS: operator binaries are private internal TestFlight only (last upload run
+  2026-09-22). External users build and install the iOS Companion app from
+  source with their own Apple Team ID ([companion/README.md](companion/README.md)),
+  or use Wi-Fi hotspot / USB tethering (`RNDIS/NCM`) with no app install.
 - Stubbed: the dashboard data-cap bar shows typed-in numbers.
 - Deployed, no client yet: `zippie-clienthome`, running beside `zippie-home`
   since 2026-12-01 with one test client; phone clients come with #138.
@@ -189,6 +208,10 @@ configs/, scripts/   samples, installers, deploy, guards
 - [docs/phone-setup.md](docs/phone-setup.md): end-to-end iOS and Android
   Contributor-mode phone setup, LAN `dashboard_host` binding, and
   `console_token` configuration.
+- [companion/README.md](companion/README.md): build and install the iOS
+  Companion app from source with your own Apple Team ID and bundle prefix.
+- [companion-android/README.md](companion-android/README.md): build and
+  sideload the Android Companion app from source.
 - [ARCHITECTURE.md](ARCHITECTURE.md): the system and a packet's path.
 - [DECISIONS.md](DECISIONS.md): decisions and the incidents behind them.
 - [CONTEXT.md](CONTEXT.md): the vocabulary.

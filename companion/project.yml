@@ -15,6 +15,18 @@ options:
     iOS: "16.0"
   createIntermediateGroups: true
 
+# Default signing and bundle identifiers live at project level so external
+# developers can override them in gitignored Local.xcconfig (included via
+# target-level Base.xcconfig) without editing tracked files. CI and operator
+# TestFlight omit Local.xcconfig and inherit these defaults unchanged; the
+# TestFlight workflow still substitutes __APPLE_TEAM_ID__ in this file.
+settings:
+  base:
+    DEVELOPMENT_TEAM: "__APPLE_TEAM_ID__"
+    ZIPPIE_BUNDLE_ID_PREFIX: app.zippie
+    ZIPPIE_APP_BUNDLE_ID: "$(ZIPPIE_BUNDLE_ID_PREFIX).companion"
+    ZIPPIE_APP_GROUP_ID: "group.$(ZIPPIE_APP_BUNDLE_ID)"
+
 packages:
   ZippieCompanionKit:
     path: ZippieCompanionKit
@@ -74,9 +86,16 @@ targets:
         # INFOPLIST_KEY_NSLocalNetworkUsageDescription.
         NSBonjourServices:
           - "_zippie._tcp"
+        # Runtime-resolved identifiers so self-built apps with a custom bundle
+        # prefix and App Group stay aligned across the app, tunnel, and widget.
+        ZippieAppGroupIdentifier: "$(ZIPPIE_APP_GROUP_ID)"
+        ZippieTunnelBundleIdentifier: "$(ZIPPIE_APP_BUNDLE_ID).tunnel"
+    configFiles:
+      Debug: Base.xcconfig
+      Release: Base.xcconfig
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.zippie.companion
+        PRODUCT_BUNDLE_IDENTIFIER: "$(ZIPPIE_APP_BUNDLE_ID)"
         # EXPLICIT, not inherited. Left unset, the target configs fall back to
         # the project-level PRODUCT_NAME = $(TARGET_NAME), which resolved fine
         # under Xcode 26.6 locally and came out EMPTY under the runner's 26.5:
@@ -138,7 +157,8 @@ targets:
         # answer one question; automatic lets Xcode register the App ID and
         # mint a development profile with no portal round-trip. Switch to
         # Manual + a distribution profile when TestFlight is wired (#2155).
-        DEVELOPMENT_TEAM: "__APPLE_TEAM_ID__"
+        # DEVELOPMENT_TEAM is inherited from Base.xcconfig (Local.xcconfig) or
+        # the project-level default above.
         # Automatic for day-to-day device runs, so a developer opening the
         # project is not dragged through distribution signing just to run the
         # probe on their own phone.
@@ -232,9 +252,12 @@ targets:
       # router and a real radio; forking it so the extension could have its own
       # would mean two relays drifting apart, and only one of them tested.
       - package: ZippieCompanionKit
+    configFiles:
+      Debug: Base.xcconfig
+      Release: Base.xcconfig
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.zippie.companion.tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: "$(ZIPPIE_APP_BUNDLE_ID).tunnel"
         # Explicit for the same reason as the app target - see the note there.
         PRODUCT_NAME: ZippieCompanionTunnel
         # MUST match the app's. App Store Connect rejects an upload whose
@@ -257,7 +280,6 @@ targets:
         # extension rather than the missing library.
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../../Frameworks"
         CODE_SIGN_ENTITLEMENTS: ZippieCompanionTunnel/ZippieCompanionTunnel.entitlements
-        DEVELOPMENT_TEAM: "__APPLE_TEAM_ID__"
         CODE_SIGN_STYLE: Automatic
     # Nested under settings:, not beside it - see the note on the app target.
       configs:
@@ -320,9 +342,12 @@ targets:
     # NSExtension dictionary below that makes this bundle a widget at all.
     # INFOPLIST_FILE + GENERATE_INFOPLIST_FILE: NO is the combination that
     # leaves the checked-in file alone.
+    configFiles:
+      Debug: Base.xcconfig
+      Release: Base.xcconfig
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.zippie.companion.widget
+        PRODUCT_BUNDLE_IDENTIFIER: "$(ZIPPIE_APP_BUNDLE_ID).widget"
         PRODUCT_NAME: ZippieCompanionWidget
         MARKETING_VERSION: "0.3.0"
         CURRENT_PROJECT_VERSION: "3"
@@ -331,7 +356,6 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: ZippieCompanionWidget/Info.plist
         CODE_SIGN_ENTITLEMENTS: ZippieCompanionWidget/ZippieCompanionWidget.entitlements
-        DEVELOPMENT_TEAM: "__APPLE_TEAM_ID__"
         # Automatic for day-to-day device runs, same reasoning as the app
         # target: Xcode registers the App ID and mints a development profile
         # itself, no portal round trip needed to run this on a developer's

@@ -31,17 +31,67 @@ import Foundation
 /// were the only channel, a signing mistake would look exactly like a working
 /// build until traffic failed to move.
 public struct RelayConfiguration: Sendable, Equatable, Codable {
+    /// Default shared container for operator builds and `swift test` runs
+    /// where no app `Info.plist` override is present.
+    public static let defaultAppGroupIdentifier = "group.app.zippie.companion"
+
+    /// Default tunnel extension bundle ID for operator builds and `swift test`.
+    public static let defaultTunnelBundleIdentifier = "app.zippie.companion.tunnel"
+
+    /// Info.plist keys populated from `ZIPPIE_APP_GROUP_ID` and
+    /// `$(ZIPPIE_APP_BUNDLE_ID).tunnel` so self-built apps with a custom bundle
+    /// prefix resolve matching identifiers across app, tunnel, and widget.
+    public enum InfoPlistKey {
+        public static let appGroupIdentifier = "ZippieAppGroupIdentifier"
+        public static let tunnelBundleIdentifier = "ZippieTunnelBundleIdentifier"
+    }
+
     /// Shared container for app + extension. Must match
-    /// `com.apple.security.application-groups` in BOTH entitlements files and
+    /// `com.apple.security.application-groups` in all entitlements files and
     /// the App Group registered in the developer portal. iOS requires the
     /// `group.` prefix; the portal rejects anything else.
-    public static let appGroupIdentifier = "group.app.zippie.companion"
+    public static var appGroupIdentifier: String {
+        resolveAppGroupIdentifier()
+    }
 
     /// The extension's bundle id. The app puts this in
     /// `NETunnelProviderProtocol.providerBundleIdentifier`; if it does not
     /// match the embedded extension exactly, `startVPNTunnel()` fails with a
     /// generic configuration error that never names the mismatch.
-    public static let tunnelBundleIdentifier = "app.zippie.companion.tunnel"
+    public static var tunnelBundleIdentifier: String {
+        resolveTunnelBundleIdentifier()
+    }
+
+    public static func resolveAppGroupIdentifier(
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> String {
+        resolvedIdentifier(
+            from: infoDictionary,
+            key: InfoPlistKey.appGroupIdentifier,
+            fallback: defaultAppGroupIdentifier
+        )
+    }
+
+    public static func resolveTunnelBundleIdentifier(
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> String {
+        resolvedIdentifier(
+            from: infoDictionary,
+            key: InfoPlistKey.tunnelBundleIdentifier,
+            fallback: defaultTunnelBundleIdentifier
+        )
+    }
+
+    private static func resolvedIdentifier(
+        from infoDictionary: [String: Any]?,
+        key: String,
+        fallback: String
+    ) -> String {
+        guard let raw = infoDictionary?[key] as? String else { return fallback }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("$(") else { return fallback }
+        return trimmed
+    }
 
     /// Keys are the SAME strings phase 1 wrote into `UserDefaults.standard`,
     /// so migrating an existing install into the App Group suite is a copy
