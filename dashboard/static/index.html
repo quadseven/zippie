@@ -21,13 +21,14 @@
      Deliberately single-theme: this is an instrument panel, and a light
      version would be unusable in the situation it exists for. */
   :root {
-    --ground:       #0E1319;
-    --panel:        #151C25;
-    --panel-raised: #1B242F;
-    --line:         #24303D;
-    --ink:          #E8EDF2;
-    --ink-dim:      #93A2B4;
-    --ink-faint:    #5D6E80;
+    --ground:         #0E1319;
+    --panel:          #151C25;
+    --panel-recessed: #121820;
+    --panel-raised:   #1B242F;
+    --line:           #24303D;
+    --ink:            #E8EDF2;
+    --ink-dim:        #93A2B4;
+    --ink-faint:      #7B8C9F;
 
     --up:       #4ADE80;
     --degraded: #FBBF24;
@@ -107,15 +108,15 @@
   .chart-wrap { position: relative; }
   .tip {
     position: absolute; pointer-events: none; z-index: 5;
-    background: #0C1218F2; border: 1px solid var(--line); border-radius: 8px;
+    background: #0C1218F2; color: var(--ink); border: 1px solid var(--line); border-radius: 8px;
     padding: 8px 10px; font-size: 12px; line-height: 1.5; min-width: 168px;
     box-shadow: 0 6px 24px #0008;
   }
   .tip[hidden] { display: none; }
-  .tip .tip-t { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+  .tip .tip-t { color: var(--ink-dim); font-size: 11px; margin-bottom: 4px; }
   .tip .tip-row { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
   .tip .tip-row .sw { width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
-  .tip .tip-row .nm { flex: 1 1 auto; color: var(--muted); }
+  .tip .tip-row .nm { flex: 1 1 auto; color: var(--ink-dim); }
   .tip .tip-row .vl { font-variant-numeric: tabular-nums; }
   .tip .tip-row .st { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
 
@@ -128,10 +129,10 @@
     border-radius: 12px;
     padding: 14px 16px;
   }
-  .link.is-down { opacity: .62; }
-  /* Standby is healthy-but-unused. Dimmed so it recedes, but NOT as far
-     as down -- it is working, and it is the thing that will save you. */
-  .link.is-standby { opacity: .78; border-left-style: dashed; }
+  .link.is-down { background: var(--panel-recessed); border-left-color: var(--down); }
+  /* Standby is healthy-but-unused. Recessed surface and dashed rail distinguish
+     it from active cards without lowering text contrast below WCAG AA. */
+  .link.is-standby { background: var(--panel-recessed); border-left-style: dashed; }
   .tier-badge {
     font-family: var(--mono); font-size: 10.5px; color: var(--ink-faint);
     border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px;
