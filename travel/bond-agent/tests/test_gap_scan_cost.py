@@ -113,3 +113,31 @@ def test_peer_restart_clears_the_scan_cursor():
     assert t._gap_high_water > 0
     t._reset_gap_tracking()
     assert t._gap_high_water == -1 and t._gap_scanned_to == -1
+
+
+def test_reanchor_clears_stale_gap_high_water():
+    """After re-anchoring from a bogus high origin back to low sequences,
+    _gap_high_water must not remain stuck at the old anchor."""
+    t = _bare_transport()
+    t.reassembler.push(Frame(seq=1 << 40, path_id=0, payload=PAYLOAD, epoch=1))
+    t._note_gaps(1 << 40)
+    assert t._gap_high_water == 1 << 40
+
+    for seq in range(32):
+        t.reassembler.push(Frame(seq=seq, path_id=0, payload=PAYLOAD, epoch=1))
+        t._note_gaps(seq)
+
+    assert t.reassembler.stats.reanchors == 1
+    assert t._gap_high_water == 31
+    assert t.gap_depth() == 0
+
+
+def test_implausible_forward_jump_does_not_set_gap_high_water():
+    t = _bare_transport()
+    t.reassembler.push(Frame(seq=0, path_id=0, payload=PAYLOAD, epoch=1))
+    t._note_gaps(0)
+    t.reassembler.push(Frame(seq=1 << 40, path_id=0, payload=PAYLOAD, epoch=1))
+    t._note_gaps(1 << 40)
+    assert t.reassembler.stats.implausible_seq == 1
+    assert t._gap_high_water == 0
+    assert t.gap_depth() == 0
