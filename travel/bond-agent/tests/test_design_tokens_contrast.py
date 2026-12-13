@@ -19,6 +19,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 GENERATE_PY = REPO / "design" / "generate.py"
 DASHBOARD_HTML = REPO / "dashboard" / "static" / "index.html"
+HUB_CSS = REPO / "hub" / "static" / "hub.css"
 
 
 def _load_generate():
@@ -27,6 +28,12 @@ def _load_generate():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _css_var(text: str, name: str) -> str:
+    m = re.search(rf"--{re.escape(name)}:\s*(#[0-9A-Fa-f]{{6}})\s*;", text)
+    assert m is not None, f"missing CSS custom property --{name}"
+    return m.group(1)
 
 
 def test_contrast_ratio_matches_wcag_reference_pairs():
@@ -38,6 +45,11 @@ def test_contrast_ratio_matches_wcag_reference_pairs():
     assert gen.contrast_ratio("#6E717A", "#FFFFFF") == pytest.approx(4.88, abs=0.02)
     assert gen.contrast_ratio("#828792", "#0E0E0E") == pytest.approx(5.36, abs=0.02)
     assert gen.contrast_ratio("#828792", "#1B1B1B") == pytest.approx(4.78, abs=0.02)
+    # Non-text track token against ground and raised in light and dark themes.
+    assert gen.contrast_ratio("#767A85", "#FBFBFB") == pytest.approx(4.15, abs=0.02)
+    assert gen.contrast_ratio("#767A85", "#FFFFFF") == pytest.approx(4.30, abs=0.02)
+    assert gen.contrast_ratio("#767B86", "#0E0E0E") == pytest.approx(4.55, abs=0.02)
+    assert gen.contrast_ratio("#767B86", "#1B1B1B") == pytest.approx(4.06, abs=0.02)
 
 
 def test_current_design_tokens_pass_wcag_aa_contrast():
@@ -58,23 +70,31 @@ def test_check_contrast_rejects_previous_low_contrast_tertiary_tokens():
     assert any("dark color.tertiary (#737882) on color.raised" in f for f in failures)
 
 
+def test_check_contrast_rejects_low_contrast_track_tokens():
+    gen = _load_generate()
+    stale = copy.deepcopy(gen.TOKENS)
+    stale["color"]["track"]["light"] = "#E0E0E0"
+    stale["color"]["track"]["dark"] = "#333333"
+    failures = gen.check_contrast(stale)
+    assert len(failures) == 4
+    assert any("light color.track (#E0E0E0) on color.ground" in f for f in failures)
+    assert any("light color.track (#E0E0E0) on color.raised" in f for f in failures)
+    assert any("dark color.track (#333333) on color.ground" in f for f in failures)
+    assert any("dark color.track (#333333) on color.raised" in f for f in failures)
+
+
 def test_dashboard_css_tokens_and_inactive_cards_meet_wcag_aa():
     gen = _load_generate()
     html = DASHBOARD_HTML.read_text()
 
-    def _var(name: str) -> str:
-        m = re.search(rf"--{re.escape(name)}:\s*(#[0-9A-Fa-f]{{6}})\s*;", html)
-        assert m is not None, f"missing CSS custom property --{name}"
-        return m.group(1)
-
-    ground = _var("ground")
-    panel = _var("panel")
-    panel_recessed = _var("panel-recessed")
-    panel_raised = _var("panel-raised")
-    ink_faint = _var("ink-faint")
-    ink_dim = _var("ink-dim")
-    ink = _var("ink")
-    down = _var("down")
+    ground = _css_var(html, "ground")
+    panel = _css_var(html, "panel")
+    panel_recessed = _css_var(html, "panel-recessed")
+    panel_raised = _css_var(html, "panel-raised")
+    ink_faint = _css_var(html, "ink-faint")
+    ink_dim = _css_var(html, "ink-dim")
+    ink = _css_var(html, "ink")
+    down = _css_var(html, "down")
 
     # Night-time dark slate surfaces must remain dark.
     assert ground == "#0E1319"
@@ -106,3 +126,44 @@ def test_dashboard_css_tokens_and_inactive_cards_meet_wcag_aa():
 
     # Undefined --muted variable must not appear in the dashboard stylesheet.
     assert "var(--muted)" not in html
+
+
+def test_dashboard_progress_track_borders_meet_non_text_contrast():
+    gen = _load_generate()
+    html = DASHBOARD_HTML.read_text()
+
+    track_border = _css_var(html, "track-border")
+    panel = _css_var(html, "panel")
+    panel_recessed = _css_var(html, "panel-recessed")
+
+    assert track_border == "#64748B"
+    assert gen.contrast_ratio(track_border, panel) == pytest.approx(3.60, abs=0.02)
+    assert gen.contrast_ratio(track_border, panel_recessed) >= 3.0
+
+    for selector in (r"\.share-track", r"\.cap-track"):
+        m = re.search(rf"{selector}\s*\{{([^}}]*)\}}", html)
+        assert m is not None, f"missing CSS rule for {selector}"
+        body = m.group(1)
+        assert "height: 6px;" in body
+        assert "border: 1px solid var(--track-border);" in body
+
+
+def test_hub_css_uses_tokens_and_defines_non_color_cues_and_focus_styles():
+    css = HUB_CSS.read_text()
+
+    # Hub CSS must never introduce hardcoded hex colors.
+    assert re.search(r"#[0-9A-Fa-f]{3,8}\b", css) is None
+
+    # Non-color tick encoding and 6px height.
+    assert "height: 6px;" in css
+    assert "border: 1px dashed var(--c-track);" in css
+    assert "repeating-linear-gradient(" in css
+    assert "border: 1.5px solid var(--c-down);" in css
+
+    # Disclosure chevron, rotation, reduced motion, and focus-visible ring.
+    assert ".node > summary::before" in css
+    assert ".node[open] > summary::before" in css
+    assert "prefers-reduced-motion: reduce" in css
+    assert ".node > summary:focus-visible" in css
+    assert "outline: 2px solid var(--c-live);" in css
+    assert "outline-offset: 2px;" in css

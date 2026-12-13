@@ -26,6 +26,7 @@
     --panel-recessed: #121820;
     --panel-raised:   #1B242F;
     --line:           #24303D;
+    --track-border:   #64748B;
     --ink:            #E8EDF2;
     --ink-dim:        #93A2B4;
     --ink-faint:      #7B8C9F;
@@ -158,6 +159,7 @@
   .metric .v small { color: var(--ink-dim); font-size: 11px; margin-left: 2px; }
   .metric .v[data-warn="true"] { color: var(--degraded); }
   .metric .v[data-bad="true"]  { color: var(--down); }
+  .metric .metric-cue { margin-right: 4px; font-size: 12px; }
 
   .io {
     margin-top: 9px; font-family: var(--mono);
@@ -165,13 +167,13 @@
   }
   .io-stall { color: var(--degraded); }
   .share { margin-top: 13px; }
-  .share-track { height: 5px; border-radius: 999px; background: var(--panel-raised); overflow: hidden; }
+  .share-track { height: 6px; border: 1px solid var(--track-border); border-radius: 999px; background: var(--panel-raised); overflow: hidden; }
   .share-fill { height: 100%; background: var(--hue); border-radius: 999px; transition: width .5s ease; }
 
   /* Data cap. Rarely surfaced by anything; on a metered SIM it is the
      number that actually bites, so it gets a permanent row, not a sub-menu. */
   .cap { margin-top: 11px; display: flex; align-items: center; gap: 9px; }
-  .cap-track { flex: 1; height: 5px; border-radius: 999px; background: var(--panel-raised); overflow: hidden; }
+  .cap-track { flex: 1; height: 6px; border: 1px solid var(--track-border); border-radius: 999px; background: var(--panel-raised); overflow: hidden; }
   .cap-fill { height: 100%; border-radius: 999px; background: var(--ink-faint); transition: width .5s ease; }
   .cap-fill[data-level="warn"] { background: var(--degraded); }
   .cap-fill[data-level="crit"] { background: var(--down); }
@@ -476,6 +478,61 @@
     draw(paths);
   }
 
+  function metricCell(label, value, unit, warn, bad) {
+    const d = document.createElement("div"); d.className = "metric";
+    const k = document.createElement("span"); k.className = "k"; k.textContent = label;
+    const v = document.createElement("span"); v.className = "v";
+    if (warn) v.dataset.warn = "true";
+    if (bad) v.dataset.bad = "true";
+    if (bad || warn) {
+      const cue = document.createElement("span");
+      cue.className = "metric-cue";
+      cue.setAttribute("aria-hidden", "true");
+      cue.textContent = bad ? "\u2715" : "\u25b2";
+      v.appendChild(cue);
+    }
+    const num = document.createElement("span");
+    num.textContent = value;
+    v.appendChild(num);
+    if (unit) {
+      const u = document.createElement("small");
+      u.textContent = unit;
+      v.appendChild(u);
+    }
+    if (bad || warn) {
+      const sr = document.createElement("span");
+      sr.className = "sr-only";
+      sr.textContent = bad ? " critical" : " warning";
+      v.appendChild(sr);
+    }
+    d.append(k, v);
+    return d;
+  }
+
+  function setProgressAttrs(el, label, value) {
+    el.setAttribute("role", "progressbar");
+    el.setAttribute("aria-valuemin", "0");
+    el.setAttribute("aria-valuemax", "100");
+    el.setAttribute("aria-valuenow", String(Math.round(value * 10) / 10));
+    el.setAttribute("aria-label", label);
+  }
+
+  function buildCapRow(p, linkLabel) {
+    const used = p.usage_gb || 0;
+    const pct = Math.min(100, (used / p.monthly_cap_gb) * 100);
+    const cap = document.createElement("div"); cap.className = "cap";
+    const ct = document.createElement("div"); ct.className = "cap-track";
+    setProgressAttrs(ct, linkLabel + " monthly data cap", pct);
+    const cf = document.createElement("div"); cf.className = "cap-fill";
+    cf.dataset.level = pct >= 90 ? "crit" : pct >= 75 ? "warn" : "ok";
+    cf.style.width = pct.toFixed(1) + "%";
+    ct.appendChild(cf);
+    const txt = document.createElement("span"); txt.className = "cap-text";
+    txt.textContent = used.toFixed(1) + " / " + p.monthly_cap_gb + " GB";
+    cap.append(ct, txt);
+    return cap;
+  }
+
   function renderLinks(paths, tier) {
     const host = $("links");
     // Share is of the ACTIVE tier only -- a standby link is not competing.
@@ -532,25 +589,15 @@
       top.appendChild(pill);
       el.appendChild(top);
 
-      const cell = (label, value, unit, warn, bad) => {
-        const d = document.createElement("div"); d.className = "metric";
-        const k = document.createElement("span"); k.className = "k"; k.textContent = label;
-        const v = document.createElement("span"); v.className = "v"; v.textContent = value;
-        if (unit) { const u = document.createElement("small"); u.textContent = unit; v.appendChild(u); }
-        if (warn) v.dataset.warn = "true";
-        if (bad) v.dataset.bad = "true";
-        d.append(k, v);
-        return d;
-      };
-
+      const linkLabel = p.label || p.name;
       const loss = p.loss_pct ?? 0;
       const metrics = document.createElement("div");
       metrics.className = "metrics";
       metrics.append(
-        cell("Throughput", rate[0], rate[1], false, false),
-        cell("Latency", p.rtt_ms == null ? "—" : p.rtt_ms.toFixed(0), p.rtt_ms == null ? "" : "ms", (p.rtt_ms ?? 0) > 150, false),
-        cell("Loss", loss.toFixed(1), "%", loss > 1, loss > 5),
-        cell("Share", share.toFixed(0), "%", false, false)
+        metricCell("Throughput", rate[0], rate[1], false, false),
+        metricCell("Latency", p.rtt_ms == null ? "—" : p.rtt_ms.toFixed(0), p.rtt_ms == null ? "" : "ms", (p.rtt_ms ?? 0) > 150, false),
+        metricCell("Loss", loss.toFixed(1), "%", loss > 1, loss > 5),
+        metricCell("Share", share.toFixed(0), "%", false, false)
       );
       el.appendChild(metrics);
 
@@ -577,23 +624,13 @@
 
       const shareWrap = document.createElement("div"); shareWrap.className = "share";
       const track = document.createElement("div"); track.className = "share-track";
+      setProgressAttrs(track, linkLabel + " traffic share", share);
       const fill = document.createElement("div"); fill.className = "share-fill";
       fill.style.width = share.toFixed(1) + "%";
       track.appendChild(fill); shareWrap.appendChild(track); el.appendChild(shareWrap);
 
       if (p.monthly_cap_gb) {
-        const used = p.usage_gb || 0;
-        const pct = Math.min(100, (used / p.monthly_cap_gb) * 100);
-        const cap = document.createElement("div"); cap.className = "cap";
-        const ct = document.createElement("div"); ct.className = "cap-track";
-        const cf = document.createElement("div"); cf.className = "cap-fill";
-        cf.dataset.level = pct >= 90 ? "crit" : pct >= 75 ? "warn" : "ok";
-        cf.style.width = pct.toFixed(1) + "%";
-        ct.appendChild(cf);
-        const txt = document.createElement("span"); txt.className = "cap-text";
-        txt.textContent = used.toFixed(1) + " / " + p.monthly_cap_gb + " GB";
-        cap.append(ct, txt);
-        el.appendChild(cap);
+        el.appendChild(buildCapRow(p, linkLabel));
       }
 
       if (p.last_error) {

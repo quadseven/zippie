@@ -16,6 +16,8 @@
   --c-tertiary: #6E717A;
   /* hairlines, the structural device in place of cards */
   --c-rule: #E0E0E0;
+  /* non-text contrast for inactive tracks and borders */
+  --c-track: #767A85;
   /* CARRYING TRAFFIC RIGHT NOW - the only accent, and it means exactly one thing */
   --c-live: #1757D6;
   /* holding on, not failing - amber because crying wolf in a car is worse than saying nothing */
@@ -47,6 +49,7 @@
     --c-secondary: #9EA3AE;
     --c-tertiary: #828792;
     --c-rule: #333333;
+    --c-track: #767B86;
     --c-live: #70A3FF;
     --c-degraded: #FAB840;
     --c-down: #FF7366;
