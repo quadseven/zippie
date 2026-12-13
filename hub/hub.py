@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger("zippie.hub")
 
@@ -111,6 +112,14 @@ LIVE_MIN_INTERVAL_S = 2.0
 # behind it. Named because the refusal message quotes the same number, and the
 # two silently disagreeing is exactly the sort of thing nobody notices.
 REPORT_MAX_BYTES = 262144
+# Per-socket read/write timeout on accepted client connections. Bounds stalled
+# headers and partial POST bodies without cutting short upstream proxy_to_router
+# fetches (which wait on a separate urllib socket with its own 45 s / 10 s budget).
+_REQUEST_TIMEOUT_S = 10.0
+# Maximum concurrent client connections held by the hub HTTP server. Excess
+# connections are closed immediately before spawning a worker thread so stalled
+# clients cannot exhaust threads, file descriptors, or the pod memory limit.
+_MAX_CONNECTIONS = 32
 
 
 # ---------------------------------------------------------------------------
@@ -1297,6 +1306,8 @@ def handle_report(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
         if not isinstance(payload, dict):
             raise ValueError("client report must be a JSON object")
         name = str(payload["name"])
+    except TimeoutError:
+        raise
     except (ValueError, KeyError, OSError):
         return handler._send(
             400, b'{"error":"body must be JSON with a name"}', "application/json"
@@ -1308,9 +1319,67 @@ def handle_report(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
     return handler._send(200, b'{"ok":true}', "application/json")
 
 
+class _HubHTTPServer(ThreadingHTTPServer):
+    """A hub HTTP listener that holds at most `max_connections` at once.
+
+    A connection past the limit is closed as soon as it is accepted, before a
+    worker thread is started for it, so stalled clients cannot exhaust threads,
+    file descriptors, or pod memory.
+    """
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        handler: type[BaseHTTPRequestHandler],
+        max_connections: int | None = None,
+    ) -> None:
+        limit = _MAX_CONNECTIONS if max_connections is None else max_connections
+        self._slots = threading.BoundedSemaphore(limit)
+        self._limit = limit
+        self._refused = 0
+        self._refusal_logged_at: float | None = None
+        super().__init__(address, handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self._note_refusal(client_address)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def _note_refusal(self, client_address: Any) -> None:
+        # At most one warning a minute, carrying the count, not one per
+        # refused connection: a connection flood must not also flood pod logs.
+        # Called only from the accept loop's thread.
+        self._refused += 1
+        now = time.monotonic()
+        if self._refusal_logged_at is not None and now - self._refusal_logged_at < 60:
+            return
+        self._refusal_logged_at = now
+        log.warning(
+            "hub is holding %d connections, its limit; refused %d, the latest from %s",
+            self._limit,
+            self._refused,
+            client_address[0],
+        )
+        self._refused = 0
+
+
 def make_handler(reg: Registry, routers: list[dict]):
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = _REQUEST_TIMEOUT_S
+
         def log_message(self, fmt, *args):  # noqa: A003
             log.debug("http: " + fmt, *args)
 
@@ -1387,7 +1456,7 @@ def main() -> None:
     ).start()
 
     port = int(os.environ.get("ZIPPIE_HUB_PORT", "8080"))
-    srv = ThreadingHTTPServer(("", port), make_handler(reg, routers))
+    srv = _HubHTTPServer(("", port), make_handler(reg, routers))
     log.info("zippie hub on :%d, %d router(s) configured", port, len(routers))
     try:
         srv.serve_forever()
