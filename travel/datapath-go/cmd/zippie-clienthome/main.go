@@ -23,9 +23,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -36,12 +38,13 @@ import (
 )
 
 // clientSpec is one paired phone. Provisioned out of band until the pairing
-// ceremony exists (infra#2251) - which is a UX gap, not a security one: the
-// key is a real credential either way.
+// ceremony exists - which is a UX gap, not a security one: the key is a real
+// credential either way.
 type clientSpec struct {
-	ID   uint32 `json:"id"`
-	Name string `json:"name"`
-	Key  string `json:"key_hex"`
+	ID         uint32   `json:"id"`
+	Name       string   `json:"name"`
+	Key        string   `json:"key_hex"`
+	AllowedIPs []string `json:"allowed_ips"`
 }
 
 func main() {
@@ -52,7 +55,7 @@ func main() {
 	reorderMS := flag.Int("reorder-ms", 250, "reorder deadline")
 	flag.Parse()
 
-	registry, names, err := loadClients(*clientsPath)
+	registry, allowed, names, err := loadClients(*clientsPath)
 	if err != nil {
 		log.Fatalf("clients: %v", err)
 	}
@@ -84,15 +87,9 @@ func main() {
 	// about which phone it belongs to, so the reply path needs the association
 	// the request path observed. One client today; the map is what makes a
 	// second one a configuration change rather than a rewrite.
-	owner := newOwnerTable()
+	owner := newOwnerTableWithAllowed(allowed)
 
-	home, err := zippie.NewClientHome(registry, *reorderMS,
-		zippie.PacketHandlerFunc(func(clientID uint32, packet []byte) {
-			owner.note(packet, clientID)
-			if _, err := tun.Write(packet); err != nil {
-				log.Printf("tun write: %v", err)
-			}
-		}))
+	home, err := zippie.NewClientHome(registry, *reorderMS, newPacketHandler(owner, tun))
 	if err != nil {
 		log.Fatalf("client home: %v", err)
 	}
@@ -169,29 +166,82 @@ func send(sock *net.UDPConn, datagrams []zippie.Datagram) {
 	}
 }
 
-func loadClients(path string) (*zippie.ClientRegistry, []string, error) {
+// newPacketHandler validates each decapsulated packet's source IP against the
+// client's configured allowlist and ownerTable lease/cap rules before injecting
+// it into the TUN device.
+func newPacketHandler(owner *ownerTable, tun io.Writer) zippie.PacketHandler {
+	return zippie.PacketHandlerFunc(func(clientID uint32, packet []byte) {
+		if !owner.note(packet, clientID) {
+			return
+		}
+		if _, err := tun.Write(packet); err != nil {
+			log.Printf("tun write: %v", err)
+		}
+	})
+}
+
+type assignedPrefix struct {
+	clientID   uint32
+	clientName string
+	prefix     netip.Prefix
+}
+
+func loadClients(path string) (*zippie.ClientRegistry, map[uint32][]netip.Prefix, []string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var specs []clientSpec
 	if err := json.Unmarshal(raw, &specs); err != nil {
-		return nil, nil, fmt.Errorf("parse: %w", err)
+		return nil, nil, nil, fmt.Errorf("parse: %w", err)
 	}
 	reg := zippie.NewClientRegistry()
+	allowed := make(map[uint32][]netip.Prefix, len(specs))
+	var assigned []assignedPrefix
 	var names []string
 	for _, s := range specs {
 		if s.ID == 0 {
-			return nil, nil, fmt.Errorf("client %q has id 0, which home cannot "+
+			return nil, nil, nil, fmt.Errorf("client %q has id 0, which home cannot "+
 				"tell from an unset field", s.Name)
+		}
+		if _, dup := allowed[s.ID]; dup {
+			return nil, nil, nil, fmt.Errorf("client %q duplicates id %d", s.Name, s.ID)
 		}
 		key, err := hex.DecodeString(s.Key)
 		if err != nil {
-			return nil, nil, fmt.Errorf("client %q: bad key_hex: %w", s.Name, err)
+			return nil, nil, nil, fmt.Errorf("client %q: bad key_hex: %w", s.Name, err)
 		}
 		if len(key) < 16 {
-			return nil, nil, fmt.Errorf("client %q: key is %d bytes, want >= 16",
+			return nil, nil, nil, fmt.Errorf("client %q: key is %d bytes, want >= 16",
 				s.Name, len(key))
+		}
+		if len(s.AllowedIPs) == 0 {
+			return nil, nil, nil, fmt.Errorf("client %q: allowed_ips must not be empty", s.Name)
+		}
+		prefixes := make([]netip.Prefix, 0, len(s.AllowedIPs))
+		for _, rawCIDR := range s.AllowedIPs {
+			parsed, err := netip.ParsePrefix(rawCIDR)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("client %q: bad allowed_ips entry %q: %w",
+					s.Name, rawCIDR, err)
+			}
+			norm, err := normalizePrefix(parsed)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("client %q: bad allowed_ips entry %q: %w",
+					s.Name, rawCIDR, err)
+			}
+			for _, other := range assigned {
+				if other.clientID != s.ID && norm.Overlaps(other.prefix) {
+					return nil, nil, nil, fmt.Errorf("client %q: allowed_ips %s overlaps client %q (%s)",
+						s.Name, norm, other.clientName, other.prefix)
+				}
+			}
+			prefixes = append(prefixes, norm)
+			assigned = append(assigned, assignedPrefix{
+				clientID:   s.ID,
+				clientName: s.Name,
+				prefix:     norm,
+			})
 		}
 		// SEALED, always. A client registered without encryption would be
 		// refused by its own phone anyway (the downgrade guard cuts both ways),
@@ -199,12 +249,13 @@ func loadClients(path string) (*zippie.ClientRegistry, []string, error) {
 		// should make possible.
 		id, err := zippie.NewSealedIdentity(s.ID, key)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		reg.Add(id)
+		allowed[s.ID] = prefixes
 		names = append(names, fmt.Sprintf("%s(%d)", s.Name, s.ID))
 	}
-	return reg, names, nil
+	return reg, allowed, names, nil
 }
 
 // serveAdmin exposes the same shape of status the travel agent serves, so one

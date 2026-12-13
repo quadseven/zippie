@@ -214,6 +214,25 @@ func (s *Scheduler) Select(mode SendMode) []uint8 {
 	}
 }
 
+// Plan selects the target path IDs for mode, copies them into dst, and
+// allocates one sequence number if at least one path is available.
+//
+// Separating selection from framing lets callers release the scheduler lock
+// before running MAC/AEAD crypto, while copying into dst avoids aliasing
+// Scheduler.scratch across calls.
+func (s *Scheduler) Plan(mode SendMode, dst []uint8) (ids []uint8, seq uint64, flags uint8) {
+	targets := s.Select(mode)
+	if len(targets) == 0 {
+		return dst[:0], 0, 0
+	}
+	ids = append(dst[:0], targets...)
+	seq = s.NextSeq()
+	if len(ids) > 1 {
+		flags = FlagDuplicate
+	}
+	return ids, seq, flags
+}
+
 // Build frames one payload for every selected path, sharing ONE sequence
 // number. Duplicates share a seq deliberately: that is how the receiver knows
 // they are the same packet and can drop whichever copy loses the race.

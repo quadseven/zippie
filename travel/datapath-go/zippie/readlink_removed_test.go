@@ -42,8 +42,8 @@ func TestReadLinkIgnoresFramesFromRemovedLink(t *testing.T) {
 	conn.Close()
 	<-done
 
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	tr.linkMu.RLock()
+	defer tr.linkMu.RUnlock()
 	if _, ok := tr.linkRX[9]; ok {
 		t.Fatal("frame from an unregistered link recreated linkRX")
 	}

@@ -20,17 +20,18 @@ func TestSendFailoverOnClosedLink(t *testing.T) {
 	}
 
 	payload := bytes.Repeat([]byte{'A'}, 500)
-	tr.mu.Lock()
+	tr.linkMu.Lock()
 	_ = tr.links[1].conn.Close()
 	ids, frames, _ := tr.scheduler.BuildAs(payload, ModeSpray, tr.cfg.Epoch, tr.signIdent(), nil)
+	tr.linkMu.Unlock()
 	if len(ids) != 1 || ids[0] != 1 {
-		tr.mu.Unlock()
 		t.Fatalf("expected primary target [1], got %v", ids)
 	}
 	seq0 := frameSeq(frames[0])
-	tr.sendBuiltFramesLocked(payload, ids, frames)
+	tr.sendBuiltFrames(payload, ids, frames)
+	tr.retxMu.Lock()
 	retained, avoid, ok := tr.retransmit.OnNack(seq0)
-	tr.mu.Unlock()
+	tr.retxMu.Unlock()
 
 	if !ok || avoid != 2 || !bytes.Equal(retained, payload) {
 		t.Fatalf("retransmit.OnNack(%d) = ok:%v avoid:%d len:%d; want ok:true avoid:2 len:%d",
@@ -72,32 +73,33 @@ func TestSendFailoverOnRateLimitedLinkUpdatesFECPaths(t *testing.T) {
 	payload0 := bytes.Repeat([]byte{'B'}, 500)
 	payload1 := bytes.Repeat([]byte{'C'}, 500)
 
-	tr.mu.Lock()
 	tr.fecEnc = NewFECEncoder(2)
 	// Drain link 1's 1000-byte token bucket so the next 500-byte frame is refused.
-	if !tr.links[1].limiter.Allow(1000) {
-		tr.mu.Unlock()
+	tr.linkMu.Lock()
+	drained := tr.links[1].limiter.Load().Allow(1000)
+	if !drained {
+		tr.linkMu.Unlock()
 		t.Fatal("failed to drain link 1 limiter")
 	}
 
 	ids0, frames0, _ := tr.scheduler.BuildAs(payload0, ModeSpray, tr.cfg.Epoch, tr.signIdent(), nil)
+	tr.linkMu.Unlock()
 	if len(ids0) != 1 || ids0[0] != 1 {
-		tr.mu.Unlock()
 		t.Fatalf("expected primary target [1], got %v", ids0)
 	}
 	seq0 := frameSeq(frames0[0])
-	tr.sendBuiltFramesLocked(payload0, ids0, frames0)
+	tr.sendBuiltFrames(payload0, ids0, frames0)
 
 	// Verify FEC encoder recorded the actual failover path (2), not the refused path (1).
 	if !bytes.Equal(tr.fecEnc.paths, []uint8{2}) {
-		tr.mu.Unlock()
 		t.Fatalf("fecEnc.paths = %v, want [2] (failover path)", tr.fecEnc.paths)
 	}
 
 	// Send second frame to complete the K=2 FEC group; link 2 carries both data frames.
+	tr.linkMu.Lock()
 	ids1, frames1, _ := tr.scheduler.BuildAs(payload1, ModeSpray, tr.cfg.Epoch, tr.signIdent(), nil)
-	tr.sendBuiltFramesLocked(payload1, ids1, frames1)
-	tr.mu.Unlock()
+	tr.linkMu.Unlock()
+	tr.sendBuiltFrames(payload1, ids1, frames1)
 
 	// Both data frames (517 bytes each) were scheduled to capped link 1 (weight
 	// 1000 vs 1) after its 1000-byte bucket was drained, so both were refused
@@ -136,17 +138,19 @@ func TestAllLinksFailedRecordsRetransmitAndAnswerNackFailsOver(t *testing.T) {
 	}
 
 	payload := bytes.Repeat([]byte{'D'}, 500)
-	tr.mu.Lock()
+	tr.linkMu.Lock()
 	_ = tr.links[1].conn.Close()
 	_ = tr.links[2].conn.Close()
 	ids, frames, _ := tr.scheduler.BuildAs(payload, ModeSpray, tr.cfg.Epoch, tr.signIdent(), nil)
+	tr.linkMu.Unlock()
 	seq0 := frameSeq(frames[0])
-	tr.sendBuiltFramesLocked(payload, ids, frames)
+	tr.sendBuiltFrames(payload, ids, frames)
 
 	// Confirm seq0 is recorded in RetransmitBuffer even though all links failed.
+	tr.retxMu.Lock()
 	retained, avoid, ok := tr.retransmit.OnNack(seq0)
 	unanswerable := tr.retransmit.Stats.Unanswerable
-	tr.mu.Unlock()
+	tr.retxMu.Unlock()
 
 	if !ok || !bytes.Equal(retained, payload) || avoid != ids[0] {
 		t.Fatalf("OnNack(%d) = ok:%v avoid:%d; want ok:true avoid:%d", seq0, ok, avoid, ids[0])
@@ -155,7 +159,7 @@ func TestAllLinksFailedRecordsRetransmitAndAnswerNackFailsOver(t *testing.T) {
 		t.Fatalf("Unanswerable = %d, want 0", unanswerable)
 	}
 
-	// Now test answerNackLocked multi-candidate failover:
+	// Now test answerNack multi-candidate failover:
 	// Add a rate-limited leg (PathID 4) ahead of a healthy uncapped leg (PathID 3).
 	_, addr4 := wiretap(t)
 	if err := tr.AddLink(LinkEndpoint{PathID: 4, Name: "capped", Remote: addr4, Weight: 10, MaxKbps: 8}); err != nil {
@@ -165,14 +169,16 @@ func TestAllLinksFailedRecordsRetransmitAndAnswerNackFailsOver(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tr.mu.Lock()
-	if !tr.links[4].limiter.Allow(1000) {
-		tr.mu.Unlock()
+	tr.linkMu.RLock()
+	lim4 := tr.links[4].limiter.Load()
+	tr.linkMu.RUnlock()
+	if !lim4.Allow(1000) {
 		t.Fatal("failed to drain leg 4 limiter")
 	}
+	tr.retxMu.Lock()
 	tr.retransmit.Record(seq0, payload, 1)
-	tr.answerNackLocked(seq0)
-	tr.mu.Unlock()
+	tr.retxMu.Unlock()
+	tr.answerNack(seq0)
 
 	raw := readWith(t, tap3, time.Second)
 	f, err := Unpack(raw)
@@ -262,9 +268,9 @@ func TestLoopbackMidStreamLinkFailureHasZeroAbandonedGaps(t *testing.T) {
 	for i, p := range payloads {
 		if i == 4 {
 			// Inject a mid-stream socket failure on link 1.
-			tx.mu.Lock()
+			tx.linkMu.RLock()
 			_ = tx.links[1].conn.Close()
-			tx.mu.Unlock()
+			tx.linkMu.RUnlock()
 		}
 		if _, err := wgSrc.Write(p); err != nil {
 			t.Fatalf("write %d: %v", i, err)
@@ -289,9 +295,9 @@ func TestLoopbackMidStreamLinkFailureHasZeroAbandonedGaps(t *testing.T) {
 			t.Fatalf("payload %d mismatch", i)
 		}
 	}
-	rx.mu.Lock()
+	rx.rxMu.Lock()
 	abandoned := rx.reassembler.Stats.GapsAbandoned
-	rx.mu.Unlock()
+	rx.rxMu.Unlock()
 	if abandoned != 0 {
 		t.Fatalf("GapsAbandoned = %d, want 0", abandoned)
 	}

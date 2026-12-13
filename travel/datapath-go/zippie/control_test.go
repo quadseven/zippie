@@ -58,12 +58,12 @@ func TestResyncingAnUnchangedSetTouchesNothing(t *testing.T) {
 		t.Fatalf("first sync: %v", err)
 	}
 
-	tr.mu.Lock()
+	tr.linkMu.Lock()
 	portBefore := tr.links[0].conn.LocalAddr().(*net.UDPAddr).Port
 	tr.linkRTT[0] = 99 * time.Millisecond
 	heardAt := time.Now().Add(-3 * time.Second)
 	tr.linkRX[0] = heardAt
-	tr.mu.Unlock()
+	tr.linkMu.Unlock()
 
 	res, err := tr.SyncLinks(set)
 	if err != nil {
@@ -73,8 +73,8 @@ func TestResyncingAnUnchangedSetTouchesNothing(t *testing.T) {
 		t.Errorf("re-syncing an identical set churned links: %+v", res)
 	}
 
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	tr.linkMu.RLock()
+	defer tr.linkMu.RUnlock()
 	if got := tr.links[0].conn.LocalAddr().(*net.UDPAddr).Port; got != portBefore {
 		t.Errorf("source port moved %d -> %d on an unchanged leg", portBefore, got)
 	}
@@ -112,9 +112,9 @@ func TestWeightAndHealthAreAppliedWithoutRedialling(t *testing.T) {
 	if _, err := tr.SyncLinks([]LinkSpec{spec}); err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
-	tr.mu.Lock()
+	tr.linkMu.RLock()
 	portBefore := tr.links[0].conn.LocalAddr().(*net.UDPAddr).Port
-	tr.mu.Unlock()
+	tr.linkMu.RUnlock()
 
 	spec.Weight = 7
 	spec.Healthy = false
@@ -129,8 +129,8 @@ func TestWeightAndHealthAreAppliedWithoutRedialling(t *testing.T) {
 		t.Errorf("updated = %v, want [ethernet]", res.Updated)
 	}
 
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	tr.linkMu.RLock()
+	defer tr.linkMu.RUnlock()
 	if got := tr.links[0].conn.LocalAddr().(*net.UDPAddr).Port; got != portBefore {
 		t.Errorf("source port moved %d -> %d for a weight change", portBefore, got)
 	}
@@ -178,9 +178,9 @@ func TestChangingTheEndpointRebindsTheSocket(t *testing.T) {
 	if len(res.Rebound) != 1 || res.Rebound[0] != "ethernet" {
 		t.Errorf("rebound = %v, want [ethernet] after the remote changed", res.Rebound)
 	}
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	if got := tr.links[0].remote.String(); got != spec.Remote {
+	tr.linkMu.RLock()
+	defer tr.linkMu.RUnlock()
+	if got := tr.links[0].remote.Load().String(); got != spec.Remote {
 		t.Errorf("remote = %s, want %s", got, spec.Remote)
 	}
 }
@@ -452,10 +452,10 @@ func TestSyncRejectsNonpositiveWeightWithoutChangingLinks(t *testing.T) {
 		if _, err := tr.SyncLinks([]LinkSpec{bad}); err == nil {
 			t.Fatalf("weight %d was accepted", weight)
 		}
-		tr.mu.Lock()
+		tr.linkMu.RLock()
 		path, hasOriginal := tr.scheduler.Path(0)
 		_, hasInvalid := tr.scheduler.Path(1)
-		tr.mu.Unlock()
+		tr.linkMu.RUnlock()
 		if !hasOriginal || path.Weight != good.Weight {
 			t.Fatalf("rejected sync changed the original path: %+v, found=%t", path, hasOriginal)
 		}

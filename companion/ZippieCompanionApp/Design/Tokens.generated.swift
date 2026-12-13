@@ -27,8 +27,8 @@ extension Ink {
         dark: .init(red: 0.6196, green: 0.6392, blue: 0.6824))
     /// the quietest text; a reserve leg is not news
     static let gen_tertiary = Color(
-        light: .init(red: 0.5490, green: 0.5608, blue: 0.6000),
-        dark: .init(red: 0.4510, green: 0.4706, blue: 0.5098))
+        light: .init(red: 0.4314, green: 0.4431, blue: 0.4784),
+        dark: .init(red: 0.5098, green: 0.5294, blue: 0.5725))
     /// hairlines, the structural device in place of cards
     static let gen_rule = Color(
         light: .init(red: 0.8784, green: 0.8784, blue: 0.8784),
