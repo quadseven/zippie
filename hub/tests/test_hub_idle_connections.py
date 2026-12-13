@@ -31,7 +31,11 @@ def hub_port(monkeypatch):
     monkeypatch.setattr(hub, "_MAX_CONNECTIONS", 4, raising=False)
     reg = hub.Registry([])
     srv = hub._HubHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, []))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    ).start()
     try:
         yield srv.server_address[1], reg
     finally:
@@ -211,7 +215,11 @@ def test_slow_upstream_proxy_not_cut_short_by_client_timeout(monkeypatch):
             self.wfile.write(payload)
 
     upstream = HTTPServer(("127.0.0.1", 0), _SlowRouter)
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=upstream.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    ).start()
     routers = [
         {
             "name": "primary",
@@ -220,7 +228,11 @@ def test_slow_upstream_proxy_not_cut_short_by_client_timeout(monkeypatch):
     ]
     reg = hub.Registry(routers)
     srv = hub._HubHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, routers))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    ).start()
     try:
         code, body = _get(srv.server_address[1], "/api/series")
         assert code == 200
