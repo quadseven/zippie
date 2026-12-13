@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import logging
@@ -27,6 +28,23 @@ def which(binary: str) -> str | None:
     return shutil.which(binary)
 
 
+_SECRET_FLAGS = frozenset({"wifi-sec.psk", "wifi-sec.wep-key0", "password", "private-key"})
+
+
+def _loggable(args: list[str]) -> str:
+    """The command line for a log record, with each secret's value masked.
+
+    nmcli takes the Wi-Fi passphrase as an argument right after its property
+    name, so the value following a secret flag is replaced before logging.
+    """
+    out: list[str] = []
+    mask_next = False
+    for token in args:
+        out.append("***" if mask_next else token)
+        mask_next = token in _SECRET_FLAGS
+    return " ".join(out)
+
+
 def run(
     args: list[str],
     *,
@@ -34,7 +52,7 @@ def run(
     input_text: str | None = None,
     timeout: float | None = 30,
 ) -> subprocess.CompletedProcess[str]:
-    log.debug("exec: %s", " ".join(args))
+    log.debug("exec: %s", _loggable(args))
     try:
         return subprocess.run(
             args,
@@ -50,7 +68,7 @@ def run(
         return subprocess.CompletedProcess(args, 127, stdout="", stderr=str(exc))
     except subprocess.CalledProcessError as exc:
         raise NetError(
-            f"command failed ({exc.returncode}): {' '.join(args)}\n"
+            f"command failed ({exc.returncode}): {_loggable(args)}\n"
             f"stdout: {exc.stdout}\nstderr: {exc.stderr}"
         ) from exc
     except subprocess.TimeoutExpired as exc:
@@ -60,7 +78,7 @@ def run(
         # tunnels. On 2026-08-02 the raw TimeoutExpired sailed past every
         # `except NetError` in ensure_tunnels, killed the whole loop pass, and
         # left a half-created pb2 that was never repaired.
-        raise NetError(f"command timed out after {timeout}s: {' '.join(args)}") from exc
+        raise NetError(f"command timed out after {timeout}s: {_loggable(args)}") from exc
 
 
 def dry_run() -> bool:
@@ -69,7 +87,7 @@ def dry_run() -> bool:
 
 def run_or_dry(args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
     if dry_run():
-        log.info("[dry-run] %s", " ".join(args))
+        log.info("[dry-run] %s", _loggable(args))
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
     return run(args, **kwargs)
 
@@ -94,6 +112,60 @@ class LinkInfo:
         return None
 
 
+_default_routes_tls = threading.local()
+
+
+def _read_default_routes() -> list[dict] | None:
+    """Read `ip -j route show default`, returning None if unreadable."""
+    proc = run(["ip", "-j", "route", "show", "default"], check=False, timeout=5)
+    if proc.returncode != 0:
+        return None
+    try:
+        routes = json.loads(proc.stdout or "[]")
+    except (ValueError, TypeError):
+        return None
+    return routes if isinstance(routes, list) else None
+
+
+def default_routes() -> list[dict] | None:
+    """Return `ip -j route show default` entries, reusing an active tick snapshot."""
+    if getattr(_default_routes_tls, "active", False):
+        if not getattr(_default_routes_tls, "loaded", False):
+            _default_routes_tls.routes = _read_default_routes()
+            _default_routes_tls.loaded = True
+        return _default_routes_tls.routes
+    return _read_default_routes()
+
+
+def _invalidate_default_route_snapshot() -> None:
+    if getattr(_default_routes_tls, "active", False):
+        _default_routes_tls.loaded = False
+        _default_routes_tls.routes = None
+
+
+@contextlib.contextmanager
+def default_route_snapshot():
+    """Share a single `ip -j route show default` read across one control tick.
+
+    Lazy and thread-local: the first default-route consumer inside the block
+    reads the table once; subsequent calls to `wan_gateways()`,
+    `link_gateway()`, and `foreign_default_route_exists()` on the same thread
+    reuse that snapshot until the block exits or a route change invalidates it.
+    """
+    prev_active = getattr(_default_routes_tls, "active", False)
+    prev_loaded = getattr(_default_routes_tls, "loaded", False)
+    prev_routes = getattr(_default_routes_tls, "routes", None)
+    _default_routes_tls.active = True
+    _default_routes_tls.loaded = False
+    _default_routes_tls.routes = None
+    try:
+        yield
+    finally:
+        _default_routes_tls.active = prev_active
+        _default_routes_tls.loaded = prev_loaded
+        _default_routes_tls.routes = prev_routes
+
+
 def wan_gateways() -> dict[str, str]:
     """{ifname: gateway} for every interface with its own default route.
 
@@ -108,14 +180,15 @@ def wan_gateways() -> dict[str, str]:
     cannot say where to send a packet is not an uplink.
     """
     out: dict[str, str] = {}
-    proc = run(["ip", "-j", "route", "show", "default"], check=False)
-    try:
-        for r in json.loads(proc.stdout or "[]"):
-            dev, gw = r.get("dev"), r.get("gateway")
-            if dev and gw and dev not in out:
-                out[dev] = gw
-    except (ValueError, TypeError):
+    routes = default_routes()
+    if not routes:
         return out
+    for r in routes:
+        if not isinstance(r, dict):
+            continue
+        dev, gw = r.get("dev"), r.get("gateway")
+        if dev and gw and dev not in out:
+            out[dev] = gw
     return out
 
 
@@ -708,13 +781,9 @@ def link_gateway(iface: str) -> str | None:
     to exist -- netifd withdraws it while another route owns the destination.
     """
     # 1. A default route via this interface.
-    proc = run(["ip", "-j", "route", "show", "default"], check=False, timeout=5)
-    try:
-        for route in json.loads(proc.stdout or "[]"):
-            if route.get("dev") == iface and route.get("gateway"):
-                return route["gateway"]
-    except json.JSONDecodeError:
-        pass
+    for route in default_routes() or ():
+        if isinstance(route, dict) and route.get("dev") == iface and route.get("gateway"):
+            return route["gateway"]
 
     # 2. Any route on this interface that names a gateway.
     proc = run(["ip", "-j", "route", "show", "dev", iface], check=False, timeout=5)
@@ -1018,21 +1087,14 @@ def foreign_default_route_exists(
     caller does NOT stand down. A needless hold costs a slow path; a wrong
     withdrawal costs every path.
     """
-    proc = run(["ip", "-j", "route", "show", "default"], check=False)
+    routes = default_routes()
     # EMPTY OUTPUT IS AMBIGUOUS, and getting this backwards is dangerous in the
     # quiet direction. A clean run with no routes genuinely means "nothing to
     # fall back to". A run that never happened - `ip` missing (returncode 127,
-    # which is every developer machine) or the command failing - also produces
-    # empty stdout, and reading THAT as "no fallback" would suppress every
-    # standdown on a box where the check is simply broken. The return code is
-    # what separates them.
-    if proc.returncode != 0:
-        return True
-    try:
-        routes = json.loads(proc.stdout or "[]")
-    except (ValueError, TypeError):
-        return True
-    if not isinstance(routes, list):
+    # which is every developer machine) or the command failing - returns None
+    # from default_routes(), and reading THAT as "no fallback" would suppress
+    # every standdown on a box where the check is simply broken.
+    if routes is None:
         return True
     for r in routes:
         dev = (r or {}).get("dev") or ""
@@ -1054,6 +1116,7 @@ def ip_route_replace_multipath(nexthops: list[tuple[str, int]]) -> None:
             ["ip", "route", "del", "default", "metric", str(ZIPPIE_ROUTE_METRIC)],
             check=False,
         )
+        _invalidate_default_route_snapshot()
         return
     args: list[str] = ["ip", "route", "replace", "default", "metric", str(ZIPPIE_ROUTE_METRIC)]
     if len(nexthops) == 1:
@@ -1063,6 +1126,7 @@ def ip_route_replace_multipath(nexthops: list[tuple[str, int]]) -> None:
         for dev, weight in nexthops:
             args.extend(["nexthop", "dev", dev, "weight", str(max(1, weight))])
     run_or_dry(args, check=True)
+    _invalidate_default_route_snapshot()
 
 
 # How long a resolver restart may take before it is abandoned. procd answers in

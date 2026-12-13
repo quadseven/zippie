@@ -1057,6 +1057,18 @@ func (t *Transport) SendKeepalives() {
 	}
 }
 
+// tickOnce advances the reassembler past expired gaps, drops abandoned
+// sequences from the NACK tracker, and collects any NACKs that are now due.
+func (t *Transport) tickOnce(out [][]byte, due []uint64) ([][]byte, []uint64) {
+	t.rxMu.Lock()
+	out = t.reassembler.Tick(out[:0])
+	// A gap the deadline just gave up on is not worth a NACK any more.
+	t.nacks.ForgetBefore(t.reassembler.nextSeq)
+	due = t.nacks.Due(due[:0])
+	t.rxMu.Unlock()
+	return out, due
+}
+
 // ticker releases packets stuck behind a gap that has outlived the deadline,
 // and sends NACKs that have come due.
 func (t *Transport) ticker() {
@@ -1070,10 +1082,7 @@ func (t *Transport) ticker() {
 		case <-t.stop:
 			return
 		case <-tk.C:
-			t.rxMu.Lock()
-			out = t.reassembler.Tick(out[:0])
-			due = t.nacks.Due(due[:0])
-			t.rxMu.Unlock()
+			out, due = t.tickOnce(out, due)
 			for _, seq := range due {
 				t.sendNack(seq)
 			}
