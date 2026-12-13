@@ -1,6 +1,9 @@
 package zippie
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // ReassemblerStats mirrors the Python counters so both implementations feed
 // the same Datadog series and a mixed fleet stays comparable.
@@ -266,24 +269,50 @@ func (r *Reassembler) forceSkip() {
 	r.nextSeq = lowest
 }
 
-// Tick releases packets stuck behind a gap that has outlived the deadline.
+// maxExpiredSeq returns the highest buffered sequence whose arrival time has
+// reached or exceeded reorderDeadline, or false when no entry has expired.
+func (r *Reassembler) maxExpiredSeq(now time.Time) (uint64, bool) {
+	var maxSeq uint64
+	found := false
+	for s, b := range r.buf {
+		if now.Sub(b.arrived) >= r.reorderDeadline && (!found || s > maxSeq) {
+			maxSeq = s
+			found = true
+		}
+	}
+	return maxSeq, found
+}
+
+// Tick releases packets stuck behind any gap that has outlived the deadline.
 // Without it a lost packet stalls the stream forever whenever no further
 // packet arrives to trigger Push.
 func (r *Reassembler) Tick(out [][]byte) [][]byte {
 	if !r.haveStream || len(r.buf) == 0 {
 		return out
 	}
-	oldest := r.now()
-	for _, b := range r.buf {
-		if b.arrived.Before(oldest) {
-			oldest = b.arrived
-		}
-	}
-	if r.now().Sub(oldest) < r.reorderDeadline {
+	maxExpired, hasExpired := r.maxExpiredSeq(r.now())
+	if !hasExpired {
 		return out
 	}
-	r.forceSkip()
-	return r.drain(out)
+	seqs := make([]uint64, 0, len(r.buf))
+	for s := range r.buf {
+		if s <= maxExpired {
+			seqs = append(seqs, s)
+		}
+	}
+	slices.Sort(seqs)
+	for _, s := range seqs {
+		if s < r.nextSeq {
+			continue
+		}
+		if s > r.nextSeq {
+			r.Stats.GapsAbandoned++
+			r.Stats.LostEstimate += s - r.nextSeq
+			r.nextSeq = s
+		}
+		out = r.drain(out)
+	}
+	return out
 }
 
 // GapDepth is how far the highest seen sequence runs ahead of the next one
