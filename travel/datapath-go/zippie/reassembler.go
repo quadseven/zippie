@@ -176,6 +176,11 @@ func (r *Reassembler) reanchorTo(seq uint64) {
 // Push feeds one received frame and appends any payloads that are now ready to
 // deliver, in order, to out. Returning through a caller-owned slice keeps the
 // steady state allocation-free.
+//
+// In-order payloads alias f.Payload to avoid copying on the common path; callers
+// must consume or copy returned slices before reusing the input read buffer.
+// Out-of-order payloads are copied into r.buf so they remain valid across buffer
+// reuse.
 func (r *Reassembler) Push(f Frame, out [][]byte) [][]byte {
 	if f.IsKeepalive() {
 		return out
@@ -240,27 +245,27 @@ func (r *Reassembler) Push(f Frame, out [][]byte) [][]byte {
 	// peer sending junk sequences cannot evict real entries from the ring.
 	r.remember(f.Seq)
 
-	// Copy: Payload aliases the read buffer, which the caller reuses for the
-	// next datagram. This is the one place a copy is unavoidable.
-	cp := make([]byte, len(f.Payload))
-	copy(cp, f.Payload)
-
 	if !r.haveHighWater || f.Seq > r.gapHighWater {
 		r.gapHighWater, r.haveHighWater = f.Seq, true
 	}
 
-	// In-order fast path: deliver directly without touching buf, arrivalQueue,
-	// seqHeap, or the clock.
+	// In-order fast path: deliver directly without copying, touching buf,
+	// arrivalQueue, seqHeap, or reading the clock.
 	if f.Seq == r.nextSeq {
-		out = append(out, cp)
+		out = append(out, f.Payload)
 		r.nextSeq++
 		r.Stats.Delivered++
-		r.Stats.DeliveredBytes += uint64(len(cp))
+		r.Stats.DeliveredBytes += uint64(len(f.Payload))
 		if len(r.buf) > 0 {
 			out = r.drain(out)
 		}
 		return out
 	}
+
+	// Out-of-order payloads must be copied because f.Payload aliases the
+	// caller's read buffer, which is reused for the next datagram.
+	cp := make([]byte, len(f.Payload))
+	copy(cp, f.Payload)
 
 	arrived := r.now()
 	r.buf[f.Seq] = buffered{payload: cp, arrived: arrived}
