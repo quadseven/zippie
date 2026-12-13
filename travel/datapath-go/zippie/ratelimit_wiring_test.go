@@ -1,7 +1,9 @@
 package zippie
 
 import (
+	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -11,76 +13,96 @@ import (
 // less over a real socket. Every bug this project has shipped lived in exactly
 // this gap - a mechanism that was tested alone and never reached.
 
+func measureRateLimitedLink(kbps int) (int, error) {
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return 0, fmt.Errorf("peer: %w", err)
+	}
+	defer peer.Close()
+
+	received := make(chan int, 4096)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, _, err := peer.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			select {
+			case received <- n:
+			default:
+			}
+		}
+	}()
+
+	tr, err := NewTravel(TravelConfig{
+		Local: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("NewTravel: %w", err)
+	}
+	defer tr.Close()
+	if err := tr.AddLink(LinkEndpoint{
+		PathID:  1,
+		Remote:  peer.LocalAddr().(*net.UDPAddr),
+		Weight:  100,
+		MaxKbps: kbps,
+	}); err != nil {
+		return 0, fmt.Errorf("AddLink: %w", err)
+	}
+	go tr.Run()
+
+	app, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return 0, fmt.Errorf("app: %w", err)
+	}
+	defer app.Close()
+
+	payload := make([]byte, 1200)
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		app.WriteToUDP(payload, tr.LocalAddr())
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	total := 0
+	for {
+		select {
+		case n := <-received:
+			total += n
+		default:
+			return total, nil
+		}
+	}
+}
+
 func TestACappedLinkActuallySendsLess(t *testing.T) {
+	t.Parallel()
 	// Two identical transports differing ONLY in the cap, measured against the
 	// same offered load. An absolute byte count would be a guess about
 	// scheduling; the comparison is the evidence.
-	measure := func(kbps int) int {
-		peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatalf("peer: %v", err)
-		}
-		defer peer.Close()
+	var (
+		capped, uncapped int
+		capErr, uncapErr error
+		wg               sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		capped, capErr = measureRateLimitedLink(64) // 64 kbit/s = 8 KB/s
+	}()
+	go func() {
+		defer wg.Done()
+		uncapped, uncapErr = measureRateLimitedLink(0) // no limit
+	}()
+	wg.Wait()
 
-		received := make(chan int, 4096)
-		go func() {
-			buf := make([]byte, 2048)
-			for {
-				n, _, err := peer.ReadFromUDP(buf)
-				if err != nil {
-					return
-				}
-				select {
-				case received <- n:
-				default:
-				}
-			}
-		}()
-
-		tr, err := NewTravel(TravelConfig{
-			Local: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
-		})
-		if err != nil {
-			t.Fatalf("NewTravel: %v", err)
-		}
-		defer tr.Close()
-		if err := tr.AddLink(LinkEndpoint{
-			PathID:  1,
-			Remote:  peer.LocalAddr().(*net.UDPAddr),
-			Weight:  100,
-			MaxKbps: kbps,
-		}); err != nil {
-			t.Fatalf("AddLink: %v", err)
-		}
-		go tr.Run()
-
-		app, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatalf("app: %v", err)
-		}
-		defer app.Close()
-
-		payload := make([]byte, 1200)
-		deadline := time.Now().Add(700 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			app.WriteToUDP(payload, tr.LocalAddr())
-		}
-		time.Sleep(150 * time.Millisecond)
-
-		total := 0
-		for {
-			select {
-			case n := <-received:
-				total += n
-			default:
-				return total
-			}
-		}
+	if capErr != nil {
+		t.Fatalf("capped run: %v", capErr)
 	}
-
-	capped := measure(64)   // 64 kbit/s = 8 KB/s
-	uncapped := measure(0)  // no limit
-
+	if uncapErr != nil {
+		t.Fatalf("uncapped run: %v", uncapErr)
+	}
 	if uncapped == 0 {
 		t.Fatal("the uncapped link sent nothing; the test measured nothing")
 	}
@@ -88,7 +110,7 @@ func TestACappedLinkActuallySendsLess(t *testing.T) {
 		t.Fatalf("a 64 kbit/s cap passed %d bytes against %d uncapped - the cap "+
 			"is configured but not enforced", capped, uncapped)
 	}
-	// Sanity on the magnitude: a 64 kbit/s cap over ~0.85s should be well under
+	// Sanity on the magnitude: a 64 kbit/s cap over ~0.30s should be well under
 	// 20 KB even allowing a full second of burst.
 	if capped > 20_000 {
 		t.Errorf("a 64 kbit/s cap passed %d bytes, far more than the cap allows",
@@ -98,6 +120,7 @@ func TestACappedLinkActuallySendsLess(t *testing.T) {
 
 // An uncapped link must be untouched by any of this.
 func TestAnUncappedLinkIsNotThrottled(t *testing.T) {
+	t.Parallel()
 	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatalf("peer: %v", err)

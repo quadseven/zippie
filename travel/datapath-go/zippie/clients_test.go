@@ -20,6 +20,7 @@ func regWith(t *testing.T, ids ...*Identity) *ClientRegistry {
 }
 
 func TestUnknownClientIsRefusedAndCounted(t *testing.T) {
+	t.Parallel()
 	known := NewIdentity(1, []byte("client-one-key-client-one-key-32b"))
 	r := regWith(t, known)
 
@@ -38,6 +39,7 @@ func TestUnknownClientIsRefusedAndCounted(t *testing.T) {
 // The id is a claim until the MAC backs it. A registered id presented with the
 // wrong key must be refused, or registration alone would be the credential.
 func TestRegisteredIdWithTheWrongKeyIsRefused(t *testing.T) {
+	t.Parallel()
 	real := NewIdentity(1, []byte("client-one-key-client-one-key-32b"))
 	r := regWith(t, real)
 
@@ -53,6 +55,7 @@ func TestRegisteredIdWithTheWrongKeyIsRefused(t *testing.T) {
 }
 
 func TestRevokingAClientStopsItImmediately(t *testing.T) {
+	t.Parallel()
 	id := NewIdentity(5, []byte("five-key-five-key-five-key-five3"))
 	r := regWith(t, id)
 	raw := Frame{Seq: 1, Epoch: 1, Payload: []byte("x")}.PackAs(id)
@@ -71,6 +74,7 @@ func TestRevokingAClientStopsItImmediately(t *testing.T) {
 // they will, because each numbers from its own start - must not see each
 // other's data or each other's gaps.
 func TestTwoClientsDoNotShareStreamState(t *testing.T) {
+	t.Parallel()
 	a := NewIdentity(1, []byte("aaaa-key-aaaa-key-aaaa-key-aaaa32"))
 	b := NewIdentity(2, []byte("bbbb-key-bbbb-key-bbbb-key-bbbb32"))
 	h := NewMultiClientHome(regWith(t, a, b), 250)
@@ -97,6 +101,7 @@ func TestTwoClientsDoNotShareStreamState(t *testing.T) {
 // A restart resets sequence numbers, which is why every run picks a new epoch.
 // That reset must be scoped to the client that restarted.
 func TestARestartResetsOnlyThatClientsStream(t *testing.T) {
+	t.Parallel()
 	a := NewIdentity(1, []byte("aaaa-key-aaaa-key-aaaa-key-aaaa32"))
 	b := NewIdentity(2, []byte("bbbb-key-bbbb-key-bbbb-key-bbbb32"))
 	h := NewMultiClientHome(regWith(t, a, b), 250)
@@ -123,6 +128,7 @@ func TestARestartResetsOnlyThatClientsStream(t *testing.T) {
 // Home replies to where a client was last heard from. With several clients that
 // target MUST be per client, or every reply goes to whoever spoke last.
 func TestReplyTargetIsPerClient(t *testing.T) {
+	t.Parallel()
 	a := NewIdentity(1, []byte("aaaa-key-aaaa-key-aaaa-key-aaaa32"))
 	b := NewIdentity(2, []byte("bbbb-key-bbbb-key-bbbb-key-bbbb32"))
 	h := NewMultiClientHome(regWith(t, a, b), 250)
@@ -140,6 +146,7 @@ func TestReplyTargetIsPerClient(t *testing.T) {
 }
 
 func TestAV2FrameIsRefusedByAMultiClientHome(t *testing.T) {
+	t.Parallel()
 	a := NewIdentity(1, []byte("aaaa-key-aaaa-key-aaaa-key-aaaa32"))
 	r := regWith(t, a)
 	// v2 has no client id at all, so a multi-client home cannot attribute it.

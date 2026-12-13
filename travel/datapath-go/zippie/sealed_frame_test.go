@@ -17,6 +17,7 @@ func sealedID(t *testing.T, id uint32, key string) *Identity {
 }
 
 func TestASealedFrameRoundTrips(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	want := []byte("an IP packet from this phone")
 
@@ -38,6 +39,7 @@ func TestASealedFrameRoundTrips(t *testing.T) {
 
 // The whole point: what goes on the wire must not contain the packet.
 func TestTheClientsPacketIsNotVisibleOnTheWire(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	secret := []byte("Host: private.internal.example")
 
@@ -51,6 +53,7 @@ func TestTheClientsPacketIsNotVisibleOnTheWire(t *testing.T) {
 // cleartext frame, or an attacker just clears the flag and encryption becomes
 // optional in practice.
 func TestACleartextFrameIsRefusedByASealedReader(t *testing.T) {
+	t.Parallel()
 	plain := NewIdentity(1, []byte("client-one-key-client-one-key-32b"))
 	sealed := sealedID(t, 1, "client-one-key-client-one-key-32b")
 
@@ -67,6 +70,7 @@ func TestACleartextFrameIsRefusedByASealedReader(t *testing.T) {
 // The mirror: ciphertext handed to a reader with no sealer must be refused
 // rather than passed upward as if it were payload.
 func TestASealedFrameIsRefusedByAPlainReader(t *testing.T) {
+	t.Parallel()
 	plain := NewIdentity(1, []byte("client-one-key-client-one-key-32b"))
 	sealed := sealedID(t, 1, "client-one-key-client-one-key-32b")
 
@@ -80,6 +84,7 @@ func TestASealedFrameIsRefusedByAPlainReader(t *testing.T) {
 // The encrypted flag is inside the AEAD's additional data, so clearing it on
 // the wire must break the tag rather than change the interpretation.
 func TestClearingTheEncryptedFlagBreaksTheFrame(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	raw := Frame{Seq: 1, Payload: []byte("secret")}.PackAs(id)
 
@@ -94,6 +99,7 @@ func TestClearingTheEncryptedFlagBreaksTheFrame(t *testing.T) {
 // Renumbering must fail even though the attacker cannot read the payload: a
 // reassembler fed forged sequence numbers drops real traffic as duplicates.
 func TestRenumberingASealedFrameIsDetected(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	raw := Frame{Seq: 1, Payload: []byte("secret")}.PackAs(id)
 
@@ -106,6 +112,7 @@ func TestRenumberingASealedFrameIsDetected(t *testing.T) {
 }
 
 func TestAnotherClientCannotOpenASealedFrame(t *testing.T) {
+	t.Parallel()
 	mine := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	// Same id, different key - the forger case.
 	forger := sealedID(t, 1, "WRONG-key-WRONG-key-WRONG-key-32b")
@@ -119,6 +126,7 @@ func TestAnotherClientCannotOpenASealedFrame(t *testing.T) {
 // Home routes by client id before it can decrypt, so peeking must still work
 // on a sealed frame.
 func TestPeekStillWorksOnASealedFrame(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 42, "client-one-key-client-one-key-32b")
 	raw := Frame{Seq: 1, Payload: []byte("secret")}.PackAs(id)
 
@@ -130,6 +138,7 @@ func TestPeekStillWorksOnASealedFrame(t *testing.T) {
 
 // A sealed empty payload must not be mistaken for a truncated frame.
 func TestAnEmptyPayloadSealsAndOpens(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	raw := Frame{Seq: 1, Payload: nil}.PackAs(id)
 
@@ -143,6 +152,7 @@ func TestAnEmptyPayloadSealsAndOpens(t *testing.T) {
 }
 
 func TestUnpackAsIntoReusesCallerBufferAndGuardsAliasing(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	raw := Frame{Seq: 7, Epoch: 3, PathID: 2, Payload: []byte("hello sealed")}.PackAs(id)
 	rawCopy := append([]byte(nil), raw...)
@@ -173,6 +183,7 @@ func TestUnpackAsIntoReusesCallerBufferAndGuardsAliasing(t *testing.T) {
 }
 
 func TestUnpackAuthIntoReusesCallerBuffer(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	raw := Frame{Seq: 9, Epoch: 4, PathID: 1, Payload: []byte("auth payload")}.PackAs(id)
 
@@ -190,6 +201,7 @@ func TestUnpackAuthIntoReusesCallerBuffer(t *testing.T) {
 }
 
 func TestSchedulerBuildAsDuplicateDistinctPathAAD(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 5, "client-one-key-client-one-key-32b")
 	s := NewScheduler()
 	s.AddPath(PathState{PathID: 1, Name: "wan0", Weight: 100, Healthy: true})

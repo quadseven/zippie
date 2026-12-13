@@ -116,6 +116,7 @@ func gapClosed(t *testing.T, gap string, matches bool) {
 }
 
 func TestVectorsFramePack(t *testing.T) {
+	t.Parallel()
 	for _, v := range loadVectors(t).Frames {
 		t.Run(v.Why, func(t *testing.T) {
 			got := hex.EncodeToString(v.frame(t).Pack())
@@ -135,6 +136,7 @@ func TestVectorsFramePack(t *testing.T) {
 }
 
 func TestVectorsAuthRungs(t *testing.T) {
+	t.Parallel()
 	for _, v := range loadVectors(t).Auth {
 		t.Run(v.Why, func(t *testing.T) {
 			level, err := ParseAuthLevel(v.Level)
@@ -198,6 +200,7 @@ func buildMatches(t *testing.T, v buildVector) (bool, string) {
 }
 
 func TestVectorsSchedulerBuild(t *testing.T) {
+	t.Parallel()
 	for _, v := range loadVectors(t).Build {
 		t.Run(v.Why, func(t *testing.T) {
 			ok, diff := buildMatches(t, v)
@@ -212,6 +215,7 @@ func TestVectorsSchedulerBuild(t *testing.T) {
 }
 
 func TestVectorsWeightSemantics(t *testing.T) {
+	t.Parallel()
 	for _, v := range loadVectors(t).Weights {
 		t.Run(v.Why, func(t *testing.T) {
 			s := NewScheduler()

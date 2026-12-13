@@ -30,6 +30,7 @@ func specFor(t *testing.T, id int, name string, weight int) LinkSpec {
 }
 
 func TestSyncLinksAddsTheDesiredSet(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	res, err := tr.SyncLinks([]LinkSpec{
 		specFor(t, 0, "ethernet", 100),
@@ -52,6 +53,7 @@ func TestSyncLinksAddsTheDesiredSet(t *testing.T) {
 // second so every leg would read as brand new forever, and the far end would
 // see a permanently roaming endpoint. Steady state MUST be inert.
 func TestResyncingAnUnchangedSetTouchesNothing(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	set := []LinkSpec{specFor(t, 0, "ethernet", 100), specFor(t, 1, "hotspot", 40)}
 	if _, err := tr.SyncLinks(set); err != nil {
@@ -87,6 +89,7 @@ func TestResyncingAnUnchangedSetTouchesNothing(t *testing.T) {
 }
 
 func TestSyncLinksRemovesLegsNoLongerDesired(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	eth, hotspot := specFor(t, 0, "ethernet", 100), specFor(t, 1, "hotspot", 40)
 	if _, err := tr.SyncLinks([]LinkSpec{eth, hotspot}); err != nil {
@@ -107,6 +110,7 @@ func TestSyncLinksRemovesLegsNoLongerDesired(t *testing.T) {
 // Weight and health change constantly - that is the whole job of the agent's
 // probe loop. They must be applied in place, never by re-dialling.
 func TestWeightAndHealthAreAppliedWithoutRedialling(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	spec := specFor(t, 0, "ethernet", 100)
 	if _, err := tr.SyncLinks([]LinkSpec{spec}); err != nil {
@@ -147,6 +151,7 @@ func TestWeightAndHealthAreAppliedWithoutRedialling(t *testing.T) {
 // admits every new path as healthy, so an add-then-forget would put a leg the
 // agent already knows is dead straight into the rotation.
 func TestALegAddedUnhealthyDoesNotStartHealthy(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	spec := specFor(t, 0, "dongle", 100)
 	spec.Healthy = false
@@ -165,6 +170,7 @@ func TestALegAddedUnhealthyDoesNotStartHealthy(t *testing.T) {
 // leg wearing the same name. That one MUST re-dial - the socket is pinned to a
 // device at creation and cannot be repointed.
 func TestChangingTheEndpointRebindsTheSocket(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	spec := specFor(t, 0, "ethernet", 100)
 	if _, err := tr.SyncLinks([]LinkSpec{spec}); err != nil {
@@ -189,6 +195,7 @@ func TestChangingTheEndpointRebindsTheSocket(t *testing.T) {
 // every leg has gone. Treating it as "no news" would strand the last dead leg
 // in the bond exactly when the bond is at its sickest.
 func TestAnEmptySetRemovesEveryLeg(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	if _, err := tr.SyncLinks([]LinkSpec{specFor(t, 0, "ethernet", 100)}); err != nil {
 		t.Fatalf("first sync: %v", err)
@@ -202,6 +209,7 @@ func TestAnEmptySetRemovesEveryLeg(t *testing.T) {
 }
 
 func TestSyncRejectsADuplicatePathID(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	a, b := specFor(t, 0, "ethernet", 100), specFor(t, 0, "hotspot", 40)
 	if _, err := tr.SyncLinks([]LinkSpec{a, b}); err == nil {
@@ -213,6 +221,7 @@ func TestSyncRejectsADuplicatePathID(t *testing.T) {
 // truncation waiting to happen: 256 would arrive as 0 and quietly take over the
 // first leg.
 func TestSyncRejectsAPathIDThatDoesNotFitTheWire(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	for _, bad := range []int{-1, 256, 1 << 20} {
 		spec := specFor(t, 0, "ethernet", 100)
@@ -227,6 +236,7 @@ func TestSyncRejectsAPathIDThatDoesNotFitTheWire(t *testing.T) {
 // leaves the datapath in a state neither side asked for, and the agent will not
 // know: it got an error and assumes its request did not land.
 func TestARejectedSyncIsAtomic(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	good := specFor(t, 0, "ethernet", 100)
 	if _, err := tr.SyncLinks([]LinkSpec{good}); err != nil {
@@ -303,6 +313,7 @@ func request(t *testing.T, conn net.Conn, r *bufio.Reader, req any) map[string]a
 }
 
 func TestControlSocketSyncsLinksAndReportsStats(t *testing.T) {
+	t.Parallel()
 	tr, conn := controlPair(t)
 	r := bufio.NewReader(conn)
 
@@ -339,6 +350,7 @@ func TestControlSocketSyncsLinksAndReportsStats(t *testing.T) {
 // would reconnect, but a parse error that kills the session turns a typo into a
 // gap in leg management.
 func TestAMalformedRequestIsRejectedWithoutDroppingTheConnection(t *testing.T) {
+	t.Parallel()
 	_, conn := controlPair(t)
 	r := bufio.NewReader(conn)
 
@@ -360,6 +372,7 @@ func TestAMalformedRequestIsRejectedWithoutDroppingTheConnection(t *testing.T) {
 }
 
 func TestAnUnknownCommandIsAnError(t *testing.T) {
+	t.Parallel()
 	_, conn := controlPair(t)
 	r := bufio.NewReader(conn)
 	res := request(t, conn, r, map[string]any{"cmd": "rm -rf"})
@@ -372,6 +385,7 @@ func TestAnUnknownCommandIsAnError(t *testing.T) {
 }
 
 func TestPingReportsTheRunEpochSoTheAgentCanSeeARestart(t *testing.T) {
+	t.Parallel()
 	tr, conn := controlPair(t)
 	r := bufio.NewReader(conn)
 	res := request(t, conn, r, map[string]any{"cmd": "ping"})
@@ -388,6 +402,7 @@ func TestPingReportsTheRunEpochSoTheAgentCanSeeARestart(t *testing.T) {
 // The datapath outlives the agent on purpose, so the agent reconnects often.
 // Serving one connection at a time and blocking is how a control plane wedges.
 func TestSuccessiveConnectionsAreServed(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	sock := shortTempSocket(t)
 	srv, err := NewControlServer(tr, sock, "travel")
@@ -415,6 +430,7 @@ func TestSuccessiveConnectionsAreServed(t *testing.T) {
 // unlinking unconditionally would let a second instance steal a LIVE one's
 // socket, leaving two datapaths fighting over the same legs.
 func TestAStaleSocketFileIsReclaimedButALiveOneIsNot(t *testing.T) {
+	t.Parallel()
 	sock := shortTempSocket(t)
 
 	// Stale: a socket file with nothing listening behind it.
@@ -442,6 +458,7 @@ func TestAStaleSocketFileIsReclaimedButALiveOneIsNot(t *testing.T) {
 }
 
 func TestSyncRejectsNonpositiveWeightWithoutChangingLinks(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	good := specFor(t, 0, "ethernet", 100)
 	if _, err := tr.SyncLinks([]LinkSpec{good}); err != nil {

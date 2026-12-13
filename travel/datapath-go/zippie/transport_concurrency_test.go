@@ -32,6 +32,7 @@ func freeUDPAddr(t testing.TB) *net.UDPAddr {
 }
 
 func TestSchedulerPlanCopiesIntoCallerSliceAndAllocatesSeq(t *testing.T) {
+	t.Parallel()
 	s := NewScheduler()
 	if ids, seq, flags := s.Plan(ModeSpray, nil); len(ids) != 0 || seq != 0 || flags != 0 {
 		t.Fatalf("empty scheduler Plan = (%v, %d, %d), want empty/0/0", ids, seq, flags)
@@ -61,6 +62,7 @@ func TestSchedulerPlanCopiesIntoCallerSliceAndAllocatesSeq(t *testing.T) {
 // keepalives, forced NACK loss recovery, SyncLinks weight/cap updates,
 // AddLink/RemoveLink churn, and StatsSnapshot polling under -race.
 func TestTransportConcurrentSendReceiveControlRace(t *testing.T) {
+	t.Parallel()
 	ident := testSealedIdentity(t, 7)
 
 	homeWG, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -320,7 +322,14 @@ func TestTransportConcurrentSendReceiveControlRace(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(350 * time.Millisecond)
+	const minSoak = 100 * time.Millisecond
+	soakStart := time.Now()
+	waitFor(t, "bidirectional traffic and NACKs", func() bool {
+		return time.Since(soakStart) >= minSoak &&
+			homeGot.Load() > 0 &&
+			travelGot.Load() > 0 &&
+			home.Stats.NacksReceived.Load() > 0
+	})
 	close(stop)
 	wg.Wait()
 

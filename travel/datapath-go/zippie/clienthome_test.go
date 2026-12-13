@@ -45,6 +45,7 @@ func homeWith(t *testing.T, ids ...*Identity) (*ClientHome, *capture) {
 }
 
 func TestAnEncryptedPacketReachesTheHandlerDecrypted(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, id)
 	want := []byte("an IP packet")
@@ -64,6 +65,7 @@ func TestAnEncryptedPacketReachesTheHandlerDecrypted(t *testing.T) {
 
 // A stranger's frame must never reach the TUN. This is a public UDP port.
 func TestAnUnregisteredClientNeverReachesTheHandler(t *testing.T) {
+	t.Parallel()
 	known := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, known)
 
@@ -80,6 +82,7 @@ func TestAnUnregisteredClientNeverReachesTheHandler(t *testing.T) {
 
 // THE ONE THAT MATTERS MOST. Two phones must not have their traffic mixed.
 func TestTwoClientsPacketsAreAttributedSeparately(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	b := sealedID(t, 2, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 	h, cap := homeWith(t, a, b)
@@ -102,6 +105,7 @@ func TestTwoClientsPacketsAreAttributedSeparately(t *testing.T) {
 // Replies must follow a phone across carrier changes without waiting for a
 // control message that may never arrive.
 func TestRepliesFollowTheClientAcrossCarrierChanges(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -128,6 +132,7 @@ func TestRepliesFollowTheClientAcrossCarrierChanges(t *testing.T) {
 // Reply traffic is sealed too. Home sends the phone's own inbound packets back
 // over the same hostile networks.
 func TestReturnTrafficIsEncrypted(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 	h.Accept(Frame{Seq: 0, Payload: []byte("x")}.PackAs(id), addr(t, "203.0.113.5:1"))
@@ -153,6 +158,7 @@ func TestReturnTrafficIsEncrypted(t *testing.T) {
 // A reply to a phone home has never heard from has nowhere to go, and must say
 // so rather than being dropped invisibly.
 func TestReplyingToAnUnseenClientIsAnError(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -167,6 +173,7 @@ func TestReplyingToAnUnseenClientIsAnError(t *testing.T) {
 // Each phone reassembles its own stream, so sequence numbers must be per
 // client. A shared counter looks like massive loss to everyone.
 func TestReturnSequencesArePerClient(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	b := sealedID(t, 2, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 	h, _ := homeWith(t, a, b)
@@ -195,6 +202,7 @@ func TestReturnSequencesArePerClient(t *testing.T) {
 // A cleartext frame from a client whose identity seals must be refused - the
 // downgrade guard, checked at the home boundary rather than only in the codec.
 func TestACleartextFrameFromASealedClientIsRefused(t *testing.T) {
+	t.Parallel()
 	sealed := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, sealed)
 
@@ -207,6 +215,7 @@ func TestACleartextFrameFromASealedClientIsRefused(t *testing.T) {
 }
 
 func TestGarbageOnThePortIsCountedNotCrashed(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, id)
 
@@ -222,6 +231,7 @@ func TestGarbageOnThePortIsCountedNotCrashed(t *testing.T) {
 }
 
 func TestClientHomeClonesCallerAddressOnAccept(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 	from := &net.UDPAddr{IP: net.IP{203, 0, 113, 5}, Port: 4100}
@@ -246,6 +256,7 @@ func TestClientHomeClonesCallerAddressOnAccept(t *testing.T) {
 }
 
 func TestClientHomeNilFromOnAccept(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -273,6 +284,7 @@ func TestClientHomeNilFromOnAccept(t *testing.T) {
 }
 
 func TestClientHomeNoteSourceEmptyAndInvalid(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -304,6 +316,7 @@ func TestClientHomeNoteSourceEmptyAndInvalid(t *testing.T) {
 }
 
 func TestClientHomeRoamUpdatesPortAndZone(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 

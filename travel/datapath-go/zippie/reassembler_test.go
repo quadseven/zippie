@@ -11,6 +11,7 @@ func push(r *Reassembler, seq uint64, payload string) [][]byte {
 }
 
 func TestDeliversInOrder(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	if got := push(r, 0, "a"); len(got) != 1 || string(got[0]) != "a" {
 		t.Fatalf("first packet should deliver immediately, got %q", got)
@@ -21,6 +22,7 @@ func TestDeliversInOrder(t *testing.T) {
 }
 
 func TestOutOfOrderIsHeldThenReleasedTogether(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	push(r, 0, "a")
 	if got := push(r, 2, "c"); len(got) != 0 {
@@ -33,6 +35,7 @@ func TestOutOfOrderIsHeldThenReleasedTogether(t *testing.T) {
 }
 
 func TestDuplicatesAreDropped(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	push(r, 0, "a")
 	push(r, 1, "b")
@@ -45,6 +48,7 @@ func TestDuplicatesAreDropped(t *testing.T) {
 }
 
 func TestLatePacketIsDroppedNotDeliveredOutOfOrder(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	push(r, 5, "f")
 	push(r, 6, "g")
@@ -57,6 +61,7 @@ func TestLatePacketIsDroppedNotDeliveredOutOfOrder(t *testing.T) {
 }
 
 func TestGapIsAbandonedAfterTheDeadline(t *testing.T) {
+	t.Parallel()
 	// A lost packet must not stall the stream forever when nothing further
 	// arrives to trigger Push. Late beats never, but a stall beats neither.
 	r := NewReassembler(10 * time.Millisecond)
@@ -77,6 +82,7 @@ func TestGapIsAbandonedAfterTheDeadline(t *testing.T) {
 }
 
 func TestPeerRestartResetsTheStream(t *testing.T) {
+	t.Parallel()
 	// Sequence numbers restart at zero when the sender restarts. Without a
 	// reset every frame looks already-handled and the stream wedges forever.
 	r := NewReassembler(150 * time.Millisecond)
@@ -92,6 +98,7 @@ func TestPeerRestartResetsTheStream(t *testing.T) {
 }
 
 func TestKeepalivesNeverReachTheStream(t *testing.T) {
+	t.Parallel()
 	// Keepalives bypass the reassembler entirely. Treating one as payload
 	// would corrupt the sequence space, and treating payload as liveness is
 	// how per-leg health looked perfect while nothing was carried.
@@ -103,6 +110,7 @@ func TestKeepalivesNeverReachTheStream(t *testing.T) {
 }
 
 func TestDeliveredBytesIsCounted(t *testing.T) {
+	t.Parallel()
 	// Counts alone cannot distinguish a handshake exchange from real traffic;
 	// the route gate keys on volume (#2161).
 	r := NewReassembler(150 * time.Millisecond)
@@ -113,6 +121,7 @@ func TestDeliveredBytesIsCounted(t *testing.T) {
 }
 
 func TestGapDepthIsVisible(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	if r.GapDepth() != 0 {
 		t.Fatal("no stream yet means no gap")
@@ -128,6 +137,7 @@ func TestGapDepthIsVisible(t *testing.T) {
 // expensive as the gap deepens; the Python version was O(gap depth) per packet
 // and throttled the tunnel to ~5 Mbit/s (#2169).
 func TestMissingScanDoesNotRescanWhatItAlreadySaw(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	push(r, 0, "a")
 	for i := uint64(1); i <= 50; i++ {
@@ -144,6 +154,7 @@ func TestMissingScanDoesNotRescanWhatItAlreadySaw(t *testing.T) {
 }
 
 func TestReassemblerNextDeadlineAndIndexLifecycle(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1000, 0)
 	r := NewReassembler(150 * time.Millisecond)
 	r.now = func() time.Time { return now }
@@ -242,6 +253,7 @@ func assertPushLen(t *testing.T, r *Reassembler, seq uint64, payload string, wan
 }
 
 func TestTickDrainsMultipleExpiredGapsAndKeepsFreshGaps(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(100, 0)
 	r := NewReassembler(50 * time.Millisecond)
 	r.now = func() time.Time { return now }
@@ -291,6 +303,7 @@ func TestTickDrainsMultipleExpiredGapsAndKeepsFreshGaps(t *testing.T) {
 }
 
 func TestTickOutOfOrderArrivalAndContiguousTailPastMaxExpired(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(200, 0)
 	r := NewReassembler(50 * time.Millisecond)
 	r.now = func() time.Time { return now }
@@ -323,6 +336,7 @@ func TestTickOutOfOrderArrivalAndContiguousTailPastMaxExpired(t *testing.T) {
 }
 
 func TestTransportTickForgetsAbandonedGapsBeforeNackDue(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(300, 0)
 	tr := &Transport{
 		reassembler: NewReassembler(50 * time.Millisecond),
@@ -382,6 +396,7 @@ func assertGapState(t *testing.T, r *Reassembler, wantDepth uint64, wantMissing 
 }
 
 func TestPushInOrderFastPathInvariants(t *testing.T) {
+	t.Parallel()
 	nowCalls := 0
 	r := NewReassembler(150 * time.Millisecond)
 	r.now = func() time.Time {
@@ -439,6 +454,7 @@ func TestPushInOrderFastPathInvariants(t *testing.T) {
 }
 
 func TestPushInOrderZeroAllocs(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	payload := make([]byte, 1263)
 	out := make([][]byte, 0, 4)
@@ -482,6 +498,7 @@ func assertSeenMembership(t *testing.T, r *Reassembler, seq uint64, want bool) {
 }
 
 func TestSeenRingWrapAroundAndReset(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 
 	// Fill the 8192-entry dedupe ring completely.

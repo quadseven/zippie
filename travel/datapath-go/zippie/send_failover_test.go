@@ -8,6 +8,7 @@ import (
 )
 
 func TestSendFailoverOnClosedLink(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	tap1, addr1 := wiretap(t)
 	tap2, addr2 := wiretap(t)
@@ -59,6 +60,7 @@ func TestSendFailoverOnClosedLink(t *testing.T) {
 }
 
 func TestSendFailoverOnRateLimitedLinkUpdatesFECPaths(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	tap1, addr1 := wiretap(t)
 	tap2, addr2 := wiretap(t)
@@ -125,6 +127,7 @@ func TestSendFailoverOnRateLimitedLinkUpdatesFECPaths(t *testing.T) {
 }
 
 func TestAllLinksFailedRecordsRetransmitAndAnswerNackFailsOver(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	_, addr1 := wiretap(t)
 	_, addr2 := wiretap(t)
@@ -192,6 +195,7 @@ func TestAllLinksFailedRecordsRetransmitAndAnswerNackFailsOver(t *testing.T) {
 }
 
 func TestLoopbackMidStreamLinkFailureHasZeroAbandonedGaps(t *testing.T) {
+	t.Parallel()
 	wgSink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -264,6 +268,8 @@ func TestLoopbackMidStreamLinkFailureHasZeroAbandonedGaps(t *testing.T) {
 		payloads[i] = bytes.Repeat([]byte{byte(0x20 + i)}, 500)
 	}
 
+	received := make([][]byte, 0, total)
+	buf := make([]byte, 65535)
 	start := time.Now()
 	for i, p := range payloads {
 		if i == 4 {
@@ -275,11 +281,19 @@ func TestLoopbackMidStreamLinkFailureHasZeroAbandonedGaps(t *testing.T) {
 		if _, err := wgSrc.Write(p); err != nil {
 			t.Fatalf("write %d: %v", i, err)
 		}
+		if i == 0 {
+			// Wait for seq 0 to anchor the receiver before spraying seq 1 on the other leg.
+			_ = wgSink.SetReadDeadline(time.Now().Add(reorderDeadline))
+			n, _, err := wgSink.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatalf("received 0/%d payloads before timeout: %v", total, err)
+			}
+			received = append(received, append([]byte(nil), buf[:n]...))
+			continue
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
 
-	received := make([][]byte, 0, total)
-	buf := make([]byte, 65535)
 	for len(received) < total {
 		_ = wgSink.SetReadDeadline(time.Now().Add(reorderDeadline))
 		n, _, err := wgSink.ReadFromUDP(buf)

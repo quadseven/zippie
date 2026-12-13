@@ -28,6 +28,7 @@ func freeUDP(t *testing.T) *net.UDPConn {
 // A phone's traffic must arrive at home decrypted and correct, having crossed a
 // real socket as ciphertext.
 func TestPhoneToHomeOverRealSockets(t *testing.T) {
+	t.Parallel()
 	key := []byte("client-one-key-client-one-key-32b")
 	phoneID, err := NewSealedIdentity(7, key)
 	if err != nil {
@@ -117,6 +118,7 @@ func TestPhoneToHomeOverRealSockets(t *testing.T) {
 // A phone whose key home does not hold must get nowhere, even though every
 // other part of the frame is well formed.
 func TestAPhoneWithTheWrongKeyDeliversNothing(t *testing.T) {
+	t.Parallel()
 	real, _ := NewSealedIdentity(7, []byte("aaaa-key-aaaa-key-aaaa-key-aaaa32"))
 	forger, _ := NewSealedIdentity(7, []byte("WRONG-key-WRONG-key-WRONG-key-32b"))
 
@@ -153,10 +155,14 @@ func TestAPhoneWithTheWrongKeyDeliversNothing(t *testing.T) {
 	defer app.Close()
 	app.WriteToUDP([]byte("let me in"), phone.LocalAddr())
 
+	waitFor(t, "the forged frame to be refused", func() bool {
+		return ch.Stats().Refused >= 1
+	})
+
 	select {
 	case p := <-delivered:
 		t.Fatalf("home delivered %q from a phone with the wrong key", p)
-	case <-time.After(600 * time.Millisecond):
+	case <-time.After(50 * time.Millisecond):
 		// Nothing arrived, which is the whole point.
 	}
 	if ch.Stats().Refused == 0 {
@@ -168,6 +174,7 @@ func TestAPhoneWithTheWrongKeyDeliversNothing(t *testing.T) {
 // transport must still emit v2, because the deployed Python home speaks only
 // v2 and would see v3 frames as corrupt WireGuard payload.
 func TestNoIdentityStillSpeaksV2(t *testing.T) {
+	t.Parallel()
 	peer := freeUDP(t)
 	defer peer.Close()
 
@@ -224,6 +231,7 @@ func TestNoIdentityStillSpeaksV2(t *testing.T) {
 // everything it sent, receive only its own replies, and nobody - home or
 // either phone - may have asked for anything.
 func TestTwoPhonesBondHomeConcurrently(t *testing.T) {
+	t.Parallel()
 	const n = 40
 	keys := map[uint32]string{
 		7: "aaaa-key-aaaa-key-aaaa-key-aaaa32",
