@@ -116,6 +116,53 @@ class TestNackTracker:
         assert n.due() == [10]
         assert n.stats.abandoned == 3
 
+    def test_forget_before_handles_out_of_order_partial_and_stale_resolved(self):
+        clock = _Clock()
+        n = NackTracker(initial_delay_ms=10, _clock=clock)
+        n.note_gap([50, 10, 30, 20, 40])
+        clock.advance(0.05)
+        assert n.due() == [10, 20, 30, 40, 50]
+
+        n.resolve(20)
+        n.forget_before(35)
+        assert set(n._pending) == {40, 50}
+        assert n._asked == {40, 50}
+        assert n.stats.abandoned == 2
+
+        n.forget_before(35)
+        assert n.stats.abandoned == 2
+
+        n.forget_before(100)
+        assert n._pending == {}
+        assert n._asked == set()
+        assert n._seq_heap == []
+        assert n.stats.abandoned == 4
+
+    def test_max_pending_enforcement_bounds_seq_heap(self):
+        n = NackTracker(initial_delay_ms=60, max_pending=4)
+        n.note_gap([100, 10, 50, 20, 30, 40])
+        assert set(n._pending) == {10, 20, 50, 100}
+        assert len(n._seq_heap) == 4
+        assert n.stats.dropped == 2
+
+        n.forget_before(25)
+        assert set(n._pending) == {50, 100}
+        assert n.stats.abandoned == 2
+
+    def test_reset_stream_clears_seq_heap(self):
+        n = NackTracker(initial_delay_ms=60)
+        n.note_gap([50, 10, 30])
+        n.resolve(10)
+        n.reset_stream()
+        assert n._pending == {}
+        assert n._seq_heap == []
+        assert n._forgotten_below == 0
+
+        n.note_gap([5, 2])
+        n.forget_before(4)
+        assert set(n._pending) == {5}
+        assert n.stats.abandoned == 1
+
 
 class TestNothingDropsEndToEnd:
     """The actual requirement, at the cost of only what was lost."""

@@ -46,6 +46,7 @@ from __future__ import annotations
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
+from heapq import heappop, heappush
 
 
 @dataclass(frozen=True)
@@ -233,6 +234,11 @@ class NackTracker:
         # Lazily swept: an entry whose sequence has since been resolved or
         # forgotten is dropped when it reaches the head. See `due`.
         self._order: deque[int] = deque()
+        # SEQUENCE ORDER, so `forget_before` can pop expired gaps without
+        # scanning `_pending`. Lazy-deleted like `Reassembler._seq_heap`:
+        # `resolve` leaves stale entries in place, and `forget_before` clears
+        # the list whenever `_pending` empties.
+        self._seq_heap: list[int] = []
         self._asked: set[int] = set()
         # How far forget_before has already purged. See forget_before.
         self._forgotten_below = 0
@@ -264,6 +270,7 @@ class NackTracker:
                 return
             pending[seq] = now
             self._order.append(seq)
+            heappush(self._seq_heap, seq)
 
     def resolve(self, seq: int, path_id: int | None = None) -> None:
         """The packet turned up (late, or via retransmit).
@@ -317,6 +324,7 @@ class NackTracker:
         """
         self._pending.clear()
         self._order.clear()
+        self._seq_heap.clear()
         self._asked.clear()
         self._forgotten_below = 0
         self._leg_seq.clear()
@@ -436,12 +444,22 @@ class NackTracker:
         makes the repeated call free and leaves the real work amortised: each
         sequence is visited once, when the stream actually moves past it.
         """
+        if not self._pending:
+            self._seq_heap.clear()
+            self._forgotten_below = max(self._forgotten_below, seq)
+            return
         if seq <= self._forgotten_below:
             return
-        for s in [s for s in self._pending if s < seq]:
-            self._pending.pop(s, None)
-            self._asked.discard(s)
-            self.stats.abandoned += 1
+        heap = self._seq_heap
+        pending = self._pending
+        asked = self._asked
+        while heap and heap[0] < seq:
+            s = heappop(heap)
+            if pending.pop(s, None) is not None:
+                asked.discard(s)
+                self.stats.abandoned += 1
+        if not pending:
+            heap.clear()
         self._forgotten_below = seq
 
     def set_max_delay_ms(self, max_delay_ms: int) -> None:
