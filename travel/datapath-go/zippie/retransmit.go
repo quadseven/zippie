@@ -30,6 +30,11 @@ type NackTracker struct {
 	maxDelay time.Duration
 	pending  map[uint64]time.Time
 	asked    map[uint64]struct{}
+	// Sequence min-heap for O(1) non-expiring and O((k + stale) log N)
+	// expiring ForgetBefore without scanning pending. Lazy-deleted: Resolve
+	// leaves stale entries in place, and ForgetBefore/ResetStream clear the
+	// slice whenever pending empties.
+	seqHeap []uint64
 
 	// How far ForgetBefore has already purged. Purging is idempotent, and
 	// while a gap is open the stream does not move, so the unguarded version
@@ -86,6 +91,7 @@ func NewNackTracker(delay, maxDelay time.Duration) *NackTracker {
 		maxDelay: maxDelay,
 		pending:  make(map[uint64]time.Time, 256),
 		asked:    make(map[uint64]struct{}, 256),
+		seqHeap:  make([]uint64, 0, 256),
 		legSeq:   make(map[uint8]uint64, 4),
 		legWatch: make(map[uint8]legMark, 4),
 		now:      time.Now,
@@ -97,8 +103,48 @@ func (n *NackTracker) NoteGap(missing []uint64) {
 	for _, s := range missing {
 		if _, exists := n.pending[s]; !exists {
 			n.pending[s] = now
+			n.seqHeap = heapPushUint64(n.seqHeap, s)
 		}
 	}
+}
+
+func heapPushUint64(h []uint64, v uint64) []uint64 {
+	h = append(h, v)
+	i := len(h) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if h[parent] <= h[i] {
+			break
+		}
+		h[parent], h[i] = h[i], h[parent]
+		i = parent
+	}
+	return h
+}
+
+func heapPopUint64(h []uint64) ([]uint64, uint64) {
+	min := h[0]
+	last := len(h) - 1
+	h[0] = h[last]
+	h = h[:last]
+	n := len(h)
+	i := 0
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && h[right] < h[left] {
+			smallest = right
+		}
+		if h[i] <= h[smallest] {
+			break
+		}
+		h[i], h[smallest] = h[smallest], h[i]
+		i = smallest
+	}
+	return h, min
 }
 
 // Resolve is called when the packet turns up, late or via retransmit.
@@ -221,6 +267,7 @@ func (n *NackTracker) ForgetBefore(seq uint64) {
 	if seq < n.forgottenBelow {
 		n.pending = make(map[uint64]time.Time, 256)
 		n.asked = make(map[uint64]struct{}, 256)
+		n.seqHeap = n.seqHeap[:0]
 		now := n.now()
 		for pathID := range n.legSeq {
 			n.legSeq[pathID] = seq
@@ -229,15 +276,25 @@ func (n *NackTracker) ForgetBefore(seq uint64) {
 		n.forgottenBelow = seq
 		return
 	}
+	if len(n.pending) == 0 {
+		n.seqHeap = n.seqHeap[:0]
+		n.forgottenBelow = seq
+		return
+	}
 	if seq == n.forgottenBelow {
 		return
 	}
-	for s := range n.pending {
-		if s < seq {
+	for len(n.seqHeap) > 0 && n.seqHeap[0] < seq {
+		var s uint64
+		n.seqHeap, s = heapPopUint64(n.seqHeap)
+		if _, ok := n.pending[s]; ok {
 			delete(n.pending, s)
 			delete(n.asked, s)
 			n.Abandoned++
 		}
+	}
+	if len(n.pending) == 0 {
+		n.seqHeap = n.seqHeap[:0]
 	}
 	n.forgottenBelow = seq
 }
@@ -250,6 +307,7 @@ func (n *NackTracker) ForgetBefore(seq uint64) {
 func (n *NackTracker) ResetStream() {
 	n.pending = make(map[uint64]time.Time, 256)
 	n.asked = make(map[uint64]struct{}, 256)
+	n.seqHeap = n.seqHeap[:0]
 	n.forgottenBelow = 0
 	n.legSeq = make(map[uint8]uint64, 4)
 	n.legWatch = make(map[uint8]legMark, 4)
