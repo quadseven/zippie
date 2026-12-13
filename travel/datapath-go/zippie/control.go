@@ -89,7 +89,7 @@ type resolved struct {
 func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 	// AI-REVIEW(code-review-spec, 2026-08-04, infra#2112): overlapping syncs
 	// double-dialled every leg. One reconcile at a time - each AddLink and
-	// RemoveLink takes t.mu on its own, so t.mu does not span the
+	// RemoveLink takes t.linkMu on its own, so t.linkMu does not span the
 	// read-then-mutate sequence below.
 	t.syncMu.Lock()
 	defer t.syncMu.Unlock()
@@ -125,11 +125,11 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 	// Snapshot what is live now. Held only long enough to read; AddLink and
 	// RemoveLink take the same lock themselves.
 	live := make(map[uint8]LinkEndpoint, len(specs))
-	t.mu.Lock()
+	t.linkMu.RLock()
 	for id, l := range t.links {
 		live[id] = l.ep
 	}
-	t.mu.Unlock()
+	t.linkMu.RUnlock()
 
 	// Deterministic order so logs from two runs can be diffed, and so a bug
 	// cannot hide behind Go's randomised map iteration.
@@ -225,8 +225,8 @@ func endpointMoved(a, b LinkEndpoint) bool {
 // applyLinkAttrs updates weight and health in place, and reports whether
 // anything actually changed - so a steady state reports no churn.
 func (t *Transport) applyLinkAttrs(id uint8, weight int, healthy bool) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.linkMu.Lock()
+	defer t.linkMu.Unlock()
 	ps, ok := t.scheduler.Path(id)
 	if !ok {
 		return false
@@ -259,14 +259,14 @@ func (t *Transport) applyLinkAttrs(id uint8, weight int, healthy bool) bool {
 // on the link rather than in the scheduler, so ep.MaxKbps is the only record of
 // what the current bucket was built from.
 func (t *Transport) applyLinkCap(id uint8, kbps int) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.linkMu.Lock()
+	defer t.linkMu.Unlock()
 	l, ok := t.links[id]
 	if !ok || l.ep.MaxKbps == kbps {
 		return false
 	}
 	l.ep.MaxKbps = kbps
-	l.limiter = NewRateLimiter(kbps)
+	l.limiter.Store(NewRateLimiter(kbps))
 	return true
 }
 

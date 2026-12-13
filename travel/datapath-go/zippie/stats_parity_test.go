@@ -85,9 +85,9 @@ func TestDuplicatePctIsZeroOnAnIdleTransportAndRoundsLikePython(t *testing.T) {
 	}
 
 	// 1 duplicate out of 4 classified = 25%.
-	tr.classifier.Single = 2
-	tr.classifier.Sprayed = 1
-	tr.classifier.Duplicated = 1
+	tr.classifier.Single.Store(2)
+	tr.classifier.Sprayed.Store(1)
+	tr.classifier.Duplicated.Store(1)
 	if got := tr.StatsSnapshot()["classifier"].(map[string]uint64)["duplicate_pct"]; got != 25 {
 		t.Errorf("duplicate_pct = %d, want 25", got)
 	}
@@ -105,10 +105,10 @@ func TestPathsSectionCarriesPerLegHealthTheAgentNeeds(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("add link: %v", err)
 	}
-	tr.mu.Lock()
+	tr.linkMu.Lock()
 	tr.linkRTT[3] = 125 * time.Millisecond
 	tr.linkRX[3] = time.Now().Add(-2 * time.Second)
-	tr.mu.Unlock()
+	tr.linkMu.Unlock()
 
 	paths, ok := tr.StatsSnapshot()["paths"].(map[string]map[string]any)
 	if !ok {
@@ -145,9 +145,9 @@ func TestNeverHeardLegReportsNullAgeNotZero(t *testing.T) {
 	if err := tr.AddLink(LinkEndpoint{PathID: 1, Name: "dongle", Remote: sink, Weight: 10}); err != nil {
 		t.Fatalf("add link: %v", err)
 	}
-	tr.mu.Lock()
+	tr.linkMu.Lock()
 	delete(tr.linkRX, 1) // AddLink seeds this; a leg with no seed is the case under test
-	tr.mu.Unlock()
+	tr.linkMu.Unlock()
 
 	leg := tr.StatsSnapshot()["paths"].(map[string]map[string]any)["1"]
 	if leg["rx_age_s"] != nil {

@@ -1,6 +1,8 @@
 package zippie
 
-import "time"
+import (
+	"time"
+)
 
 // ReassemblerStats mirrors the Python counters so both implementations feed
 // the same Datadog series and a mixed fleet stays comparable.
@@ -50,6 +52,11 @@ type buffered struct {
 	arrived time.Time
 }
 
+type arrivalEntry struct {
+	seq     uint64
+	arrived time.Time
+}
+
 // Reassembler dedupes duplicates and restores order, with a bounded stall.
 //
 // Two failure modes to balance, both of which look like a broken connection to
@@ -68,6 +75,13 @@ type Reassembler struct {
 	nextSeq    uint64
 	haveStream bool
 	buf        map[uint64]buffered
+
+	// Lazy-deleted arrival FIFO and sequence min-heap for O(1) oldest-arrival
+	// checks in Tick/NextDeadline and O(log N) forceSkip without scanning buf.
+	// Both are skipped on the in-order fast path and cleared when buf empties.
+	arrivalQueue []arrivalEntry
+	arrivalHead  int
+	seqHeap      []uint64
 
 	// Dedupe ring. A map plus a FIFO of insertion order, bounded so a long
 	// session cannot grow without limit. The window is far larger than any
@@ -96,6 +110,8 @@ func NewReassembler(reorderDeadline time.Duration) *Reassembler {
 		maxBuffered:     2048,
 		dedupeWindow:    8192,
 		buf:             make(map[uint64]buffered, 256),
+		arrivalQueue:    make([]arrivalEntry, 0, 256),
+		seqHeap:         make([]uint64, 0, 256),
 		seen:            make(map[uint64]struct{}, 8192),
 		seenRing:        make([]uint64, 0, 8192),
 		now:             time.Now,
@@ -117,12 +133,19 @@ func (r *Reassembler) remember(seq uint64) bool {
 	return true
 }
 
+func (r *Reassembler) clearBufIndexes() {
+	r.arrivalQueue = r.arrivalQueue[:0]
+	r.arrivalHead = 0
+	r.seqHeap = r.seqHeap[:0]
+}
+
 // ResetStream forgets everything so the next frame starts a new stream. Called
 // when the peer's epoch changes, i.e. the sender restarted: its sequence
 // numbers restart at zero and would otherwise all look already-handled, which
 // wedges the stream permanently.
 func (r *Reassembler) ResetStream() {
 	r.buf = make(map[uint64]buffered, 256)
+	r.clearBufIndexes()
 	r.seen = make(map[uint64]struct{}, 8192)
 	r.seenRing = r.seenRing[:0]
 	r.haveStream = false
@@ -143,6 +166,7 @@ func (r *Reassembler) ResetStream() {
 // no authentication. That is what the keyed MAC in #2172 is for.
 func (r *Reassembler) reanchorTo(seq uint64) {
 	r.buf = make(map[uint64]buffered, 256)
+	r.clearBufIndexes()
 	r.nextSeq = seq
 	r.gapHighWater, r.gapScannedTo, r.haveHighWater = seq, seq, true
 	r.misanchoredStreak = 0
@@ -217,26 +241,47 @@ func (r *Reassembler) Push(f Frame, out [][]byte) [][]byte {
 	r.remember(f.Seq)
 
 	// Copy: Payload aliases the read buffer, which the caller reuses for the
-	// next datagram. This is the one place a copy is unavoidable, and only
-	// out-of-order packets actually reach it in the common case.
+	// next datagram. This is the one place a copy is unavoidable.
 	cp := make([]byte, len(f.Payload))
 	copy(cp, f.Payload)
-	r.buf[f.Seq] = buffered{payload: cp, arrived: r.now()}
 
 	if !r.haveHighWater || f.Seq > r.gapHighWater {
 		r.gapHighWater, r.haveHighWater = f.Seq, true
 	}
 
+	// In-order fast path: deliver directly without touching buf, arrivalQueue,
+	// seqHeap, or the clock.
+	if f.Seq == r.nextSeq {
+		out = append(out, cp)
+		r.nextSeq++
+		r.Stats.Delivered++
+		r.Stats.DeliveredBytes += uint64(len(cp))
+		if len(r.buf) > 0 {
+			out = r.drain(out)
+		}
+		return out
+	}
+
+	arrived := r.now()
+	r.buf[f.Seq] = buffered{payload: cp, arrived: arrived}
+	r.arrivalQueue = append(r.arrivalQueue, arrivalEntry{seq: f.Seq, arrived: arrived})
+	r.seqHeap = heapPushUint64(r.seqHeap, f.Seq)
+	r.maybeCompactIndexes()
+
 	if len(r.buf) > r.maxBuffered {
 		r.forceSkip()
+		return r.drain(out)
 	}
-	return r.drain(out)
+	return out
 }
 
 func (r *Reassembler) drain(out [][]byte) [][]byte {
 	for {
 		b, ok := r.buf[r.nextSeq]
 		if !ok {
+			if len(r.buf) == 0 {
+				r.clearBufIndexes()
+			}
 			return out
 		}
 		delete(r.buf, r.nextSeq)
@@ -247,17 +292,86 @@ func (r *Reassembler) drain(out [][]byte) [][]byte {
 	}
 }
 
+// maybeCompactIndexes keeps lazy-deleted entries bounded by ~2*maxBuffered
+// even if buf stays non-empty across long periods of out-of-order churn.
+func (r *Reassembler) maybeCompactIndexes() {
+	live := len(r.buf)
+	if len(r.arrivalQueue)-r.arrivalHead > 2*live && len(r.arrivalQueue) > 256 {
+		dst := 0
+		for i := r.arrivalHead; i < len(r.arrivalQueue); i++ {
+			e := r.arrivalQueue[i]
+			if _, ok := r.buf[e.seq]; ok {
+				r.arrivalQueue[dst] = e
+				dst++
+			}
+		}
+		r.arrivalQueue = r.arrivalQueue[:dst]
+		r.arrivalHead = 0
+	}
+	if len(r.seqHeap) > 2*live && len(r.seqHeap) > 256 {
+		dst := 0
+		for _, s := range r.seqHeap {
+			if _, ok := r.buf[s]; ok {
+				r.seqHeap[dst] = s
+				dst++
+			}
+		}
+		r.seqHeap = r.seqHeap[:dst]
+		heapifyUint64(r.seqHeap)
+	}
+}
+
+// oldestArrival returns the arrival time of the oldest buffered packet in O(1)
+// amortized time by lazily advancing past already-delivered entries.
+func (r *Reassembler) oldestArrival() (time.Time, bool) {
+	for r.arrivalHead < len(r.arrivalQueue) {
+		e := r.arrivalQueue[r.arrivalHead]
+		if _, ok := r.buf[e.seq]; ok {
+			if r.arrivalHead > 256 && r.arrivalHead*2 >= len(r.arrivalQueue) {
+				n := copy(r.arrivalQueue, r.arrivalQueue[r.arrivalHead:])
+				r.arrivalQueue = r.arrivalQueue[:n]
+				r.arrivalHead = 0
+			}
+			return e.arrived, true
+		}
+		r.arrivalHead++
+	}
+	r.arrivalQueue = r.arrivalQueue[:0]
+	r.arrivalHead = 0
+	return time.Time{}, false
+}
+
+// NextDeadline returns the earliest time at which Tick will abandon a buffered
+// gap, or false when no packets are buffered.
+func (r *Reassembler) NextDeadline() (time.Time, bool) {
+	if !r.haveStream || len(r.buf) == 0 {
+		return time.Time{}, false
+	}
+	oldest, ok := r.oldestArrival()
+	if !ok {
+		return time.Time{}, false
+	}
+	return oldest.Add(r.reorderDeadline), true
+}
+
 // forceSkip gives up on the oldest missing sequence rather than growing
 // without bound. Overflow means the gap is not going to close.
 func (r *Reassembler) forceSkip() {
 	if len(r.buf) == 0 {
 		return
 	}
-	lowest := ^uint64(0)
-	for s := range r.buf {
-		if s < lowest {
-			lowest = s
+	var lowest uint64
+	found := false
+	for len(r.seqHeap) > 0 {
+		var s uint64
+		r.seqHeap, s = heapPopUint64(r.seqHeap)
+		if _, ok := r.buf[s]; ok {
+			lowest, found = s, true
+			break
 		}
+	}
+	if !found {
+		return
 	}
 	r.Stats.GapsAbandoned++
 	if lowest > r.nextSeq {
@@ -266,24 +380,68 @@ func (r *Reassembler) forceSkip() {
 	r.nextSeq = lowest
 }
 
-// Tick releases packets stuck behind a gap that has outlived the deadline.
+// maxExpiredSeq returns the highest buffered sequence whose arrival time has
+// reached or exceeded reorderDeadline, or false when no entry has expired.
+// Walks arrivalQueue in FIFO arrival order so the common non-expired case is
+// O(1) amortized with zero allocations.
+func (r *Reassembler) maxExpiredSeq(now time.Time) (uint64, bool) {
+	var maxSeq uint64
+	found := false
+	for r.arrivalHead < len(r.arrivalQueue) {
+		e := r.arrivalQueue[r.arrivalHead]
+		if _, ok := r.buf[e.seq]; !ok {
+			r.arrivalHead++
+			continue
+		}
+		if now.Sub(e.arrived) < r.reorderDeadline {
+			if r.arrivalHead > 256 && r.arrivalHead*2 >= len(r.arrivalQueue) {
+				n := copy(r.arrivalQueue, r.arrivalQueue[r.arrivalHead:])
+				r.arrivalQueue = r.arrivalQueue[:n]
+				r.arrivalHead = 0
+			}
+			break
+		}
+		if !found || e.seq > maxSeq {
+			maxSeq = e.seq
+			found = true
+		}
+		r.arrivalHead++
+	}
+	if r.arrivalHead >= len(r.arrivalQueue) {
+		r.arrivalQueue = r.arrivalQueue[:0]
+		r.arrivalHead = 0
+	}
+	return maxSeq, found
+}
+
+// Tick releases packets stuck behind any gap that has outlived the deadline.
 // Without it a lost packet stalls the stream forever whenever no further
 // packet arrives to trigger Push.
 func (r *Reassembler) Tick(out [][]byte) [][]byte {
 	if !r.haveStream || len(r.buf) == 0 {
 		return out
 	}
-	oldest := r.now()
-	for _, b := range r.buf {
-		if b.arrived.Before(oldest) {
-			oldest = b.arrived
-		}
-	}
-	if r.now().Sub(oldest) < r.reorderDeadline {
+	maxExpired, hasExpired := r.maxExpiredSeq(r.now())
+	if !hasExpired {
 		return out
 	}
-	r.forceSkip()
-	return r.drain(out)
+	for len(r.seqHeap) > 0 && r.seqHeap[0] <= maxExpired {
+		var s uint64
+		r.seqHeap, s = heapPopUint64(r.seqHeap)
+		if s < r.nextSeq {
+			continue
+		}
+		if _, ok := r.buf[s]; !ok {
+			continue
+		}
+		if s > r.nextSeq {
+			r.Stats.GapsAbandoned++
+			r.Stats.LostEstimate += s - r.nextSeq
+			r.nextSeq = s
+		}
+		out = r.drain(out)
+	}
+	return out
 }
 
 // GapDepth is how far the highest seen sequence runs ahead of the next one

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import signal
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -496,6 +498,15 @@ class BondAgent:
         # attribute would silently mean "always different", i.e. the spam back.
         self._packet_identity_leg: str | None = None
         self._packet_nexthop: tuple[str, int] | None = None
+        # Memoized packet-mode steady-state parameters so unchanged ticks skip
+        # rewriting pbz0.conf, re-replacing <tunnel_ip>/32, and re-pinning the
+        # home endpoint /32. Cleared on tunnel rebuild, teardown, or uplink loss.
+        self._packet_wg_params: tuple | None = None
+        self._packet_tunnel_route: tuple[str, str] | None = None
+        self._pinned_packet_endpoint: tuple[str, str, str | None] | None = None
+        # Per-tick station_info cache shared between apply_auto_labels and
+        # apply_auto_cost_class inside loop_once(); None outside a tick.
+        self._tick_station_cache: dict[str, Any] | None = None
         # An unshaped bond is announced ONCE per agent run, not once per
         # tunnel rebuild: a wrecked pbz0 is rebuilt on every pass until it
         # holds, and the same INFO line on each of them is the #87 spam again.
@@ -730,11 +741,15 @@ class BondAgent:
 
     def apply_auto_labels(self) -> None:
         """Repeater legs label themselves from the live SSID (#153)."""
-        self.leg_roster.apply_auto_labels(self.paths)
+        self.leg_roster.apply_auto_labels(
+            self.paths, station_cache=getattr(self, "_tick_station_cache", None)
+        )
 
     def apply_auto_cost_class(self) -> None:
         """Repeater legs cost themselves from the live SSID (#25)."""
-        self.leg_roster.apply_auto_cost_class(self.paths)
+        self.leg_roster.apply_auto_cost_class(
+            self.paths, station_cache=getattr(self, "_tick_station_cache", None)
+        )
 
     def _wg_iface(self, path: PathRuntime) -> str:
         return f"{self.config.interface_prefix}{self.paths.index(path)}"
@@ -759,7 +774,12 @@ class BondAgent:
             return
         best = max(legs, key=lambda p: p.effective_weight)
         gw = self._default_gw(best.interface)
-        if not net.pin_host_route(home_ip, best.interface, gw):
+        target = (home_ip, best.interface, gw)
+        if getattr(self, "_pinned_packet_endpoint", None) == target:
+            return
+        if net.pin_host_route(home_ip, best.interface, gw):
+            self._pinned_packet_endpoint = target
+        else:
             log.warning("could not pin %s via %s", home_ip, best.interface)
 
     def _packet_datapath_delivering(self) -> bool:
@@ -980,25 +1000,49 @@ class BondAgent:
         mtu = self._packet_mtu()
         _, run = self._state_paths()
         conf = run / f"{PACKET_IFACE}.conf"
-        net.write_wg_config(
+        endpoint = f"127.0.0.1:{self.config.policy.transport_port}"
+        dns = self.config.home.dns
+        allowed_ips = self.config.home.allowed_ips
+        wg_params = (
             str(conf),
-            private_key=priv,
-            address=addr,
-            dns=self.config.home.dns,
-            peer_public_key=self.config.home.server_public_key,
-            endpoint=f"127.0.0.1:{self.config.policy.transport_port}",
-            allowed_ips=self.config.home.allowed_ips,
-            keepalive=self.config.home.persistent_keepalive,
-            mtu=mtu,
-            table="off",
-            fwmark=None,
+            # A digest, so the cache never holds the private key itself.
+            hashlib.sha256(priv.encode()).hexdigest(),
+            addr,
+            tuple(dns) if isinstance(dns, list) else dns,
+            self.config.home.server_public_key,
+            endpoint,
+            tuple(allowed_ips) if isinstance(allowed_ips, list) else allowed_ips,
+            self.config.home.persistent_keepalive,
+            mtu,
         )
+        if getattr(self, "_packet_wg_params", None) != wg_params or (
+            not net.dry_run() and not conf.exists()
+        ):
+            net.write_wg_config(
+                str(conf),
+                private_key=priv,
+                address=addr,
+                dns=dns,
+                peer_public_key=self.config.home.server_public_key,
+                endpoint=endpoint,
+                allowed_ips=allowed_ips,
+                keepalive=self.config.home.persistent_keepalive,
+                mtu=mtu,
+                table="off",
+                fwmark=None,
+            )
+            self._packet_wg_params = wg_params
         try:
             started = tunnel.bring_up_if_needed(conf, PACKET_IFACE, address=addr, mtu=mtu)
         except net.NetError as exc:
+            self._packet_wg_params = None
+            self._packet_tunnel_route = None
+            self._pinned_packet_endpoint = None
             log.error("packet-mode tunnel %s failed to come up: %s", PACKET_IFACE, exc)
             raise
         if started:
+            self._packet_tunnel_route = None
+            self._pinned_packet_endpoint = None
             # Only here, and only after the interface was actually created:
             # the shaper is attached to the link, so a new link has no shaper
             # no matter what uci says. Never raises - the bond coming up
@@ -1008,10 +1052,14 @@ class BondAgent:
         # route exists - that is the whole point of proving first. A /32 for
         # the tunnel-inside address via the tunnel device is safe at any time:
         # it routes nothing a client uses, only the evidence traffic.
-        net.run_or_dry(
-            ["ip", "route", "replace", f"{self.config.home.tunnel_ip}/32", "dev", PACKET_IFACE],
-            check=False,
-        )
+        tunnel_route = (self.config.home.tunnel_ip, PACKET_IFACE)
+        if started or getattr(self, "_packet_tunnel_route", None) != tunnel_route:
+            proc = net.run_or_dry(
+                ["ip", "route", "replace", f"{self.config.home.tunnel_ip}/32", "dev", PACKET_IFACE],
+                check=False,
+            )
+            if proc is None or proc.returncode == 0:
+                self._packet_tunnel_route = tunnel_route
         # ON CHANGE ONLY, for the same reason - the other half of #87's spam.
         # That the nexthop exists is the design; that it MOVED is news.
         nexthop = (PACKET_IFACE, self.config.policy.transport_port)
@@ -1188,8 +1236,6 @@ class BondAgent:
             return
         if self.config.policy.datapath is not Datapath.PACKET:
             return
-        if not self._bond_qdisc_is_cake():
-            return
 
         carrying: dict[str, tuple[float | None, float | None]] = {}
         for path in self.paths:
@@ -1199,6 +1245,9 @@ class BondAgent:
 
         result = self._shaper.update(carrying)
         if result is None:
+            return
+        if not self._bond_qdisc_is_cake():
+            self._shaper.force_reapply()
             return
         download_kbit, upload_kbit = result
         self._apply_shaper_rate(download_kbit, upload_kbit)
@@ -1289,6 +1338,9 @@ class BondAgent:
             self._ensure_packet_tunnel()
             return
 
+        self._packet_wg_params = None
+        self._packet_tunnel_route = None
+        self._pinned_packet_endpoint = None
         host = self._route_endpoint_host()
         for idx, path in enumerate(self.paths):
             self._ensure_path_tunnel(idx, path, host)
@@ -1366,6 +1418,9 @@ class BondAgent:
         """
         with self._lock:
             affected = [p for p in self.paths if p.interface == ifname]
+            pinned = getattr(self, "_pinned_packet_endpoint", None)
+            if affected or (pinned is not None and pinned[1] == ifname):
+                self._pinned_packet_endpoint = None
             for p in affected:
                 p.interface = None
                 p.state = PathState.DOWN
@@ -1419,6 +1474,9 @@ class BondAgent:
             affected = [
                 p for p in self.paths if p.interface == ifname and p.state != PathState.DOWN
             ]
+            pinned = getattr(self, "_pinned_packet_endpoint", None)
+            if affected or (pinned is not None and pinned[1] == ifname):
+                self._pinned_packet_endpoint = None
             for p in affected:
                 p.interface = None
                 p.state = PathState.DOWN
@@ -2740,7 +2798,15 @@ class BondAgent:
             "held_out_elapsed_s": _elapsed_s(path.held_out_since_ms),
         }
 
-    def _leg_facts(self, path: PathRuntime, link_totals: dict | None) -> status_doc.LegFacts:
+    def _leg_facts(
+        self,
+        path: PathRuntime,
+        link_totals: dict | None,
+        *,
+        gateways: dict[str, str] | None = None,
+        overrides_by_leg: dict[str, dict[str, Any]] | None = None,
+        peer_endpoints: dict[str, str | None] | None = None,
+    ) -> status_doc.LegFacts:
         """One leg's row inputs, read now so the document build reads nothing.
 
         The two net reads here (`wg show` and the gateway table) are the only
@@ -2754,18 +2820,32 @@ class BondAgent:
         link_bytes = None
         if link_totals is not None and pid is not None:
             link_bytes = tuple(link_totals.get(pid, (0, 0)))
+        if path.wg_iface:
+            peer_endpoint = (
+                peer_endpoints.get(path.wg_iface)
+                if peer_endpoints is not None
+                else net.wg_peer_endpoint(path.wg_iface)
+            )
+        else:
+            peer_endpoint = None
+        if path.interface:
+            active_gateways = gateways if gateways is not None else net.wan_gateways()
+            has_gateway = path.interface in active_gateways
+        else:
+            has_gateway = False
+        all_overrides = overrides_by_leg if overrides_by_leg is not None else self._leg_store.load()
         return status_doc.LegFacts(
             base=path.to_dict(),
             effective_weight=path.effective_weight,
             effective_cost_class=path.effective_cost_class,
-            peer_endpoint=net.wg_peer_endpoint(path.wg_iface) if path.wg_iface else None,
-            has_gateway=bool(path.interface and path.interface in net.wan_gateways()),
+            peer_endpoint=peer_endpoint,
+            has_gateway=has_gateway,
             relay_endpoint=(path.config.relay_endpoint or "").strip(),
             dialled=self._leg_remote(path, ("", 0)),
             lan_home_address=lan.address if lan else None,
             local_ip=path.local_ip or "",
             activity=self._leg_activity_facts(path, pid),
-            overrides=dict(self._leg_store.load().get(path.name) or {}),
+            overrides=dict(all_overrides.get(path.name) or {}),
             lease_s=self.dynamic.remaining(path.name),
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
@@ -2849,80 +2929,117 @@ class BondAgent:
             idle_persistent_keepalive_s=self._idle_persistent_keepalive_s(),
         )
 
-    def status_snapshot(self) -> status_doc.StatusSnapshot:
-        """Everything the status document says, read once under the lock.
+    def _resolver_watchdog_snapshot_fields(self) -> dict[str, Any]:
+        """Read resolver watchdog counters under the agent lock."""
+        rw = getattr(self, "resolver_watchdog", None)
+        if rw is None:
+            return {
+                "resolver_watchdog_last_check": None,
+                "resolver_watchdog_restarts": 0,
+                "resolver_watchdog_consecutive_failures": 0,
+                "resolver_watchdog_last_result": None,
+                "resolver_watchdog_last_failure": None,
+            }
+        return {
+            "resolver_watchdog_last_check": rw.last_check,
+            "resolver_watchdog_restarts": rw.restarts,
+            "resolver_watchdog_consecutive_failures": rw.consecutive_failures,
+            "resolver_watchdog_last_result": rw.last_result,
+            "resolver_watchdog_last_failure": rw.last_failure,
+        }
 
-        The transport's stats are read ONCE and shared by the `transport` and
-        `economy` blocks, so the two cannot disagree within one document.
-        """
-        build_data = build.build_info(config_sha256=self.config_meta.get("sha256"))
+    def _capture_status_memory(
+        self,
+    ) -> tuple[dict[str, Any], tuple[tuple[str, str | None, str | None, status_doc.LegFacts], ...]]:
+        """Copy in-memory agent and per-leg state under `self._lock` with no I/O."""
         with self._lock:
             transport = getattr(self, "_transport", None)
             stats = transport.stats_dict() if transport is not None else None
             totals = self._link_totals()
-            return status_doc.StatusSnapshot(
-                version=__version__,
-                build=build_data,
-                mode=self.config.policy.mode.value,
-                datapath=self.config.policy.datapath.value,
-                transport_stats=stats,
-                economy=self._economy_facts(stats),
-                metered_while_free=tuple(self._metered_while_free_last),
-                primary=self.primary,
-                legs=tuple(self._leg_facts(p, totals) for p in self.paths),
-                pairing_requests=self.pairing.pending(),
-                uptime_s=time.time() - self._started,
-                home=self.config.home.endpoint,
-                home_ip=self._home_ip,
-                watchdog=self._watchdog_facts(),
-                addr_monitor_alive=self.addr_monitor.alive,
-                addr_monitor_restarts=self.addr_monitor.restarts,
-                resolver_kicks=self._resolver.kicks,
-                resolver_watchdog_last_check=(
-                    self.resolver_watchdog.last_check
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else None
-                ),
-                resolver_watchdog_restarts=(
-                    self.resolver_watchdog.restarts
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else 0
-                ),
-                resolver_watchdog_consecutive_failures=(
-                    self.resolver_watchdog.consecutive_failures
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else 0
-                ),
-                resolver_watchdog_last_result=(
-                    self.resolver_watchdog.last_result
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else None
-                ),
-                resolver_watchdog_last_failure=(
-                    self.resolver_watchdog.last_failure
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else None
-                ),
-                standdown=self._standdown.standing_down,
-                standdowns=self._standdown.standdowns,
-                standdown_recoveries=self._standdown.recoveries,
-                standdown_holds=self._standdown.holds,
-                standdown_reason=self._standdown.reason,
-                shaper_auto_rate=self.config.policy.shaper_auto_rate,
-                shaper_applied_kbit=self._shaper_applied_kbit,
-                pid=os.getpid(),
-                config_meta=dict(self.config_meta),
-                bearer_rollback=self.bearer_rollback.state(),
+            captured_legs = tuple(
+                (
+                    p.name,
+                    p.interface,
+                    p.wg_iface,
+                    self._leg_facts(
+                        p,
+                        totals,
+                        gateways={},
+                        overrides_by_leg={},
+                        peer_endpoints={},
+                    ),
+                )
+                for p in self.paths
             )
+            fields: dict[str, Any] = {
+                "mode": self.config.policy.mode.value,
+                "datapath": self.config.policy.datapath.value,
+                "transport_stats": stats,
+                "economy": self._economy_facts(stats),
+                "metered_while_free": tuple(self._metered_while_free_last),
+                "primary": self.primary,
+                "pairing_requests": self.pairing.pending(),
+                "uptime_s": time.time() - self._started,
+                "home": self.config.home.endpoint,
+                "home_ip": self._home_ip,
+                "addr_monitor_alive": self.addr_monitor.alive,
+                "addr_monitor_restarts": self.addr_monitor.restarts,
+                "resolver_kicks": self._resolver.kicks,
+                **self._resolver_watchdog_snapshot_fields(),
+                "standdown": self._standdown.standing_down,
+                "standdowns": self._standdown.standdowns,
+                "standdown_recoveries": self._standdown.recoveries,
+                "standdown_holds": self._standdown.holds,
+                "standdown_reason": self._standdown.reason,
+                "shaper_auto_rate": self.config.policy.shaper_auto_rate,
+                "shaper_applied_kbit": self._shaper_applied_kbit,
+                "config_meta": dict(self.config_meta),
+                "bearer_rollback": self.bearer_rollback.state(),
+            }
+            return fields, captured_legs
+
+    def status_snapshot(self) -> status_doc.StatusSnapshot:
+        """Everything the status document says, with I/O performed outside the lock.
+
+        In-memory agent state, transport counters, and per-leg runtime fields are
+        captured once under `self._lock`, so `transport` and `economy` cannot
+        disagree within one document. Disk and subprocess reads (`build_info`,
+        watchdog files, `legs.json`, `wan_gateways`, `wg_peer_endpoint`) run
+        after releasing `self._lock` so status reads never block failover.
+        """
+        build_data = build.build_info(config_sha256=self.config_meta.get("sha256"))
+        fields, captured_legs = self._capture_status_memory()
+        watchdog = self._watchdog_facts()
+        overrides_by_leg = self._leg_store.load() if captured_legs else {}
+        gateways = net.wan_gateways() if any(iface for _, iface, _, _ in captured_legs) else {}
+        wg_ifaces = dict.fromkeys(wg for _, _, wg, _ in captured_legs if wg)
+        peer_endpoints = {wg: net.wg_peer_endpoint(wg) for wg in wg_ifaces}
+        legs = tuple(
+            replace(
+                facts,
+                peer_endpoint=peer_endpoints.get(wg_iface) if wg_iface else None,
+                has_gateway=bool(iface and iface in gateways),
+                overrides=dict(overrides_by_leg.get(name) or {}),
+            )
+            for name, iface, wg_iface, facts in captured_legs
+        )
+        return status_doc.StatusSnapshot(
+            version=__version__,
+            build=build_data,
+            legs=legs,
+            watchdog=watchdog,
+            pid=os.getpid(),
+            **fields,
+        )
 
     def status_dict(self) -> dict[str, Any]:
         """The published status document (#374: built by status_doc)."""
         return status_doc.build(self.status_snapshot())
 
-    def write_status_file(self) -> None:
+    def write_status_file(self, status: dict[str, Any] | None = None) -> None:
         _, run = self._state_paths()
         path = run / "status.json"
-        payload = json.dumps(self.status_dict(), indent=2)
+        payload = json.dumps(self.status_dict() if status is None else status, indent=2)
         if net.dry_run():
             log.info("[dry-run] status:\n%s", payload)
             return
@@ -3040,6 +3157,9 @@ class BondAgent:
                     log.debug("prover ping failed: %s", exc)
 
     def stop_transport(self) -> None:
+        self._packet_wg_params = None
+        self._packet_tunnel_route = None
+        self._pinned_packet_endpoint = None
         if getattr(self, "_transport", None) is None:
             return
         self._transport.close()
@@ -3620,95 +3740,103 @@ class BondAgent:
         self._http = None
 
     def loop_once(self) -> None:
+        self._tick_station_cache = {}
         try:
-            wifi.auto_join_configured(self.config.paths, self.wifi_secrets)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("wifi join pass: %s", exc)
-        # OVERRIDES ONLY. load_usage_state() used to be called here, once per
-        # tick, and it assigns usage_gb from the file - so every tick threw away
-        # whatever had accrued since the last flush, and only a single tick's
-        # delta ever survived. A 30 MB transfer recorded as 100 KB.
-        #
-        # It was harmless for as long as the file never existed. Making the
-        # accounting work is what turned it into a bug, which is the usual way
-        # a latent one surfaces.
-        # RECONCILE BEFORE OVERRIDES, and the order is load-bearing in both
-        # directions.
-        #
-        # Reconcile writes each dynamic leg's ANNOUNCED label onto its config
-        # every tick. Overrides are the operator's rename, from legs.json. Run
-        # the other way round - as this did - and the rename survives for one
-        # tick and is then overwritten by the announcement, every 15 seconds,
-        # forever. Renaming a phone would appear to work and then silently
-        # revert, which is the same complaint that has already been raised
-        # about the leg list once.
-        #
-        # It also fixes a quieter one: a leg announced for the FIRST time has
-        # no path when overrides run, so its stored rename could not be applied
-        # until the following tick. And because `_config_baseline` is seeded at
-        # startup from zippie.toml, a dynamic leg has no baseline at all - what
-        # reconcile writes each tick IS its baseline, so clearing an override
-        # now restores the announced label instead of leaving the old one.
-        self.reconcile_dynamic_legs()
-        self.apply_leg_overrides()
-        # AFTER overrides and BEFORE policy, both deliberately. Overrides carry
-        # the cycle day this reads, and apply_policy is what recomputes
-        # over_soft_limit - so a leg whose period just ended is un-demoted on
-        # the same tick rather than staying demoted until the next one.
-        self.roll_usage_period()
-        self.match_interfaces()
-        # AFTER match_interfaces, same tick: needs this pass's path.interface
-        # to know which radio to ask, and re-deriving every tick (rather than
-        # once, on change) is what makes a repeater's label follow the live
-        # association without an agent restart (#153).
-        self.apply_auto_labels()
-        # Same tick, same reason (#25): a repeater's cost has to follow the
-        # live association exactly as promptly as its label does, and BEFORE
-        # ensure_tunnels/apply_policy/sample_counters so the weighting they
-        # compute and the usage they attribute this pass both see the
-        # derived class rather than lagging it by one tick.
-        self.apply_auto_cost_class()
-        self.ensure_tunnels()
-        self.probe_paths()
-        router_paths = tuple(p for p in self.paths if not self.leg_roster.is_dynamic(p.name))
-        names = self._isp_name_resolver.update(
-            (
-                path.name,
-                path.interface,
-                path.local_ip,
-                path.state in {PathState.UP, PathState.DEGRADED},
-            )
-            for path in router_paths
-        )
-        for path in self.paths:
-            if not self.leg_roster.is_dynamic(path.name):
-                path.isp_name = names.get(path.name)
-        self.sample_counters()
-        self.apply_policy()
-        # AFTER apply_policy, same tick: needs this pass's contributing/
-        # effective_weight facts to know which legs to sum, and AFTER
-        # sample_counters so it sees this pass's rx_bps/tx_bps rather than
-        # lagging them by one tick, the same ordering apply_auto_cost_class
-        # above already follows for the same reason (#41).
-        self._update_bond_shaper_rate()
-        self.sync_transport()
-        # In the TICK, not inside sync_transport, which returns early in route
-        # mode. Resolution health is exactly as interesting there - route mode
-        # is where the hijacked lookup was found - and gating it on the packet
-        # datapath left home_endpoint_private reading 0 forever, which is the
-        # same as no signal at all. Cached behind a TTL, so this is a dict
-        # lookup on all but one tick in five minutes.
-        self._resolve_home_ip()
-        self._sync_bootstrap_probe()
-        wd = getattr(self, "_resolver_watchdog", None)
-        if wd is not None:
-            try:
-                if wd.run_once(force=False):
-                    self.telemetry.emit_count("resolver_watchdog_restart", 1, [])
-            except Exception:  # noqa: BLE001
-                log.exception("resolver watchdog tick failed")
-        self.write_status_file()
-        self.telemetry.emit_status(self.status_dict())
+            with net.default_route_snapshot():
+                try:
+                    wifi.auto_join_configured(self.config.paths, self.wifi_secrets)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("wifi join pass: %s", exc)
+                # OVERRIDES ONLY. load_usage_state() used to be called here, once per
+                # tick, and it assigns usage_gb from the file - so every tick threw away
+                # whatever had accrued since the last flush, and only a single tick's
+                # delta ever survived. A 30 MB transfer recorded as 100 KB.
+                #
+                # It was harmless for as long as the file never existed. Making the
+                # accounting work is what turned it into a bug, which is the usual way
+                # a latent one surfaces.
+                # RECONCILE BEFORE OVERRIDES, and the order is load-bearing in both
+                # directions.
+                #
+                # Reconcile writes each dynamic leg's ANNOUNCED label onto its config
+                # every tick. Overrides are the operator's rename, from legs.json. Run
+                # the other way round - as this did - and the rename survives for one
+                # tick and is then overwritten by the announcement, every 15 seconds,
+                # forever. Renaming a phone would appear to work and then silently
+                # revert, which is the same complaint that has already been raised
+                # about the leg list once.
+                #
+                # It also fixes a quieter one: a leg announced for the FIRST time has
+                # no path when overrides run, so its stored rename could not be applied
+                # until the following tick. And because `_config_baseline` is seeded at
+                # startup from zippie.toml, a dynamic leg has no baseline at all - what
+                # reconcile writes each tick IS its baseline, so clearing an override
+                # now restores the announced label instead of leaving the old one.
+                self.reconcile_dynamic_legs()
+                self.apply_leg_overrides()
+                # AFTER overrides and BEFORE policy, both deliberately. Overrides carry
+                # the cycle day this reads, and apply_policy is what recomputes
+                # over_soft_limit - so a leg whose period just ended is un-demoted on
+                # the same tick rather than staying demoted until the next one.
+                self.roll_usage_period()
+                self.match_interfaces()
+                # AFTER match_interfaces, same tick: needs this pass's path.interface
+                # to know which radio to ask, and re-deriving every tick (rather than
+                # once, on change) is what makes a repeater's label follow the live
+                # association without an agent restart (#153).
+                self.apply_auto_labels()
+                # Same tick, same reason (#25): a repeater's cost has to follow the
+                # live association exactly as promptly as its label does, and BEFORE
+                # ensure_tunnels/apply_policy/sample_counters so the weighting they
+                # compute and the usage they attribute this pass both see the
+                # derived class rather than lagging it by one tick.
+                self.apply_auto_cost_class()
+                self.ensure_tunnels()
+                self.probe_paths()
+                router_paths = tuple(
+                    p for p in self.paths if not self.leg_roster.is_dynamic(p.name)
+                )
+                names = self._isp_name_resolver.update(
+                    (
+                        path.name,
+                        path.interface,
+                        path.local_ip,
+                        path.state in {PathState.UP, PathState.DEGRADED},
+                    )
+                    for path in router_paths
+                )
+                for path in self.paths:
+                    if not self.leg_roster.is_dynamic(path.name):
+                        path.isp_name = names.get(path.name)
+                self.sample_counters()
+                self.apply_policy()
+                # AFTER apply_policy, same tick: needs this pass's contributing/
+                # effective_weight facts to know which legs to sum, and AFTER
+                # sample_counters so it sees this pass's rx_bps/tx_bps rather than
+                # lagging them by one tick, the same ordering apply_auto_cost_class
+                # above already follows for the same reason (#41).
+                self._update_bond_shaper_rate()
+                self.sync_transport()
+                # In the TICK, not inside sync_transport, which returns early in route
+                # mode. Resolution health is exactly as interesting there - route mode
+                # is where the hijacked lookup was found - and gating it on the packet
+                # datapath left home_endpoint_private reading 0 forever, which is the
+                # same as no signal at all. Cached behind a TTL, so this is a dict
+                # lookup on all but one tick in five minutes.
+                self._resolve_home_ip()
+                self._sync_bootstrap_probe()
+                wd = getattr(self, "_resolver_watchdog", None)
+                if wd is not None:
+                    try:
+                        if wd.run_once(force=False):
+                            self.telemetry.emit_count("resolver_watchdog_restart", 1, [])
+                    except Exception:  # noqa: BLE001
+                        log.exception("resolver watchdog tick failed")
+                status = self.status_dict()
+                self.write_status_file(status)
+                self.telemetry.emit_status(status)
+        finally:
+            self._tick_station_cache = None
 
     def run(self, *, once: bool = False) -> None:
         self.prepare_dirs()

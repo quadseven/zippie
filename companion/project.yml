@@ -184,6 +184,12 @@ targets:
         # full Xcode build, not on `xcodegen generate`). Pinned explicitly so
         # it cannot silently run under a POSIX /bin/sh that rejects `${arr[@]}`.
         shell: /bin/bash
+        # The processed Info.plist is declared as an INPUT so the build system
+        # orders this phase after Info.plist processing. Without it the phase
+        # carried no dependency at all, and a parallel build could start it
+        # before the plist existed (seen on a hosted macOS runner, #538).
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
         # No declared outputs: this script does not produce a new artifact
         # xcodebuild's dependency analysis can key a cache on, it mutates the
         # Info.plist already inside the built product. Left to the default,

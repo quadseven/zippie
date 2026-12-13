@@ -21,9 +21,51 @@ TOKENS = json.loads((HERE / "tokens.json").read_text())
 BANNER = "GENERATED FROM design/tokens.json - DO NOT EDIT.\nRun design/generate.py after changing a token."
 
 
+TEXT_TOKENS = ("primary", "secondary", "tertiary", "live", "down")
+SURFACE_TOKENS = ("ground", "raised")
+MIN_TEXT_CONTRAST = 4.5
+
+
 def hex_to_rgb(h: str) -> tuple[float, float, float]:
     h = h.lstrip("#")
     return tuple(int(h[i : i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def relative_luminance(h: str) -> float:
+    """WCAG 2.2 relative luminance for an sRGB #RRGGBB color."""
+    lin = [
+        c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        for c in hex_to_rgb(h)
+    ]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def contrast_ratio(fg: str, bg: str) -> float:
+    """WCAG 2.2 contrast ratio between two #RRGGBB colors."""
+    la, lb = relative_luminance(fg), relative_luminance(bg)
+    lighter, darker = max(la, lb), min(la, lb)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def check_contrast(
+    tokens: dict = TOKENS,
+    min_ratio: float = MIN_TEXT_CONTRAST,
+) -> list[str]:
+    """Return human-readable failure lines for text tokens below min_ratio."""
+    colors = tokens["color"]
+    failures: list[str] = []
+    for theme in ("light", "dark"):
+        for text_name in TEXT_TOKENS:
+            fg = colors[text_name][theme]
+            for surface_name in SURFACE_TOKENS:
+                bg = colors[surface_name][theme]
+                ratio = contrast_ratio(fg, bg)
+                if ratio < min_ratio:
+                    failures.append(
+                        f"{theme} color.{text_name} ({fg}) on color.{surface_name} ({bg}): "
+                        f"{ratio:.2f}:1 < {min_ratio:.1f}:1"
+                    )
+    return failures
 
 
 def swift() -> str:
@@ -125,10 +167,16 @@ if __name__ == "__main__":
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(body)
         print(f"wrote {p.relative_to(HERE.parent)}")
-    if check and drift:
-        print("DRIFT - regenerate with design/generate.py:")
-        for d in drift:
-            print("  " + d)
-        sys.exit(1)
     if check:
-        print("tokens in sync")
+        contrast_failures = check_contrast()
+        if drift:
+            print("DRIFT - regenerate with design/generate.py:")
+            for d in drift:
+                print("  " + d)
+        if contrast_failures:
+            print("CONTRAST - text tokens below WCAG AA 4.5:1:")
+            for f in contrast_failures:
+                print("  " + f)
+        if drift or contrast_failures:
+            sys.exit(1)
+        print("tokens in sync and contrast OK")

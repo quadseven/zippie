@@ -228,11 +228,15 @@ func receiverWith(t *testing.T, fec FECConfig) (in *net.UDPConn, wg *net.UDPConn
 	tr, err = New(Config{
 		LocalBind:       &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
 		ReorderDeadline: 50 * time.Millisecond,
-		Roam:            true,
-		WGPeer:          wgConn.LocalAddr().(*net.UDPAddr),
-		Classifier:      DefaultClassifierConfig(),
-		Epoch:           42,
-		FEC:             fec,
+		// Keep NackDelay shorter than ReorderDeadline (matching production's
+		// 60ms vs 150ms ratio) so unrecovered gaps are NACKed before Tick
+		// abandons them and forgets their pending NACK entries.
+		NackDelay:  20 * time.Millisecond,
+		Roam:       true,
+		WGPeer:     wgConn.LocalAddr().(*net.UDPAddr),
+		Classifier: DefaultClassifierConfig(),
+		Epoch:      42,
+		FEC:        fec,
 	})
 	if err != nil {
 		t.Fatalf("transport: %v", err)
@@ -247,9 +251,9 @@ func receiverWith(t *testing.T, fec FECConfig) (in *net.UDPConn, wg *net.UDPConn
 	// on a laptop. A datagram the SOCKET drops looks exactly like a second loss
 	// in the group, which is the one thing FEC cannot repair - so give the leg
 	// room rather than measure the harness.
-	tr.mu.Lock()
+	tr.linkMu.RLock()
 	_ = tr.links[0].conn.SetReadBuffer(4 << 20)
-	tr.mu.Unlock()
+	tr.linkMu.RUnlock()
 	go tr.Run()
 
 	src, err := net.DialUDP("udp4", nil, legAddr)
@@ -272,8 +276,8 @@ func sendFrame(t *testing.T, in *net.UDPConn, f Frame) {
 }
 
 func nacksSent(tr *Transport) uint64 {
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	tr.rxMu.Lock()
+	defer tr.rxMu.Unlock()
 	return tr.nacks.NacksSent
 }
 

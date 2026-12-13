@@ -26,4 +26,6 @@ jobs:
       - name: Compare live devices with this checkout of main
         env:
           ZIPPIE_STATUS_URLS: ${{ secrets.ZIPPIE_STATUS_URLS }}
-        run: python3 scripts/check-device-drift.py
+        # --skip-unset: with the secret unset the run says so in a warning
+        # instead of failing as if a device had drifted.
+        run: python3 scripts/check-device-drift.py --skip-unset

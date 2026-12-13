@@ -1,5 +1,7 @@
 package zippie
 
+import "sync/atomic"
+
 // DefaultDuplicateMaxBytes is the size split between "interactive, duplicate
 // it" and "bulk, spray it".
 //
@@ -34,9 +36,9 @@ func DefaultClassifierConfig() ClassifierConfig {
 type Classifier struct {
 	cfg ClassifierConfig
 
-	Single     uint64
-	Sprayed    uint64
-	Duplicated uint64
+	Single     atomic.Uint64
+	Sprayed    atomic.Uint64
+	Duplicated atomic.Uint64
 }
 
 func NewClassifier(cfg ClassifierConfig) *Classifier { return &Classifier{cfg: cfg} }
@@ -46,20 +48,23 @@ func NewClassifier(cfg ClassifierConfig) *Classifier { return &Classifier{cfg: c
 // Sprayed and Duplicated. Renaming here rather than renaming the fields keeps
 // the Go code idiomatic and the wire compatible.
 func (c *Classifier) Stats() map[string]uint64 {
-	total := c.Single + c.Sprayed + c.Duplicated
+	single := c.Single.Load()
+	sprayed := c.Sprayed.Load()
+	duplicated := c.Duplicated.Load()
+	total := single + sprayed + duplicated
 	if total == 0 {
 		total = 1 // Python's `or 1`: an idle classifier reports 0%, not a panic
 	}
 	return map[string]uint64{
-		"single":    c.Single,
-		"spray":     c.Sprayed,
-		"duplicate": c.Duplicated,
+		"single":    single,
+		"spray":     sprayed,
+		"duplicate": duplicated,
 		// Round half UP. Python's round() is half-to-EVEN, so the two can differ
 		// by one point on an exact .5 (1 of 40 = 2.5% -> Python 2, here 3).
 		// Immaterial for a dashboard gauge, and not worth reimplementing
 		// banker's rounding to hide; noted so nobody reads a 1-point gap as a
 		// counting bug.
-		"duplicate_pct": (c.Duplicated*100 + total/2) / total,
+		"duplicate_pct": (duplicated*100 + total/2) / total,
 	}
 }
 
@@ -67,13 +72,13 @@ func (c *Classifier) Stats() map[string]uint64 {
 // currently usable.
 func (c *Classifier) ModeFor(size, pathsAvailable int) SendMode {
 	if pathsAvailable <= 1 {
-		c.Single++
+		c.Single.Add(1)
 		return ModeSingle
 	}
 	if c.cfg.DuplicateEnabled && (c.cfg.DuplicateAll || size <= c.cfg.DuplicateMaxBytes) {
-		c.Duplicated++
+		c.Duplicated.Add(1)
 		return ModeDuplicate
 	}
-	c.Sprayed++
+	c.Sprayed.Add(1)
 	return ModeSpray
 }

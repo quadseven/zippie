@@ -379,10 +379,10 @@ func TestAnAnsweredNackCarriesFlagRetransmitOnTheWire(t *testing.T) {
 		t.Fatalf("AddLink b: %v", err)
 	}
 
-	tr.mu.Lock()
+	tr.retxMu.Lock()
 	tr.retransmit.Record(99, []byte("payload"), 1) // originally sent on leg 1 (a)
-	tr.answerNackLocked(99)
-	tr.mu.Unlock()
+	tr.retxMu.Unlock()
+	tr.answerNack(99)
 
 	waitFor(t, "the resend to reach leg b", func() bool { return tapB.count() > 0 })
 	if tapA.count() != 0 {

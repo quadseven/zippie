@@ -189,13 +189,148 @@ func TestPacedLoopbackSurvivesSlowTravelReader(t *testing.T) {
 	if err := travel.local.SetReadBuffer(4096); err != nil {
 		t.Fatalf("travel receive buffer: %v", err)
 	}
-	travel.mu.Lock()
+	travel.linkMu.Lock()
 	unlocked := make(chan struct{})
 	defer func() { <-unlocked }()
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		travel.mu.Unlock()
+		travel.linkMu.Unlock()
 		close(unlocked)
 	}()
 	runPacedLoopback(t, src, sink, travel, home, 500, 1263)
+}
+
+// BenchmarkBidirectionalSealedFEC2Links measures bidirectional two-link traffic
+// with AuthRequire, AES-256-GCM sealing, and FEC enabled so mutex contention
+// can be profiled directly with -mutexprofile.
+func BenchmarkBidirectionalSealedFEC2Links(b *testing.B) {
+	ident := testSealedIdentity(b, 42)
+
+	homeWG, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		b.Fatalf("homeWG: %v", err)
+	}
+	defer homeWG.Close()
+	_ = homeWG.SetReadBuffer(4 << 20)
+	_ = homeWG.SetWriteBuffer(4 << 20)
+
+	travelWG, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		b.Fatalf("travelWG: %v", err)
+	}
+	defer travelWG.Close()
+	_ = travelWG.SetReadBuffer(4 << 20)
+	_ = travelWG.SetWriteBuffer(4 << 20)
+
+	homeAddr0 := freeUDPAddr(b)
+	homeAddr1 := freeUDPAddr(b)
+
+	home, err := New(Config{
+		Identity:        ident,
+		Auth:            AuthRequire,
+		LocalBind:       &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		ReorderDeadline: 250 * time.Millisecond,
+		Roam:            true,
+		WGPeer:          homeWG.LocalAddr().(*net.UDPAddr),
+		Classifier:      ClassifierConfig{DuplicateEnabled: false},
+		Epoch:           101,
+		FEC:             FECConfig{GroupSize: 4},
+	})
+	if err != nil {
+		b.Fatalf("home New: %v", err)
+	}
+	for id, addr := range []*net.UDPAddr{homeAddr0, homeAddr1} {
+		if err := home.AddLink(LinkEndpoint{
+			PathID: uint8(id), Name: fmt.Sprintf("wan%d", id), Remote: addr, Weight: 100, Listen: addr,
+		}); err != nil {
+			b.Fatalf("home AddLink %d: %v", id, err)
+		}
+	}
+
+	travel, err := New(Config{
+		Identity:        ident,
+		Auth:            AuthRequire,
+		LocalBind:       &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		ReorderDeadline: 250 * time.Millisecond,
+		WGPeer:          travelWG.LocalAddr().(*net.UDPAddr),
+		Classifier:      ClassifierConfig{DuplicateEnabled: false},
+		Epoch:           202,
+		FEC:             FECConfig{GroupSize: 4},
+	})
+	if err != nil {
+		b.Fatalf("travel New: %v", err)
+	}
+	for id, addr := range []*net.UDPAddr{homeAddr0, homeAddr1} {
+		if err := travel.AddLink(LinkEndpoint{
+			PathID: uint8(id), Name: fmt.Sprintf("leg%d", id), Remote: addr, Weight: 100,
+		}); err != nil {
+			b.Fatalf("travel AddLink %d: %v", id, err)
+		}
+	}
+
+	go travel.Run()
+	go home.Run()
+	defer func() {
+		travel.Close()
+		home.Close()
+	}()
+
+	// Prime roaming on both home links.
+	travel.SendKeepalives()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		home.linkMu.RLock()
+		ready := home.links[0].remote.Load() != nil && home.links[1].remote.Load() != nil
+		home.linkMu.RUnlock()
+		if ready {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stop := make(chan struct{})
+	drainDone := make(chan struct{}, 2)
+	drain := func(c *net.UDPConn) {
+		buf := make([]byte, 4096)
+		for {
+			_ = c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			_, _, _ = c.ReadFromUDP(buf)
+			select {
+			case <-stop:
+				drainDone <- struct{}{}
+				return
+			default:
+			}
+		}
+	}
+	go drain(homeWG)
+	go drain(travelWG)
+
+	payload := bytes.Repeat([]byte{0xab}, 1200)
+	travelLocal := travel.LocalAddr()
+	homeLocal := home.LocalAddr()
+	const packetsPerDir = 10000
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		done := make(chan struct{}, 2)
+		sendLoop := func(c *net.UDPConn, dst *net.UDPAddr) {
+			for p := 0; p < packetsPerDir; p++ {
+				_, _ = c.WriteToUDP(payload, dst)
+				if p%64 == 63 {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			done <- struct{}{}
+		}
+		go sendLoop(travelWG, travelLocal)
+		go sendLoop(homeWG, homeLocal)
+		<-done
+		<-done
+	}
+	b.StopTimer()
+
+	close(stop)
+	<-drainDone
+	<-drainDone
 }

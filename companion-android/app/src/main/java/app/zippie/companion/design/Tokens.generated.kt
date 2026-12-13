@@ -20,8 +20,8 @@ object Tok {
     val secondaryLight = Color(0xFF5C5F66)
     val secondaryDark = Color(0xFF9EA3AE)
     /** the quietest text; a reserve leg is not news */
-    val tertiaryLight = Color(0xFF8C8F99)
-    val tertiaryDark = Color(0xFF737882)
+    val tertiaryLight = Color(0xFF6E717A)
+    val tertiaryDark = Color(0xFF828792)
     /** hairlines, the structural device in place of cards */
     val ruleLight = Color(0xFFE0E0E0)
     val ruleDark = Color(0xFF333333)

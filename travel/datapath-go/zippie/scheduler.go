@@ -128,6 +128,25 @@ func (s *Scheduler) HealthyPaths(dst []uint8) []uint8 {
 	return dst
 }
 
+// carryingPaths appends the id of every healthy carrying path (weight > 0,
+// falling back to all healthy paths when all weights are zero) to dst, in the
+// order paths were added.
+func (s *Scheduler) carryingPaths(dst []uint8) []uint8 {
+	hasPositive := false
+	for i := range s.paths {
+		if s.paths[i].Healthy && s.paths[i].Weight > 0 {
+			hasPositive = true
+			break
+		}
+	}
+	for i := range s.paths {
+		if s.paths[i].Healthy && (!hasPositive || s.paths[i].Weight > 0) {
+			dst = append(dst, s.paths[i].PathID)
+		}
+	}
+	return dst
+}
+
 func (s *Scheduler) NextSeq() uint64 {
 	seq := s.seq
 	s.seq++
@@ -193,6 +212,25 @@ func (s *Scheduler) Select(mode SendMode) []uint8 {
 		}
 		return s.scratch
 	}
+}
+
+// Plan selects the target path IDs for mode, copies them into dst, and
+// allocates one sequence number if at least one path is available.
+//
+// Separating selection from framing lets callers release the scheduler lock
+// before running MAC/AEAD crypto, while copying into dst avoids aliasing
+// Scheduler.scratch across calls.
+func (s *Scheduler) Plan(mode SendMode, dst []uint8) (ids []uint8, seq uint64, flags uint8) {
+	targets := s.Select(mode)
+	if len(targets) == 0 {
+		return dst[:0], 0, 0
+	}
+	ids = append(dst[:0], targets...)
+	seq = s.NextSeq()
+	if len(ids) > 1 {
+		flags = FlagDuplicate
+	}
+	return ids, seq, flags
 }
 
 // Build frames one payload for every selected path, sharing ONE sequence

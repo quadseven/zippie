@@ -147,6 +147,10 @@ class LegRoster:
             }
             for path in paths
         }
+        # Per-interface wireless flag captured during match() from LinkInfo.is_wireless.
+        # Absent entries (e.g. direct test calls without match, or stubs that omit
+        # is_wireless) fall back to querying host.station_info.
+        self._iface_wireless: dict[str, bool] = {}
 
     def is_dynamic(self, name: str) -> bool:
         """True for a leg that announced itself rather than came from the file."""
@@ -273,8 +277,56 @@ class LegRoster:
             elif previous and not shadowed:
                 log.info("leg %s: no longer shadowing any uplink", path.name)
 
+    @staticmethod
+    def _bind_path(
+        path: PathRuntime,
+        chosen: Optional[net.LinkInfo],
+        relay: str,
+        used: set[str],
+        used_relays: set[str],
+    ) -> None:
+        if relay:
+            taken = relay in used_relays
+        else:
+            taken = chosen is not None and chosen.ifname in used
+        if chosen and chosen.has_v4 and not taken:
+            path.interface = chosen.ifname
+            # Recorded with the interface, from the SAME LinkInfo that was
+            # just matched, so the address can never describe a different
+            # interface than the one the leg ended up on (#258).
+            path.local_ip = chosen.ipv4
+            path.ssid = chosen.ssid
+            # Cleared on success, or a leg that recovered would keep
+            # explaining a failure it no longer has.
+            path.bind_error = None
+            if relay:
+                used_relays.add(relay)
+            else:
+                used.add(chosen.ifname)
+        else:
+            path.interface = None
+            # Cleared with the interface. A stale address would keep a leg
+            # dialling a site-specific home address after it left that site.
+            path.local_ip = None
+            # RECORDED UNCONDITIONALLY, not only while the leg is UP. The
+            # probe sets DOWN for exactly this case, so gating on state
+            # meant the accurate reason survived one tick and every tick
+            # afterwards reported the generic one - which is why the live
+            # router showed the wrong message steadily rather than
+            # flickering (#45).
+            path.bind_error = (
+                "another leg already relays through this phone"
+                if relay and taken
+                else "no matching uplink interface"
+            )
+            if path.state != PathState.DOWN:
+                path.last_error = path.bind_error
+
     def match(self, paths: list[PathRuntime]) -> None:
         links = self.host.list_links()
+        self._iface_wireless = {
+            link.ifname: bool(link.is_wireless) for link in links if hasattr(link, "is_wireless")
+        }
         by_iface = {link.ifname: link for link in links}
         by_ssid: dict[str, list] = {}
         for link in links:
@@ -308,42 +360,7 @@ class LegRoster:
             chosen = self._resolve_match(
                 path.config.match, links, by_iface, by_ssid, used, gateways
             )
-            if relay:
-                taken = relay in used_relays
-            else:
-                taken = chosen is not None and chosen.ifname in used
-            if chosen and chosen.has_v4 and not taken:
-                path.interface = chosen.ifname
-                # Recorded with the interface, from the SAME LinkInfo that was
-                # just matched, so the address can never describe a different
-                # interface than the one the leg ended up on (#258).
-                path.local_ip = chosen.ipv4
-                path.ssid = chosen.ssid
-                # Cleared on success, or a leg that recovered would keep
-                # explaining a failure it no longer has.
-                path.bind_error = None
-                if relay:
-                    used_relays.add(relay)
-                else:
-                    used.add(chosen.ifname)
-            else:
-                path.interface = None
-                # Cleared with the interface. A stale address would keep a leg
-                # dialling a site-specific home address after it left that site.
-                path.local_ip = None
-                # RECORDED UNCONDITIONALLY, not only while the leg is UP. The
-                # probe sets DOWN for exactly this case, so gating on state
-                # meant the accurate reason survived one tick and every tick
-                # afterwards reported the generic one - which is why the live
-                # router showed the wrong message steadily rather than
-                # flickering (#45).
-                path.bind_error = (
-                    "another leg already relays through this phone"
-                    if relay and taken
-                    else "no matching uplink interface"
-                )
-                if path.state != PathState.DOWN:
-                    path.last_error = path.bind_error
+            self._bind_path(path, chosen, relay, used, used_relays)
 
         # AFTER the loop, because "unclaimed" is only knowable once every leg
         # has had its turn. Computed mid-loop, a link that a LATER leg legally
@@ -351,7 +368,30 @@ class LegRoster:
         # correctly, and would train the reader to ignore the warning.
         self._flag_shadowed_uplinks(paths, links, used)
 
-    def apply_auto_labels(self, paths: list[PathRuntime]) -> None:
+    def _station_lookup(
+        self,
+        station_cache: Optional[dict[str, Optional[wifi_uci.StationInfo]]] = None,
+    ) -> StationLookup:
+        """Per-pass station_info lookup that skips known non-wireless links and caches results."""
+        cache: dict[str, Optional[wifi_uci.StationInfo]] = (
+            station_cache if station_cache is not None else {}
+        )
+
+        def lookup(iface: str) -> Optional[wifi_uci.StationInfo]:
+            if self._iface_wireless.get(iface) is False:
+                return None
+            if iface not in cache:
+                cache[iface] = self.host.station_info(iface)
+            return cache[iface]
+
+        return lookup
+
+    def apply_auto_labels(
+        self,
+        paths: list[PathRuntime],
+        *,
+        station_cache: Optional[dict[str, Optional[wifi_uci.StationInfo]]] = None,
+    ) -> None:
         """Repeater legs label themselves from the live SSID (#153).
 
         `hotspot` in zippie.toml is labelled "Phone hotspot" - a static
@@ -400,8 +440,9 @@ class LegRoster:
         parse of a live, quoted, cross-checked ESSID line.
         """
         overrides = self._overrides()
+        lookup = self._station_lookup(station_cache)
         for path in paths:
-            path.auto_label = self._compute_auto_label(path, overrides, self.host.station_info)
+            path.auto_label = self._compute_auto_label(path, overrides, lookup)
 
     @staticmethod
     def _compute_auto_label(
@@ -416,7 +457,12 @@ class LegRoster:
             return None
         return f"Wi-Fi Repeater - {info.ssid}"
 
-    def apply_auto_cost_class(self, paths: list[PathRuntime]) -> None:
+    def apply_auto_cost_class(
+        self,
+        paths: list[PathRuntime],
+        *,
+        station_cache: Optional[dict[str, Optional[wifi_uci.StationInfo]]] = None,
+    ) -> None:
         """Repeater legs cost themselves from the live SSID (#25).
 
         The same shape as apply_auto_labels, and RUN in the same tick, right
@@ -459,10 +505,9 @@ class LegRoster:
         the association that justified it is worse than no value.
         """
         overrides = self._overrides()
+        lookup = self._station_lookup(station_cache)
         for path in paths:
-            path.auto_cost_class = self._compute_auto_cost_class(
-                path, overrides, self.host.station_info
-            )
+            path.auto_cost_class = self._compute_auto_cost_class(path, overrides, lookup)
 
     @staticmethod
     def _compute_auto_cost_class(

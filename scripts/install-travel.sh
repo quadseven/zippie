@@ -22,9 +22,7 @@ python3 -m venv "${VENV}"
 "${VENV}/bin/pip" install "${REPO_ROOT}/travel/bond-agent"
 
 install -d /etc/zippie /var/lib/zippie /run/zippie
-if [[ ! -f /etc/zippie/zippie.toml ]]; then
-  install -m 0644 "${REPO_ROOT}/configs/examples/zippie.toml" /etc/zippie/zippie.toml
-fi
+install -m 0644 "${REPO_ROOT}/configs/examples/zippie.toml" /etc/zippie/zippie.toml.example
 if [[ ! -f /etc/zippie/wifi-secrets.json ]]; then
   install -m 0600 "${REPO_ROOT}/configs/examples/wifi-secrets.json" /etc/zippie/wifi-secrets.json
   echo "EDIT /etc/zippie/wifi-secrets.json with real Wi-Fi PSKs"

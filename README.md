@@ -2,7 +2,7 @@
 
 Self-hosted multipath internet bonding that exits at your own home uplink.
 
-Last checked against the code: 2026-11-01.
+Last checked against the code: 2026-12-12.
 
 Zippie spreads traffic across every link a traveling household has, such as
 Starlink, hotel ethernet, repeated wifi and phones, and reassembles it at one
@@ -26,18 +26,22 @@ Ubuntu at home, Raspberry Pi OS or Debian on the road. Unverified: neither
 installer was run for this check, and the live exit does not use them.
 
 ```bash
+# Home server: forward UDP 51820-51823 at the home gateway.
 git clone https://github.com/quadseven/zippie && cd zippie
-
-# Home server. Forward UDP 51820 at the home gateway.
 sudo scripts/install-home.sh
 sudo zippie-home init --public-endpoint home.example.com
-sudo zippie-home up
+sudo systemctl enable --now zippie-home
 sudo zippie-home add-client travel-pi
+# Copy /var/lib/zippie-home/clients/travel-pi.client.json to the travel host.
 
-# Travel client
+# Travel client: clone on the travel host, import, configure, and enable.
+git clone https://github.com/quadseven/zippie && cd zippie
 sudo scripts/install-travel.sh
 sudo zippie import /path/to/travel-pi.client.json
-sudo zippie up
+# Edit SSIDs in /etc/zippie/zippie.toml and PSKs in /etc/zippie/wifi-secrets.json.
+sudo systemctl enable --now zippie
+# Open the loopback-only dashboard over SSH:
+# ssh -N -L 8787:127.0.0.1:8787 <user>@<travel-host>
 ```
 
 The GL-MT3000 is the primary target. See
@@ -58,14 +62,16 @@ flowchart LR
 The agent in `travel/bond-agent/` watches each leg and sends packets across
 them. WireGuard encrypts once, above the bond; the home end reorders packets,
 recovers losses and passes them to its WireGuard server. It uses Noise_IK.
-Keys live in `/var/lib/zippie/`. [ARCHITECTURE.md](ARCHITECTURE.md) follows one
-packet end to end.
+WireGuard keys live in `/etc/zippie/keys.json` and runtime state lives in
+`/var/lib/zippie/`. [ARCHITECTURE.md](ARCHITECTURE.md) follows one packet end
+to end.
 
 `prefer` mode (default) uses one path and `aggregate` mode uses all healthy
 ones; the live router runs aggregate. See
 [docs/path-selection.md](docs/path-selection.md).
 [docs/openmptcprouter.md](docs/openmptcprouter.md) covers the optional
-OpenMPTCProuter route. The agent serves the dashboard on `:8787/`.
+OpenMPTCProuter route. The agent binds the dashboard loopback-only on
+`http://127.0.0.1:8787/`, reached over an SSH tunnel.
 
 ## Run and test locally
 
@@ -79,8 +85,7 @@ reads the same URLs from `ZIPPIE_STATUS_URLS`.
 ## How to test
 
 These are the core pull request checks, from the repo root. AGENTS.md lists the
-rest. On macOS, 14 `test_transport.py` tests fail because Python there has no
-`SO_BINDTODEVICE`; CI runs Linux and is the judge.
+rest. They pass on macOS too; CI runs Linux and is the judge.
 
 ```bash
 uvx ruff@0.15.10 check . && uvx ruff@0.15.10 format --check .
@@ -119,8 +124,8 @@ USB-C power for phones ([why](docs/hardware.md#powering-phone-legs)).
 - Deployed, no client yet: `zippie-clienthome`, running beside `zippie-home`
   since 2026-12-01 with one test client; phone clients come with #138.
 - Retired: the Fleet MDM (2026-10-16; `fleet/` is history) and the UniFi UTR as
-  primary target. Failing on `main` on 2026-11-01: the nightly device drift
-  check and the last agent test run. Cause unverified.
+  primary target. The nightly device drift check and the agent tests were
+  green on `main` on 2026-12-12.
 
 Open work: [goal issue](https://github.com/quadseven/zippie/issues/205).
 Measurements: [docs/state-of-play.md](docs/state-of-play.md). Conventions:
@@ -142,8 +147,8 @@ uploads to Google Play, so a Play release is a manual console upload.
 
 ## Contributing
 
-Changes land through a pull request. `zippie datapath go test` and
-`Grug - Chief` are the required checks; review by `grug-tribe[bot]` and the leak
+Changes land through a pull request. `zippie datapath go test`,
+`android verdict` and `Grug - Chief` are the required checks; review by `grug-tribe[bot]` and the leak
 scan also run. Read [AGENTS.md](AGENTS.md) first: this repository is public,
 and the router's only uplink is the bond itself.
 

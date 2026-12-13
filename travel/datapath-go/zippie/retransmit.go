@@ -30,6 +30,19 @@ type NackTracker struct {
 	maxDelay time.Duration
 	pending  map[uint64]time.Time
 	asked    map[uint64]struct{}
+	// Sequence min-heap for O(1) non-expiring and O((k + stale) log N)
+	// expiring ForgetBefore without scanning pending. Lazy-deleted: Resolve
+	// leaves stale entries in place, and empty/reset/reanchor clear the slice.
+	seqHeap []uint64
+	// Indexed queues for O(1) amortized Due and NextDeadline:
+	//   delayQueue:    FIFO of newly noted gaps waiting for delay
+	//   gatedHeap:     sequence min-heap of gaps past delay held by progressGate
+	//   maxDelayQueue: FIFO of gate-held gaps waiting for maxDelay
+	delayQueue    []gapEntry
+	delayHead     int
+	gatedHeap     []uint64
+	maxDelayQueue []gapEntry
+	maxDelayHead  int
 
 	// How far ForgetBefore has already purged. Purging is idempotent, and
 	// while a gap is open the stream does not move, so the unguarded version
@@ -70,6 +83,11 @@ type legMark struct {
 	since time.Time
 }
 
+type gapEntry struct {
+	seq   uint64
+	since time.Time
+}
+
 // NewNackTracker builds a tracker whose floor is delay and whose ceiling on
 // how long a gap may be held waiting for leg evidence is maxDelay.
 //
@@ -84,9 +102,13 @@ func NewNackTracker(delay, maxDelay time.Duration) *NackTracker {
 	return &NackTracker{
 		delay:    delay,
 		maxDelay: maxDelay,
-		pending:  make(map[uint64]time.Time, 256),
-		asked:    make(map[uint64]struct{}, 256),
-		legSeq:   make(map[uint8]uint64, 4),
+		pending:       make(map[uint64]time.Time, 256),
+		asked:         make(map[uint64]struct{}, 256),
+		seqHeap:       make([]uint64, 0, 256),
+		delayQueue:    make([]gapEntry, 0, 256),
+		gatedHeap:     make([]uint64, 0, 256),
+		maxDelayQueue: make([]gapEntry, 0, 256),
+		legSeq:        make(map[uint8]uint64, 4),
 		legWatch: make(map[uint8]legMark, 4),
 		now:      time.Now,
 	}
@@ -97,7 +119,76 @@ func (n *NackTracker) NoteGap(missing []uint64) {
 	for _, s := range missing {
 		if _, exists := n.pending[s]; !exists {
 			n.pending[s] = now
+			n.seqHeap = heapPushUint64(n.seqHeap, s)
+			n.delayQueue = append(n.delayQueue, gapEntry{seq: s, since: now})
 		}
+	}
+}
+
+func (n *NackTracker) clearIndexes() {
+	n.seqHeap = n.seqHeap[:0]
+	n.delayQueue = n.delayQueue[:0]
+	n.delayHead = 0
+	n.gatedHeap = n.gatedHeap[:0]
+	n.maxDelayQueue = n.maxDelayQueue[:0]
+	n.maxDelayHead = 0
+}
+
+func (n *NackTracker) isUnaskedPending(seq uint64) bool {
+	if _, ok := n.pending[seq]; !ok {
+		return false
+	}
+	_, asked := n.asked[seq]
+	return !asked
+}
+
+func heapPushUint64(h []uint64, v uint64) []uint64 {
+	h = append(h, v)
+	i := len(h) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if h[parent] <= h[i] {
+			break
+		}
+		h[parent], h[i] = h[i], h[parent]
+		i = parent
+	}
+	return h
+}
+
+func heapSiftDownUint64(h []uint64, i int) {
+	n := len(h)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && h[right] < h[left] {
+			smallest = right
+		}
+		if h[i] <= h[smallest] {
+			break
+		}
+		h[i], h[smallest] = h[smallest], h[i]
+		i = smallest
+	}
+}
+
+func heapPopUint64(h []uint64) ([]uint64, uint64) {
+	min := h[0]
+	last := len(h) - 1
+	h[0] = h[last]
+	h = h[:last]
+	if len(h) > 0 {
+		heapSiftDownUint64(h, 0)
+	}
+	return h, min
+}
+
+func heapifyUint64(h []uint64) {
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		heapSiftDownUint64(h, i)
 	}
 }
 
@@ -120,6 +211,11 @@ func (n *NackTracker) Resolve(seq uint64, pathID uint8, provesLeg bool) {
 	}
 	delete(n.pending, seq)
 	delete(n.asked, seq)
+	if len(n.pending) == 0 {
+		n.clearIndexes()
+	} else {
+		n.maybeCompactIndexes()
+	}
 	if provesLeg {
 		// MONOTONE, and never conditioned on whether this sequence had
 		// already been asked for. A leg slower than delay has every one of
@@ -164,6 +260,154 @@ func (n *NackTracker) progressGate(now time.Time) (uint64, bool) {
 	return lowest, have
 }
 
+// maybeCompactIndexes bounds lazy-deleted stale entries across all queues and
+// heaps whenever stale entries outnumber live pending gaps.
+func (n *NackTracker) maybeCompactIndexes() {
+	live := len(n.pending)
+	const minCompact = 512
+	if len(n.seqHeap) > 2*live && len(n.seqHeap) > minCompact {
+		dst := 0
+		for _, s := range n.seqHeap {
+			if _, ok := n.pending[s]; ok {
+				n.seqHeap[dst] = s
+				dst++
+			}
+		}
+		n.seqHeap = n.seqHeap[:dst]
+		heapifyUint64(n.seqHeap)
+	}
+	if len(n.gatedHeap) > 2*live && len(n.gatedHeap) > minCompact {
+		dst := 0
+		for _, s := range n.gatedHeap {
+			if n.isUnaskedPending(s) {
+				n.gatedHeap[dst] = s
+				dst++
+			}
+		}
+		n.gatedHeap = n.gatedHeap[:dst]
+		heapifyUint64(n.gatedHeap)
+	}
+	if len(n.delayQueue)-n.delayHead > 2*live && len(n.delayQueue) > minCompact {
+		n.delayQueue = n.compactGapQueue(n.delayQueue, n.delayHead)
+		n.delayHead = 0
+	}
+	if len(n.maxDelayQueue)-n.maxDelayHead > 2*live && len(n.maxDelayQueue) > minCompact {
+		n.maxDelayQueue = n.compactGapQueue(n.maxDelayQueue, n.maxDelayHead)
+		n.maxDelayHead = 0
+	}
+}
+
+func (n *NackTracker) compactGapQueue(q []gapEntry, head int) []gapEntry {
+	dst := 0
+	for i := head; i < len(q); i++ {
+		if n.isUnaskedPending(q[i].seq) {
+			q[dst] = q[i]
+			dst++
+		}
+	}
+	return q[:dst]
+}
+
+func (n *NackTracker) pruneGapHead(q []gapEntry, head int) ([]gapEntry, int, gapEntry, bool) {
+	for head < len(q) {
+		e := q[head]
+		if n.isUnaskedPending(e.seq) {
+			if head > 256 && head*2 >= len(q) {
+				k := copy(q, q[head:])
+				q = q[:k]
+				head = 0
+			}
+			return q, head, e, true
+		}
+		head++
+	}
+	return q[:0], 0, gapEntry{}, false
+}
+
+func (n *NackTracker) pruneGatedHead() (uint64, bool) {
+	for len(n.gatedHeap) > 0 {
+		s := n.gatedHeap[0]
+		if n.isUnaskedPending(s) {
+			return s, true
+		}
+		n.gatedHeap, _ = heapPopUint64(n.gatedHeap)
+	}
+	return 0, false
+}
+
+// NextDeadline returns the earliest time at which Due will emit a NACK (across
+// delay expiry, maxDelay expiry, and active legWatch stalls), or false when no
+// unasked gaps remain pending.
+func (n *NackTracker) NextDeadline() (time.Time, bool) {
+	if len(n.pending) == 0 || len(n.pending) == len(n.asked) {
+		return time.Time{}, false
+	}
+	var earliest time.Time
+	have := false
+	consider := func(t time.Time) {
+		if !have || t.Before(earliest) {
+			earliest, have = t, true
+		}
+	}
+
+	var e gapEntry
+	var ok bool
+	n.delayQueue, n.delayHead, e, ok = n.pruneGapHead(n.delayQueue, n.delayHead)
+	if ok {
+		consider(e.since.Add(n.delay))
+	}
+
+	n.maxDelayQueue, n.maxDelayHead, e, ok = n.pruneGapHead(n.maxDelayQueue, n.maxDelayHead)
+	if ok {
+		consider(e.since.Add(n.maxDelay))
+	}
+
+	if minSeq, hasGated := n.pruneGatedHead(); hasGated {
+		if d, hasD := n.nextGatedDeadline(minSeq); hasD {
+			consider(d)
+		}
+	}
+
+	return earliest, have
+}
+
+// nextGatedDeadline returns when the lowest gate-held sequence can unblock via
+// progressGate (either immediately if the gate already moved past minSeq, or
+// when a stalled leg drops out of legWatch after maxDelay).
+func (n *NackTracker) nextGatedDeadline(minSeq uint64) (time.Time, bool) {
+	now := n.now()
+	var gate uint64
+	haveGate := false
+	var earliestStall time.Time
+	haveStall := false
+	for pathID, seq := range n.legSeq {
+		mark, seen := n.legWatch[pathID]
+		if seen && mark.seq == seq {
+			if now.Sub(mark.since) > n.maxDelay {
+				continue
+			}
+			if seq <= minSeq {
+				stallAt := mark.since.Add(n.maxDelay + time.Nanosecond)
+				if !haveStall || stallAt.Before(earliestStall) {
+					earliestStall, haveStall = stallAt, true
+				}
+			}
+		} else if seq <= minSeq {
+			stallAt := now.Add(n.maxDelay + time.Nanosecond)
+			if !haveStall || stallAt.Before(earliestStall) {
+				earliestStall, haveStall = stallAt, true
+			}
+		}
+		if !haveGate || seq < gate {
+			gate, haveGate = seq, true
+		}
+	}
+	if !haveGate || gate > minSeq {
+		return now, true
+	}
+	return earliestStall, haveStall
+}
+
 // Due appends sequences that have been missing long enough to be worth asking
 // for, and marks them asked so they are not requested twice. Returned in
 // sequence order, for a deterministic read from callers and tests alike.
@@ -173,27 +417,56 @@ func (n *NackTracker) progressGate(now time.Time) (uint64, bool) {
 // for THEN, or must wait until n.maxDelay because some leg still in play has
 // not yet proven it moved past it. See progressGate.
 func (n *NackTracker) Due(out []uint64) []uint64 {
+	if len(n.pending) == 0 || len(n.pending) == len(n.asked) {
+		return out
+	}
 	now := n.now()
 	var gate uint64
 	haveGate, gateComputed := false, false
-	for seq, since := range n.pending {
-		if _, already := n.asked[seq]; already {
-			continue
-		}
-		age := now.Sub(since)
-		if age < n.delay {
-			continue
-		}
+	ensureGate := func() {
 		if !gateComputed {
 			// Once per call, and only once anything has cleared the floor: a
 			// quiet bond never reaches this at all.
 			gate, haveGate = n.progressGate(now)
 			gateComputed = true
 		}
-		if haveGate && gate <= seq {
+	}
+
+	out = n.drainDelayQueue(now, ensureGate, &gate, &haveGate, out)
+	out = n.drainGatedHeap(ensureGate, &gate, &haveGate, out)
+	out = n.drainMaxDelayQueue(now, out)
+
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	}
+	return out
+}
+
+func (n *NackTracker) drainDelayQueue(
+	now time.Time,
+	ensureGate func(),
+	gate *uint64,
+	haveGate *bool,
+	out []uint64,
+) []uint64 {
+	for n.delayHead < len(n.delayQueue) {
+		e := n.delayQueue[n.delayHead]
+		if !n.isUnaskedPending(e.seq) {
+			n.delayHead++
+			continue
+		}
+		age := now.Sub(e.since)
+		if age < n.delay {
+			break
+		}
+		n.delayHead++
+		ensureGate()
+		if *haveGate && *gate <= e.seq {
 			if age < n.maxDelay {
 				// Some leg still in play could genuinely be carrying it.
 				// Waiting is free and asking is not.
+				n.gatedHeap = heapPushUint64(n.gatedHeap, e.seq)
+				n.maxDelayQueue = append(n.maxDelayQueue, e)
 				continue
 			}
 			// Out of time rather than out of doubt: held any longer, an
@@ -201,11 +474,73 @@ func (n *NackTracker) Due(out []uint64) []uint64 {
 			// on the gap, which is a frame bought for nothing.
 			n.Capped++
 		}
-		n.asked[seq] = struct{}{}
+		n.asked[e.seq] = struct{}{}
 		n.NacksSent++
-		out = append(out, seq)
+		out = append(out, e.seq)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	if n.delayHead == len(n.delayQueue) {
+		n.delayQueue = n.delayQueue[:0]
+		n.delayHead = 0
+	} else if n.delayHead > 256 && n.delayHead*2 >= len(n.delayQueue) {
+		k := copy(n.delayQueue, n.delayQueue[n.delayHead:])
+		n.delayQueue = n.delayQueue[:k]
+		n.delayHead = 0
+	}
+	return out
+}
+
+func (n *NackTracker) drainGatedHeap(
+	ensureGate func(),
+	gate *uint64,
+	haveGate *bool,
+	out []uint64,
+) []uint64 {
+	for len(n.gatedHeap) > 0 {
+		s := n.gatedHeap[0]
+		if !n.isUnaskedPending(s) {
+			n.gatedHeap, _ = heapPopUint64(n.gatedHeap)
+			continue
+		}
+		ensureGate()
+		if *haveGate && *gate <= s {
+			break
+		}
+		n.gatedHeap, _ = heapPopUint64(n.gatedHeap)
+		n.asked[s] = struct{}{}
+		n.NacksSent++
+		out = append(out, s)
+	}
+	if len(n.gatedHeap) == 0 {
+		n.maxDelayQueue = n.maxDelayQueue[:0]
+		n.maxDelayHead = 0
+	}
+	return out
+}
+
+func (n *NackTracker) drainMaxDelayQueue(now time.Time, out []uint64) []uint64 {
+	for n.maxDelayHead < len(n.maxDelayQueue) {
+		e := n.maxDelayQueue[n.maxDelayHead]
+		if !n.isUnaskedPending(e.seq) {
+			n.maxDelayHead++
+			continue
+		}
+		if now.Sub(e.since) < n.maxDelay {
+			break
+		}
+		n.maxDelayHead++
+		n.Capped++
+		n.asked[e.seq] = struct{}{}
+		n.NacksSent++
+		out = append(out, e.seq)
+	}
+	if n.maxDelayHead == len(n.maxDelayQueue) {
+		n.maxDelayQueue = n.maxDelayQueue[:0]
+		n.maxDelayHead = 0
+	} else if n.maxDelayHead > 256 && n.maxDelayHead*2 >= len(n.maxDelayQueue) {
+		k := copy(n.maxDelayQueue, n.maxDelayQueue[n.maxDelayHead:])
+		n.maxDelayQueue = n.maxDelayQueue[:k]
+		n.maxDelayHead = 0
+	}
 	return out
 }
 
@@ -221,6 +556,7 @@ func (n *NackTracker) ForgetBefore(seq uint64) {
 	if seq < n.forgottenBelow {
 		n.pending = make(map[uint64]time.Time, 256)
 		n.asked = make(map[uint64]struct{}, 256)
+		n.clearIndexes()
 		now := n.now()
 		for pathID := range n.legSeq {
 			n.legSeq[pathID] = seq
@@ -229,15 +565,25 @@ func (n *NackTracker) ForgetBefore(seq uint64) {
 		n.forgottenBelow = seq
 		return
 	}
+	if len(n.pending) == 0 {
+		n.clearIndexes()
+		n.forgottenBelow = seq
+		return
+	}
 	if seq == n.forgottenBelow {
 		return
 	}
-	for s := range n.pending {
-		if s < seq {
+	for len(n.seqHeap) > 0 && n.seqHeap[0] < seq {
+		var s uint64
+		n.seqHeap, s = heapPopUint64(n.seqHeap)
+		if _, ok := n.pending[s]; ok {
 			delete(n.pending, s)
 			delete(n.asked, s)
 			n.Abandoned++
 		}
+	}
+	if len(n.pending) == 0 {
+		n.clearIndexes()
 	}
 	n.forgottenBelow = seq
 }
@@ -250,6 +596,7 @@ func (n *NackTracker) ForgetBefore(seq uint64) {
 func (n *NackTracker) ResetStream() {
 	n.pending = make(map[uint64]time.Time, 256)
 	n.asked = make(map[uint64]struct{}, 256)
+	n.clearIndexes()
 	n.forgottenBelow = 0
 	n.legSeq = make(map[uint8]uint64, 4)
 	n.legWatch = make(map[uint8]legMark, 4)
@@ -270,6 +617,27 @@ func pushAndTrack(r *Reassembler, n *NackTracker, f Frame, out [][]byte) [][]byt
 	}
 	n.ForgetBefore(r.nextSeq)
 	return out
+}
+
+// pushAndTrackWithWake runs pushAndTrack and reports whether the event-driven
+// deadline timer should be woken (a gap opened, a pending NACK was added, or a
+// leg's forward-progress mark advanced while gaps remain pending).
+func pushAndTrackWithWake(r *Reassembler, n *NackTracker, f Frame, out [][]byte) ([][]byte, bool) {
+	prevBuffered := r.Buffered()
+	prevPending := n.Pending()
+	var prevLegSeq uint64
+	var hadLegSeq bool
+	if !f.IsRetransmit() {
+		prevLegSeq, hadLegSeq = n.legSeq[f.PathID]
+	}
+	out = pushAndTrack(r, n, f, out)
+	curBuffered := r.Buffered()
+	curPending := n.Pending()
+	legAdvanced := !f.IsRetransmit() && (!hadLegSeq || n.legSeq[f.PathID] > prevLegSeq)
+	needWake := (prevBuffered == 0 && curBuffered > 0) ||
+		curPending > prevPending ||
+		(legAdvanced && curPending > 0)
+	return out, needWake
 }
 
 // RetransmitStats mirrors the Python counters.
