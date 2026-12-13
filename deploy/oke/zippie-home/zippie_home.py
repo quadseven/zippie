@@ -659,33 +659,39 @@ def cmd_add_client(args: argparse.Namespace) -> int:
     return 0
 
 
-def _drop_peers(text: str, public_keys: set[str]) -> tuple[str, int]:
-    """Remove every [Peer] block whose PublicKey is in public_keys.
+def _peer_blocks(text: str) -> list[tuple[int, int, str | None, str | None]]:
+    """Each [Peer] block as (first line, end line, PublicKey, client name).
 
-    A block runs from its `# client:` comment (when it has one) or its
-    `[Peer]` line to the line before the next marker. Matching is by key, not
-    by comment, because a peer added by hand may carry no comment at all.
+    A block runs from its `# client:<name>/<path>` comment (when it has one) or
+    its `[Peer]` line to the line before the next block. The client name is
+    None for a block with no comment, such as a peer added by hand.
     """
     lines = text.splitlines(keepends=True)
     starts = [i for i, line in enumerate(lines) if line.lstrip().startswith("[Peer]")]
-    keep = [True] * len(lines)
-    dropped = 0
+    blocks = []
     for n, start in enumerate(starts):
         end = starts[n + 1] if n + 1 < len(starts) else len(lines)
-        # Pull a comment line directly above into this block, and push the next
-        # block's comment out of it.
         if n + 1 < len(starts) and lines[end - 1].lstrip().startswith("# client:"):
             end -= 1
-        head = (
-            start - 1
-            if start > 0 and lines[start - 1].lstrip().startswith("# client:")
-            else start
-        )
+        head, name = start, None
+        if start > 0 and lines[start - 1].lstrip().startswith("# client:"):
+            head = start - 1
+            name = lines[head].strip().removeprefix("# client:").split("/", 1)[0]
         key = None
         for line in lines[start:end]:
-            name, _, value = line.partition("=")
-            if name.strip() == "PublicKey":
+            field, _, value = line.partition("=")
+            if field.strip() == "PublicKey":
                 key = value.strip()
+        blocks.append((head, end, key, name))
+    return blocks
+
+
+def _drop_peers(text: str, public_keys: set[str]) -> tuple[str, int]:
+    """Remove every [Peer] block whose PublicKey is in public_keys."""
+    lines = text.splitlines(keepends=True)
+    keep = [True] * len(lines)
+    dropped = 0
+    for head, end, key, _ in _peer_blocks(text):
         if key in public_keys:
             dropped += 1
             for i in range(head, end):
@@ -694,13 +700,25 @@ def _drop_peers(text: str, public_keys: set[str]) -> tuple[str, int]:
     return out.rstrip("\n") + "\n", dropped
 
 
+def _iface_up() -> bool:
+    return Path("/sys/class/net/pb-home0").exists()
+
+
+def _live_peers() -> set[str]:
+    out = run(["wg", "show", "pb-home0", "peers"], check=True).stdout
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
 def cmd_revoke_client(args: argparse.Namespace) -> int:
     """Revoke clients: their peers stop being accepted, now and after a restart.
 
-    For each name, every path's public key from server.json is removed from
-    pb-home0.conf and from the running interface, the client leaves
-    server.json, and its saved bundle is deleted. Keys are never printed. A
-    revoked device can only come back through a new add-client.
+    The keys revoked are every path key server.json lists for each name AND
+    every key in pb-home0.conf under a `# client:<name>/` comment, because
+    `add-client --force` overwrites the server.json entry while leaving the
+    earlier peers in the conf. Each is removed from pb-home0.conf and from the
+    running interface, which is then read back; the client leaves server.json
+    and its saved bundle is deleted. Keys are never printed. A revoked device
+    can only come back through a new add-client.
     """
     ensure_root()
     meta_path, meta = _load_meta()
@@ -711,19 +729,29 @@ def cmd_revoke_client(args: argparse.Namespace) -> int:
     keys = {p["public_key"] for n in args.names for p in clients[n]["paths"]}
 
     wg_path = wg_dir() / "pb-home0.conf"
+    text = wg_path.read_text(encoding="utf-8") if wg_path.is_file() else ""
+    keys |= {k for _, _, k, name in _peer_blocks(text) if name in args.names and k}
+
+    live_iface = _iface_up()
+    if live_iface and not which("wg"):
+        sys.exit(
+            "pb-home0 is up but `wg` is missing, so the running peers cannot be removed. Nothing has been changed."
+        )
+
     dropped = 0
     if wg_path.is_file():
-        new, dropped = _drop_peers(wg_path.read_text(encoding="utf-8"), keys)
+        new, dropped = _drop_peers(text, keys)
         tmp = wg_path.with_name(wg_path.name + ".tmp")
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new)
         os.replace(tmp, wg_path)
-    live = 0
-    if which("wg") and Path("/sys/class/net/pb-home0").exists():
+    if live_iface:
         for key in sorted(keys):
-            run(["wg", "set", "pb-home0", "peer", key, "remove"], check=False)
-            live += 1
+            run(["wg", "set", "pb-home0", "peer", key, "remove"], check=True)
+        still = keys & _live_peers()
+        if still:
+            sys.exit(f"{len(still)} revoked peer(s) are still on the running pb-home0")
 
     for n in args.names:
         del clients[n]
@@ -732,17 +760,12 @@ def cmd_revoke_client(args: argparse.Namespace) -> int:
             bundle.unlink()
     save_json(meta_path, meta)
 
-    left = (
-        _drop_peers(wg_path.read_text(encoding="utf-8"), keys)[1]
-        if wg_path.is_file()
-        else 0
-    )
-    if left:
-        sys.exit(f"{left} revoked peer(s) are still in {wg_path}")
+    if wg_path.is_file() and _drop_peers(wg_path.read_text(encoding="utf-8"), keys)[1]:
+        sys.exit(f"revoked peer(s) are still in {wg_path}")
     print(
         f"revoked {', '.join(args.names)}: {len(keys)} key(s), "
         f"{dropped} peer block(s) removed from {wg_path.name}, "
-        f"{live} removal(s) sent to the running interface; "
+        f"running interface {'checked clean' if live_iface else 'not up'}; "
         f"{len(clients)} client(s) remain"
     )
     return 0

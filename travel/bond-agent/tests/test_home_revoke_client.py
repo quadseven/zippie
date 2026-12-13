@@ -127,3 +127,55 @@ def test_no_key_is_printed(home, capsys):
 def test_no_interface_means_no_wg_call(home):
     assert _cmd(home.mod, ["revoke-client", "alpha"]) == 0
     assert not any(c[:1] == ["wg"] for c in home.calls)
+
+
+def test_keys_left_by_an_earlier_force_mint_are_revoked_too(home):
+    """`add-client --force` replaces server.json's keys but leaves the old peers."""
+    old = _keys(home, "alpha")
+    assert _cmd(home.mod, ["add-client", "alpha", "--paths", "one,two", "--force"]) == 0
+    new = _keys(home, "alpha")
+    text = home.conf.read_text(encoding="utf-8")
+    assert all(k in text for k in old + new)
+    assert _cmd(home.mod, ["revoke-client", "alpha"]) == 0
+    text = home.conf.read_text(encoding="utf-8")
+    assert not any(k in text for k in old + new)
+
+
+def test_a_live_interface_without_wg_refuses(home):
+    home.mod._iface_up = lambda: True
+    before = home.conf.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        _cmd(home.mod, ["revoke-client", "alpha"])
+    assert "wg" in str(exc.value)
+    assert home.conf.read_bytes() == before
+
+
+def _live(home, still: list[str]):
+    home.mod._iface_up = lambda: True
+    home.mod.which = lambda name: "/usr/bin/wg"
+
+    def fake_run(args, check=True, input_text=None):
+        home.calls.append(list(args))
+        out = "\n".join(still) if args[:3] == ["wg", "show", "pb-home0"] else ""
+        return SimpleNamespace(stdout=out, stderr="", returncode=0)
+
+    home.mod.run = fake_run
+
+
+def test_live_removal_is_read_back(home):
+    keys = _keys(home, "alpha")
+    _live(home, still=_keys(home, "beta"))
+    assert _cmd(home.mod, ["revoke-client", "alpha"]) == 0
+    removed = {c[4] for c in home.calls if c[:3] == ["wg", "set", "pb-home0"] and c[-1] == "remove"}
+    assert removed == set(keys)
+    assert ["wg", "show", "pb-home0", "peers"] in home.calls
+
+
+def test_a_peer_still_live_after_removal_fails(home):
+    keys = _keys(home, "alpha")
+    _live(home, still=keys[:1])
+    with pytest.raises(SystemExit) as exc:
+        _cmd(home.mod, ["revoke-client", "alpha"])
+    assert "still on the running" in str(exc.value)
+    meta = json.loads(home.meta_path.read_text(encoding="utf-8"))
+    assert "alpha" in meta["clients"], "a failed live removal must not forget the client"
