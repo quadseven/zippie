@@ -99,14 +99,70 @@
   .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
   .tab:focus-visible { outline: 2px solid var(--ink-dim); outline-offset: -2px; border-radius: 4px; }
 
-  .graph-head { display: flex; align-items: baseline; justify-content: space-between; padding: 14px 18px 4px; }
+  .graph-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 14px 18px 4px; }
+  .graph-actions { display: flex; align-items: center; gap: 10px; }
   .graph-value { font-family: var(--mono); font-size: 26px; font-variant-numeric: tabular-nums; }
   .graph-unit  { color: var(--ink-dim); font-size: 13px; margin-left: 5px; }
   .graph-label { color: var(--ink-faint); font-size: 11.5px; letter-spacing: 0.07em; text-transform: uppercase; }
+  .table-toggle {
+    appearance: none;
+    background: var(--panel-recessed);
+    color: var(--ink-dim);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-family: var(--ui);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .table-toggle:hover { color: var(--ink); background: var(--panel-raised); }
+  .table-toggle:focus-visible { outline: 2px solid var(--ink-dim); outline-offset: -2px; border-radius: 4px; }
   canvas { display: block; width: 100%; height: 96px; }
+  canvas:focus-visible { outline: 2px solid var(--ink-dim); outline-offset: -2px; border-radius: 4px; }
   /* Hover readout. The chart is the only place that shows which link carried
      what, and "which one is the amber line" was previously unanswerable. */
   .chart-wrap { position: relative; }
+  .chart-table-wrap {
+    border-top: 1px solid var(--line);
+    background: var(--panel-recessed);
+    padding: 10px 18px 12px;
+    max-height: 240px;
+    overflow: auto;
+  }
+  .chart-table-wrap[hidden] { display: none; }
+  .chart-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .chart-table th {
+    color: var(--ink-dim);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    text-align: right;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .chart-table th:first-child,
+  .chart-table td:first-child { text-align: left; padding-left: 0; }
+  .chart-table th:last-child,
+  .chart-table td:last-child { padding-right: 0; }
+  .chart-table td {
+    color: var(--ink);
+    text-align: right;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--panel-raised);
+    white-space: nowrap;
+  }
+  .chart-table tbody tr:last-child td { border-bottom: 0; }
+  .chart-table td:first-child { color: var(--ink-dim); }
+  .chart-table .table-empty { text-align: left; color: var(--ink-dim); font-family: var(--ui); }
   .tip {
     position: absolute; pointer-events: none; z-index: 5;
     background: #0C1218F2; color: var(--ink); border: 1px solid var(--line); border-radius: 8px;
@@ -220,11 +276,22 @@
     <div id="chart-panel" role="tabpanel" aria-labelledby="tab-throughput">
       <div class="graph-head">
         <div><span class="graph-value" id="gval">—</span><span class="graph-unit" id="gunit"></span></div>
-        <span class="graph-label" id="glabel">combined</span>
+        <div class="graph-actions">
+          <span class="graph-label" id="glabel">combined</span>
+          <button id="chart-table-toggle" type="button" class="table-toggle" aria-expanded="false" aria-controls="chart-table-wrap">View data table</button>
+        </div>
       </div>
+      <p id="chart-summary" class="sr-only"></p>
       <div class="chart-wrap">
-        <canvas id="chart" height="96" aria-label="Recent history, one line per link"></canvas>
+        <canvas id="chart" height="96" tabindex="0" role="img" aria-label="Recent history, one line per link" aria-describedby="chart-summary"></canvas>
         <div class="tip" id="tip" hidden role="status" aria-live="off"></div>
+      </div>
+      <div id="chart-table-wrap" class="chart-table-wrap" hidden>
+        <table id="chart-table" class="chart-table">
+          <caption id="chart-table-caption" class="sr-only">Recent Traffic samples</caption>
+          <thead id="chart-table-head"></thead>
+          <tbody id="chart-table-body"></tbody>
+        </table>
       </div>
     </div>
   </div>
@@ -267,11 +334,15 @@
   // something went wrong, which is exactly when the in-browser-only history
   // was still empty.
   const HISTORY = 240;              // ~4 min at a 1 s poll; server caps at 720
+  const TABLE_MAX_ROWS = 30;        // newest samples rendered when table is open
+  const METRIC_NAMES = { throughput: "Traffic", rtt: "Latency", loss: "Loss" };
   let metric = "throughput";
   let series = new Map();           // link name -> [{t, v}]
   const lastBytes = new Map();      // link name -> {total, at}
   let hoverX = null;                // canvas px, or null when not hovering
-  let lastPaths = [];               // for the tooltip to name/colour rows
+  let hoverIdx = null;              // shared sample index when scrubbing via keyboard
+  let hoverMode = null;             // "pointer" | "keyboard" | null
+  let lastPaths = [];               // for the tooltip and data table to name/colour rows
   let seeded = false;
 
   const $ = (id) => document.getElementById(id);
@@ -477,6 +548,8 @@
     }
 
     renderLinks(paths, tier);
+    updateChartSummary(paths);
+    renderDataTable(paths);
     draw(paths);
   }
 
@@ -687,7 +760,7 @@
       ctx.fillStyle = colour; ctx.fill();
     });
 
-    if (hoverX != null) drawHover(ctx, paths, all, w, h, step, peak);
+    if (hoverX != null || hoverIdx != null) drawHover(ctx, paths, all, w, h, step, peak);
   }
 
   // Nearest sample to the cursor, by index rather than by timestamp: every
@@ -698,19 +771,135 @@
   // this wrong reads a neighbouring sample and quietly mislabels the tooltip.
   const at = (arr, idx, longest) => arr[idx - (longest - arr.length)];
 
-  function hoverIndex(step) {
-    const longest = Math.max(0, ...[...series.values()].map((a) => a.length));
+  function longestSeries(all) {
+    const lists = all || [...series.values()];
+    return lists.reduce((max, a) => Math.max(max, a.length), 0);
+  }
+
+  function fmtSampleValue(v) {
+    // fmtRate returns a [value, unit] TUPLE; assigning it straight to
+    // textContent stringifies the array and renders "10.0,Kbps".
+    if (metric === "throughput") return fmtRate(v).join(" ");
+    if (metric === "rtt") return v ? v.toFixed(0) + " ms" : "—";
+    return v.toFixed(1) + " %";
+  }
+
+  function setTipLive(mode) {
+    const tip = $("tip");
+    if (tip) tip.setAttribute("aria-live", mode);
+  }
+
+  function hideTip() {
+    const tip = $("tip");
+    if (tip) tip.hidden = true;
+  }
+
+  function clearHover() {
+    hoverX = null;
+    hoverIdx = null;
+    hoverMode = null;
+    setTipLive("off");
+    hideTip();
+  }
+
+  function updateChartSummary(paths) {
+    const el = $("chart-summary");
+    if (!el) return;
+    const label = METRIC_NAMES[metric] || "Traffic";
+    const linkCount = paths.length;
+    const sampleCount = longestSeries(paths.map((p) => series.get(p.name) || []));
+    const linkWord = linkCount === 1 ? "link" : "links";
+    const sampleWord = sampleCount === 1 ? "sample" : "samples";
+    el.textContent = label + " chart, " + linkCount + " " + linkWord + ", "
+      + sampleCount + " " + sampleWord
+      + ". Use Left and Right arrows to scrub samples, Shift with arrows to jump by 10, Home and End for bounds, Escape to clear.";
+  }
+
+  function buildTableHeader(paths) {
+    const tr = document.createElement("tr");
+    const timeTh = document.createElement("th");
+    timeTh.setAttribute("scope", "col");
+    timeTh.textContent = "Time";
+    tr.appendChild(timeTh);
+    paths.forEach((p) => {
+      const th = document.createElement("th");
+      th.setAttribute("scope", "col");
+      th.textContent = p.label || p.name;
+      tr.appendChild(th);
+    });
+    return tr;
+  }
+
+  function buildTableRow(paths, all, idx, longest) {
+    const tr = document.createElement("tr");
+    let stamp = null;
+    const cells = paths.map((p, i) => {
+      const s = at(all[i] || [], idx, longest);
+      if (s && stamp == null) stamp = s.t;
+      const td = document.createElement("td");
+      td.textContent = s ? fmtSampleValue(s.v) : "—";
+      return td;
+    });
+    const timeTd = document.createElement("td");
+    timeTd.textContent = stamp ? new Date(stamp).toLocaleTimeString() : "—";
+    tr.append(timeTd, ...cells);
+    return tr;
+  }
+
+  function renderDataTable(paths) {
+    const wrap = $("chart-table-wrap");
+    const head = $("chart-table-head");
+    const body = $("chart-table-body");
+    if (!wrap || !head || !body || wrap.hidden) return;
+    const caption = $("chart-table-caption");
+    if (caption) caption.textContent = "Recent " + (METRIC_NAMES[metric] || "Traffic") + " samples";
+
+    head.textContent = "";
+    body.textContent = "";
+    head.appendChild(buildTableHeader(paths));
+
+    const all = paths.map((p) => series.get(p.name) || []);
+    const longest = longestSeries(all);
+    if (!paths.length || !longest) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.className = "table-empty";
+      td.setAttribute("colspan", String(paths.length + 1));
+      td.textContent = "No samples recorded yet.";
+      tr.appendChild(td);
+      body.appendChild(tr);
+      return;
+    }
+
+    const start = Math.max(0, longest - TABLE_MAX_ROWS);
+    for (let idx = longest - 1; idx >= start; idx--) {
+      body.appendChild(buildTableRow(paths, all, idx, longest));
+    }
+  }
+
+  function hoverIndex(step, longest) {
     if (!longest) return null;
     const offset = HISTORY - longest;
     const i = Math.round(hoverX / step) - offset;
     return Math.max(0, Math.min(longest - 1, i));
   }
 
+  function nextScrubIndex(key, cur, longest, shiftKey) {
+    const delta = shiftKey ? 10 : 1;
+    if (key === "ArrowLeft") return Math.max(0, cur - delta);
+    if (key === "ArrowRight") return Math.min(longest - 1, cur + delta);
+    if (key === "Home") return 0;
+    if (key === "End") return longest - 1;
+    return -1;
+  }
+
   function drawHover(ctx, paths, all, w, h, step, peak) {
-    const longest = Math.max(0, ...all.map((a) => a.length));
-    if (longest < 2) return;
+    const longest = longestSeries(all);
+    if (longest < 2) { hideTip(); return; }
     const offset = HISTORY - longest;
-    const idx = hoverIndex(step);
+    const idx = hoverIdx != null
+      ? Math.max(0, Math.min(longest - 1, hoverIdx))
+      : hoverIndex(step, longest);
     if (idx == null) return;
     const x = (idx + offset) * step;
 
@@ -735,7 +924,7 @@
     const tip = $("tip");
     tip.textContent = "";
     let stamp = null;
-    const longest = Math.max(0, ...all.map((a) => a.length));
+    const longest = longestSeries(all);
 
     const head = document.createElement("div");
     head.className = "tip-t";
@@ -754,11 +943,7 @@
       nm.className = "nm"; nm.textContent = p.label || p.name;
       const vl = document.createElement("span");
       vl.className = "vl";
-      // fmtRate returns a [value, unit] TUPLE; assigning it straight to
-      // textContent stringifies the array and renders "10.0,Kbps".
-      vl.textContent = metric === "throughput" ? fmtRate(s.v).join(" ")
-        : metric === "rtt" ? (s.v ? s.v.toFixed(0) + " ms" : "—")
-        : s.v.toFixed(1) + " %";
+      vl.textContent = fmtSampleValue(s.v);
       row.append(sw, nm, vl);
       tip.appendChild(row);
     });
@@ -799,8 +984,10 @@
     metric = nextMetric;
     series = new Map();   // ms, % and bps share no scale; never mix them
     seeded = false;       // refill this metric from the agent's history
-    const tip = $("tip");
-    if (tip) tip.hidden = true;
+    clearHover();
+    updateChartSummary(lastPaths);
+    renderDataTable(lastPaths);
+    draw(lastPaths);
     seedSeries();
   }
 
@@ -824,20 +1011,81 @@
     });
   }
 
+  function handleChartKeydown(e) {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      clearHover();
+      draw(lastPaths);
+      return;
+    }
+    const longest = longestSeries();
+    const cur = hoverIdx == null ? Math.max(0, longest - 1) : hoverIdx;
+    const next = nextScrubIndex(e.key, cur, longest, Boolean(e.shiftKey));
+    if (next === -1) return;
+    e.preventDefault();
+    if (longest < 2) {
+      hoverIdx = null;
+      hideTip();
+      draw(lastPaths);
+      return;
+    }
+    hoverMode = "keyboard";
+    hoverX = null;
+    hoverIdx = next;
+    setTipLive("polite");
+    draw(lastPaths);
+  }
+
   (function wireHover() {
     const c = $("chart");
     const move = (clientX) => {
       const r = c.getBoundingClientRect();
+      hoverMode = "pointer";
+      hoverIdx = null;
+      setTipLive("off");
       hoverX = Math.max(0, Math.min(r.width, clientX - r.left));
       draw(lastPaths);
     };
+    const leavePointer = () => {
+      if (hoverMode === "keyboard") return;
+      clearHover();
+      draw(lastPaths);
+    };
     c.addEventListener("mousemove", (e) => move(e.clientX));
-    c.addEventListener("mouseleave", () => { hoverX = null; $("tip").hidden = true; draw(lastPaths); });
+    c.addEventListener("mouseleave", leavePointer);
     // Touch: a phone in the car is the likeliest place this gets read.
     c.addEventListener("touchmove", (e) => {
       if (e.touches[0]) { move(e.touches[0].clientX); e.preventDefault(); }
     }, { passive: false });
-    c.addEventListener("touchend", () => { hoverX = null; $("tip").hidden = true; draw(lastPaths); });
+    c.addEventListener("touchend", leavePointer);
+    c.addEventListener("focus", () => {
+      const longest = longestSeries();
+      hoverMode = "keyboard";
+      hoverX = null;
+      setTipLive("polite");
+      hoverIdx = longest >= 2 ? longest - 1 : null;
+      if (hoverIdx == null) hideTip();
+      draw(lastPaths);
+    });
+    c.addEventListener("blur", () => {
+      clearHover();
+      draw(lastPaths);
+    });
+    c.addEventListener("keydown", handleChartKeydown);
+  })();
+
+  (function wireTableToggle() {
+    const btn = $("chart-table-toggle");
+    const wrap = $("chart-table-wrap");
+    if (!btn || !wrap) return;
+    btn.addEventListener("click", () => {
+      const open = wrap.hidden;
+      wrap.hidden = !open;
+      btn.setAttribute("aria-expanded", String(open));
+      btn.textContent = open ? "Hide data table" : "View data table";
+      if (open) renderDataTable(lastPaths);
+    });
   })();
 
   // Backfill the chart from the agent's own history so it is useful on first
@@ -868,6 +1116,8 @@
         // Do not clobber live samples already collected while this was in flight.
         if (!(series.get(name) || []).length) series.set(name, arr);
       });
+      updateChartSummary(lastPaths);
+      renderDataTable(lastPaths);
     } catch (err) {
       /* history is a nicety; live polling still works without it */
     }
