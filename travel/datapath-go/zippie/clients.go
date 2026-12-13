@@ -2,6 +2,7 @@ package zippie
 
 import (
 	"errors"
+	"net"
 	"sync"
 	"time"
 )
@@ -137,11 +138,12 @@ type clientState struct {
 	ring          *RetransmitBuffer
 	nacksReceived uint64
 
-	// replyTarget is where this client was last heard from. Per client, because
+	// replyAddr is where this client was last heard from. Per client, because
 	// home hears each peer across whichever ISP delivered last and a single
 	// shared target would send every reply to whoever spoke most recently.
-	replyTarget string
-	lastSeen    time.Time
+	// Treated as immutable once stored; noteSourceAddr clones on first sight or roam.
+	replyAddr *net.UDPAddr
+	lastSeen  time.Time
 }
 
 // newClientState sizes one client's state the way Transport sizes the travel
@@ -352,32 +354,32 @@ func (h *MultiClientHome) receive(f Frame, out [][]byte) ([][]byte, bool) {
 // packet that was sent to the client asking. The ring's per-sequence cap
 // (MaxResendsPerSeq) still bounds how often one sequence is answered. The path
 // to avoid is ignored: home answers on its one socket.
-func (h *MultiClientHome) resend(clientID uint32, seq uint64) ([]byte, string, bool) {
+func (h *MultiClientHome) resend(clientID uint32, seq uint64) ([]byte, *net.UDPAddr, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cs := h.clients[clientID]
 	if cs == nil {
-		return nil, "", false
+		return nil, nil, false
 	}
 	cs.nacksReceived++
 	payload, _, ok := cs.ring.OnNack(seq)
-	return payload, cs.replyTarget, ok
+	return payload, cs.replyAddr, ok
 }
 
 // nextReply numbers a packet for a client and keeps a copy in that client's
 // ring so a NACK for it can be answered. Returns the sequence and where to
 // send it, or false when home has never heard from the client.
-func (h *MultiClientHome) nextReply(clientID uint32, packet []byte) (uint64, string, bool) {
+func (h *MultiClientHome) nextReply(clientID uint32, packet []byte) (uint64, *net.UDPAddr, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cs := h.clients[clientID]
-	if cs == nil || cs.replyTarget == "" {
-		return 0, "", false
+	if cs == nil || cs.replyAddr == nil {
+		return 0, nil, false
 	}
 	seq := cs.outSeq
 	cs.outSeq++
 	cs.ring.Record(seq, packet, 0)
-	return seq, cs.replyTarget, true
+	return seq, cs.replyAddr, true
 }
 
 // clientTick is one client's share of a tick: payloads released from behind a
@@ -386,7 +388,7 @@ type clientTick struct {
 	clientID uint32
 	released [][]byte
 	due      []uint64
-	target   string
+	target   *net.UDPAddr
 }
 
 // tick advances every client's deadlines independently. A gap in one stream
@@ -402,7 +404,7 @@ func (h *MultiClientHome) tick() []clientTick {
 		due := cs.nacks.Due(nil)
 		if len(released) > 0 || len(due) > 0 {
 			ticks = append(ticks, clientTick{clientID: id, released: released,
-				due: due, target: cs.replyTarget})
+				due: due, target: cs.replyAddr})
 		}
 	}
 	return ticks
@@ -428,19 +430,66 @@ func (h *MultiClientHome) NextDeadline() (time.Time, bool) {
 	return earliest, have
 }
 
-// NoteSource records where a client was last heard from, so replies follow it
-// across carrier changes. Per client; see clientState.replyTarget.
-func (h *MultiClientHome) NoteSource(clientID uint32, addr string) {
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Port == b.Port && a.Zone == b.Zone && a.IP.Equal(b.IP)
+}
+
+func cloneUDPAddr(a *net.UDPAddr) *net.UDPAddr {
+	if a == nil {
+		return nil
+	}
+	var ip net.IP
+	if len(a.IP) > 0 {
+		ip = make(net.IP, len(a.IP))
+		copy(ip, a.IP)
+	}
+	return &net.UDPAddr{
+		IP:   ip,
+		Port: a.Port,
+		Zone: a.Zone,
+	}
+}
+
+// noteSourceAddr records where a client was last heard from, skipping writes
+// when IP, Port, and Zone match the stored address and cloning IP bytes on
+// first sight or roam so caller mutations cannot corrupt stored state.
+func (h *MultiClientHome) noteSourceAddr(clientID uint32, addr *net.UDPAddr) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.stateLocked(clientID).replyTarget = addr
+	cs := h.stateLocked(clientID)
+	if addr == nil {
+		cs.replyAddr = nil
+		return
+	}
+	if sameUDPAddr(cs.replyAddr, addr) {
+		return
+	}
+	cs.replyAddr = cloneUDPAddr(addr)
+}
+
+// NoteSource records where a client was last heard from, so replies follow it
+// across carrier changes. Per client; see clientState.replyAddr.
+func (h *MultiClientHome) NoteSource(clientID uint32, addr string) {
+	if addr == "" {
+		h.noteSourceAddr(clientID, nil)
+		return
+	}
+	parsed, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		h.noteSourceAddr(clientID, nil)
+		return
+	}
+	h.noteSourceAddr(clientID, parsed)
 }
 
 func (h *MultiClientHome) ReplyTarget(clientID uint32) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if cs := h.clients[clientID]; cs != nil {
-		return cs.replyTarget
+	if cs := h.clients[clientID]; cs != nil && cs.replyAddr != nil {
+		return cs.replyAddr.String()
 	}
 	return ""
 }
