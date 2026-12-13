@@ -1,6 +1,11 @@
 # Zippie Companion for Android
 
-Same two modes as the iOS app, same bond.
+Contributor mode works on a travel router's LAN today (see
+[docs/phone-setup.md](../docs/phone-setup.md) for the single end-to-end phone
+setup guide). Standalone Client mode is **planned and not runnable yet**
+(blocked on `#31`, `#138`, and `#2246`; see `ZippieVpnService.kt`,
+[docs/ios-client-mode.md](../docs/ios-client-mode.md), and
+[README.md](../README.md)).
 
 ## Status: BUILDS AND TESTS GREEN, NOT YET RUN ON A DEVICE (2026-08-05)
 
@@ -40,9 +45,14 @@ list. See "Announcing" below.
 **STATUS (`StatusScreen`)** - the whole bond, read from the router console. This
 is the part that ships working today.
 
-**CLIENT (`ZippieVpnService`)** - a deliberate skeleton. The tunnel establishes;
-there is no datapath behind it until the gomobile build of the Go core exists
-(#2246), and the screen says so rather than hiding it behind a disabled button.
+**CLIENT (`ZippieVpnService`)** - **planned, not runnable yet** (deliberate
+skeleton in `app/src/main/java/app/zippie/companion/ZippieVpnService.kt`). The
+tunnel establishes; there is no datapath behind it until the gomobile build of
+the Go core is wired (`#2246`), `client home enrollment` exists (`#31`), and
+phone clients connect to `zippie-clienthome` (`#138`, see
+[README.md](../README.md) and
+[docs/ios-client-mode.md](../docs/ios-client-mode.md)), and the screen says so
+rather than hiding it behind a disabled button.
 
 ## The three things that are easy to get wrong
 
@@ -164,6 +174,9 @@ bridge and left DOWN with no interface. Announcing is the only route in.
   the router config and keep saying "Verizon" after a SIM swap.
 
 ### The token
+
+For the full router LAN `dashboard_host` bind and phone onboarding sequence,
+see [docs/phone-setup.md](../docs/phone-setup.md).
 
 Announce is authenticated - unauthenticated is a 401, and a public (non-RFC1918)
 host is a 400. The token is the router's own

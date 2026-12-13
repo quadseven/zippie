@@ -1,0 +1,140 @@
+# Phone setup guide (Contributor mode)
+
+This guide covers connecting an iOS or Android phone to a Zippie travel router
+in **Contributor mode**, where the phone joins the travel router's LAN Wi-Fi
+(or USB-C Ethernet) and lends its cellular uplink as a dynamic leg in the
+router's bond.
+
+> **Standalone Client mode status:** Standalone Client mode (bonding a phone's
+> own Wi-Fi and cellular away from the travel router) is **planned and not
+> runnable yet**. It remains blocked on `#31` (client home enrollment), `#138`
+> (phone client wiring to `zippie-clienthome`), and `#2246` (Android datapath
+> wiring). See [docs/ios-client-mode.md](ios-client-mode.md),
+> [ZippieVpnService.kt](../companion-android/app/src/main/java/app/zippie/companion/ZippieVpnService.kt),
+> and [ADR 0022](adr/0022-zippie-companion-client-mode.md) for current status.
+
+## Prerequisites
+
+- A working travel router and home exit (see
+  [docs/laptop-bonding-guide.md](laptop-bonding-guide.md)).
+- Zippie Companion installed on the phone (iOS TestFlight or Android APK; see
+  [companion-android/README.md](../companion-android/README.md) for Android
+  install steps).
+- SSH access to the travel router.
+
+## 1. Bind `dashboard_host` to the router LAN bridge IP
+
+By default, `[agent]` in `/etc/zippie/zippie.toml` binds the console to
+loopback (`127.0.0.1`), which phones on the router's LAN cannot reach. Do not
+bind `0.0.0.0` directly on a travel router, because that exposes the
+unauthenticated read endpoints (`/api/status` and the dashboard) on untrusted
+hotel, airport, or cafe WAN interfaces.
+
+Instead, find the travel router's LAN bridge IP (on OpenWrt this is `br-lan`):
+
+```bash
+ssh root@<router-lan-ip> 'uci get network.lan.ipaddr || ip -4 addr show br-lan'
+```
+
+Edit `/etc/zippie/zippie.toml` on the router and set `dashboard_host` under
+`[agent]` to that LAN bridge IP (`<router-lan-ip>`):
+
+```toml
+[agent]
+dashboard_host = "<router-lan-ip>"
+dashboard_port = 8787
+```
+
+`dashboard_host` **must** be under `[agent]`; a top-level `dashboard_host` key
+is ignored. Restart the agent after changing `zippie.toml` so the listener
+rebinds:
+
+```bash
+ssh root@<router-lan-ip> '/etc/init.d/zippie restart || systemctl restart zippie'
+```
+
+## 2. Read `<state_dir>/console_token` from the router
+
+Console reads (`GET /api/status`) are open, while writes
+(`POST /api/legs/announce`, `POST /api/legs/withdraw`) require authentication.
+The agent generates a write token on first use and stores it at
+`<state_dir>/console_token` (default `/var/lib/zippie/console_token`).
+
+Read the token over SSH:
+
+```bash
+ssh root@<router-lan-ip> 'cat /var/lib/zippie/console_token'
+```
+
+> **Note on `console token pairing`:** The router's ethernet
+> `console token pairing` endpoints (`POST /api/legs/pair` and
+> `POST /api/legs/pair/approve`) are **router-side only today**.
+> `PairingClient` in
+> [PairingClient.swift](../companion/ZippieCompanionKit/Sources/ZippieCompanionKit/PairingClient.swift)
+> has no app UI caller, and `companion-android` has no pairing client. Pasting
+> `<state_dir>/console_token` into the app is the working setup path today.
+
+## 3. Configure the Companion app on your phone
+
+Join the travel router's LAN Wi-Fi AP (or attach via USB-C Ethernet) so the
+phone can reach `http://<router-lan-ip>:8787`.
+
+### iOS
+
+1. Open **Zippie Companion** and switch to the **Diagnostics** tab
+   ([DiagnosticsScreen.swift](../companion/ZippieCompanionApp/Design/DiagnosticsScreen.swift)).
+2. Under **Write token**, paste the value of `<state_dir>/console_token` into
+   the **Token** field and tap **Store token**. The token is saved in the
+   phone's Keychain (`On this phone: stored`) and is never displayed again.
+3. Switch to the **Relay** tab, confirm the home host and ports are configured,
+   and start the relay. The phone will begin announcing itself to the router
+   every 15 seconds (45-second lease).
+
+### Android
+
+1. Open **Zippie Companion** and grant the notification permission when asked
+   so the foreground relay notification stays visible.
+2. Confirm the router console address points to `<router-lan-ip>:8787` (or push
+   it via managed configuration `app_restrictions`, as described in
+   [companion-android/README.md](../companion-android/README.md)).
+3. Scroll to the bottom of **This phone**, paste the value of
+   `<state_dir>/console_token` into the masked token field, and save. The token
+   is never read back onto the screen and never logged; saving an empty field
+   clears it.
+4. Start the relay. Without a stored token the app relays locally without
+   announcing, so the router will not add it as a leg until the token is saved.
+
+## 4. Verify leg announcement and carrying state
+
+Check `/api/status` on the router LAN address (or run `zippie status` over SSH):
+
+```bash
+curl -s http://<router-lan-ip>:8787/api/status
+```
+
+Or on the router:
+
+```bash
+ssh root@<router-lan-ip> 'zippie status'
+```
+
+Confirm:
+
+- The phone appears as a dynamic leg (no static `[[paths]]` entry in
+  `zippie.toml` is needed; static entries for phones block dynamic
+  announcements).
+- Announcing is working when the router logs `leg announced name=...` and the
+  leg stays present across the 15-second announce cadence (45-second lease).
+- Carrying is working when the leg reports `in_bond: true`,
+  `effective_weight > 0`, and increasing `link_tx_bytes` / `link_rx_bytes`
+  counters (in packet mode). Announcing alone proves registration; rising byte
+  counters prove the phone is carrying traffic.
+
+## 5. Optional: per-device mTLS certificates
+
+To replace the shared `<state_dir>/console_token` bearer secret with
+home-issued per-device HTTPS client certificates on the router console, follow
+the [router console device authorization](architecture.md#router-console-device-authorization)
+guide in `docs/architecture.md`. That guide includes runnable OpenSSL commands
+for creating the home CA, router TLS certificate, phone client certificates,
+and DER SHA-256 fingerprints, along with current mobile app support boundaries.

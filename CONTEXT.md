@@ -36,10 +36,19 @@ bearer token during migration.
 **announce** - how a phone tells the router it exists. The relay POSTs to the
 console every 15s with a 45s lease. No announce, no leg.
 
-**pairing** - how a phone plugged in by ethernet gets the console token it
-needs to announce. It asks, shows a code, the operator approves the code, and
-the phone's next ask collects the token. Router side only so far; see
-ARCHITECTURE.md section 10.
+**console token pairing** - how a phone plugged in by ethernet requests the
+router console write token it needs to announce (`POST /api/legs/pair`). It
+asks, shows a code, the operator approves the code, and the phone's next ask
+collects the token. Router side only today: `PairingClient` in
+`companion/ZippieCompanionKit/Sources/ZippieCompanionKit/PairingClient.swift`
+has no app UI caller, and `companion-android` has no pairing client; see
+ARCHITECTURE.md section 10 and [docs/phone-setup.md](docs/phone-setup.md) for
+the working `<state_dir>/console_token` setup flow.
+
+**client home enrollment** - the planned home-issued mTLS device identity
+ceremony for standalone Client mode (ADR 0022, blocked on #31). Distinct from
+`console token pairing`: home, not the travel router, issues the phone's
+identity and credentials.
 
 > Both platforms announce. PROVEN 2026-09-01, morning and again in the
 > evening, on the live router and the live handsets: 15s cadence in the
