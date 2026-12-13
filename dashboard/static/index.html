@@ -213,17 +213,19 @@
 
   <div class="graph-card">
     <div class="tabs" role="tablist" aria-label="Metric">
-      <button class="tab" role="tab" aria-selected="true"  data-metric="throughput">Traffic</button>
-      <button class="tab" role="tab" aria-selected="false" data-metric="rtt">Latency</button>
-      <button class="tab" role="tab" aria-selected="false" data-metric="loss">Loss</button>
+      <button id="tab-throughput" type="button" class="tab" role="tab" aria-selected="true" aria-controls="chart-panel" tabindex="0" data-metric="throughput">Traffic</button>
+      <button id="tab-rtt" type="button" class="tab" role="tab" aria-selected="false" aria-controls="chart-panel" tabindex="-1" data-metric="rtt">Latency</button>
+      <button id="tab-loss" type="button" class="tab" role="tab" aria-selected="false" aria-controls="chart-panel" tabindex="-1" data-metric="loss">Loss</button>
     </div>
-    <div class="graph-head">
-      <div><span class="graph-value" id="gval">—</span><span class="graph-unit" id="gunit"></span></div>
-      <span class="graph-label" id="glabel">combined</span>
-    </div>
-    <div class="chart-wrap">
-      <canvas id="chart" height="96" aria-label="Recent history, one line per link"></canvas>
-      <div class="tip" id="tip" hidden role="status" aria-live="off"></div>
+    <div id="chart-panel" role="tabpanel" aria-labelledby="tab-throughput">
+      <div class="graph-head">
+        <div><span class="graph-value" id="gval">—</span><span class="graph-unit" id="gunit"></span></div>
+        <span class="graph-label" id="glabel">combined</span>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="chart" height="96" aria-label="Recent history, one line per link"></canvas>
+        <div class="tip" id="tip" hidden role="status" aria-live="off"></div>
+      </div>
     </div>
   </div>
 
@@ -772,16 +774,55 @@
     tip.style.top = "6px";
   }
 
-  document.querySelectorAll(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
-      metric = btn.dataset.metric;
-      series = new Map();   // ms, % and bps share no scale; never mix them
-      seeded = false;       // refill this metric from the agent's history
-      $("tip").hidden = true;
-      seedSeries();
+  const tabs = Array.from(document.querySelectorAll(".tab"));
+
+  function nextTabIndex(key, idx, count) {
+    if (key === "ArrowRight") return (idx + 1) % count;
+    if (key === "ArrowLeft") return (idx - 1 + count) % count;
+    if (key === "Home") return 0;
+    if (key === "End") return count - 1;
+    return -1;
+  }
+
+  function selectTab(btn, moveFocus) {
+    if (!btn) return;
+    const nextMetric = btn.dataset.metric;
+    tabs.forEach((b) => {
+      const active = b === btn;
+      b.setAttribute("aria-selected", String(active));
+      b.setAttribute("tabindex", active ? "0" : "-1");
     });
+    const panel = $("chart-panel");
+    if (panel && btn.id) panel.setAttribute("aria-labelledby", btn.id);
+    if (moveFocus && typeof btn.focus === "function") btn.focus();
+    if (nextMetric === metric) return;
+    metric = nextMetric;
+    series = new Map();   // ms, % and bps share no scale; never mix them
+    seeded = false;       // refill this metric from the agent's history
+    const tip = $("tip");
+    if (tip) tip.hidden = true;
+    seedSeries();
+  }
+
+  tabs.forEach((btn) => {
+    btn.addEventListener("click", () => selectTab(btn, false));
   });
+
+  const tablist = document.querySelectorAll(".tabs")[0];
+  if (tablist) {
+    tablist.addEventListener("keydown", (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target && typeof e.target.closest === "function"
+        ? e.target.closest(".tab")
+        : e.target;
+      const idx = tabs.indexOf(target);
+      if (idx === -1) return;
+      const next = nextTabIndex(e.key, idx, tabs.length);
+      if (next === -1) return;
+      e.preventDefault();
+      selectTab(tabs[next], true);
+    });
+  }
 
   (function wireHover() {
     const c = $("chart");
