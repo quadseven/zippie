@@ -187,7 +187,11 @@ def answering_router():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeRouterHandler)
     srv.daemon_threads = True
     srv.status = ROUTER_STATUS
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    ).start()
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}/api/status", srv
     finally:
@@ -384,7 +388,11 @@ def test_the_signal_recovers_and_does_not_latch(
     )
     revived.daemon_threads = True
     revived.status = ROUTER_STATUS
-    threading.Thread(target=revived.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=revived.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    ).start()
     try:
         assert wait_until(
             lambda: (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import gzip
 import http.client
 import json
@@ -41,7 +42,11 @@ def hub_with_static(tmp_path, monkeypatch):
         reg = hub.Registry(routers)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, routers))
         srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=srv.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        ).start()
         started["srv"] = srv
         return f"127.0.0.1:{srv.server_address[1]}", reg, static
 
@@ -182,7 +187,11 @@ def _start_router(payload: dict, delay_s: float = 0.0, corrupt_gzip: bool = Fals
     srv.delay_s = delay_s
     srv.corrupt_gzip = corrupt_gzip
     srv.accept_encodings = []
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    ).start()
     return srv
 
 
@@ -250,3 +259,71 @@ def test_poll_routers_polls_multiple_routers_concurrently(monkeypatch):
         for srv in servers:
             srv.shutdown()
             srv.server_close()
+
+
+def test_loopback_router_shutdown_completes_under_200ms():
+    """Loopback test servers must not stall on BaseServer's 0.5s default poll_interval."""
+    srv = _start_router({"mode": "packet", "paths": []})
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/api/status"
+        status, reachable = hub.fetch_router_status("r1", url)
+        assert reachable is True
+        assert status == {"mode": "packet", "paths": []}
+        t0 = time.monotonic()
+        srv.shutdown()
+        elapsed = time.monotonic() - t0
+    finally:
+        srv.server_close()
+    assert elapsed < 0.2, (
+        f"loopback server shutdown took {elapsed:.3f}s (expected < 0.2s)"
+    )
+
+
+def _extract_poll_interval(call: ast.Call) -> float | None:
+    """Return literal poll_interval from Thread(..., kwargs={'poll_interval': ...})."""
+    for kw in call.keywords:
+        if kw.arg != "kwargs" or not isinstance(kw.value, ast.Dict):
+            continue
+        for key, val in zip(kw.value.keys, kw.value.values, strict=True):
+            if (
+                isinstance(key, ast.Constant)
+                and key.value == "poll_interval"
+                and isinstance(val, ast.Constant)
+                and isinstance(val.value, (int, float))
+            ):
+                return float(val.value)
+    return None
+
+
+def _is_serve_forever_thread_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if not (isinstance(node.func, ast.Attribute) and node.func.attr == "Thread"):
+        return False
+    return any(
+        kw.arg == "target"
+        and isinstance(kw.value, ast.Attribute)
+        and kw.value.attr == "serve_forever"
+        for kw in node.keywords
+    )
+
+
+def test_all_hub_test_servers_pass_poll_interval():
+    """Every loopback serve_forever thread in hub/tests/ sets poll_interval <= 0.05s."""
+    tests_dir = Path(__file__).resolve().parent
+    checked: list[str] = []
+    missing: list[str] = []
+    for path in sorted(tests_dir.glob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not _is_serve_forever_thread_call(node):
+                continue
+            loc = f"{path.name}:{node.lineno}"
+            checked.append(loc)
+            interval = _extract_poll_interval(node)
+            if interval is None or not (0.0 < interval <= 0.05):
+                missing.append(f"{loc} (poll_interval={interval!r})")
+    assert len(checked) >= 11, f"expected >= 11 server call sites, found {len(checked)}"
+    assert not missing, (
+        f"serve_forever threads missing poll_interval <= 0.05: {missing}"
+    )
