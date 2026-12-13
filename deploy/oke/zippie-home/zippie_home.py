@@ -659,6 +659,95 @@ def cmd_add_client(args: argparse.Namespace) -> int:
     return 0
 
 
+def _drop_peers(text: str, public_keys: set[str]) -> tuple[str, int]:
+    """Remove every [Peer] block whose PublicKey is in public_keys.
+
+    A block runs from its `# client:` comment (when it has one) or its
+    `[Peer]` line to the line before the next marker. Matching is by key, not
+    by comment, because a peer added by hand may carry no comment at all.
+    """
+    lines = text.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.lstrip().startswith("[Peer]")]
+    keep = [True] * len(lines)
+    dropped = 0
+    for n, start in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        # Pull a comment line directly above into this block, and push the next
+        # block's comment out of it.
+        if n + 1 < len(starts) and lines[end - 1].lstrip().startswith("# client:"):
+            end -= 1
+        head = (
+            start - 1
+            if start > 0 and lines[start - 1].lstrip().startswith("# client:")
+            else start
+        )
+        key = None
+        for line in lines[start:end]:
+            name, _, value = line.partition("=")
+            if name.strip() == "PublicKey":
+                key = value.strip()
+        if key in public_keys:
+            dropped += 1
+            for i in range(head, end):
+                keep[i] = False
+    out = "".join(line for line, k in zip(lines, keep) if k)
+    return out.rstrip("\n") + "\n", dropped
+
+
+def cmd_revoke_client(args: argparse.Namespace) -> int:
+    """Revoke clients: their peers stop being accepted, now and after a restart.
+
+    For each name, every path's public key from server.json is removed from
+    pb-home0.conf and from the running interface, the client leaves
+    server.json, and its saved bundle is deleted. Keys are never printed. A
+    revoked device can only come back through a new add-client.
+    """
+    ensure_root()
+    meta_path, meta = _load_meta()
+    clients = meta.get("clients", {})
+    unknown = [n for n in args.names if n not in clients]
+    if unknown:
+        sys.exit(f"no such client: {', '.join(unknown)}. Nothing has been changed.")
+    keys = {p["public_key"] for n in args.names for p in clients[n]["paths"]}
+
+    wg_path = wg_dir() / "pb-home0.conf"
+    dropped = 0
+    if wg_path.is_file():
+        new, dropped = _drop_peers(wg_path.read_text(encoding="utf-8"), keys)
+        tmp = wg_path.with_name(wg_path.name + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(new)
+        os.replace(tmp, wg_path)
+    live = 0
+    if which("wg") and Path("/sys/class/net/pb-home0").exists():
+        for key in sorted(keys):
+            run(["wg", "set", "pb-home0", "peer", key, "remove"], check=False)
+            live += 1
+
+    for n in args.names:
+        del clients[n]
+        bundle = state_dir() / "clients" / f"{n}.client.json"
+        if bundle.is_file():
+            bundle.unlink()
+    save_json(meta_path, meta)
+
+    left = (
+        _drop_peers(wg_path.read_text(encoding="utf-8"), keys)[1]
+        if wg_path.is_file()
+        else 0
+    )
+    if left:
+        sys.exit(f"{left} revoked peer(s) are still in {wg_path}")
+    print(
+        f"revoked {', '.join(args.names)}: {len(keys)} key(s), "
+        f"{dropped} peer block(s) removed from {wg_path.name}, "
+        f"{live} removal(s) sent to the running interface; "
+        f"{len(clients)} client(s) remain"
+    )
+    return 0
+
+
 def cmd_add_path(args: argparse.Namespace) -> int:
     """Mint ONE new path (WG peer) for an EXISTING client.
 
@@ -900,6 +989,13 @@ def build_parser() -> argparse.ArgumentParser:
         " pin to the one port your gateway actually forwards)",
     )
     addp.set_defaults(func=cmd_add_path)
+
+    rev = sub.add_parser(
+        "revoke-client",
+        help="stop accepting a client's keys: drop its peers, its entry and its bundle",
+    )
+    rev.add_argument("names", nargs="+")
+    rev.set_defaults(func=cmd_revoke_client)
 
     up = sub.add_parser("up", help="bring up WireGuard exit")
     up.set_defaults(func=cmd_up)
