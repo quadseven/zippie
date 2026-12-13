@@ -1279,7 +1279,49 @@ def ping_rtt_ms(
     return rtt, loss
 
 
-DNS_RESOLVE_TIMEOUT_S = 5.0
+DNS_RESOLVE_TIMEOUT_S = 2.0
+_MAX_INFLIGHT_RESOLVERS = 2
+_RESOLVE_LOCK = threading.Lock()
+
+
+class _InflightResolve:
+    __slots__ = ("done", "addr", "exc")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.addr: str | None = None
+        self.exc: BaseException | None = None
+
+
+_INFLIGHT_RESOLVERS: dict[str, _InflightResolve] = {}
+
+
+def _run_resolve_worker(host: str, state: _InflightResolve) -> None:
+    import socket
+
+    try:
+        state.addr = socket.gethostbyname(host)
+    except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
+        state.exc = exc
+    finally:
+        with _RESOLVE_LOCK:
+            if _INFLIGHT_RESOLVERS.get(host) is state:
+                del _INFLIGHT_RESOLVERS[host]
+        state.done.set()
+
+
+def _acquire_resolve_slot(host: str) -> tuple[_InflightResolve, bool]:
+    with _RESOLVE_LOCK:
+        existing = _INFLIGHT_RESOLVERS.get(host)
+        if existing is not None:
+            return existing, False
+        if len(_INFLIGHT_RESOLVERS) >= _MAX_INFLIGHT_RESOLVERS:
+            raise NetError(
+                f"cannot resolve {host}: {_MAX_INFLIGHT_RESOLVERS} resolver threads already in flight"
+            )
+        state = _InflightResolve()
+        _INFLIGHT_RESOLVERS[host] = state
+        return state, True
 
 
 def resolve_host(host: str, *, timeout: float = DNS_RESOLVE_TIMEOUT_S) -> str:
@@ -1290,13 +1332,11 @@ def resolve_host(host: str, *, timeout: float = DNS_RESOLVE_TIMEOUT_S) -> str:
     the system resolver decides - which on a travel device attached to a
     captive-portal or half-dead wifi can be tens of seconds. That is the exact
     condition this agent exists to route around, so it must never be the thing
-    that wedges the loop. Resolve on a worker thread and give up at `timeout`.
-
-    The worker thread is daemonised by ThreadPoolExecutor, so a resolver still
-    hung at process exit cannot block shutdown.
+    that wedges the loop. Resolve on a bounded pool of daemon worker threads,
+    deduplicating concurrent lookups for the same host and giving up at
+    `timeout`.
     """
     import socket
-    import threading
 
     try:
         socket.inet_aton(host)
@@ -1304,34 +1344,40 @@ def resolve_host(host: str, *, timeout: float = DNS_RESOLVE_TIMEOUT_S) -> str:
     except OSError:
         pass
 
-    # A plain daemon thread, deliberately NOT ThreadPoolExecutor: the executor's
+    # Plain daemon threads, deliberately NOT ThreadPoolExecutor: the executor's
     # context manager calls shutdown(wait=True) on exit, which would block on the
     # very hang this timeout exists to escape, and its worker threads are not
-    # daemons so a stuck resolver can also delay interpreter exit. A daemon
-    # thread gives up cleanly on both counts.
-    result: dict[str, str] = {}
-    error: dict[str, BaseException] = {}
-
-    def _resolve() -> None:
+    # daemons so a stuck resolver can also delay interpreter exit. A bounded map
+    # of daemon threads gives up cleanly and prevents unbounded thread leaks.
+    state, is_owner = _acquire_resolve_slot(host)
+    if is_owner:
+        worker = threading.Thread(
+            target=_run_resolve_worker,
+            args=(host, state),
+            name="pb-resolve",
+            daemon=True,
+        )
         try:
-            result["addr"] = socket.gethostbyname(host)
-        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
-            error["exc"] = exc
+            worker.start()
+        except BaseException:
+            with _RESOLVE_LOCK:
+                if _INFLIGHT_RESOLVERS.get(host) is state:
+                    del _INFLIGHT_RESOLVERS[host]
+            state.done.set()
+            raise
 
-    worker = threading.Thread(target=_resolve, name="pb-resolve", daemon=True)
-    worker.start()
-    worker.join(timeout)
-
-    if worker.is_alive():
-        # Thread is abandoned, not killed - Python cannot interrupt a blocking
-        # resolver. It is a daemon, so it dies with the process.
+    if not state.done.wait(timeout):
+        # Thread is abandoned until it exits on its own - Python cannot
+        # interrupt a blocking resolver. Its finally block releases the slot
+        # when it eventually returns, and as a daemon it dies with the process.
         raise NetError(f"cannot resolve {host}: timed out after {timeout}s")
-    if "exc" in error:
-        exc = error["exc"]
-        if isinstance(exc, OSError):
-            raise NetError(f"cannot resolve {host}: {exc}") from exc
-        raise exc
-    return result["addr"]
+    if state.exc is not None:
+        if isinstance(state.exc, OSError):
+            raise NetError(f"cannot resolve {host}: {state.exc}") from state.exc
+        raise state.exc
+    if state.addr is None:
+        raise NetError(f"cannot resolve {host}: empty resolver result")
+    return state.addr
 
 
 # `ip -4 monitor address` deletion lines look like:

@@ -1129,7 +1129,7 @@ def test_the_112_harness_reproduces_the_incident_through_the_real_control_pass(
     # else _install_default_route reaches goes through net.run_or_dry, which
     # the monkeypatches below neutralise directly, matching
     # test_a_control_pass_never_reaches_the_kernel's own pattern.
-    ctl.agent._pin_packet_endpoint = lambda: None
+    ctl.agent._pin_packet_endpoint = lambda *_a, **_kw: None
 
     installed: list[list] = []
     monkeypatch.setattr(
