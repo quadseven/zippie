@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Network
 import SwiftUI
 import ZippieCompanionKit
 
@@ -62,45 +63,104 @@ final class BondModel: ObservableObject {
     /// The Bonjour name this companion browses under.
     private static let discoveryServiceName = "zippie-companion"
 
-    private let peerDiscovery: PeerDiscoveryService
+    private var peerDiscovery: PeerDiscoveryService?
     private var peerDiscoveryTask: Task<Void, Never>?
+    private var pollingGate = ForegroundPollingGate()
+    private var localAddressCache = LocalAddressCache(refreshInterval: BondModel.bondInterval)
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "app.zippie.bond-path-monitor", qos: .utility)
 
     init(defaults: UserDefaults? = RelayConfiguration.sharedDefaults) {
         self.defaults = defaults ?? .standard
+    }
 
-        // Browse only: the phone holds no discovery proof of its own, so it
-        // has no TXT record a peer could verify and advertises nothing.
-        let config = PeerDiscoveryService.Config(
-            serviceName: Self.discoveryServiceName,
-            listenPort: UInt16(clamping: Settings.listenPort)
-        )
-        self.peerDiscovery = PeerDiscoveryService(
-            config: config,
-            verifier: GoPeerVerifier(),
-            browser: NWBrowserAdapter()
-        )
+    deinit {
+        ticker?.cancel()
+        peerDiscoveryTask?.cancel()
+        peerDiscovery?.stop()
+        pathMonitor?.cancel()
+    }
 
+    /// Pauses the 1 Hz timer, Bonjour peer discovery, and path monitor when the
+    /// scene leaves `.active`, and resumes all three with an immediate refresh
+    /// on returning to `.active`.
+    func setSceneActive(_ active: Bool) {
+        switch pollingGate.transition(isActive: active) {
+        case .unchanged:
+            return
+        case .resume:
+            localAddressCache.invalidate()
+            startPolling()
+            startPeerDiscovery()
+            startPathMonitor()
+            Task { await refresh() }
+        case .pause:
+            stopPolling()
+            stopPeerDiscovery()
+            stopPathMonitor()
+        }
+    }
+
+    private func startPolling() {
+        guard ticker == nil else { return }
         // One second: fast enough that a share bar animating reads as live,
         // slow enough that a mounted phone is not redrawing constantly.
         ticker = Timer.publish(every: 1, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in Task { await self?.refresh() } }
-
-        startPeerDiscovery()
     }
 
-    deinit {
-        peerDiscoveryTask?.cancel()
-        peerDiscovery.stop()
+    private func stopPolling() {
+        ticker?.cancel()
+        ticker = nil
     }
 
     private func startPeerDiscovery() {
-        peerDiscovery.start()
+        guard peerDiscovery == nil else { return }
+        // Browse only: the phone holds no discovery proof of its own, so it
+        // has no TXT record a peer could verify and advertises nothing.
+        // Created fresh on each resume because PeerDiscoveryService and
+        // NWBrowser are one-shot after stop().
+        let config = PeerDiscoveryService.Config(
+            serviceName: Self.discoveryServiceName,
+            listenPort: UInt16(clamping: Settings.listenPort)
+        )
+        let service = PeerDiscoveryService(
+            config: config,
+            verifier: GoPeerVerifier(),
+            browser: NWBrowserAdapter()
+        )
+        peerDiscovery = service
+        service.start()
         peerDiscoveryTask = Task { [weak self] in
-            for await event in await self?.peerDiscovery.events ?? AsyncStream<PeerEvent>.makeStream().0 {
+            for await event in await service.events {
                 await self?.handlePeerEvent(event)
             }
         }
+    }
+
+    private func stopPeerDiscovery() {
+        peerDiscoveryTask?.cancel()
+        peerDiscoveryTask = nil
+        peerDiscovery?.stop()
+        peerDiscovery = nil
+    }
+
+    private func startPathMonitor() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.localAddressCache.invalidate()
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: pathMonitorQueue)
+    }
+
+    private func stopPathMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
     }
 
     private func handlePeerEvent(_ event: PeerEvent) async {
@@ -412,8 +472,9 @@ final class BondModel: ObservableObject {
         // every leg, including the ethernet WAN and the other phone, none of
         // which this device can observe on its own.
         if let b = bond {
+            let localIP = localAddressCache.current(at: now) { LocalAddress.localIPv4() }
             legs = BondLegs.rows(from: b,
-                                 localIP: LocalAddress.localIPv4(),
+                                 localIP: localIP,
                                  listenPort: UInt16(Settings.listenPort))
             // The session total comes from THIS phone's relay, which the
             // router cannot report - so it is shown only while that relay is

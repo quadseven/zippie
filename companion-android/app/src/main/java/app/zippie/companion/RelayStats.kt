@@ -171,6 +171,14 @@ data class RelayReport(val stats: RelayStats, val updatedAtMs: Long) {
          *  stall a thread for a few seconds without being dead, and flapping
          *  "stale" on every hiccup trains the operator to ignore it. */
         const val STALENESS_MS = 5 * HEARTBEAT_MS
+
+        /**
+         * Slower disk-persistence floor for unchanged idle reports. Strictly
+         * below [STALENESS_MS] (10 s) and [RelayLiveness.FROZEN_AFTER_MS]
+         * (12 s), leaving a full heartbeat of margin so an idle healthy relay
+         * never reads back as stale or frozen.
+         */
+        const val IDLE_KEEPALIVE_MS = 4 * HEARTBEAT_MS
     }
 }
 
@@ -229,9 +237,13 @@ object RelayStatusStore {
         _report.value = report
         file(context).publish(report)
         // The home-screen tile reads this same record from disk, in a different
-        // process, and has no other way of learning that it changed. Throttled
-        // inside; see RelayWidgetRefresh for why that is safe.
-        RelayWidgetRefresh.request(context)
+        // process, and has no other way of learning that it changed. Gated
+        // inside on widget-visible changes and screen interactivity.
+        RelayWidgetRefresh.request(
+            context = context,
+            source = WidgetRefreshSource.RELAY,
+            visibleKey = WidgetRefreshKey.forRelay(report, nowMs),
+        )
     }
 
     /** Called on a clean stop. See the type comment for why this is not a
@@ -244,7 +256,12 @@ object RelayStatusStore {
         // somebody just stopped is the single most wrong thing this surface
         // could say. Forced past the throttle because this is the one case
         // where a delay is a lie rather than a lag.
-        RelayWidgetRefresh.request(context, force = true)
+        RelayWidgetRefresh.request(
+            context = context,
+            force = true,
+            source = WidgetRefreshSource.RELAY,
+            visibleKey = null,
+        )
     }
 
     /**

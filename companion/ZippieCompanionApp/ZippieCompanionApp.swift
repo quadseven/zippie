@@ -15,6 +15,7 @@ import SwiftUI
 ///             what the bond is doing without an SSH session.
 @main
 struct ZippieCompanionApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var bond = BondModel()
     @State private var tab = Tab.initial
 
@@ -63,7 +64,12 @@ struct ZippieCompanionApp: App {
                     .tag(Tab.probe)
             }
             .tint(Ink.live)
-            .task { await bond.refresh() }
+            .onAppear {
+                bond.setSceneActive(scenePhase == .active)
+            }
+            .onChange(of: scenePhase) { newPhase in
+                bond.setSceneActive(newPhase == .active)
+            }
         }
     }
 }
