@@ -92,70 +92,70 @@ const ids = [
   'gval', 'gunit', 'glabel', 'links', 'home', 'uptime', 'version',
   'pid', 'cfghash', 'notice', 'live-polite', 'live-assertive',
 ];
-const byId = Object.fromEntries(ids.map((id) => [id, makeEl('div', { id })]));
-byId.tip.hidden = true;
-byId.tip.setAttribute('aria-live', 'off');
-byId['chart-table-wrap'].hidden = true;
-byId['chart-table-toggle'].setAttribute('aria-expanded', 'false');
-byId['chart-table-toggle'].textContent = 'View data table';
-byId['chart-panel'].setAttribute('role', 'tabpanel');
-byId['chart-panel'].setAttribute('aria-labelledby', 'tab-throughput');
-
-function makeTab(id, metric, selected) {
-  return makeEl('button', {
-    id,
-    className: 'tab',
-    dataset: { metric },
-    attrs: {
-      type: 'button',
-      role: 'tab',
-      'aria-selected': String(selected),
-      'aria-controls': 'chart-panel',
-      tabindex: selected ? '0' : '-1',
-    },
-  });
-}
-
-const tabTraffic = makeTab('tab-throughput', 'throughput', true);
-const tabLatency = makeTab('tab-rtt', 'rtt', false);
-const tabLoss = makeTab('tab-loss', 'loss', false);
-const tabs = [tabTraffic, tabLatency, tabLoss];
-const tablist = makeEl('div', { className: 'tabs', attrs: { role: 'tablist' } });
-
-const body = makeEl('body');
-globalThis.window = { devicePixelRatio: 1 };
-globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
-globalThis.document = {
-  body,
-  activeElement: body,
-  createElement: (tag) => makeEl(tag),
-  getElementById: (id) => byId[id] || null,
-  querySelectorAll: (sel) => {
-    if (sel === '.tab') return tabs;
-    if (sel === '.tabs') return [tablist];
-    return [];
-  },
-};
-
-const XSS_LABEL = '<img src=x onerror=alert(1)>';
+let loadSeq = 0;
+let byId = null;
+let tabTraffic = null;
+let tabLatency = null;
+let tabLoss = null;
+let tabs = null;
+let tablist = null;
+let pollFn = null;
 let statusPayload = { mode: 'aggregate', primary: null, legs_carrying: 0, paths: [] };
 let seriesPayload = null;
 
-globalThis.fetch = async (url) => {
-  if (url === 'api/series') {
-    if (!seriesPayload) return { ok: false, status: 404, json: async () => ({}) };
-    return { ok: true, status: 200, json: async () => seriesPayload };
-  }
-  return { ok: true, status: 200, json: async () => statusPayload };
-};
-
-let pollFn = null;
-globalThis.setInterval = (fn) => { pollFn = fn; return 1; };
-
 const html = fs.readFileSync(HTML_PATH, 'utf8');
 const script = extractInlineScript(html);
-await import('data:text/javascript;base64,' + Buffer.from(script).toString('base64'));
-await new Promise((r) => setTimeout(r, 0));
+
+async function bootDashboard(initialStatus, initialSeries) {
+  byId = Object.fromEntries(ids.map((id) => [id, makeEl('div', { id })]));
+  byId.tip.hidden = true;
+  byId.tip.setAttribute('aria-live', 'off');
+  byId['chart-table-wrap'].hidden = true;
+  byId['chart-table-toggle'].setAttribute('aria-expanded', 'false');
+  byId['chart-table-toggle'].textContent = 'View data table';
+  byId['chart-panel'].setAttribute('role', 'tabpanel');
+  byId['chart-panel'].setAttribute('aria-labelledby', 'tab-throughput');
+
+  tabTraffic = makeTab('tab-throughput', 'throughput', true);
+  tabLatency = makeTab('tab-rtt', 'rtt', false);
+  tabLoss = makeTab('tab-loss', 'loss', false);
+  tabs = [tabTraffic, tabLatency, tabLoss];
+  tablist = makeEl('div', { className: 'tabs', attrs: { role: 'tablist' } });
+
+  const body = makeEl('body');
+  globalThis.window = { devicePixelRatio: 1 };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+  globalThis.document = {
+    body,
+    activeElement: body,
+    createElement: (tag) => makeEl(tag),
+    getElementById: (id) => byId[id] || null,
+    querySelectorAll: (sel) => {
+      if (sel === '.tab') return tabs;
+      if (sel === '.tabs') return [tablist];
+      return [];
+    },
+  };
+
+  statusPayload = initialStatus;
+  seriesPayload = initialSeries;
+
+  globalThis.fetch = async (url) => {
+    if (url === 'api/series') {
+      if (!seriesPayload) return { ok: false, status: 404, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => seriesPayload };
+    }
+    return { ok: true, status: 200, json: async () => statusPayload };
+  };
+
+  pollFn = null;
+  globalThis.setInterval = (fn) => { pollFn = fn; return 1; };
+
+  loadSeq += 1;
+  const tagged = script + `\n// load ${loadSeq}`;
+  await import('data:text/javascript;base64,' + Buffer.from(tagged).toString('base64'));
+  await new Promise((r) => setTimeout(r, 0));
+}
 
 const results = [];
 function check(name, got, want) {
@@ -195,13 +195,38 @@ function makeSeedPoints(count) {
   return pts;
 }
 
+function makeTab(id, metric, selected) {
+  return makeEl('button', {
+    id,
+    className: 'tab',
+    dataset: { metric },
+    attrs: {
+      type: 'button',
+      role: 'tab',
+      'aria-selected': String(selected),
+      'aria-controls': 'chart-panel',
+      tabindex: selected ? '0' : '-1',
+    },
+  });
+}
+
+const XSS_LABEL = '<img src=x onerror=alert(1)>';
+
 async function testEmptyAndSingleSample() {
+  await bootDashboard({ mode: 'aggregate', primary: null, legs_carrying: 0, paths: [] }, null);
   byId.chart.focus();
   const prevEmpty = chartKey('ArrowLeft');
   check('empty series ArrowLeft prevents default without throwing', prevEmpty, true);
   check('empty series keeps tip hidden', byId.tip.hidden, true);
   check('empty series summary reports 0 links and 0 samples',
     byId['chart-summary'].textContent.startsWith('Traffic chart, 0 links, 0 samples.'), true);
+
+  const toggle = byId['chart-table-toggle'];
+  toggle.dispatch('click', {});
+  const emptyCell = byId['chart-table-body'].children[0].children[0];
+  check('empty series shows empty-state row while table is open',
+    emptyCell.textContent, 'No samples recorded yet.');
+  toggle.dispatch('click', {});
 
   statusPayload = {
     mode: 'aggregate',
@@ -221,8 +246,7 @@ async function testEmptyAndSingleSample() {
 }
 
 async function testKeyboardScrubbingAndAriaLive() {
-  seriesPayload = { points: makeSeedPoints(34) };
-  statusPayload = {
+  const seededStatus = {
     mode: 'aggregate',
     primary: 'eth0',
     legs_carrying: 2,
@@ -231,11 +255,7 @@ async function testKeyboardScrubbingAndAriaLive() {
       { name: 'wlan0', label: XSS_LABEL, state: 'up', effective_weight: 40, tx_bps: 0, rx_bps: 17500000, rtt_ms: 74, loss_pct: 1.5 },
     ],
   };
-  tabLatency.dispatch('click', {});
-  await new Promise((r) => setTimeout(r, 0));
-  tabTraffic.dispatch('click', {});
-  await new Promise((r) => setTimeout(r, 0));
-  await pollFn();
+  await bootDashboard(seededStatus, { points: makeSeedPoints(34) });
 
   byId.chart.focus();
   check('focus shows tip with aria-live polite', {
@@ -311,21 +331,17 @@ async function testPointerHoverAndTabSwitchReset() {
 
   byId.chart.focus();
   check('keyboard focus re-opens tip before tab switch', byId.tip.hidden, false);
-  seriesPayload = null;
   tabLatency.dispatch('click', {});
   check('switching metric tab hides tip and resets aria-live off', {
     hidden: byId.tip.hidden,
     live: byId.tip.getAttribute('aria-live'),
   }, { hidden: true, live: 'off' });
-  check('switching metric tab updates chart summary to Latency',
-    byId['chart-summary'].textContent.startsWith('Latency chart, 2 links, 0 samples.'), true);
+  check('switching metric tab updates chart summary to Latency with cached samples',
+    byId['chart-summary'].textContent.startsWith('Latency chart, 2 links, 35 samples.'), true);
 }
 
 async function testDataTableToggleAndXssSafety() {
-  seriesPayload = { points: makeSeedPoints(34) };
   tabTraffic.dispatch('click', {});
-  await new Promise((r) => setTimeout(r, 0));
-  await pollFn();
 
   const btn = byId['chart-table-toggle'];
   const wrap = byId['chart-table-wrap'];
@@ -350,11 +366,11 @@ async function testDataTableToggleAndXssSafety() {
   check('newest row is first in table', firstRow, ['35.00 Mbps', '17.50 Mbps']);
   check('30th row matches oldest sample in 30-row window', lastRow, ['6.00 Mbps', '3.00 Mbps']);
 
-  seriesPayload = null;
   tabLoss.dispatch('click', {});
-  const emptyCell = byId['chart-table-body'].children[0].children[0];
-  check('empty metric shows empty-state row while table is open',
-    emptyCell.textContent, 'No samples recorded yet.');
+  const lossRows = byId['chart-table-body'].children;
+  const firstLossRow = lossRows[0].children.slice(1).map((td) => td.textContent);
+  check('switching to Loss renders cached Loss values while table is open',
+    firstLossRow, ['0.0 %', '1.5 %']);
 
   btn.dispatch('click', {});
   check('clicking toggle again hides table', {

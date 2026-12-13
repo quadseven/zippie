@@ -339,13 +339,41 @@
   const TABLE_MAX_ROWS = 30;        // newest samples rendered when table is open
   const METRIC_NAMES = { throughput: "Traffic", rtt: "Latency", loss: "Loss" };
   let metric = "throughput";
-  let series = new Map();           // link name -> [{t, v}]
+  const series = new Map();         // link name -> [{t, throughput, rtt, loss}]
   const lastBytes = new Map();      // link name -> {total, at}
   let hoverX = null;                // canvas px, or null when not hovering
   let hoverIdx = null;              // shared sample index when scrubbing via keyboard
   let hoverMode = null;             // "pointer" | "keyboard" | null
   let lastPaths = [];               // for the tooltip and data table to name/colour rows
   let seeded = false;
+
+  const sampleValue = (s) => (s ? (s[metric] ?? 0) : 0);
+
+  function seriesSample(t, m) {
+    return {
+      t: t,
+      throughput: (m.tx_bps || 0) + (m.rx_bps || 0),
+      rtt: m.rtt_ms ?? 0,
+      loss: m.loss_pct ?? 0,
+    };
+  }
+
+  function mergeSeriesHistory(pts) {
+    const byName = new Map();
+    pts.forEach((pt) => {
+      Object.entries(pt.paths || {}).forEach(([name, m]) => {
+        const arr = byName.get(name) || [];
+        arr.push(seriesSample(pt.t, m));
+        byName.set(name, arr);
+      });
+    });
+    byName.forEach((arr, name) => {
+      const live = series.get(name) || [];
+      const cutoff = live.length ? live[0].t : Infinity;
+      const merged = arr.filter((pt) => pt.t < cutoff).concat(live);
+      series.set(name, merged.length > HISTORY ? merged.slice(-HISTORY) : merged);
+    });
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -474,7 +502,9 @@
       const arr = series.get(p.name) || [];
       arr.push({
         t: now,
-        v: metric === "throughput" ? bps : metric === "rtt" ? (p.rtt_ms ?? 0) : (p.loss_pct ?? 0),
+        throughput: bps,
+        rtt: p.rtt_ms ?? 0,
+        loss: p.loss_pct ?? 0,
       });
       while (arr.length > HISTORY) arr.shift();
       series.set(p.name, arr);
@@ -534,6 +564,14 @@
     $("pid").textContent = s.pid ?? "—";
     $("cfghash").textContent = (s.config_sha256 ?? "").slice(0, 8) || "—";
 
+    updateGraphHead(paths);
+    renderLinks(paths, tier);
+    updateChartSummary(paths);
+    renderDataTable(paths);
+    draw(paths);
+  }
+
+  function updateGraphHead(paths) {
     if (metric === "throughput") {
       const agg = fmtRate(paths.reduce((a, p) => a + (p._bps || 0), 0));
       $("gval").textContent = agg[0]; $("gunit").textContent = agg[1]; $("glabel").textContent = "combined";
@@ -548,11 +586,6 @@
       const worst = live.length ? Math.max.apply(null, live.map((p) => p.loss_pct || 0)) : 0;
       $("gval").textContent = worst.toFixed(1); $("gunit").textContent = "%"; $("glabel").textContent = "worst link";
     }
-
-    renderLinks(paths, tier);
-    updateChartSummary(paths);
-    renderDataTable(paths);
-    draw(paths);
   }
 
   function metricCell(label, value, unit, warn, bad) {
@@ -734,7 +767,7 @@
 
     const all = paths.map((p) => series.get(p.name) || []);
     let peak = 1;
-    all.forEach((a) => a.forEach((s) => { if (s.v > peak) peak = s.v; }));
+    all.forEach((a) => a.forEach((s) => { const v = sampleValue(s); if (v > peak) peak = v; }));
 
     ctx.strokeStyle = "#1B242F"; ctx.lineWidth = 1;
     for (let i = 1; i < 3; i++) {
@@ -750,7 +783,7 @@
       const xy = (v, idx) => [(idx + offset) * step, h - (v / peak) * (h - 10) - 5];
 
       ctx.beginPath();
-      arr.forEach((s, idx) => { const pt = xy(s.v, idx); idx ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]); });
+      arr.forEach((s, idx) => { const pt = xy(sampleValue(s), idx); idx ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]); });
       ctx.strokeStyle = colour; ctx.lineWidth = 1.75; ctx.stroke();
 
       ctx.lineTo((HISTORY - 1) * step, h);
@@ -760,7 +793,7 @@
       ctx.fill();
 
       // Emphasised endpoint: "now" should be findable without counting across.
-      const last = xy(arr[arr.length - 1].v, arr.length - 1);
+      const last = xy(sampleValue(arr[arr.length - 1]), arr.length - 1);
       ctx.beginPath(); ctx.arc(last[0], last[1], 2.75, 0, Math.PI * 2);
       ctx.fillStyle = colour; ctx.fill();
     });
@@ -842,7 +875,7 @@
       const s = at(all[i] || [], idx, longest);
       if (s && stamp == null) stamp = s.t;
       const td = document.createElement("td");
-      td.textContent = s ? fmtSampleValue(s.v) : "—";
+      td.textContent = s ? fmtSampleValue(sampleValue(s)) : "—";
       return td;
     });
     const timeTd = document.createElement("td");
@@ -916,7 +949,7 @@
     all.forEach((arr, i) => {
       const s = at(arr, idx, longest);
       if (!s) return;
-      const y = h - (s.v / peak) * (h - 10) - 5;
+      const y = h - (sampleValue(s) / peak) * (h - 10) - 5;
       ctx.beginPath(); ctx.arc(x, y, 3.25, 0, Math.PI * 2);
       ctx.fillStyle = HEX[i % HEX.length]; ctx.fill();
       ctx.strokeStyle = "#0C1218"; ctx.lineWidth = 1.5; ctx.stroke();
@@ -948,7 +981,7 @@
       nm.className = "nm"; nm.textContent = p.label || p.name;
       const vl = document.createElement("span");
       vl.className = "vl";
-      vl.textContent = fmtSampleValue(s.v);
+      vl.textContent = fmtSampleValue(sampleValue(s));
       row.append(sw, nm, vl);
       tip.appendChild(row);
     });
@@ -987,13 +1020,11 @@
     if (moveFocus && typeof btn.focus === "function") btn.focus();
     if (nextMetric === metric) return;
     metric = nextMetric;
-    series = new Map();   // ms, % and bps share no scale; never mix them
-    seeded = false;       // refill this metric from the agent's history
     clearHover();
+    updateGraphHead(lastPaths);
     updateChartSummary(lastPaths);
     renderDataTable(lastPaths);
     draw(lastPaths);
-    seedSeries();
   }
 
   tabs.forEach((btn) => {
@@ -1104,25 +1135,11 @@
       if (!r.ok) return;
       const d = await r.json();
       const pts = d.points || [];
-      if (pts.length < 2) return;
-      const byName = new Map();
-      pts.forEach((pt) => {
-        Object.entries(pt.paths || {}).forEach(([name, m]) => {
-          const v = metric === "throughput" ? ((m.tx_bps || 0) + (m.rx_bps || 0))
-            : metric === "rtt" ? (m.rtt_ms ?? 0)
-            : (m.loss_pct ?? 0);
-          const arr = byName.get(name) || [];
-          arr.push({ t: pt.t, v: v });
-          byName.set(name, arr);
-        });
-      });
-      byName.forEach((arr, name) => {
-        while (arr.length > HISTORY) arr.shift();
-        // Do not clobber live samples already collected while this was in flight.
-        if (!(series.get(name) || []).length) series.set(name, arr);
-      });
+      if (!pts.length) return;
+      mergeSeriesHistory(pts);
       updateChartSummary(lastPaths);
       renderDataTable(lastPaths);
+      if (lastPaths.length) draw(lastPaths);
     } catch (err) {
       /* history is a nicety; live polling still works without it */
     }
