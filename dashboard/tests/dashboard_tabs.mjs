@@ -264,6 +264,7 @@ async function testArrowLeftHomeEnd() {
 
 async function testClickAndReselectNoop() {
   document.activeElement = body;
+  byId.tip.hidden = false;
   const fetchesBeforeClick = seriesFetches;
   tabLatency.dispatch('click', {});
   await pollFn();
@@ -274,6 +275,7 @@ async function testClickAndReselectNoop() {
     focused: 'body',
     glabel: 'best link',
   });
+  check('click on new tab hides open tooltip', byId.tip.hidden, true);
   check('click on new tab triggers one api/series fetch', seriesFetches - fetchesBeforeClick, 1);
 
   byId.tip.hidden = false;
