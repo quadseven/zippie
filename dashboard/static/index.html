@@ -196,7 +196,7 @@
   }
 
   .link-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .link-name { font-weight: 600; font-size: 15.5px; }
+  .link-name { margin: 0; font-weight: 600; font-size: 15.5px; }
   .link-where { color: var(--ink-faint); font-size: 12.5px; font-family: var(--mono); }
 
   .pill {
@@ -257,55 +257,57 @@
 </head>
 <body>
 <div class="wrap">
-  <div class="banner">
+  <header class="banner">
     <span class="beacon" id="beacon" data-state="down"></span>
     <div>
       <h1 id="headline">Connecting…</h1>
       <p class="sub" id="subline">Waiting for the agent</p>
     </div>
-  </div>
+  </header>
 
-  <div class="economy" id="economy" hidden></div>
+  <main>
+    <div class="economy" id="economy" hidden></div>
 
-  <div class="graph-card">
-    <div class="tabs" role="tablist" aria-label="Metric">
-      <button id="tab-throughput" type="button" class="tab" role="tab" aria-selected="true" aria-controls="chart-panel" tabindex="0" data-metric="throughput">Traffic</button>
-      <button id="tab-rtt" type="button" class="tab" role="tab" aria-selected="false" aria-controls="chart-panel" tabindex="-1" data-metric="rtt">Latency</button>
-      <button id="tab-loss" type="button" class="tab" role="tab" aria-selected="false" aria-controls="chart-panel" tabindex="-1" data-metric="loss">Loss</button>
-    </div>
-    <div id="chart-panel" role="tabpanel" aria-labelledby="tab-throughput">
-      <div class="graph-head">
-        <div><span class="graph-value" id="gval">—</span><span class="graph-unit" id="gunit"></span></div>
-        <div class="graph-actions">
-          <span class="graph-label" id="glabel">combined</span>
-          <button id="chart-table-toggle" type="button" class="table-toggle" aria-expanded="false" aria-controls="chart-table-wrap">View data table</button>
+    <div class="graph-card">
+      <div class="tabs" role="tablist" aria-label="Metric">
+        <button id="tab-throughput" type="button" class="tab" role="tab" aria-selected="true" aria-controls="chart-panel" tabindex="0" data-metric="throughput">Traffic</button>
+        <button id="tab-rtt" type="button" class="tab" role="tab" aria-selected="false" aria-controls="chart-panel" tabindex="-1" data-metric="rtt">Latency</button>
+        <button id="tab-loss" type="button" class="tab" role="tab" aria-selected="false" aria-controls="chart-panel" tabindex="-1" data-metric="loss">Loss</button>
+      </div>
+      <div id="chart-panel" role="tabpanel" aria-labelledby="tab-throughput">
+        <div class="graph-head">
+          <div><span class="graph-value" id="gval">—</span><span class="graph-unit" id="gunit"></span></div>
+          <div class="graph-actions">
+            <span class="graph-label" id="glabel">combined</span>
+            <button id="chart-table-toggle" type="button" class="table-toggle" aria-expanded="false" aria-controls="chart-table-wrap">View data table</button>
+          </div>
+        </div>
+        <p id="chart-summary" class="sr-only"></p>
+        <div class="chart-wrap">
+          <canvas id="chart" height="96" tabindex="0" role="img" aria-label="Recent history, one line per link" aria-describedby="chart-summary"></canvas>
+          <div class="tip" id="tip" hidden role="status" aria-live="off"></div>
+        </div>
+        <div id="chart-table-wrap" class="chart-table-wrap" hidden>
+          <table id="chart-table" class="chart-table">
+            <caption id="chart-table-caption" class="sr-only">Recent Traffic samples</caption>
+            <thead id="chart-table-head"></thead>
+            <tbody id="chart-table-body"></tbody>
+          </table>
         </div>
       </div>
-      <p id="chart-summary" class="sr-only"></p>
-      <div class="chart-wrap">
-        <canvas id="chart" height="96" tabindex="0" role="img" aria-label="Recent history, one line per link" aria-describedby="chart-summary"></canvas>
-        <div class="tip" id="tip" hidden role="status" aria-live="off"></div>
-      </div>
-      <div id="chart-table-wrap" class="chart-table-wrap" hidden>
-        <table id="chart-table" class="chart-table">
-          <caption id="chart-table-caption" class="sr-only">Recent Traffic samples</caption>
-          <thead id="chart-table-head"></thead>
-          <tbody id="chart-table-body"></tbody>
-        </table>
-      </div>
     </div>
-  </div>
 
-  <div class="links" id="links"></div>
+    <div class="links" id="links"></div>
 
-  <div class="foot">
+    <div class="notice" id="notice" hidden></div>
+    <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  </main>
+
+  <footer class="foot">
     <span>home <code id="home">—</code></span>
     <span>up <code id="uptime">—</code> · zippie <code id="version">—</code> · pid <code id="pid">—</code> · cfg <code id="cfghash">—</code></span>
-  </div>
-
-  <div class="notice" id="notice" hidden></div>
-  <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-  <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  </footer>
 </div>
 
 <script>
@@ -637,7 +639,10 @@
 
       const top = document.createElement("div");
       top.className = "link-top";
-      const nameEl = document.createElement("span");
+      const headingId = "link-heading-" + i;
+      el.setAttribute("aria-labelledby", headingId);
+      const nameEl = document.createElement("h2");
+      nameEl.id = headingId;
       nameEl.className = "link-name";
       // Operator-set label; falls back to the identifier when unset.
       nameEl.textContent = p.label || p.name;
