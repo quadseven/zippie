@@ -1786,15 +1786,21 @@ class Transport:
         reassigned wholesale via dataclasses.replace to keep it hashable-safe.
         """
         link = self._links.get(path_id)
-        if link is None and self._roam:
+        if link is None:
+            if not self._roam:
+                return
             # The home listener is physically path 0, but each sender path
             # gets an independent logical endpoint and return address.
             template = self._links.get(0)
-            if template is not None:
-                link = replace(template, path_id=path_id)
-                with self._adaptive_lock:
-                    self.scheduler.add_path(PathState(path_id, link.name, weight=link.weight))
-        if link is None or link.remote == addr:
+            if template is None:
+                return
+            link = replace(template, path_id=path_id, remote=addr)
+            self._links[path_id] = link
+            with self._adaptive_lock:
+                self.scheduler.add_path(PathState(path_id, link.name, weight=link.weight))
+            log.debug("link %s roamed to %s", link.name, addr)
+            return
+        if link.remote == addr:
             return
         self._links[path_id] = replace(link, remote=addr)
         with self._adaptive_lock:
