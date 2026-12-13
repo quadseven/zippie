@@ -76,7 +76,7 @@ class DatapathPort(Protocol):
     """Every call agent.py makes on the per-packet datapath."""
 
     # link sync
-    def add_link(self, link: LinkEndpoint) -> None: ...
+    def add_link(self, link: LinkEndpoint) -> bool: ...
     def remove_link(self, path_id: int) -> None: ...
     def forget_link(self, path_id: int) -> None: ...
     def set_link_weight(self, path_id: int, weight: int) -> None: ...
@@ -108,8 +108,8 @@ class PythonDatapath:
     def __init__(self, transport: Any) -> None:
         self.transport = transport
 
-    def add_link(self, link: LinkEndpoint) -> None:
-        self.transport.add_link(link)
+    def add_link(self, link: LinkEndpoint) -> bool:
+        return self.transport.add_link(link)
 
     def remove_link(self, path_id: int) -> None:
         self.transport.remove_link(path_id)

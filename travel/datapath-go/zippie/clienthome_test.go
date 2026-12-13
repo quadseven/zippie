@@ -2,6 +2,7 @@ package zippie
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"testing"
 )
@@ -217,5 +218,145 @@ func TestGarbageOnThePortIsCountedNotCrashed(t *testing.T) {
 	}
 	if h.Stats().Refused == 0 {
 		t.Error("junk was not counted as refused")
+	}
+}
+
+func TestClientHomeClonesCallerAddressOnAccept(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+	from := &net.UDPAddr{IP: net.IP{203, 0, 113, 5}, Port: 4100}
+
+	h.Accept(Frame{Seq: 0, Epoch: 7, Payload: []byte("hi")}.PackAs(id), from)
+
+	// Mutate the caller-owned address and backing IP slice after Accept.
+	from.IP[3] = 99
+	from.Port = 9999
+	from.Zone = "eth9"
+
+	_, to, err := h.Reply(1, []byte("reply"))
+	if err != nil {
+		t.Fatalf("Reply: %v", err)
+	}
+	if to.String() != "203.0.113.5:4100" {
+		t.Errorf("reply target = %s, want 203.0.113.5:4100", to)
+	}
+	if got := h.home.ReplyTarget(1); got != "203.0.113.5:4100" {
+		t.Errorf("ReplyTarget = %q, want 203.0.113.5:4100", got)
+	}
+}
+
+func TestClientHomeNilFromOnAccept(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	h.Accept(Frame{Seq: 0, Epoch: 7, Payload: []byte("hi")}.PackAs(id), nil)
+	if _, _, err := h.Reply(1, []byte("reply")); !errors.Is(err, ErrNoReturnPath) {
+		t.Fatalf("Reply err = %v, want ErrNoReturnPath", err)
+	}
+	if got := h.Stats().NoReturnPath; got != 1 {
+		t.Errorf("NoReturnPath = %d, want 1", got)
+	}
+	if got := h.home.ReplyTarget(1); got != "" {
+		t.Errorf("ReplyTarget = %q, want empty", got)
+	}
+
+	// A subsequent nil from must not erase a known return path.
+	h.Accept(Frame{Seq: 1, Epoch: 7, Payload: []byte("a")}.PackAs(id), addr(t, "203.0.113.5:4100"))
+	h.Accept(Frame{Seq: 2, Epoch: 7, Payload: []byte("b")}.PackAs(id), nil)
+	_, to, err := h.Reply(1, []byte("reply"))
+	if err != nil {
+		t.Fatalf("Reply after nil from: %v", err)
+	}
+	if to.String() != "203.0.113.5:4100" {
+		t.Errorf("reply target = %s, want 203.0.113.5:4100", to)
+	}
+}
+
+func TestClientHomeNoteSourceEmptyAndInvalid(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	h.Accept(Frame{Seq: 0, Epoch: 7, Payload: []byte("hi")}.PackAs(id), addr(t, "203.0.113.5:4100"))
+	if _, _, err := h.Reply(1, []byte("cached")); err != nil {
+		t.Fatalf("initial Reply: %v", err)
+	}
+
+	for _, bad := range []string{"", "not-a-udp-addr"} {
+		h.home.NoteSource(1, bad)
+		if got := h.home.ReplyTarget(1); got != "" {
+			t.Errorf("NoteSource(%q): ReplyTarget = %q, want empty", bad, got)
+		}
+		if _, _, err := h.Reply(1, []byte("reply")); !errors.Is(err, ErrNoReturnPath) {
+			t.Errorf("NoteSource(%q): Reply err = %v, want ErrNoReturnPath", bad, err)
+		}
+	}
+	if got := h.Stats().NoReturnPath; got != 2 {
+		t.Errorf("NoReturnPath = %d, want 2", got)
+	}
+
+	// NACK answering with cleared return path drops cleanly and counts NoReturnPath.
+	if send := h.Accept(Frame{Seq: 0, Epoch: 7, Flags: FlagNack}.PackAs(id), nil); len(send) != 0 {
+		t.Errorf("Accept NACK with nil return path returned %d datagrams, want 0", len(send))
+	}
+	if got := h.Stats().NoReturnPath; got != 3 {
+		t.Errorf("NoReturnPath after NACK = %d, want 3", got)
+	}
+}
+
+func TestClientHomeRoamUpdatesPortAndZone(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	first := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 4100, Zone: "eth0"}
+	h.Accept(Frame{Seq: 0, Epoch: 7, Payload: []byte("a")}.PackAs(id), first)
+
+	// Port-only roam.
+	second := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 4200, Zone: "eth0"}
+	h.Accept(Frame{Seq: 1, Epoch: 7, Payload: []byte("b")}.PackAs(id), second)
+	_, to, err := h.Reply(1, []byte("r1"))
+	if err != nil {
+		t.Fatalf("Reply after port roam: %v", err)
+	}
+	if to.String() != "[2001:db8::1%eth0]:4200" {
+		t.Errorf("reply target after port roam = %s, want [2001:db8::1%%eth0]:4200", to)
+	}
+
+	// Zone-only roam.
+	third := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 4200, Zone: "eth1"}
+	h.Accept(Frame{Seq: 2, Epoch: 7, Payload: []byte("c")}.PackAs(id), third)
+	_, to, err = h.Reply(1, []byte("r2"))
+	if err != nil {
+		t.Fatalf("Reply after zone roam: %v", err)
+	}
+	if to.String() != "[2001:db8::1%eth1]:4200" {
+		t.Errorf("reply target after zone roam = %s, want [2001:db8::1%%eth1]:4200", to)
+	}
+}
+
+func BenchmarkClientHomeAcceptReply(b *testing.B) {
+	id, err := NewSealedIdentity(1, []byte("client-one-key-client-one-key-32b"))
+	if err != nil {
+		b.Fatalf("NewSealedIdentity: %v", err)
+	}
+	reg := NewClientRegistry()
+	reg.Add(id)
+	h, err := NewClientHome(reg, 250, PacketHandlerFunc(func(uint32, []byte) {}))
+	if err != nil {
+		b.Fatalf("NewClientHome: %v", err)
+	}
+	from := &net.UDPAddr{IP: net.IP{203, 0, 113, 5}, Port: 4100}
+	inWire := Frame{Seq: 0, Epoch: 7, Payload: []byte("benchmark-inbound-payload")}.PackAs(id)
+	replyPayload := []byte("benchmark-outbound-payload")
+
+	// Prime client state and return path before timing.
+	h.Accept(inWire, from)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		h.Accept(inWire, from)
+		if _, _, err := h.Reply(1, replyPayload); err != nil {
+			b.Fatalf("Reply: %v", err)
+		}
 	}
 }
