@@ -858,7 +858,7 @@ def test_a_blackholed_leg_leaves_the_bond(tmp_path):
 
 
 def test_the_weight_floor_never_keeps_a_dead_leg_carrying(tmp_path):
-    """infra#2125's premise, tested directly: "de-weighted but never withdrawn".
+    """The weighting premise, tested directly: "de-weighted but never withdrawn".
 
     It is arithmetically plausible - policy.effective_weight floors every
     reduction at weight_floor and caps the loss factor at 50%, so the WEIGHT

@@ -76,7 +76,7 @@ require_env ZIPPIE_KEY_PASSWORD
 #
 # THE OFFSET IS NOT COSMETIC - WITHOUT IT NOTHING MERGED HERE CAN REACH A PHONE.
 # A commit count is monotonic only within ONE history. This repository was
-# recreated from scratch on 2026-08-28 (24657d1, infra#2958) and the count
+# recreated from scratch on 2026-08-28 (24657d1) and the count
 # restarted at 1, while both handsets were carrying a build minted from the
 # retired history at 157. Every build from the new history therefore numbered
 # BELOW what was installed, and `adb install` answered

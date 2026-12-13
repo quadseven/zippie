@@ -1,7 +1,6 @@
-# Freeing `srv-rpi4-01` — use **homedns**
+# Freeing the Pi for travel compute
 
-Implemented as a full project: **[`/Users/operator/dev/homedns`](../../homedns)**
-Private repo target: `quadseven/homedns`.
+Implemented as a full project in a separate repository.
 
 ## What you get
 
