@@ -46,7 +46,7 @@ h1 {
 
 .node > summary {
   display: grid;
-  grid-template-columns: 1fr auto auto;
+  grid-template-columns: auto 1fr auto auto;
   gap: var(--s-snug);
   align-items: baseline;
   padding-block: var(--s-base);
@@ -54,6 +54,25 @@ h1 {
   list-style: none;
 }
 .node > summary::-webkit-details-marker { display: none; }
+.node > summary::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--c-secondary);
+  border-bottom: 1.5px solid var(--c-secondary);
+  transform: rotate(-45deg);
+  align-self: center;
+  transition: transform 0.15s ease;
+}
+.node[open] > summary::before {
+  transform: rotate(45deg);
+}
+.node > summary:focus-visible {
+  outline: 2px solid var(--c-live);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
 
 .name { font-size: var(--t-label-size); font-weight: 500; }
 .kind { color: var(--c-tertiary); font-size: var(--t-caption-size); margin-left: var(--s-tight); }
@@ -64,10 +83,29 @@ h1 {
 /* Each node's legs as one row of ticks: the shape of the node at a glance,
    without making a five-leg router and a two-leg phone look alike. */
 .legs { display: flex; gap: 2px; grid-column: 1 / -1; margin-top: var(--s-hair); }
-.tick { height: 3px; flex: 1 1 auto; border-radius: 2px; background: var(--c-rule); }
-.tick.carrying { background: var(--c-live); }
-.tick.degraded { background: var(--c-degraded); }
-.tick.down     { background: var(--c-down); }
+.tick {
+  height: 6px;
+  flex: 1 1 auto;
+  border-radius: 2px;
+  background: transparent;
+  border: 1px dashed var(--c-track);
+}
+.tick.carrying {
+  background: var(--c-live);
+  border: 0;
+}
+.tick.degraded {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--c-degraded) 0 3px,
+    var(--c-ground) 3px 5px
+  );
+  border: 1px solid var(--c-degraded);
+}
+.tick.down {
+  background: transparent;
+  border: 1.5px solid var(--c-down);
+}
 
 .detail { padding: 0 0 var(--s-base); }
 .leg {
@@ -102,9 +140,13 @@ h1 {
   border: 0;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .node > summary::before { transition: none; }
+}
+
 @media (max-width: 560px) {
   /* Density is the only thing that changes between surfaces. */
   h1 { font-size: 32px; }
-  .node > summary { grid-template-columns: 1fr auto; }
-  .age { grid-column: 2; }
+  .node > summary { grid-template-columns: auto 1fr auto; }
+  .age { grid-column: 3; }
 }

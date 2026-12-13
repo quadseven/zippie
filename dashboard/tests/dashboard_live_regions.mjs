@@ -42,6 +42,7 @@ function makeEl(tag) {
     textContent: '',
     hidden: false,
     dataset: {},
+    _attrs: {},
     style: { setProperty() {} },
     classList: { add() {} },
     children: [],
@@ -53,10 +54,17 @@ function makeEl(tag) {
     append(...kids) { this.children.push(...kids); },
     appendChild(kid) { this.children.push(kid); return kid; },
     addEventListener() {},
-    setAttribute() {},
+    setAttribute(name, value) { this._attrs[name] = String(value); },
+    getAttribute(name) { return name in this._attrs ? this._attrs[name] : null; },
     getBoundingClientRect() { return { left: 0, width: 300 }; },
     getContext() { return makeCanvasCtx(); },
   };
+  let text = '';
+  Object.defineProperty(el, 'textContent', {
+    configurable: true,
+    get() { return text; },
+    set(v) { text = String(v); el.children.length = 0; },
+  });
   return el;
 }
 
@@ -223,8 +231,126 @@ async function runAssertiveEscalations() {
   check('recovery clears assertive region', assertiveWrites.slice(), ['']);
 }
 
+function findAllByClass(root, cls, out = []) {
+  if (root.className.split(/\s+/).includes(cls)) out.push(root);
+  for (const child of root.children || []) findAllByClass(child, cls, out);
+  return out;
+}
+
+function metricByLabel(card, label) {
+  return findAllByClass(card, 'metric').find((m) => m.children[0]?.textContent === label);
+}
+
+async function checkMetricWarningCues() {
+  failStatus = false;
+  statusPayload = makeStatus({
+    legs_carrying: 2,
+    paths: [
+      {
+        name: 'starlink', label: 'Starlink', state: 'up', effective_weight: 65,
+        tx_bps: 1000, rx_bps: 1000, rtt_ms: 34, loss_pct: 0,
+      },
+      {
+        name: 'hotel-wifi', label: 'Hotel Wi-Fi', state: 'degraded', effective_weight: 35,
+        tx_bps: 1000, rx_bps: 1000, rtt_ms: 183, loss_pct: 6.4,
+      },
+      {
+        name: 'cell-sim', label: 'Cell SIM', state: 'degraded', effective_weight: 0,
+        tx_bps: 1000, rx_bps: 1000, rtt_ms: 80, loss_pct: 2.4,
+      },
+    ],
+  });
+  await pollFn();
+  flushFrames();
+
+  const [starlinkCard, hotelCard, cellCard] = byId.links.children;
+  const okLatencyV = metricByLabel(starlinkCard, 'Latency').children[1];
+  check('healthy latency has no warning cue', findAllByClass(okLatencyV, 'metric-cue').length, 0);
+  check('healthy latency has no sr-only severity text', findAllByClass(okLatencyV, 'sr-only').length, 0);
+
+  const warnLatencyV = metricByLabel(hotelCard, 'Latency').children[1];
+  const warnLatCue = findAllByClass(warnLatencyV, 'metric-cue')[0];
+  check('high latency sets data-warn', warnLatencyV.dataset.warn, 'true');
+  check('high latency renders amber warning triangle', warnLatCue?.textContent, '\u25b2');
+  check('warning triangle is aria-hidden', warnLatCue?.getAttribute('aria-hidden'), 'true');
+  check('high latency appends sr-only warning text',
+        findAllByClass(warnLatencyV, 'sr-only').map((n) => n.textContent), [' warning']);
+
+  const warnLossV = metricByLabel(cellCard, 'Loss').children[1];
+  check('moderate loss renders warning triangle',
+        findAllByClass(warnLossV, 'metric-cue').map((n) => n.textContent), ['\u25b2']);
+  check('moderate loss appends sr-only warning text',
+        findAllByClass(warnLossV, 'sr-only').map((n) => n.textContent), [' warning']);
+
+  const badLossV = metricByLabel(hotelCard, 'Loss').children[1];
+  const badLossCues = findAllByClass(badLossV, 'metric-cue');
+  check('critical loss sets data-bad', badLossV.dataset.bad, 'true');
+  check('critical loss renders only critical cross glyph',
+        badLossCues.map((n) => n.textContent), ['\u2715']);
+  check('critical cross is aria-hidden', badLossCues[0]?.getAttribute('aria-hidden'), 'true');
+  check('critical loss appends only sr-only critical text',
+        findAllByClass(badLossV, 'sr-only').map((n) => n.textContent), [' critical']);
+}
+
+async function checkProgressbarAttributes() {
+  failStatus = false;
+  statusPayload = makeStatus({
+    legs_carrying: 2,
+    paths: [
+      {
+        name: 'starlink', label: 'Starlink', state: 'up', effective_weight: 65,
+        tx_bps: 1000, rx_bps: 1000, rtt_ms: 34, loss_pct: 0,
+      },
+      {
+        name: 'hotel-wifi', label: 'Hotel Wi-Fi', state: 'degraded', effective_weight: 35,
+        tx_bps: 1000, rx_bps: 1000, rtt_ms: 183, loss_pct: 6.4,
+        usage_gb: 41.2, monthly_cap_gb: 50,
+      },
+    ],
+  });
+  await pollFn();
+  flushFrames();
+
+  const [starlinkCard, hotelCard] = byId.links.children;
+  const starlinkShare = findAllByClass(starlinkCard, 'share-track')[0];
+  const hotelShare = findAllByClass(hotelCard, 'share-track')[0];
+  const hotelCap = findAllByClass(hotelCard, 'cap-track')[0];
+
+  check('starlink share-track ARIA attributes', {
+    role: starlinkShare.getAttribute('role'),
+    min: starlinkShare.getAttribute('aria-valuemin'),
+    max: starlinkShare.getAttribute('aria-valuemax'),
+    now: starlinkShare.getAttribute('aria-valuenow'),
+    label: starlinkShare.getAttribute('aria-label'),
+  }, {
+    role: 'progressbar', min: '0', max: '100', now: '65', label: 'Starlink traffic share',
+  });
+
+  check('hotel share-track ARIA attributes', {
+    role: hotelShare.getAttribute('role'),
+    min: hotelShare.getAttribute('aria-valuemin'),
+    max: hotelShare.getAttribute('aria-valuemax'),
+    now: hotelShare.getAttribute('aria-valuenow'),
+    label: hotelShare.getAttribute('aria-label'),
+  }, {
+    role: 'progressbar', min: '0', max: '100', now: '35', label: 'Hotel Wi-Fi traffic share',
+  });
+
+  check('hotel cap-track ARIA attributes', {
+    role: hotelCap.getAttribute('role'),
+    min: hotelCap.getAttribute('aria-valuemin'),
+    max: hotelCap.getAttribute('aria-valuemax'),
+    now: hotelCap.getAttribute('aria-valuenow'),
+    label: hotelCap.getAttribute('aria-label'),
+  }, {
+    role: 'progressbar', min: '0', max: '100', now: '82.4', label: 'Hotel Wi-Fi monthly data cap',
+  });
+}
+
 await runPoliteTransitions();
 await runAssertiveEscalations();
+await checkMetricWarningCues();
+await checkProgressbarAttributes();
 
 for (const r of results) {
   console.log(`${r.ok ? 'pass' : 'FAIL'}  ${r.name}`
