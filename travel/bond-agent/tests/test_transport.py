@@ -986,3 +986,91 @@ def test_nack_send_uses_snapshot_without_locking_socket_io(monkeypatch):
     assert sent == [0]
     assert transport._healthy_path_ids() == []
     transport.close()
+
+
+def test_send_payload_packs_without_holding_adaptive_lock(monkeypatch):
+    import threading
+
+    transport, _ = _transport()
+    transport.add_link(LinkEndpoint(0, "0", None, ("127.0.0.1", 51900)))
+    packing = threading.Event()
+    resume = threading.Event()
+    real_pack = transport._pack
+
+    def paused_pack(frame):
+        packing.set()
+        assert resume.wait(3)
+        return real_pack(frame)
+
+    monkeypatch.setattr(transport, "_pack", paused_pack)
+    worker = threading.Thread(target=transport.send_payload, args=(b"hello-world",))
+    worker.start()
+    try:
+        assert packing.wait(3)
+        acquired = transport._adaptive_lock.acquire(blocking=False)
+        if acquired:
+            transport._adaptive_lock.release()
+        assert acquired, "_adaptive_lock was still held while _pack ran"
+    finally:
+        resume.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    transport.close()
+
+
+def test_credit_leg_skips_health_update_when_already_healthy(monkeypatch):
+    transport, _ = _transport()
+    transport.add_link(LinkEndpoint(0, "0", None, ("127.0.0.1", 51900)))
+    health_calls = []
+    probe_calls = []
+    monkeypatch.setattr(transport, "set_link_health", lambda pid, h: health_calls.append((pid, h)))
+    monkeypatch.setattr(
+        transport, "_home_probe_overdue", lambda pid: probe_calls.append(pid) or False
+    )
+
+    transport._credit_leg(0, 100)
+
+    assert health_calls == []
+    assert probe_calls == []
+    assert transport._link_rx_bytes[0] == 128
+    transport.close()
+
+
+def test_credit_leg_restores_unhealthy_leg_and_respects_home_probe_overdue(monkeypatch):
+    transport, _ = _transport(home_downstream=True)
+    transport.add_link(LinkEndpoint(0, "0", None, ("127.0.0.1", 51900)))
+    transport.set_link_health(0, False)
+
+    overdue = [True]
+    monkeypatch.setattr(transport, "_home_probe_overdue", lambda _pid: overdue[0])
+
+    transport._credit_leg(0, 100)
+    assert not transport.scheduler._paths[0].healthy
+
+    overdue[0] = False
+    transport._credit_leg(0, 100)
+    assert transport.scheduler._paths[0].healthy
+    transport.close()
+
+
+def test_tick_hoists_healthy_path_lookup_across_due_nacks(monkeypatch):
+    clock = _Clock()
+    transport, created = _transport(_clock=clock)
+    transport.add_link(LinkEndpoint(0, "0", None, ("127.0.0.1", 51900)))
+    transport.nacks.note_gap([1, 2, 3])
+    clock.advance(1.0)
+
+    lookups = []
+    real_healthy = transport._healthy_path_ids
+
+    def counting_healthy():
+        lookups.append(1)
+        return real_healthy()
+
+    monkeypatch.setattr(transport, "_healthy_path_ids", counting_healthy)
+    transport.tick()
+
+    assert len(lookups) == 1
+    sent_seqs = [Frame.unpack(wire).seq for wire, _addr in created[1].sent]
+    assert sent_seqs == [1, 2, 3]
+    transport.close()

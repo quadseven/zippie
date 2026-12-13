@@ -40,6 +40,7 @@ from zippie.auth import (
     Identity,
     UnauthenticatedError,
     build_identity,
+    compute_mac,
     derive_bond_key,
     load_bond_secret,
     load_previous_bond_secret,
@@ -1011,3 +1012,40 @@ class TestItInteroperatesWithTheGoDatapath:
             3,
             b"interop-payload",
         )
+
+    def test_cached_mac_template_is_not_mutated_across_calls(self):
+        """Repeated signing with one Identity must never mutate `_mac_base`."""
+        identity = self._id()
+        other = Frame(seq=99, epoch=1, path_id=1, flags=0, payload=b"other-frame")
+        pack_as(other, identity)
+        assert pack_as(self.FRAME, identity) == self.GO_V3
+        assert pack_as(self.FRAME, identity) == self.GO_V3
+        assert compute_mac(identity.key, self.GO_V3[:21], b"interop-payload") == bytes.fromhex(
+            "c4b97b7fa58d4a70"
+        )
+
+    def test_identity_equality_hash_and_repr_ignore_mac_templates(self):
+        first = new_bond_identity(7, self.SECRET, previous_secret=b"retired-secret-of-ample-length")
+        second = new_bond_identity(
+            7, self.SECRET, previous_secret=b"retired-secret-of-ample-length"
+        )
+        assert first == second
+        assert hash(first) == hash(second)
+        assert "_mac_base" not in repr(first)
+        assert "_previous_mac_base" not in repr(first)
+
+    def test_previous_key_fallback_verifies_repeatedly_without_mutating_template(self):
+        identity = new_bond_identity(
+            7,
+            b"rotated-current-secret-of-ample-length",
+            previous_secret=self.SECRET,
+        )
+        for _ in range(2):
+            frame, authed = unpack_auth(self.GO_V3, identity, AuthLevel.REQUIRE)
+            assert authed
+            assert (frame.seq, frame.epoch, frame.path_id, frame.payload) == (
+                42,
+                0xAABBCCDD,
+                3,
+                b"interop-payload",
+            )

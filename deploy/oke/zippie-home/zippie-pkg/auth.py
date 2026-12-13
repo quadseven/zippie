@@ -133,7 +133,7 @@ import hmac
 import logging
 import os
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 
 # The v2 magic and version, imported rather than repeated. A v3 header is the
@@ -364,6 +364,18 @@ class Identity:
     client_id: int
     key: bytes
     previous_key: bytes | None = None
+    _mac_base: hmac.HMAC = field(init=False, repr=False, compare=False)
+    _previous_mac_base: hmac.HMAC | None = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_mac_base", hmac.new(self.key, digestmod=hashlib.sha256))
+        object.__setattr__(
+            self,
+            "_previous_mac_base",
+            None
+            if self.previous_key is None
+            else hmac.new(self.previous_key, digestmod=hashlib.sha256),
+        )
 
     def key_id(self) -> str:
         """A short, one-way name for the key, safe to log and to report.
@@ -449,7 +461,22 @@ def compute_mac(key: bytes, signed_header: bytes, payload: bytes) -> bytes:
     packet, far beyond what a UDP flood can search, while saving 8 bytes of MTU
     that this project measures in single digits.
     """
-    return hmac.new(key, signed_header + payload, hashlib.sha256).digest()[:MAC_LEN]
+    mac = hmac.new(key, digestmod=hashlib.sha256)
+    mac.update(signed_header)
+    mac.update(payload)
+    return mac.digest()[:MAC_LEN]
+
+
+def _verify_mac(
+    base: hmac.HMAC,
+    signed: memoryview,
+    payload: memoryview,
+    got: memoryview,
+) -> bool:
+    mac = base.copy()
+    mac.update(signed)
+    mac.update(payload)
+    return hmac.compare_digest(mac.digest()[:MAC_LEN], got)
 
 
 def pack_as(frame: Frame, identity: Identity) -> bytes:
@@ -470,7 +497,10 @@ def pack_as(frame: Frame, identity: Identity) -> bytes:
         frame.epoch,
         identity.client_id,
     )
-    return signed + compute_mac(identity.key, signed, frame.payload) + frame.payload
+    mac = identity._mac_base.copy()
+    mac.update(signed)
+    mac.update(frame.payload)
+    return b"".join((signed, mac.digest()[:MAC_LEN], frame.payload))
 
 
 def unpack_as(raw: bytes, identity: Identity) -> Frame:
@@ -504,9 +534,7 @@ def unpack_as(raw: bytes, identity: Identity) -> Frame:
     """
     if len(raw) < HEADER_LEN_V3:
         raise DatapathError(f"short frame: {len(raw)} < {HEADER_LEN_V3}")
-    magic, version, flags, path_id, seq, epoch, claimed = _HEADER_V3_SIGNED.unpack(
-        raw[: _HEADER_V3_SIGNED.size]
-    )
+    magic, version, flags, path_id, seq, epoch, claimed = _HEADER_V3_SIGNED.unpack_from(raw, 0)
     if magic != _MAGIC:
         raise DatapathError(f"bad magic: {magic!r}")
     if version != _VERSION_V3:
@@ -515,21 +543,27 @@ def unpack_as(raw: bytes, identity: Identity) -> Frame:
     if claimed != identity.client_id:
         raise UnauthenticatedError("client id mismatch")
 
-    signed = raw[: _HEADER_V3_SIGNED.size]
-    payload = raw[HEADER_LEN_V3:]
-    got = raw[_HEADER_V3_SIGNED.size : HEADER_LEN_V3]
+    view = memoryview(raw)
+    signed = view[: _HEADER_V3_SIGNED.size]
+    got = view[_HEADER_V3_SIGNED.size : HEADER_LEN_V3]
+    payload_view = view[HEADER_LEN_V3:]
     # Constant time, for BOTH keys: a byte-at-a-time comparison leaks the MAC
     # one byte per forgery attempt, which is a practical attack on an open UDP
     # port, and a retired key that is still accepted is still a key that a
     # forged MAC under it would steer the tunnel with.
-    verified = hmac.compare_digest(compute_mac(identity.key, signed, payload), got)
-    if not verified and identity.previous_key is not None:
-        verified = hmac.compare_digest(compute_mac(identity.previous_key, signed, payload), got)
+    verified = _verify_mac(identity._mac_base, signed, payload_view, got)
+    if not verified and identity._previous_mac_base is not None:
+        verified = _verify_mac(identity._previous_mac_base, signed, payload_view, got)
     if not verified:
         raise UnauthenticatedError("frame failed authentication")
 
     return Frame(
-        seq=seq, path_id=path_id, payload=payload, flags=flags, epoch=epoch, client_id=claimed
+        seq=seq,
+        path_id=path_id,
+        payload=raw[HEADER_LEN_V3:],
+        flags=flags,
+        epoch=epoch,
+        client_id=claimed,
     )
 
 

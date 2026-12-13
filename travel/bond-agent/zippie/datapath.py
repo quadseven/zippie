@@ -173,7 +173,7 @@ class Frame:
         """
         if len(raw) < HEADER_LEN:
             raise DatapathError(f"short frame: {len(raw)} < {HEADER_LEN}")
-        magic, version, flags, path_id, seq, epoch = _HEADER.unpack(raw[:HEADER_LEN])
+        magic, version, flags, path_id, seq, epoch = _HEADER.unpack_from(raw, 0)
         if magic != _MAGIC:
             raise DatapathError(f"bad magic: {magic!r}")
         if version != _VERSION:
@@ -589,8 +589,11 @@ class Reassembler:
             if seq > MAX_PLAUSIBLE_ORIGIN:
                 self.stats.implausible_seq += 1
                 return False
-            self._origin_deadline = self._clock() + self.origin_grace_s
             self._next_seq = seq
+            if self.origin_grace_s == 0:
+                self._origin_committed = True
+            else:
+                self._origin_deadline = self._clock() + self.origin_grace_s
             return True
         if seq < self._next_seq:
             if not self._origin_committed:
@@ -622,6 +625,16 @@ class Reassembler:
 
         self._misanchored_streak = 0
         self._remember(frame.seq)
+
+        if self._origin_committed and frame.seq == self._next_seq:
+            self._next_seq += 1
+            self.stats.delivered += 1
+            self.stats.delivered_bytes += len(frame.payload)
+            if not self._buffer:
+                return [frame.payload]
+            out = [frame.payload]
+            out.extend(self._drain())
+            return out
 
         arrived = self._clock()
         self._buffer[frame.seq] = (frame.payload, arrived)

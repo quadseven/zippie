@@ -55,6 +55,7 @@ from zippie.auth import (
 from zippie.classify import Classifier, ClassifierConfig
 from zippie.datapath import (
     DEFAULT_DUPLICATE_FANOUT,
+    FLAG_DUPLICATE,
     FLAG_KEEPALIVE,
     FLAG_KEEPALIVE_REPLY,
     MAX_FORWARD_JUMP,
@@ -63,7 +64,6 @@ from zippie.datapath import (
     PathState,
     Reassembler,
     Scheduler,
-    frame_seq,
 )
 from zippie.retransmit import NackTracker, RetransmitBuffer, RetransmitConfig
 
@@ -1194,6 +1194,23 @@ class Transport:
             log.debug("send failed on %s: %s", link.name, exc)
             return False
 
+    def _send_backup(self, seq: int, payload: bytes, attempted: set[int]) -> int | None:
+        for backup_id in self._carrying_path_ids():
+            if backup_id in attempted:
+                continue
+            wire = self._pack(
+                Frame(
+                    seq=seq,
+                    path_id=backup_id,
+                    payload=payload,
+                    flags=0,
+                    epoch=self._epoch,
+                )
+            )
+            if self._send_on(backup_id, wire):
+                return backup_id
+        return None
+
     def send_payload(self, payload: bytes) -> int:
         """Frame a WireGuard datagram and put it on the wire. Returns copies sent."""
         client_bytes = _wireguard_client_bytes_estimate(payload)
@@ -1204,40 +1221,33 @@ class Transport:
             mode = self.classifier.mode_for(
                 len(payload), paths_available=len(self.scheduler.healthy_paths), overhead=overhead
             )
-            targets, frames = self.scheduler.build(payload, mode, self._epoch, pack=self._pack)
-        if not targets:
-            self.stats.no_path += 1
-            return 0
+            targets = self.scheduler.select(mode)
+            if not targets:
+                self.stats.no_path += 1
+                return 0
+            seq = self.scheduler.next_seq()
 
-        # Reads the eight header bytes in place. Frame.unpack would copy the
-        # whole payload and build a dataclass to hand back a number the packer
-        # already had -- once per packet, on the hot path. See datapath.frame_seq.
-        seq = frame_seq(frames[0])
+        flags = FLAG_DUPLICATE if len(targets) > 1 else 0
         sent = 0
         first_sent_path: int | None = None
-        for path_id, wire in zip(targets, frames):
+        for path_id in targets:
+            wire = self._pack(
+                Frame(
+                    seq=seq,
+                    path_id=path_id,
+                    payload=payload,
+                    flags=flags,
+                    epoch=self._epoch,
+                )
+            )
             if self._send_on(path_id, wire):
                 sent += 1
                 if first_sent_path is None:
                     first_sent_path = path_id
         if sent == 0:
-            attempted = set(targets)
-            for backup_id in self._carrying_path_ids():
-                if backup_id in attempted:
-                    continue
-                wire = self._pack(
-                    Frame(
-                        seq=seq,
-                        path_id=backup_id,
-                        payload=payload,
-                        flags=0,
-                        epoch=self._epoch,
-                    )
-                )
-                if self._send_on(backup_id, wire):
-                    sent = 1
-                    first_sent_path = backup_id
-                    break
+            first_sent_path = self._send_backup(seq, payload, set(targets))
+            if first_sent_path is not None:
+                sent = 1
         if sent and client_bytes is not None:
             self.stats.client_payload_tx_bytes += client_bytes
         recorded_path = first_sent_path if first_sent_path is not None else targets[0]
@@ -1254,9 +1264,10 @@ class Transport:
             carrying = [path for path in healthy if path.weight > 0] or healthy
             return [path.path_id for path in carrying]
 
-    def _send_nack(self, seq: int) -> None:
+    def _send_nack(self, seq: int, healthy_paths: list[int] | None = None) -> None:
         """Ask the far end for a missing sequence, on any healthy link."""
-        for path_id in self._healthy_path_ids():
+        paths = self._healthy_path_ids() if healthy_paths is None else healthy_paths
+        for path_id in paths:
             frame = self._pack(
                 Frame(
                     seq=seq,
@@ -1537,6 +1548,9 @@ class Transport:
         # frame silently dropped, while the wg server was visibly replying
         # on loopback. The bond looked alive from both ends and moved
         # nothing.
+        path = self.scheduler._paths.get(path_id)
+        if path is not None and path.healthy:
+            return
         if not self._home_downstream or not self._home_probe_overdue(path_id):
             self.set_link_health(path_id, True)
 
@@ -1793,8 +1807,11 @@ class Transport:
                 }
                 self.scheduler.update_duplicate_loss(losses, self._adaptive_duplicate_loss_pct)
         self._deliver_to_wireguard(self.reassembler.tick())
-        for seq in self.nacks.due():
-            self._send_nack(seq)
+        due = self.nacks.due()
+        if due:
+            healthy_paths = self._healthy_path_ids()
+            for seq in due:
+                self._send_nack(seq, healthy_paths)
         self._maybe_adapt_recovery()
 
     def _adaptive_loss_pct(self, path_id: int, now: float) -> float | None:
