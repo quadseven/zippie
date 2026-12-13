@@ -228,8 +228,9 @@ func receiverWith(t *testing.T, fec FECConfig) (in *net.UDPConn, wg *net.UDPConn
 	tr, err = New(Config{
 		LocalBind:       &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
 		ReorderDeadline: 50 * time.Millisecond,
-		// Keep NackDelay below ReorderDeadline so un-repaired gaps are NACKed
-		// before Tick abandons them and ForgetBefore drops them.
+		// Keep NackDelay shorter than ReorderDeadline (matching production's
+		// 60ms vs 150ms ratio) so unrecovered gaps are NACKed before Tick
+		// abandons them and forgets their pending NACK entries.
 		NackDelay:  20 * time.Millisecond,
 		Roam:       true,
 		WGPeer:     wgConn.LocalAddr().(*net.UDPAddr),

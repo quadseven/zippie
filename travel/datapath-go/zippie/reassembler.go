@@ -1,6 +1,8 @@
 package zippie
 
-import "time"
+import (
+	"time"
+)
 
 // ReassemblerStats mirrors the Python counters so both implementations feed
 // the same Datadog series and a mixed fleet stays comparable.
@@ -378,19 +380,68 @@ func (r *Reassembler) forceSkip() {
 	r.nextSeq = lowest
 }
 
-// Tick releases packets stuck behind a gap that has outlived the deadline.
+// maxExpiredSeq returns the highest buffered sequence whose arrival time has
+// reached or exceeded reorderDeadline, or false when no entry has expired.
+// Walks arrivalQueue in FIFO arrival order so the common non-expired case is
+// O(1) amortized with zero allocations.
+func (r *Reassembler) maxExpiredSeq(now time.Time) (uint64, bool) {
+	var maxSeq uint64
+	found := false
+	for r.arrivalHead < len(r.arrivalQueue) {
+		e := r.arrivalQueue[r.arrivalHead]
+		if _, ok := r.buf[e.seq]; !ok {
+			r.arrivalHead++
+			continue
+		}
+		if now.Sub(e.arrived) < r.reorderDeadline {
+			if r.arrivalHead > 256 && r.arrivalHead*2 >= len(r.arrivalQueue) {
+				n := copy(r.arrivalQueue, r.arrivalQueue[r.arrivalHead:])
+				r.arrivalQueue = r.arrivalQueue[:n]
+				r.arrivalHead = 0
+			}
+			break
+		}
+		if !found || e.seq > maxSeq {
+			maxSeq = e.seq
+			found = true
+		}
+		r.arrivalHead++
+	}
+	if r.arrivalHead >= len(r.arrivalQueue) {
+		r.arrivalQueue = r.arrivalQueue[:0]
+		r.arrivalHead = 0
+	}
+	return maxSeq, found
+}
+
+// Tick releases packets stuck behind any gap that has outlived the deadline.
 // Without it a lost packet stalls the stream forever whenever no further
 // packet arrives to trigger Push.
 func (r *Reassembler) Tick(out [][]byte) [][]byte {
 	if !r.haveStream || len(r.buf) == 0 {
 		return out
 	}
-	oldest, ok := r.oldestArrival()
-	if !ok || r.now().Sub(oldest) < r.reorderDeadline {
+	maxExpired, hasExpired := r.maxExpiredSeq(r.now())
+	if !hasExpired {
 		return out
 	}
-	r.forceSkip()
-	return r.drain(out)
+	for len(r.seqHeap) > 0 && r.seqHeap[0] <= maxExpired {
+		var s uint64
+		r.seqHeap, s = heapPopUint64(r.seqHeap)
+		if s < r.nextSeq {
+			continue
+		}
+		if _, ok := r.buf[s]; !ok {
+			continue
+		}
+		if s > r.nextSeq {
+			r.Stats.GapsAbandoned++
+			r.Stats.LostEstimate += s - r.nextSeq
+			r.nextSeq = s
+		}
+		out = r.drain(out)
+	}
+	return out
 }
 
 // GapDepth is how far the highest seen sequence runs ahead of the next one

@@ -207,6 +207,156 @@ func TestReassemblerNextDeadlineAndIndexLifecycle(t *testing.T) {
 	}
 }
 
+func assertGapStats(t *testing.T, r *Reassembler, wantAbandoned, wantLost uint64) {
+	t.Helper()
+	if r.Stats.GapsAbandoned != wantAbandoned || r.Stats.LostEstimate != wantLost {
+		t.Fatalf("gap stats = (abandoned=%d, lost=%d), want (%d, %d)",
+			r.Stats.GapsAbandoned, r.Stats.LostEstimate, wantAbandoned, wantLost)
+	}
+}
+
+func assertBuffered(t *testing.T, r *Reassembler, want int) {
+	t.Helper()
+	if got := r.Buffered(); got != want {
+		t.Fatalf("Buffered() = %d, want %d", got, want)
+	}
+}
+
+func assertPayloads(t *testing.T, got [][]byte, want ...string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("delivered %d packets (%q), want %d (%q)", len(got), got, len(want), want)
+	}
+	for i, w := range want {
+		if string(got[i]) != w {
+			t.Fatalf("payload[%d] = %q, want %q", i, got[i], w)
+		}
+	}
+}
+
+func assertPushLen(t *testing.T, r *Reassembler, seq uint64, payload string, want int) {
+	t.Helper()
+	if got := push(r, seq, payload); len(got) != want {
+		t.Fatalf("push(seq=%d) delivered %d packets, want %d", seq, len(got), want)
+	}
+}
+
+func TestTickDrainsMultipleExpiredGapsAndKeepsFreshGaps(t *testing.T) {
+	now := time.Unix(100, 0)
+	r := NewReassembler(50 * time.Millisecond)
+	r.now = func() time.Time { return now }
+
+	// Anchor stream at seq 0.
+	assertPushLen(t, r, 0, "p0", 1)
+
+	// Burst loss: seq 1..3 missing, then seq 4 arrives.
+	assertPushLen(t, r, 4, "p4", 0)
+
+	// 20 interleaved single-packet gaps: odd seqs 5, 7, ..., 43 missing;
+	// even seqs 6, 8, ..., 44 arrive at t=0.
+	for seq := uint64(6); seq <= 44; seq += 2 {
+		assertPushLen(t, r, seq, "even", 0)
+	}
+
+	// Contiguous tail after the last expired gap: seq 45 and 46 at t=0.
+	assertPushLen(t, r, 45, "p45", 0)
+	assertPushLen(t, r, 46, "p46", 0)
+
+	// Advance 40 ms and add two fresh gaps (missing 47 and 49) that must NOT expire at t=60 ms.
+	now = now.Add(40 * time.Millisecond)
+	assertPushLen(t, r, 48, "p48", 0)
+	assertPushLen(t, r, 50, "p50", 0)
+
+	// Advance to t=60 ms (>50 ms for t=0 packets, 20 ms < 50 ms for t=40 ms packets).
+	now = now.Add(20 * time.Millisecond)
+	got := r.Tick(nil)
+
+	// Expect seq 4, twenty even seqs (6..44), plus 45 and 46 = 23 payloads delivered in one tick.
+	if len(got) != 23 {
+		t.Fatalf("Tick drained %d packets, want 23", len(got))
+	}
+	if string(got[0]) != "p4" || string(got[21]) != "p45" || string(got[22]) != "p46" {
+		t.Fatalf("unexpected boundary payloads: first=%q, last2=%q,%q", got[0], got[21], got[22])
+	}
+	// 1 burst gap (1..3 = 3 lost) + 20 interleaved gaps (20 lost) = 21 gaps, 23 lost.
+	assertGapStats(t, r, 21, 23)
+	// Fresh packets 48 and 50 must remain buffered until their own deadline elapses.
+	assertBuffered(t, r, 2)
+
+	// Advance another 35 ms (t=95 ms; t=40 ms packets are now 55 ms old > 50 ms deadline).
+	now = now.Add(35 * time.Millisecond)
+	assertPayloads(t, r.Tick(nil), "p48", "p50")
+	assertBuffered(t, r, 0)
+	assertGapStats(t, r, 23, 25)
+}
+
+func TestTickOutOfOrderArrivalAndContiguousTailPastMaxExpired(t *testing.T) {
+	now := time.Unix(200, 0)
+	r := NewReassembler(50 * time.Millisecond)
+	r.now = func() time.Time { return now }
+
+	assertPushLen(t, r, 0, "p0", 1)
+	// Higher seq 4 arrives early at t=0.
+	assertPushLen(t, r, 4, "p4", 0)
+
+	// At t=40 ms, lower seq 2 arrives, plus seq 5 contiguous after seq 4,
+	// and fresh gap (missing 6) with seq 7.
+	now = now.Add(40 * time.Millisecond)
+	assertPushLen(t, r, 2, "p2", 0)
+	assertPushLen(t, r, 5, "p5", 0)
+	assertPushLen(t, r, 7, "p7", 0)
+
+	// At t=60 ms, only seq 4 is expired (60 ms >= 50 ms).
+	// seq 2 must be drained ahead of seq 4 so seq 4 is not stuck behind gap 1,
+	// and seq 5 drains as part of the contiguous run starting at seq 4,
+	// while fresh seq 7 stays buffered behind missing seq 6.
+	now = now.Add(20 * time.Millisecond)
+	assertPayloads(t, r.Tick(nil), "p2", "p4", "p5")
+	assertGapStats(t, r, 2, 2) // missing seq 1 and seq 3
+	assertBuffered(t, r, 1)
+
+	// At t=95 ms, seq 7 expires too.
+	now = now.Add(35 * time.Millisecond)
+	assertPayloads(t, r.Tick(nil), "p7")
+	assertGapStats(t, r, 3, 3)
+	assertBuffered(t, r, 0)
+}
+
+func TestTransportTickForgetsAbandonedGapsBeforeNackDue(t *testing.T) {
+	now := time.Unix(300, 0)
+	tr := &Transport{
+		reassembler: NewReassembler(50 * time.Millisecond),
+		nacks:       NewNackTracker(20*time.Millisecond, 40*time.Millisecond),
+	}
+	tr.reassembler.now = func() time.Time { return now }
+	tr.nacks.now = func() time.Time { return now }
+
+	// Anchor at seq 0, then create two gaps (missing 1 and 3) at t=0.
+	pushAndTrack(tr.reassembler, tr.nacks, Frame{Seq: 0, PathID: 1, Payload: []byte("p0"), Epoch: 1}, nil)
+	pushAndTrack(tr.reassembler, tr.nacks, Frame{Seq: 2, PathID: 1, Payload: []byte("p2"), Epoch: 1}, nil)
+	pushAndTrack(tr.reassembler, tr.nacks, Frame{Seq: 4, PathID: 1, Payload: []byte("p4"), Epoch: 1}, nil)
+
+	// At t=30 ms, add a fresh gap (missing 5, seq 6 arrives).
+	now = now.Add(30 * time.Millisecond)
+	pushAndTrack(tr.reassembler, tr.nacks, Frame{Seq: 6, PathID: 1, Payload: []byte("p6"), Epoch: 1}, nil)
+
+	// At t=55 ms: seqs 2 and 4 are expired (55 ms >= 50 ms), so gaps 1 and 3 are
+	// abandoned in one tick; gap 5 is 25 ms old (>= 20 ms nack delay) and unexpired.
+	now = now.Add(25 * time.Millisecond)
+	out, due := tr.tickOnce(nil, nil)
+
+	assertPayloads(t, out, "p2", "p4")
+	assertGapStats(t, tr.reassembler, 2, 2)
+	assertBuffered(t, tr.reassembler, 1)
+	if len(due) != 1 || due[0] != 5 {
+		t.Fatalf("due NACKs = %v, want [5]", due)
+	}
+	if tr.nacks.Abandoned != 2 || tr.nacks.Pending() != 1 {
+		t.Fatalf("nacks = (abandoned=%d, pending=%d), want (2, 1)",
+			tr.nacks.Abandoned, tr.nacks.Pending())
+	}
+}
+
 func BenchmarkReassemblerTick(b *testing.B) {
 	depths := []int{0, 64, 256, 512, 2048}
 	for _, depth := range depths {

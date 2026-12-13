@@ -1107,6 +1107,24 @@ func stopTimer(tm *time.Timer, armed *bool) {
 	*armed = false
 }
 
+// tickOnce advances the reassembler past expired gaps, drops abandoned
+// sequences from the NACK tracker, and collects any NACKs that are now due.
+func (t *Transport) tickOnce(out [][]byte, due []uint64) ([][]byte, []uint64) {
+	out, due, _, _ = t.tickOnceDeadline(out, due)
+	return out, due
+}
+
+func (t *Transport) tickOnceDeadline(out [][]byte, due []uint64) ([][]byte, []uint64, time.Time, bool) {
+	t.rxMu.Lock()
+	out = t.reassembler.Tick(out[:0])
+	// A gap the deadline just gave up on is not worth a NACK any more.
+	t.nacks.ForgetBefore(t.reassembler.nextSeq)
+	due = t.nacks.Due(due[:0])
+	deadline, hasDeadline := t.nextDeadlineLocked()
+	t.rxMu.Unlock()
+	return out, due, deadline, hasDeadline
+}
+
 // ticker releases packets stuck behind a gap that has outlived the deadline,
 // and sends NACKs that have come due. It sleeps completely with no active timer
 // when no gaps or NACKs are pending.
@@ -1131,15 +1149,9 @@ func (t *Transport) ticker() {
 			armed = false
 		}
 
-		t.rxMu.Lock()
-		out = t.reassembler.Tick(out[:0])
-		// Abandoning a gap moves nextSeq past it; drop those sequences from
-		// nacks before Due so abandoned gaps never trigger stale NACKs or
-		// extra wakeups.
-		t.nacks.ForgetBefore(t.reassembler.nextSeq)
-		due = t.nacks.Due(due[:0])
-		deadline, hasDeadline := t.nextDeadlineLocked()
-		t.rxMu.Unlock()
+		var deadline time.Time
+		var hasDeadline bool
+		out, due, deadline, hasDeadline = t.tickOnceDeadline(out, due)
 
 		for _, seq := range due {
 			t.sendNack(seq)
