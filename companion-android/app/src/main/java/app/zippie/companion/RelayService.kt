@@ -19,9 +19,11 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.util.Log
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
+import java.net.UnknownHostException
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
@@ -171,6 +173,8 @@ class RelayService : Service() {
      * callback gets its own thread.
      */
     private var callbackThread: HandlerThread? = null
+    private var callbackHandler: Handler? = null
+    private var cellularController: CellularBindingController<Network, DatagramSocket>? = null
 
     private var notificationText: String? = null
 
@@ -519,79 +523,123 @@ class RelayService : Service() {
 
         val handlerThread = HandlerThread("zippie-relay-net").apply { start() }
         callbackThread = handlerThread
+        val handler = Handler(handlerThread.looper)
+        callbackHandler = handler
+
+        val controller = buildCellularController(handler)
+        cellularController = controller
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                bindCellular(network)
+                controller.onAvailable(network)
             }
 
             override fun onLost(network: Network) {
-                // Aeroplane mode, no data plan, or the radio dropped. Say so
-                // rather than sitting in a state that looks like "starting".
-                closeCellular()
-                cellularReady = false
-                lastError = "cellular lost; the relay is not carrying"
-                BootLog.record(this@RelayService, "cellular",
-                    "LOST: the relay is no longer carrying")
-                publish()
+                controller.onLost(network)
             }
         }
         networkCallback = callback
         try {
-            cm.requestNetwork(request, callback, Handler(handlerThread.looper))
+            cm.requestNetwork(request, callback, handler)
         } catch (e: SecurityException) {
             fail("cannot request cellular: ${e.message}")
             stopSelf()
         }
     }
 
-    private fun bindCellular(network: Network) {
-        try {
-            val socket = DatagramSocket()
-            network.bindSocket(socket)
-            // Resolved ON the cellular network rather than with the default
-            // resolver. A captive portal on the wifi this phone is joined to
-            // answers every DNS query with its own address, and a relay that
-            // believed it would spray the bond's frames at a landing page.
-            val resolved = network.getByName(config.homeHost)
-                ?: throw java.net.UnknownHostException(config.homeHost)
-            closeCellular()
-            homeAddress = InetSocketAddress(resolved, config.homePort)
-            cellSocket = socket
-            cellularReady = true
-            lastError = null
-            // THE TRANSITION, not the per-packet drop. `dropped upstream:
-            // cellular not ready` sits inside the pump loop, and recording
-            // there would write thousands of lines a second to flash. This is
-            // the moment the answer changes, which is the only moment worth a
-            // line: it is the timestamp that says how long after boot the
-            // phone actually became able to carry.
-            BootLog.record(this, "cellular",
-                "bound: home=${config.homeHost} resolved on the cellular network")
-            carrier = CarrierInfo.read(this)
-            // The radio has only now said which network it registered on. A
-            // phone that started the relay in a tunnel would otherwise keep
-            // announcing a label with no carrier in it, which is the very thing
-            // an Android leg exists to stop doing.
-            relabelAnnouncement()
-        } catch (e: Exception) {
-            cellularReady = false
-            lastError = "cellular bind failed: ${e.message}"
-            errors.incrementAndGet()
-            Log.w(TAG, "cellular bind failed", e)
-        }
+    private fun buildCellularController(
+        handler: Handler,
+    ): CellularBindingController<Network, DatagramSocket> =
+        CellularBindingController(
+            openSocket = { DatagramSocket() },
+            bindAndResolve = { network, socket ->
+                network.bindSocket(socket)
+                // Resolved ON the cellular network rather than with the default
+                // resolver. A captive portal on the wifi this phone is joined to
+                // answers every DNS query with its own address, and a relay that
+                // believed it would spray the bond's frames at a landing page.
+                val resolved = network.getByName(config.homeHost)
+                    ?: throw UnknownHostException(config.homeHost)
+                InetSocketAddress(resolved, config.homePort)
+            },
+            scheduler = CellularBindingController.RetryScheduler { delayMs, action ->
+                val runnable = Runnable { action() }
+                handler.postDelayed(runnable, delayMs)
+                CellularBindingController.Cancellable { handler.removeCallbacks(runnable) }
+            },
+            listener = object : CellularBindingController.Listener<DatagramSocket> {
+                override fun onBound(socket: DatagramSocket, homeAddress: InetSocketAddress) {
+                    onCellularBound(socket, homeAddress)
+                }
+
+                override fun onBindFailed(error: IOException, nextRetryDelayMs: Long) {
+                    onCellularBindFailed(error, nextRetryDelayMs)
+                }
+
+                override fun onLost() {
+                    onCellularLost()
+                }
+
+                override fun onStopped() {
+                    cellSocket = null
+                    homeAddress = null
+                    cellularReady = false
+                }
+
+                override fun onCloseError(error: IOException) {
+                    Log.w(TAG, "closing cellular socket: ${error.message}")
+                }
+            },
+        )
+
+    private fun onCellularBound(socket: DatagramSocket, resolvedHome: InetSocketAddress) {
+        homeAddress = resolvedHome
+        cellSocket = socket
+        cellularReady = true
+        lastError = null
+        // THE TRANSITION, not the per-packet drop. `dropped upstream:
+        // cellular not ready` sits inside the pump loop, and recording
+        // there would write thousands of lines a second to flash. This is
+        // the moment the answer changes, which is the only moment worth a
+        // line: it is the timestamp that says how long after boot the
+        // phone actually became able to carry.
+        BootLog.record(
+            this,
+            "cellular",
+            "bound: home=${config.homeHost} resolved on the cellular network",
+        )
+        carrier = CarrierInfo.read(this)
+        // The radio has only now said which network it registered on. A
+        // phone that started the relay in a tunnel would otherwise keep
+        // announcing a label with no carrier in it, which is the very thing
+        // an Android leg exists to stop doing.
+        relabelAnnouncement()
         publish()
     }
 
-    private fun closeCellular() {
-        val old = cellSocket
+    private fun onCellularBindFailed(error: IOException, nextRetryDelayMs: Long) {
         cellSocket = null
-        // Closing is what unblocks a pump parked in receive() on it.
-        try {
-            old?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "closing cellular socket: ${e.message}")
-        }
+        homeAddress = null
+        cellularReady = false
+        lastError = "cellular bind failed: ${error.message}"
+        errors.incrementAndGet()
+        Log.w(TAG, "cellular bind failed; retrying in ${nextRetryDelayMs}ms", error)
+        publish()
+    }
+
+    private fun onCellularLost() {
+        // Aeroplane mode, no data plan, or the radio dropped. Say so
+        // rather than sitting in a state that looks like "starting".
+        cellSocket = null
+        homeAddress = null
+        cellularReady = false
+        lastError = "cellular lost; the relay is not carrying"
+        BootLog.record(
+            this,
+            "cellular",
+            "LOST: the relay is no longer carrying",
+        )
+        publish()
     }
 
     // ---- forwarding ------------------------------------------------------
@@ -938,6 +986,10 @@ class RelayService : Service() {
             }
         }
         networkCallback = null
+        cellularController?.stop()
+        cellularController = null
+        callbackHandler?.removeCallbacksAndMessages(null)
+        callbackHandler = null
         callbackThread?.quitSafely()
         callbackThread = null
         wifiPinCallback?.let { callback ->
@@ -954,7 +1006,8 @@ class RelayService : Service() {
         legPinned = false
         lanSocket?.close()
         lanSocket = null
-        closeCellular()
+        cellSocket = null
+        homeAddress = null
         cellularReady = false
         // Cleared rather than zeroed: absent means "nothing is running", which
         // is the truth after a stop, whereas a zeroed report reads as "running
