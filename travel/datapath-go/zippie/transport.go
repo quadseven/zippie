@@ -625,6 +625,7 @@ func (t *Transport) creditLink(l *link, addr *net.UDPAddr, kaReplySeq uint64, is
 func (t *Transport) readLink(l *link) {
 	defer t.wg.Done()
 	buf := make([]byte, 65535)
+	plain := make([]byte, 0, 65535)
 	out := make([][]byte, 0, 8)
 	for {
 		n, addr, err := l.conn.ReadFromUDP(buf)
@@ -637,11 +638,11 @@ func (t *Transport) readLink(l *link) {
 			}
 		}
 		start := time.Now()
-		// UnpackAuth at the off rung IS Unpack, so the v2 router path is
+		// UnpackAuthInto at the off rung IS Unpack, so the v2 router path is
 		// unchanged. Above it, a v3 frame is verified against the shared key
 		// and a v2 frame is accepted only while the rung still tolerates
 		// legacy - which is what carries a mixed-version fleet. See auth.go.
-		f, authed, perr := UnpackAuth(buf[:n], t.identity, t.auth)
+		f, authed, perr := UnpackAuthInto(buf[:n], t.identity, t.auth, plain[:0])
 		if perr != nil {
 			if errors.Is(perr, ErrUnauthenticated) {
 				// A forgery, a key mismatch, or a peer that has not moved up

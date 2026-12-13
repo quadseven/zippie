@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"sync"
 )
 
 // Confidentiality for client-mode frames.
@@ -38,11 +39,39 @@ const (
 	// were traffic.
 	FlagEncrypted = 0x20
 
-	nonceLen = 12 // AES-GCM standard nonce size
-	tagLen   = 16
+	nonceLen         = 12 // AES-GCM standard nonce size
+	tagLen           = 16
+	noncePoolBufSize = 4096
 	// SealOverhead is what encryption costs per frame, on top of the header.
 	SealOverhead = nonceLen + tagLen
 )
+
+type nonceBuf struct {
+	buf [noncePoolBufSize]byte
+	off int
+}
+
+var noncePool = &sync.Pool{
+	New: func() any {
+		return &nonceBuf{off: noncePoolBufSize}
+	},
+}
+
+func fillNonce(dst []byte) error {
+	nb := noncePool.Get().(*nonceBuf)
+	if nb.off+nonceLen > len(nb.buf) {
+		if _, err := io.ReadFull(rand.Reader, nb.buf[:]); err != nil {
+			nb.off = len(nb.buf)
+			noncePool.Put(nb)
+			return err
+		}
+		nb.off = 0
+	}
+	copy(dst, nb.buf[nb.off:nb.off+nonceLen])
+	nb.off += nonceLen
+	noncePool.Put(nb)
+	return nil
+}
 
 var (
 	ErrShortSealed   = errors.New("sealed payload too short")
@@ -95,16 +124,22 @@ func NewSealer(secret []byte) (*Sealer, error) {
 // overhead on a ~1400 byte packet - about 2% - which is the right trade for not
 // having to reason about restart counts.
 func (s *Sealer) Seal(dst, payload, header []byte) ([]byte, error) {
-	nonce := make([]byte, nonceLen)
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+	start := len(dst)
+	need := len(payload) + SealOverhead
+	if cap(dst)-start < need {
+		grown := make([]byte, start, start+need)
+		copy(grown, dst)
+		dst = grown
+	}
+	nonce := dst[start : start+nonceLen]
+	if err := fillNonce(nonce); err != nil {
 		return nil, err
 	}
-	out := append(dst, nonce...)
 	// The HEADER is the additional data, so path id, sequence, epoch and client
 	// id are all covered by the tag. Without this an attacker could not read a
 	// frame but could still renumber it - and a reassembler fed forged sequence
 	// numbers can be made to drop real traffic as duplicates.
-	return s.aead.Seal(out, nonce, payload, header), nil
+	return s.aead.Seal(dst[:start+nonceLen], nonce, payload, header), nil
 }
 
 // Open reverses Seal. A failure here is not an error to report upward and

@@ -2,6 +2,8 @@ package zippie
 
 import (
 	"bytes"
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -137,5 +139,121 @@ func TestHeaderLenV3LeavesLessRoomAndSaysSo(t *testing.T) {
 	raw := Frame{Seq: 1, Payload: []byte("1234567890")}.PackAs(id)
 	if len(raw) != HeaderLenV3+10 {
 		t.Fatalf("v3 frame len = %d, want %d", len(raw), HeaderLenV3+10)
+	}
+}
+
+func TestV3WireFormatExactBytes(t *testing.T) {
+	id := NewIdentity(0x01020304, []byte("0123456789abcdef0123456789abcdef"))
+	f := Frame{Seq: 1, Epoch: 2, PathID: 3, Flags: 0, Payload: []byte("hello")}
+	want := []byte{
+		0x50, 0x42, 0x03, 0x00, 0x03,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x02,
+		0x01, 0x02, 0x03, 0x04,
+		0xc8, 0x09, 0xe1, 0xe2, 0xf3, 0xe1, 0x00, 0xce,
+		0x68, 0x65, 0x6c, 0x6c, 0x6f,
+	}
+
+	got := f.AppendAs(make([]byte, 0, 64), id)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("wire bytes = %x, want %x", got, want)
+	}
+	unpacked, err := UnpackAs(want, id)
+	if err != nil {
+		t.Fatalf("UnpackAs: %v", err)
+	}
+	if unpacked.ClientID != 0x01020304 || unpacked.Seq != 1 || unpacked.Epoch != 2 || unpacked.PathID != 3 {
+		t.Fatalf("unexpected header fields: %+v", unpacked)
+	}
+	if !bytes.Equal(unpacked.Payload, []byte("hello")) {
+		t.Fatalf("payload = %q, want %q", unpacked.Payload, "hello")
+	}
+}
+
+func TestZeroInitializedIdentityFallback(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	zeroID := &Identity{ClientID: 7, key: key}
+	f := Frame{Seq: 11, Epoch: 4, PathID: 2, Payload: []byte("fallback")}
+
+	raw := f.AppendAs(nil, zeroID)
+	if len(raw) != 37 {
+		t.Fatalf("len = %d, want 37", len(raw))
+	}
+	got, err := UnpackAs(raw, zeroID)
+	if err != nil {
+		t.Fatalf("UnpackAs on zero-initialized Identity: %v", err)
+	}
+	if !bytes.Equal(got.Payload, []byte("fallback")) {
+		t.Fatalf("payload = %q, want %q", got.Payload, "fallback")
+	}
+}
+
+func TestPackAsInitialCapacityUnsealedAndSealed(t *testing.T) {
+	payload := make([]byte, 100)
+	f := Frame{Seq: 1, Epoch: 1, PathID: 1, Payload: payload}
+
+	v2 := f.PackAs(nil)
+	if len(v2) != 117 || cap(v2) != 117 {
+		t.Fatalf("v2 PackAs len=%d cap=%d, want len=117 cap=117", len(v2), cap(v2))
+	}
+
+	plainID := NewIdentity(1, []byte("0123456789abcdef0123456789abcdef"))
+	v3Plain := f.PackAs(plainID)
+	if len(v3Plain) != 129 || cap(v3Plain) != 129 {
+		t.Fatalf("v3 unsealed PackAs len=%d cap=%d, want len=129 cap=129", len(v3Plain), cap(v3Plain))
+	}
+
+	sealed, err := NewSealedIdentity(1, []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("NewSealedIdentity: %v", err)
+	}
+	v3Sealed := f.PackAs(sealed)
+	if len(v3Sealed) != 157 || cap(v3Sealed) != 157 {
+		t.Fatalf("v3 sealed PackAs len=%d cap=%d, want len=157 cap=157", len(v3Sealed), cap(v3Sealed))
+	}
+}
+
+func runIdentityRoundTripWorker(id *Identity, workerID, iters int, errCh chan<- error) {
+	wire := make([]byte, 0, 256)
+	plain := make([]byte, 0, 256)
+	for i := 0; i < iters; i++ {
+		msg := []byte(fmt.Sprintf("worker-%d-iter-%d", workerID, i))
+		f := Frame{Seq: uint64(i), Epoch: 1, PathID: uint8(workerID), Payload: msg}
+		wire = f.AppendAs(wire[:0], id)
+		got, err := UnpackAsInto(wire, id, plain[:0])
+		if err != nil {
+			errCh <- fmt.Errorf("worker %d iter %d: %w", workerID, i, err)
+			return
+		}
+		if !bytes.Equal(got.Payload, msg) {
+			errCh <- fmt.Errorf("worker %d iter %d: got %q, want %q", workerID, i, got.Payload, msg)
+			return
+		}
+	}
+}
+
+func TestIdentityConcurrentSignAndVerify(t *testing.T) {
+	plain := NewIdentity(42, []byte("0123456789abcdef0123456789abcdef")).
+		WithPreviousKey([]byte("fedcba9876543210fedcba9876543210"))
+	sealed, err := NewSealedIdentity(42, []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("NewSealedIdentity: %v", err)
+	}
+
+	for _, id := range []*Identity{plain, sealed} {
+		errCh := make(chan error, 8)
+		var wg sync.WaitGroup
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				runIdentityRoundTripWorker(id, workerID, 200, errCh)
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
 	}
 }
