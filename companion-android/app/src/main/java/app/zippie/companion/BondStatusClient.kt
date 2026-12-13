@@ -1,18 +1,21 @@
 package app.zippie.companion
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -57,6 +60,10 @@ data class ConsoleCandidate(val url: String, val isLocal: Boolean)
 
 object BondStatusClient {
 
+    private val ioScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+    )
+
     /**
      * @param wifi non-null for a LOCAL candidate, and null for a remote one.
      *   A LAN address must be dialled over wifi even when wifi is unvalidated and
@@ -68,14 +75,10 @@ object BondStatusClient {
         timeoutMs: Int,
         wifi: WifiRoute? = null,
     ): ConsoleResult = suspendCancellableCoroutine { cont ->
+        if (!cont.isActive) return@suspendCancellableCoroutine
         val activeConnection = AtomicReference<HttpURLConnection?>(null)
         val cancelled = AtomicBoolean(false)
-        cont.invokeOnCancellation {
-            cancelled.set(true)
-            activeConnection.getAndSet(null)?.let(::disconnectAsync)
-        }
-        if (!cont.isActive) return@suspendCancellableCoroutine
-        Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+        val workJob = ioScope.launch {
             try {
                 val result = fetchBlocking(url, timeoutMs, wifi, activeConnection, cancelled)
                 if (cont.isActive) cont.resume(result)
@@ -84,6 +87,11 @@ object BondStatusClient {
             } catch (t: Throwable) {
                 if (cont.isActive) cont.resumeWithException(t)
             }
+        }
+        cont.invokeOnCancellation {
+            cancelled.set(true)
+            workJob.cancel()
+            activeConnection.getAndSet(null)?.let(::disconnectAsync)
         }
     }
 
@@ -135,7 +143,7 @@ object BondStatusClient {
     }
 
     private fun disconnectAsync(connection: HttpURLConnection) {
-        Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+        ioScope.launch {
             runCatching { connection.disconnect() }
         }
     }
