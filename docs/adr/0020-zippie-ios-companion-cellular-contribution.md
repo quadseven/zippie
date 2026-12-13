@@ -230,6 +230,6 @@ DNS and video calls get nothing, and it needs a proxy at both ends.
 ## References
 
 - GL-iNet multi-WAN docs: failover and per-connection load balance only
-- infra#2112 - per-packet bonding datapath epic
+- The per-packet bonding datapath epic
 - macchina Companion: `app.companion.testflight.yml`, the pipeline being reused
 - ADR 0018 - companion device cert issuer and approver policy

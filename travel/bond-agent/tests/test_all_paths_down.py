@@ -69,7 +69,7 @@ def test_degrade_withdraws_the_bonded_route_and_installs_nothing(monkeypatch):
 
     The previous behaviour installed an unmetriced `default dev <if>`, which
     outranked the real routes and OUTLIVED the agent: it pinned all traffic to
-    a metered 4G dongle (infra#2065).
+    a metered 4G dongle.
     """
     calls = []
     monkeypatch.setattr(agent_mod.net, "ip_route_replace_multipath", lambda h: calls.append(h))
@@ -113,7 +113,7 @@ def test_killswitch_deletes_the_default_route(monkeypatch):
 
     # Same route operation as degrade -- withdrawing ours only. A missing
     # route is NOT a kill switch (traffic still exits via the physical WAN);
-    # that gap is logged loudly and tracked in infra#2065. Pinned here so the
+    # that gap is logged loudly and tracked separately. Pinned here so the
     # limitation is impossible to forget.
     assert calls == [[]], "killswitch must withdraw ONLY zippie's route"
 
@@ -172,7 +172,7 @@ class TestRouteOwnershipIsScopedToOurMetric:
     def test_withdraw_is_scoped_and_never_a_bare_delete(self, monkeypatch):
         """`ip route del default` with no metric removes whichever default is
         currently best -- which can be netifd's. That is what stranded the
-        router in infra#2065."""
+        router in that incident."""
         from zippie.net import ZIPPIE_ROUTE_METRIC
 
         argv = self._cmds(monkeypatch, [])[0]

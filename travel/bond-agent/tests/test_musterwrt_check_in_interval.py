@@ -1,7 +1,7 @@
 """The router tells muster how often it checks in (zippie#113).
 
 muster's Devices page judges a device against the interval the device itself
-reports (quadseven/muster#77). Without this the router's row had no cycle
+reports (muster#77). Without this the router's row had no cycle
 mark, and before muster#77 it was drawn as quiet for 40 minutes of every hour.
 """
 
