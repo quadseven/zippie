@@ -95,10 +95,10 @@ spec:
           # in the image config. So changing the datapath is a two-push loop:
           # push the change, read the digest out of the red check, paste, push.
           #
-          # The readable twin of this digest is the tag `sha-0089c1b20d23`.
+          # The readable twin of this digest is the tag `sha-4e94ad00644b`.
           # More than one tag may point here, and that is information rather
           # than a bug: those commits did not change the image.
-          image: ghcr.io/quadseven/zippie-clienthome@sha256:e1d241ef51bbffb83a7b053126daa50f2848a0dcc9f55757c35d46fc79f6b994
+          image: ghcr.io/quadseven/zippie-clienthome@sha256:465cbbd029a39837800d51c90a55df6fc78dc63d9b2e88bbabe315ceb3000e20
           args:
             - -listen=:51920           # NOT 51901/51902 - those are the live bond
             - -tun=zippie0
