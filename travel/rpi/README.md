@@ -19,11 +19,11 @@ sudo ./scripts/install-travel.sh
 | `wlan0` | Often Starlink (onboard) |
 | `wlan1` | USB Wi-Fi → T-Mobile hotspot |
 | `wlan2` | USB Wi-Fi → Verizon hotspot |
-| `eth0` | LAN toward UniFi UTR |
+| `eth0` | Shared LAN toward a laptop or generic AP |
 
 The agent matches **SSID names**, not fixed interface numbers, so USB renumbering is fine.
 
-## Make eth0 a LAN for the UTR
+## Make eth0 a LAN for your laptop or a generic AP
 
 Example NetworkManager:
 
@@ -35,7 +35,9 @@ sudo nmcli connection up zippie-lan
 
 `ipv4.method shared` enables NAT from LAN → whatever default route Zippie installs (the bonded tunnels).
 
-Plug UTR WAN into Pi `eth0`.
+Plug your laptop directly into Pi `eth0`, or plug a generic access point's WAN/uplink port into Pi `eth0` and join its Wi-Fi. (The UniFi UTR previously used behind `eth0` is retired; for a single-box router + AP, use the GL-MT3000 per [docs/laptop-bonding-guide.md](../../docs/laptop-bonding-guide.md).)
+
+From the connected laptop, verify the home exit IP with `curl https://ifconfig.me` and check carrying legs via `zippie status` or `/api/status`.
 
 ## Import client + start
 
@@ -51,7 +53,7 @@ zippie status
 
 Loopback-only by design (`dashboard_host = 127.0.0.1`) - this Pi attaches to hotel
 and airport wifi, and the dashboard exposes link state, SSIDs and the home endpoint
-with no authentication. It is deliberately not reachable from the UTR/Pi LAN.
+with no authentication. It is deliberately not reachable from the Pi LAN.
 
 On the Pi: `http://127.0.0.1:8787`
 

@@ -21,6 +21,13 @@ identity lives in [muster](https://github.com/quadseven/muster).
 
 ## Quick start
 
+There is no standalone laptop binary (`travel/datapath-go/cmd/` contains only
+the router datapath and server-side `zippie-clienthome`). Laptops bond by
+joining a travel router's LAN Ethernet or Wi-Fi AP. For the end-to-end path
+from home exit setup through LAN AP activation and laptop verification
+(`curl https://ifconfig.me` and `/api/status` or `zippie status`), follow
+[docs/laptop-bonding-guide.md](docs/laptop-bonding-guide.md).
+
 The installers read files from the checkout, so `curl | bash` fails. Debian or
 Ubuntu at home, Raspberry Pi OS or Debian on the road. Unverified: neither
 installer was run for this check, and the live exit does not use them.
@@ -44,8 +51,10 @@ sudo systemctl enable --now zippie
 # ssh -N -L 8787:127.0.0.1:8787 <user>@<travel-host>
 ```
 
-The GL-MT3000 is the primary target. See
-[travel/gl-mt3000/README.md](travel/gl-mt3000/README.md).
+The GL-MT3000 is the primary target and acts as both the bond client and LAN
+Wi-Fi AP. See [travel/gl-mt3000/README.md](travel/gl-mt3000/README.md) and
+[docs/laptop-bonding-guide.md](docs/laptop-bonding-guide.md) to enable the AP,
+connect a laptop, and verify the home exit IP and carrying legs.
 
 ## How it works
 
@@ -172,6 +181,8 @@ configs/, scripts/   samples, installers, deploy, guards
 
 ## Docs
 
+- [docs/laptop-bonding-guide.md](docs/laptop-bonding-guide.md): end-to-end
+  home exit, travel router, LAN AP, and laptop verification guide.
 - [ARCHITECTURE.md](ARCHITECTURE.md): the system and a packet's path.
 - [DECISIONS.md](DECISIONS.md): decisions and the incidents behind them.
 - [CONTEXT.md](CONTEXT.md): the vocabulary.

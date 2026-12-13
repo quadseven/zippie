@@ -47,7 +47,7 @@ ssh -N -L 8787:127.0.0.1:8787 pi@<travel-pi-tailscale-ip>
 # then open http://127.0.0.1:8787 locally
 ```
 
-Optional later: advertise a Tailscale **subnet router** on the travel bond LAN so home can reach UTR clients — orthogonal to multipath exit.
+Optional later: advertise a Tailscale **subnet router** on the travel bond LAN so home can reach travel LAN clients — orthogonal to multipath exit.
 
 ## k8s-oke interaction
 
