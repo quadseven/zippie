@@ -11,6 +11,8 @@ real uplink, and from the car it read as "connected, no internet".
 
 from __future__ import annotations
 
+import pytest
+
 from zippie.datapath import PathState, Scheduler, SendMode
 
 
@@ -70,3 +72,34 @@ def test_a_recovered_leg_can_be_readmitted():
     assert s.select(SendMode.DUPLICATE) == [1, 2], (
         "a leg restored to positive weight was still excluded"
     )
+
+
+def test_zero_weight_fallback_does_not_build_credit_debt():
+    """Zero-weight fallback must not accumulate negative credit debt that starves
+    a leg once its weight is restored."""
+    s = Scheduler()
+    s.add_path(PathState(0, "eth0", weight=0, healthy=True))
+    for _ in range(1000):
+        assert s.select(SendMode.SPRAY) == [0]
+    assert s._credit[0] == pytest.approx(0.0)
+
+    s.set_weight(0, 100)
+    s.add_path(PathState(1, "phone", weight=10, healthy=True))
+    # 100 / (100 + 10) * 500 ~= 454.5 on leg 0, ~45.5 on leg 1.
+    picks = [s.select(SendMode.SPRAY)[0] for _ in range(500)]
+    assert picks.count(0) >= 440
+    assert picks.count(1) <= 60
+
+
+def test_zero_weight_fallback_alternates_and_keeps_credits_bounded():
+    """Multiple zero-weight healthy legs alternate round-robin with bounded,
+    zero-sum credit."""
+    s = _sched((0, 0), (1, 0))
+    picks = []
+    max_abs_credit = 0.0
+    for _ in range(30):
+        picks.append(s.select(SendMode.SPRAY)[0])
+        max_abs_credit = max(max_abs_credit, *(abs(v) for v in s._credit.values()))
+    assert picks == [0, 1] * 15
+    assert max_abs_credit <= 1.0
+    assert sum(s._credit.values()) == pytest.approx(0.0)

@@ -356,9 +356,11 @@ class Scheduler:
             return [max(carrying, key=lambda p: p.weight).path_id]
 
         # SPRAY: weighted round-robin by credit.
-        total = sum(p.weight for p in carrying) or 1
+        total = sum(p.weight for p in carrying)
+        equal_share = 1.0 / len(carrying)
         for p in carrying:
-            self._credit[p.path_id] = self._credit.get(p.path_id, 0.0) + p.weight / total
+            share = p.weight / total if total > 0 else equal_share
+            self._credit[p.path_id] = self._credit.get(p.path_id, 0.0) + share
         chosen = max(carrying, key=lambda p: self._credit[p.path_id])
         self._credit[chosen.path_id] -= 1.0
         return [chosen.path_id]
