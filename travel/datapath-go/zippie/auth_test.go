@@ -454,3 +454,51 @@ func BenchmarkUnauthenticatedFullFrame(b *testing.B) {
 		dst = f.AppendTo(dst[:0])
 	}
 }
+
+func BenchmarkUnsealedAppendAs(b *testing.B) {
+	id, _ := NewBondIdentity(1, testSecret)
+	f := Frame{Seq: 1, Epoch: 1, PathID: 1, Payload: bytes.Repeat([]byte{0x5A}, 1400)}
+	dst := make([]byte, 0, 2048)
+	b.SetBytes(1429)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dst = f.AppendAs(dst[:0], id)
+	}
+}
+
+func BenchmarkUnsealedUnpackAsInto(b *testing.B) {
+	id, _ := NewBondIdentity(1, testSecret)
+	raw := Frame{Seq: 1, Epoch: 1, PathID: 1, Payload: bytes.Repeat([]byte{0x5A}, 1400)}.PackAs(id)
+	plain := make([]byte, 0, 2048)
+	b.SetBytes(1429)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := UnpackAsInto(raw, id, plain[:0]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnsealedPackAs(b *testing.B) {
+	id, _ := NewBondIdentity(1, testSecret)
+	f := Frame{Seq: 1, Epoch: 1, PathID: 1, Payload: bytes.Repeat([]byte{0x5A}, 1400)}
+	b.SetBytes(1429)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = f.PackAs(id)
+	}
+}
+
+func BenchmarkBuildAsDuplicate2PathUnsealed(b *testing.B) {
+	id, _ := NewBondIdentity(1, testSecret)
+	s := NewScheduler()
+	s.AddPath(PathState{PathID: 1, Name: "wan0", Weight: 100, Healthy: true})
+	s.AddPath(PathState{PathID: 2, Name: "wan1", Weight: 100, Healthy: true})
+	payload := bytes.Repeat([]byte{0x5A}, 1400)
+	dst := make([]byte, 0, 4096)
+	b.SetBytes(2858)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, dst = s.BuildAs(payload, ModeDuplicate, 1, id, dst[:0])
+	}
+}

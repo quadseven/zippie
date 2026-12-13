@@ -41,8 +41,9 @@ type Scheduler struct {
 	// Nth" clumps badly at uneven weights (169 vs 70 measured live) and
 	// clumping shows up as jitter; accumulating credit spreads them smoothly.
 	credit []float64
-	// Scratch reused across calls so steady-state selection allocates nothing.
-	scratch []uint8
+	// Scratch reused across calls so steady-state selection and framing allocate nothing.
+	scratch      []uint8
+	frameScratch [][]byte
 }
 
 func NewScheduler() *Scheduler { return &Scheduler{} }
@@ -252,6 +253,17 @@ func (s *Scheduler) Build(payload []byte, mode SendMode, epoch uint32, dst []byt
 	return s.BuildAs(payload, mode, epoch, nil, dst)
 }
 
+func frameWireLen(payloadLen int, ident *Identity) int {
+	if ident == nil {
+		return HeaderLen + payloadLen
+	}
+	n := HeaderLenV3 + payloadLen
+	if ident.Seals() {
+		n += SealOverhead
+	}
+	return n
+}
+
 func (s *Scheduler) BuildAs(payload []byte, mode SendMode, epoch uint32, ident *Identity, dst []byte) (
 	ids []uint8, frames [][]byte, out []byte,
 ) {
@@ -264,12 +276,18 @@ func (s *Scheduler) BuildAs(payload []byte, mode SendMode, epoch uint32, ident *
 	if len(targets) > 1 {
 		flags = FlagDuplicate
 	}
-	frames = make([][]byte, 0, len(targets))
+	totalNeed := len(targets) * frameWireLen(len(payload), ident)
+	if cap(dst)-len(dst) < totalNeed {
+		grown := make([]byte, len(dst), len(dst)+totalNeed)
+		copy(grown, dst)
+		dst = grown
+	}
+	s.frameScratch = s.frameScratch[:0]
 	for _, pathID := range targets {
 		start := len(dst)
 		dst = Frame{Seq: seq, PathID: pathID, Payload: payload, Flags: flags, Epoch: epoch}.
 			AppendAs(dst, ident)
-		frames = append(frames, dst[start:])
+		s.frameScratch = append(s.frameScratch, dst[start:])
 	}
-	return targets, frames, dst
+	return targets, s.frameScratch, dst
 }
