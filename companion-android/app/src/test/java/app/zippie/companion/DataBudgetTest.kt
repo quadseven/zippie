@@ -7,6 +7,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
+import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 /**
  * The cap has to REFUSE, not warn. Every test here fails if the enforcement is
@@ -119,6 +123,81 @@ class DataBudgetTest {
             BudgetLedgerCodec.decode("2|1|1|1|1", budget))
         assertNull(BudgetLedgerCodec.decode("1|x|1|1|1", budget))
         assertNull(BudgetLedgerCodec.decode("1|-1|1|1|1", budget))
+    }
+
+    @Test
+    fun `concurrent pumpUp and pumpDown record and verdict calls lose zero bytes`() {
+        val ledger = BudgetLedger(DataBudget(dailyBytes = 50_000_000L, monthlyBytes = 100_000_000L))
+        val ready = CountDownLatch(2)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(2)
+
+        val up = thread(name = "test-pump-up") {
+            ready.countDown()
+            start.await(5, TimeUnit.SECONDS)
+            for (i in 0 until 10_000) {
+                assertTrue(ledger.verdict().isAllowed)
+                ledger.record(1_200L)
+            }
+            done.countDown()
+        }
+        val down = thread(name = "test-pump-down") {
+            ready.countDown()
+            start.await(5, TimeUnit.SECONDS)
+            for (i in 0 until 10_000) {
+                ledger.record(1_200L)
+            }
+            done.countDown()
+        }
+
+        assertTrue(ready.await(5, TimeUnit.SECONDS))
+        start.countDown()
+        assertTrue(done.await(15, TimeUnit.SECONDS))
+        up.join(5_000)
+        down.join(5_000)
+
+        assertEquals(24_000_000L, ledger.dayUsed)
+        assertEquals(24_000_000L, ledger.monthUsed)
+        assertTrue(ledger.verdict().isAllowed)
+    }
+
+    @Test
+    fun `unlimited budget short-circuits verdict without blocking`() {
+        val ledger = BudgetLedger(DataBudget.unlimited)
+        ledger.record(10_000_000_000L)
+        assertEquals(BudgetVerdict.Allowed, ledger.verdict())
+        assertEquals(BudgetVerdict.Allowed, ledger.verdict(day.plusMonths(3)))
+    }
+
+    @Test
+    fun `cached epoch-millisecond boundaries roll over cleanly at midnight and month end`() {
+        val utc = ZoneOffset.UTC
+        val aug31NoonMs = LocalDate.of(2026, 8, 31).atTime(12, 0).toInstant(utc).toEpochMilli()
+        val aug31LateMs = LocalDate.of(2026, 8, 31).atTime(23, 59, 59).toInstant(utc).toEpochMilli()
+        val sep1MidnightMs = LocalDate.of(2026, 9, 1).atStartOfDay(utc).toInstant().toEpochMilli()
+        val sep2MidnightMs = LocalDate.of(2026, 9, 2).atStartOfDay(utc).toInstant().toEpochMilli()
+
+        val ledger = BudgetLedger(
+            DataBudget(dailyBytes = 2_000L, monthlyBytes = 3_000L),
+            LocalDate.of(2026, 8, 31),
+        )
+        ledger.recordAt(1_000L, aug31NoonMs, utc)
+        ledger.recordAt(1_000L, aug31LateMs, utc)
+        assertEquals(2_000L, ledger.dayUsed)
+        assertEquals(2_000L, ledger.monthUsed)
+        assertTrue(ledger.verdictAt(aug31LateMs, utc) is BudgetVerdict.DailyExhausted)
+
+        // Crossing into September 1 rolls over both day and month counters.
+        assertEquals(BudgetVerdict.Allowed, ledger.verdictAt(sep1MidnightMs, utc))
+        assertEquals(0L, ledger.dayUsed)
+        assertEquals(0L, ledger.monthUsed)
+
+        // Crossing from September 1 to September 2 rolls over day only, keeping month usage.
+        ledger.recordAt(2_000L, sep1MidnightMs + 1_000L, utc)
+        assertTrue(ledger.verdictAt(sep1MidnightMs + 2_000L, utc) is BudgetVerdict.DailyExhausted)
+        assertEquals(BudgetVerdict.Allowed, ledger.verdictAt(sep2MidnightMs, utc))
+        assertEquals(0L, ledger.dayUsed)
+        assertEquals(2_000L, ledger.monthUsed)
     }
 
     companion object {

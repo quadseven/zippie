@@ -197,6 +197,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let reporter = self.reporter
         let heartbeat = Task { [weak self] in
             while !Task.isCancelled {
+                let stats = await relay.currentStats()
+                await reporter.record(stats)
                 await reporter.flush()
                 // Supervision rides the heartbeat rather than owning a timer.
                 // Two timers would be two things to cancel on the way out, and
@@ -221,14 +223,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             Task {
                 do {
-                    try await relay.start { stats in
-                        // @Sendable: captures the reporter actor, never the
-                        // provider. Reaching back into `self` from a callback
-                        // that fires on a network queue is how extensions
-                        // acquire data races they cannot debug.
-                        Task { await reporter.record(stats) }
-                    }
-                    await reporter.record(relay.currentStats())
+                    try await relay.start { _ in }
+                    let initialStats = await relay.currentStats()
+                    await reporter.record(initialStats)
                     await reporter.flush()
 
                     // ANNOUNCE ONLY ONCE THE RELAY IS ACTUALLY LISTENING. The
@@ -395,8 +392,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// this is the low-latency one for when the UI is actually on screen.
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         let reporter = self.reporter
+        let relay = self.relay
         Task {
-            let status = RelayStatus(stats: await reporter.snapshot(), updatedAt: Date())
+            let stats: CellularRelay.Stats
+            if let relay {
+                stats = await relay.currentStats()
+                await reporter.record(stats)
+            } else {
+                stats = await reporter.snapshot()
+            }
+            let status = RelayStatus(stats: stats, updatedAt: Date())
             completionHandler?(try? JSONEncoder().encode(status))
         }
     }
