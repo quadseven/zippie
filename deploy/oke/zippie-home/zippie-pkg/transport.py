@@ -57,6 +57,7 @@ from zippie.datapath import (
     DEFAULT_DUPLICATE_FANOUT,
     FLAG_KEEPALIVE,
     FLAG_KEEPALIVE_REPLY,
+    MAX_FORWARD_JUMP,
     DatapathError,
     Frame,
     PathState,
@@ -1337,12 +1338,19 @@ class Transport:
         # on: it was deliberately routed AWAY from the leg that lost it, so it
         # carries a sequence that leg's own traffic has not reached yet. See
         # FLAG_RETRANSMIT.
-        self.nacks.resolve(
-            frame.seq,
-            None if frame.flags & (FLAG_RETRANSMIT | _LEGACY_PYTHON_RETRANSMIT) else frame.path_id,
-        )
+        reanchors_before = self.reassembler.stats.reanchors
+        implausible_before = self.reassembler.stats.implausible_seq
         delivered = self.reassembler.push(frame)
-        self._note_gaps(frame.seq)
+        if self.reassembler.stats.reanchors != reanchors_before:
+            self._reset_gap_tracking()
+        if self.reassembler.stats.implausible_seq == implausible_before:
+            self.nacks.resolve(
+                frame.seq,
+                None
+                if frame.flags & (FLAG_RETRANSMIT | _LEGACY_PYTHON_RETRANSMIT)
+                else frame.path_id,
+            )
+            self._note_gaps(frame.seq)
         return delivered
 
     def _verify_mac(self, raw: bytes) -> Frame | None:
@@ -1652,6 +1660,10 @@ class Transport:
         r = self.reassembler
         nxt = r._next_seq
         if nxt is None:
+            return
+        if self._gap_high_water - nxt > MAX_FORWARD_JUMP:
+            self._reset_gap_tracking()
+        if seq - nxt > MAX_FORWARD_JUMP:
             return
 
         if seq > self._gap_high_water:

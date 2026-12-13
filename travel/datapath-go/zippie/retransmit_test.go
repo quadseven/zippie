@@ -1,6 +1,7 @@
 package zippie
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -75,5 +76,205 @@ func TestNackAmplificationIsBounded(t *testing.T) {
 	if ratio := float64(bytesOut) / float64(spent); ratio > 1.0 {
 		t.Errorf("amplification %.2fx across %d NACKs; the cap should make sustained "+
 			"asking cost the attacker more than it costs us", ratio, asks)
+	}
+}
+
+func TestNackTrackerForgetBeforeOutOfOrderAndPartial(t *testing.T) {
+	now := time.Unix(1000, 0)
+	n := NewNackTracker(10*time.Millisecond, 100*time.Millisecond)
+	n.now = func() time.Time { return now }
+
+	n.NoteGap([]uint64{50, 10, 30, 20, 40})
+	now = now.Add(20 * time.Millisecond)
+	due := n.Due(nil)
+	if len(due) != 5 {
+		t.Fatalf("Due = %v, want all 5 sequences", due)
+	}
+
+	// Resolve 20 before ForgetBefore: 20 remains stale in seqHeap and must not
+	// be counted as Abandoned when popped.
+	n.Resolve(20, 0, true)
+	n.ForgetBefore(35)
+	if n.Pending() != 2 {
+		t.Fatalf("Pending = %d, want 2 (40 and 50)", n.Pending())
+	}
+	if n.Abandoned != 2 {
+		t.Fatalf("Abandoned = %d, want 2 (10 and 30 only)", n.Abandoned)
+	}
+	if _, ok := n.asked[10]; ok {
+		t.Fatal("asked still contains expired seq 10")
+	}
+	if _, ok := n.asked[30]; ok {
+		t.Fatal("asked still contains expired seq 30")
+	}
+	if _, ok := n.asked[40]; !ok {
+		t.Fatal("asked lost unexpired seq 40")
+	}
+
+	// Idempotent repeat at the same cursor.
+	n.ForgetBefore(35)
+	if n.Abandoned != 2 {
+		t.Fatalf("Abandoned = %d after idempotent ForgetBefore(35), want 2", n.Abandoned)
+	}
+
+	// Expire the remaining entries and verify the heap is emptied.
+	n.ForgetBefore(100)
+	if n.Pending() != 0 {
+		t.Fatalf("Pending = %d after ForgetBefore(100), want 0", n.Pending())
+	}
+	if n.Abandoned != 4 {
+		t.Fatalf("Abandoned = %d after ForgetBefore(100), want 4", n.Abandoned)
+	}
+	if len(n.seqHeap) != 0 {
+		t.Fatalf("seqHeap has %d stale entries after emptying pending, want 0", len(n.seqHeap))
+	}
+}
+
+func TestNackTrackerHeapClearedOnEmptyResetAndReanchor(t *testing.T) {
+	n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
+
+	// Resolving every pending gap leaves stale entries in seqHeap until
+	// ForgetBefore sees pending is empty.
+	n.NoteGap([]uint64{30, 10, 20})
+	n.Resolve(10, 0, true)
+	n.Resolve(20, 0, true)
+	n.Resolve(30, 0, true)
+	n.ForgetBefore(0)
+	if len(n.seqHeap) != 0 {
+		t.Fatalf("seqHeap len = %d after resolving all gaps and ForgetBefore(0), want 0", len(n.seqHeap))
+	}
+
+	// ResetStream clears pending, asked, and seqHeap.
+	n.NoteGap([]uint64{50, 10, 30})
+	n.Resolve(10, 0, true)
+	n.ResetStream()
+	if n.Pending() != 0 || len(n.seqHeap) != 0 || n.forgottenBelow != 0 {
+		t.Fatalf("ResetStream left state: pending=%d heap=%d forgottenBelow=%d",
+			n.Pending(), len(n.seqHeap), n.forgottenBelow)
+	}
+
+	// Re-anchor (seq < forgottenBelow) clears seqHeap along with pending.
+	n.NoteGap([]uint64{10050, 10010, 10030})
+	n.ForgetBefore(10000)
+	n.ForgetBefore(5)
+	if n.Pending() != 0 || len(n.seqHeap) != 0 || n.forgottenBelow != 5 {
+		t.Fatalf("re-anchor left state: pending=%d heap=%d forgottenBelow=%d",
+			n.Pending(), len(n.seqHeap), n.forgottenBelow)
+	}
+}
+
+func TestNackTrackerForgetBeforeScaling(t *testing.T) {
+	measureNonExpiring := func(depth int) time.Duration {
+		const iters = 50000
+		const base = uint64(1_000_000)
+		n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
+		if depth > 0 {
+			gaps := make([]uint64, depth)
+			for i := 0; i < depth; i++ {
+				gaps[i] = base + uint64(i)
+			}
+			n.NoteGap(gaps)
+		}
+		var best time.Duration
+		seq := uint64(1)
+		for run := 0; run < 3; run++ {
+			start := time.Now()
+			for i := 0; i < iters; i++ {
+				n.ForgetBefore(seq)
+				seq++
+			}
+			d := time.Since(start)
+			if run == 0 || d < best {
+				best = d
+			}
+		}
+		return best
+	}
+
+	d0 := measureNonExpiring(0)
+	d64 := measureNonExpiring(64)
+	d1024 := measureNonExpiring(1024)
+
+	const maxRatio = 5.0
+	if d64 > 0 && float64(d1024)/float64(d64) > maxRatio {
+		t.Fatalf("non-expiring ForgetBefore scaled from depth 64 (%v) to depth 1024 (%v): ratio %.2fx > %.1fx",
+			d64, d1024, float64(d1024)/float64(d64), maxRatio)
+	}
+	if d0 > 0 && float64(d1024)/float64(d0) > maxRatio {
+		t.Fatalf("non-expiring ForgetBefore scaled from depth 0 (%v) to depth 1024 (%v): ratio %.2fx > %.1fx",
+			d0, d1024, float64(d1024)/float64(d0), maxRatio)
+	}
+
+	// Expiring calls across depths 64, 256, 512, 1024 abandon only sequences < seq.
+	for _, depth := range []int{64, 256, 512, 1024} {
+		n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
+		gaps := make([]uint64, depth)
+		for i := 0; i < depth; i++ {
+			gaps[i] = uint64(depth - i) // descending order
+		}
+		n.NoteGap(gaps)
+		n.ForgetBefore(11)
+		if n.Abandoned != 10 || n.Pending() != depth-10 {
+			t.Fatalf("depth %d: Abandoned=%d Pending=%d, want 10 and %d",
+				depth, n.Abandoned, n.Pending(), depth-10)
+		}
+	}
+}
+
+func BenchmarkForgetBefore(b *testing.B) {
+	depths := []int{0, 64, 256, 512, 1024}
+
+	for _, depth := range depths {
+		b.Run(fmt.Sprintf("non_expiring/depth=%d", depth), func(b *testing.B) {
+			const base = uint64(1 << 40)
+			n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
+			if depth > 0 {
+				gaps := make([]uint64, depth)
+				for i := 0; i < depth; i++ {
+					gaps[i] = base + uint64(i)
+				}
+				n.NoteGap(gaps)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				n.ForgetBefore(uint64(i + 1))
+			}
+		})
+	}
+
+	for _, depth := range depths {
+		b.Run(fmt.Sprintf("expiring/depth=%d", depth), func(b *testing.B) {
+			const batch = 64
+			const base = uint64(1 << 40)
+			n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
+			if depth > 0 {
+				gaps := make([]uint64, depth)
+				for i := 0; i < depth; i++ {
+					gaps[i] = base + uint64(i)
+				}
+				n.NoteGap(gaps)
+			}
+			expiring := make([]uint64, batch)
+			seq := uint64(1)
+			refill := func(start uint64) {
+				for j := 0; j < batch; j++ {
+					expiring[j] = start + uint64(j)
+				}
+				n.NoteGap(expiring)
+			}
+			refill(seq)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if i > 0 && i%batch == 0 {
+					b.StopTimer()
+					refill(seq)
+					b.StartTimer()
+				}
+				n.ForgetBefore(seq + 1)
+				seq++
+			}
+		})
 	}
 }

@@ -446,3 +446,94 @@ class TestFrameEpoch:
         r.reset_stream()
         assert r.push(Frame(seq=0, path_id=0, payload=b"b")) == [b"b"]
         assert r.stats.stream_restarts == 1
+
+
+class TestReassemblerSequenceBounds:
+    """Sequence bounds and self-healing re-anchor ported from Go reassembler."""
+
+    @pytest.mark.parametrize("origin", [(1 << 64) - 1, 1 << 62, (1 << 48) + 1])
+    def test_implausible_initial_origin_is_rejected_outright(self, origin):
+        r = Reassembler()
+        assert r.push(Frame(seq=origin, path_id=0, payload=b"evil")) == []
+        assert r.stats.implausible_seq == 1
+        assert r.stats.reanchors == 0
+        assert r._next_seq is None
+
+        delivered = [p for s in range(40) for p in r.push(Frame(seq=s, path_id=0, payload=b"ok"))]
+        assert len(delivered) == 40
+        assert r.stats.delivered == 40
+        assert r.stats.reanchors == 0
+
+    def test_implausible_initial_origin_does_not_open_grace_window(self):
+        clock = _Clock()
+        r = Reassembler(origin_grace_ms=50, _clock=clock)
+        assert r.push(Frame(seq=(1 << 64) - 1, path_id=0, payload=b"evil")) == []
+        assert r.stats.implausible_seq == 1
+        assert r._next_seq is None
+        assert not r._origin_committed
+
+        assert r.push(Frame(seq=1, path_id=0, payload=b"b")) == []
+        assert r.push(Frame(seq=0, path_id=0, payload=b"a")) == []
+        clock.advance(0.06)
+        assert r.tick() == [b"a", b"b"]
+
+    def test_active_stream_rejects_forward_jump_above_cap(self):
+        r = Reassembler()
+        assert r.push(Frame(seq=0, path_id=0, payload=b"a")) == [b"a"]
+        # next_seq is 1; 65538 - 1 = 65537 > 65536
+        assert r.push(Frame(seq=65538, path_id=0, payload=b"evil")) == []
+        assert r.stats.implausible_seq == 1
+        assert 65538 not in r._buffer
+        # In-cap forward jump (5000 - 1 = 4999 <= 65536) is still accepted.
+        assert r.push(Frame(seq=5000, path_id=0, payload=b"ok")) == []
+        assert r.stats.implausible_seq == 1
+        assert 5000 in r._buffer
+
+    def test_rejected_implausible_frames_do_not_evict_dedupe_ring(self):
+        r = Reassembler(dedupe_window=16)
+        for seq in range(16):
+            assert r.push(Frame(seq=seq, path_id=0, payload=b"ok")) == [b"ok"]
+        for offset in range(32):
+            assert r.push(Frame(seq=(1 << 40) + offset, path_id=0, payload=b"junk")) == []
+        assert r.stats.implausible_seq == 32
+        # seq 0 must still be remembered as a duplicate, not evicted by junk.
+        assert r.push(Frame(seq=0, path_id=0, payload=b"replay")) == []
+        assert r.stats.duplicates_dropped == 1
+
+    def test_misanchored_stream_reanchors_after_32_consecutive_low_frames(self):
+        r = Reassembler()
+        # Plausible but bogus origin (1 << 40 <= 1 << 48) anchors the stream.
+        assert r.push(Frame(seq=1 << 40, path_id=0, payload=b"evil")) == [b"evil"]
+        delivered = []
+        for seq in range(40):
+            delivered += r.push(Frame(seq=seq, path_id=0, payload=f"p{seq}".encode()))
+        # Frames 0..30 (31 frames) are dropped; frame 31 triggers re-anchor and
+        # delivers frames 31..39 (9 frames).
+        assert delivered == [f"p{s}".encode() for s in range(31, 40)]
+        assert r.stats.reanchors == 1
+        assert r.stats.too_late_dropped == 32
+
+    def test_ordinary_late_frames_never_reanchor(self):
+        r = Reassembler()
+        for seq in range(1000, 1100):
+            r.push(Frame(seq=seq, path_id=0, payload=b"ok"))
+        for seq in range(500, 628):
+            assert r.push(Frame(seq=seq, path_id=0, payload=b"late")) == []
+        assert r.stats.reanchors == 0
+        assert r._next_seq == 1100
+
+    def test_reset_stream_clears_misanchored_streak(self):
+        r = Reassembler()
+        r.push(Frame(seq=1 << 40, path_id=0, payload=b"evil"))
+        for seq in range(20):
+            r.push(Frame(seq=seq, path_id=0, payload=b"low"))
+        assert r._misanchored_streak == 20
+        r.reset_stream()
+        assert r._misanchored_streak == 0
+
+    def test_stats_as_dict_includes_implausible_seq_and_reanchors(self):
+        r = Reassembler()
+        r.push(Frame(seq=(1 << 64) - 1, path_id=0, payload=b"evil"))
+        d = r.stats.as_dict()
+        assert d["implausible_seq"] == 1
+        assert d["reanchors"] == 0

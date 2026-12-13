@@ -253,6 +253,47 @@ class TestNackTracker:
         assert len(n._pending) == 100
         assert n.stats.dropped > 0, "refusals must be counted, never silent"
 
+    def test_forget_before_cost_does_not_follow_the_pending_count(self):
+        """Advancing `seq` with pending gaps far above it must stay O(1)."""
+        flat = 3.0
+
+        def measure(depth: int) -> float:
+            n = NackTracker(60, max_pending=depth)
+            n.note_gap([1_000_000 + i for i in range(depth)])
+            cursor = [1]
+
+            def step() -> None:
+                n.forget_before(cursor[0])
+                cursor[0] += 1
+
+            return _timed(step, 2000)
+
+        t_shallow = measure(SHALLOW)
+        t_deep = measure(DEEP)
+        ratio = t_deep / t_shallow if t_shallow else float("inf")
+        assert ratio < flat, (
+            f"NackTracker.forget_before got {ratio:.1f}x more expensive holding "
+            f"{DEEP} pending sequences instead of {SHALLOW} "
+            f"({t_shallow:.2f}us -> {t_deep:.2f}us); it is scanning _pending again"
+        )
+
+    def test_seq_heap_stays_empty_after_all_gaps_resolve(self):
+        """Lazy deletions must not leak stale heap entries once pending empties."""
+        n = NackTracker(60)
+        n.note_gap([30, 10, 20])
+        for seq in (10, 20, 30):
+            n.resolve(seq)
+        n.forget_before(0)
+        assert n._pending == {}
+        assert n._seq_heap == []
+
+        for seq in range(1, 5001):
+            n.note_gap([seq])
+            n.resolve(seq)
+            n.forget_before(seq + 1)
+        assert n._pending == {}
+        assert n._seq_heap == []
+
 
 class TestNackTrackerParity:
     """The capped tracker must still behave for the ordinary shallow gap."""
