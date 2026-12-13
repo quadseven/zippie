@@ -1320,8 +1320,16 @@ class BondAgent:
 
     def _pin_endpoint_route(self, host: str, path: PathRuntime, idx: int) -> None:
         pinned = self._route_tunnels.pin_endpoint(TunnelReady(host, path, idx))
-        if not pinned.pinned and pinned.gateway is None:
-            self._route_tunnels.heal_uplink(pinned)
+        if not pinned.pinned:
+            if pinned.gateway is None:
+                self._route_tunnels.heal_uplink(pinned)
+            else:
+                log.warning(
+                    "pin failed for %s on %s with gateway %s; link not pinnable",
+                    host,
+                    path.interface,
+                    pinned.gateway,
+                )
 
     def _heal_uplink(self, ifname: str) -> None:
         self._route_tunnels.heal_uplink(PinResult(ifname, False))

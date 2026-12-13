@@ -273,6 +273,7 @@ class RouteTunnels:
             self.host.resolve_endpoint(endpoint)
         except net.NetError as exc:
             path.last_error = str(exc)
+            return PinResult(path.interface, False, gateway)
         return PinResult(path.interface, True, gateway)
 
     def heal_uplink(self, result: PinResult) -> None:
