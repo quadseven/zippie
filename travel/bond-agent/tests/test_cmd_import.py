@@ -174,3 +174,54 @@ class TestKeysAreStillWritten:
         assert keys_path.exists()
         assert json.loads(keys_path.read_text())["paths"]["wifi"]["private_key"] == "k1"
         assert oct(keys_path.stat().st_mode)[-3:] == "600"
+
+
+class TestPlaceholderAndKeyMismatchGuards:
+    def test_zero_overlap_paths_are_replaced(self, dest, capsys):
+        toml_path = dest / "zippie.toml"
+        toml_path.write_text(
+            '[home]\nendpoint = "dns-e.example-home.invalid"\nserver_public_key = "SERVERKEY_V1="\n'
+            '\n[[paths]]\nname = "unrelated-example"\nweight = 100\npriority = 10\n'
+            'match = { type = "ssid", ssid = "OldSSID" }\n',
+            encoding="utf-8",
+        )
+        src = _write_bundle(dest / "client.json", _bundle())
+        assert _import(src, dest) == 0
+
+        captured = capsys.readouterr()
+        assert "replacing placeholder [[paths]]" in captured.out
+        toml = toml_path.read_text(encoding="utf-8")
+        assert 'name = "wifi"' in toml
+        assert "unrelated-example" not in toml
+
+    def test_preserved_path_missing_key_emits_warning(self, dest, capsys):
+        toml_path = dest / "zippie.toml"
+        toml_path.write_text(
+            '[home]\nendpoint = "dns-e.example-home.invalid"\nserver_public_key = "SERVERKEY_V1="\n'
+            '\n[[paths]]\nname = "wifi"\nweight = 100\npriority = 10\n'
+            'match = { type = "ssid", ssid = "HotelWifi" }\n'
+            '\n[[paths]]\nname = "orphan-link"\nweight = 80\npriority = 20\n'
+            'match = { type = "ssid", ssid = "SpareWifi" }\n',
+            encoding="utf-8",
+        )
+        src = _write_bundle(dest / "client.json", _bundle("SERVERKEY_V2="))
+        assert _import(src, dest) == 0
+
+        captured = capsys.readouterr()
+        assert "WARNING:" in captured.err
+        assert "orphan-link" in captured.err
+        toml = toml_path.read_text(encoding="utf-8")
+        assert "HotelWifi" in toml
+        assert "orphan-link" in toml
+
+    def test_unparseable_existing_toml_falls_back_to_bundle_paths(self, dest, capsys):
+        toml_path = dest / "zippie.toml"
+        toml_path.write_text("[home\nbroken = [[\n", encoding="utf-8")
+        src = _write_bundle(dest / "client.json", _bundle())
+        assert _import(src, dest) == 0
+
+        captured = capsys.readouterr()
+        assert "replacing placeholder [[paths]]" in captured.out
+        toml = toml_path.read_text(encoding="utf-8")
+        assert 'name = "wifi"' in toml
+        assert "OriginalSSID" in toml
