@@ -10,9 +10,14 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HTML_PATH = path.join(HERE, '..', 'static', 'index.html');
 
 function extractInlineScript(html) {
-  const m = html.match(/<script>([\s\S]*?)<\/script>/);
-  if (!m) throw new Error('Could not find inline <script> in dashboard/static/index.html');
-  return m[1];
+  const openTag = '<script>';
+  const closeTag = '</script>';
+  const start = html.indexOf(openTag);
+  const end = start === -1 ? -1 : html.indexOf(closeTag, start + openTag.length);
+  if (start === -1 || end === -1) {
+    throw new Error('Could not find inline <script> in dashboard/static/index.html');
+  }
+  return html.slice(start + openTag.length, end);
 }
 
 function makeCanvasCtx() {
