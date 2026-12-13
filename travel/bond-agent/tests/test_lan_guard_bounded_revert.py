@@ -245,6 +245,24 @@ def test_a_hold_does_not_bank_failures_against_the_next_bond(rig):
     )
 
 
+def test_partial_outage_does_not_bank_failures_against_a_new_leg(rig):
+    """Non-multiple non-carrying failures must not bank toward the next leg.
+
+    Running needed * 4 non-carrying checks only exercised the reset on exact
+    multiples of FAILS_NEEDED. A partial outage of needed - 1 checks must also
+    reset before the counter increments so a new leg gets the full window.
+    """
+    run, reverts, _log = rig
+    needed = _constant("FAILS_NEEDED")
+    run(needed - 1, carrying=False)
+    run(1, carrying=True)
+    assert reverts() == 0, (
+        "reverted on the first carrying failure after a partial non-carrying outage"
+    )
+    run(needed - 1, carrying=True)
+    assert reverts() == 1, "did not revert after a full streak of consecutive carrying failures"
+
+
 def test_an_unreadable_console_does_not_trigger_a_revert(rig):
     """FAILS CLOSED. Agent down, port shut, malformed body - all the same.
 
