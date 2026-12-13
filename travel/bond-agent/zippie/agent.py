@@ -10,6 +10,7 @@ import signal
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -2792,7 +2793,15 @@ class BondAgent:
             "held_out_elapsed_s": _elapsed_s(path.held_out_since_ms),
         }
 
-    def _leg_facts(self, path: PathRuntime, link_totals: dict | None) -> status_doc.LegFacts:
+    def _leg_facts(
+        self,
+        path: PathRuntime,
+        link_totals: dict | None,
+        *,
+        gateways: dict[str, str] | None = None,
+        overrides_by_leg: dict[str, dict[str, Any]] | None = None,
+        peer_endpoints: dict[str, str | None] | None = None,
+    ) -> status_doc.LegFacts:
         """One leg's row inputs, read now so the document build reads nothing.
 
         The two net reads here (`wg show` and the gateway table) are the only
@@ -2806,18 +2815,32 @@ class BondAgent:
         link_bytes = None
         if link_totals is not None and pid is not None:
             link_bytes = tuple(link_totals.get(pid, (0, 0)))
+        if path.wg_iface:
+            peer_endpoint = (
+                peer_endpoints.get(path.wg_iface)
+                if peer_endpoints is not None
+                else net.wg_peer_endpoint(path.wg_iface)
+            )
+        else:
+            peer_endpoint = None
+        if path.interface:
+            active_gateways = gateways if gateways is not None else net.wan_gateways()
+            has_gateway = path.interface in active_gateways
+        else:
+            has_gateway = False
+        all_overrides = overrides_by_leg if overrides_by_leg is not None else self._leg_store.load()
         return status_doc.LegFacts(
             base=path.to_dict(),
             effective_weight=path.effective_weight,
             effective_cost_class=path.effective_cost_class,
-            peer_endpoint=net.wg_peer_endpoint(path.wg_iface) if path.wg_iface else None,
-            has_gateway=bool(path.interface and path.interface in net.wan_gateways()),
+            peer_endpoint=peer_endpoint,
+            has_gateway=has_gateway,
             relay_endpoint=(path.config.relay_endpoint or "").strip(),
             dialled=self._leg_remote(path, ("", 0)),
             lan_home_address=lan.address if lan else None,
             local_ip=path.local_ip or "",
             activity=self._leg_activity_facts(path, pid),
-            overrides=dict(self._leg_store.load().get(path.name) or {}),
+            overrides=dict(all_overrides.get(path.name) or {}),
             lease_s=self.dynamic.remaining(path.name),
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
@@ -2901,79 +2924,116 @@ class BondAgent:
             idle_persistent_keepalive_s=self._idle_persistent_keepalive_s(),
         )
 
-    def status_snapshot(self) -> status_doc.StatusSnapshot:
-        """Everything the status document says, read once under the lock.
+    def _resolver_watchdog_snapshot_fields(self) -> dict[str, Any]:
+        """Read resolver watchdog counters under the agent lock."""
+        rw = getattr(self, "resolver_watchdog", None)
+        if rw is None:
+            return {
+                "resolver_watchdog_last_check": None,
+                "resolver_watchdog_restarts": 0,
+                "resolver_watchdog_consecutive_failures": 0,
+                "resolver_watchdog_last_result": None,
+                "resolver_watchdog_last_failure": None,
+            }
+        return {
+            "resolver_watchdog_last_check": rw.last_check,
+            "resolver_watchdog_restarts": rw.restarts,
+            "resolver_watchdog_consecutive_failures": rw.consecutive_failures,
+            "resolver_watchdog_last_result": rw.last_result,
+            "resolver_watchdog_last_failure": rw.last_failure,
+        }
 
-        The transport's stats are read ONCE and shared by the `transport` and
-        `economy` blocks, so the two cannot disagree within one document.
-        """
-        build_data = build.build_info(config_sha256=self.config_meta.get("sha256"))
+    def _capture_status_memory(
+        self,
+    ) -> tuple[dict[str, Any], tuple[tuple[str, str | None, str | None, status_doc.LegFacts], ...]]:
+        """Copy in-memory agent and per-leg state under `self._lock` with no I/O."""
         with self._lock:
             transport = getattr(self, "_transport", None)
             stats = transport.stats_dict() if transport is not None else None
             totals = self._link_totals()
-            return status_doc.StatusSnapshot(
-                version=__version__,
-                build=build_data,
-                mode=self.config.policy.mode.value,
-                datapath=self.config.policy.datapath.value,
-                transport_stats=stats,
-                economy=self._economy_facts(stats),
-                metered_while_free=tuple(self._metered_while_free_last),
-                primary=self.primary,
-                legs=tuple(self._leg_facts(p, totals) for p in self.paths),
-                pairing_requests=self.pairing.pending(),
-                uptime_s=time.time() - self._started,
-                home=self.config.home.endpoint,
-                home_ip=self._home_ip,
-                watchdog=self._watchdog_facts(),
-                addr_monitor_alive=self.addr_monitor.alive,
-                addr_monitor_restarts=self.addr_monitor.restarts,
-                resolver_kicks=self._resolver.kicks,
-                resolver_watchdog_last_check=(
-                    self.resolver_watchdog.last_check
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else None
-                ),
-                resolver_watchdog_restarts=(
-                    self.resolver_watchdog.restarts
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else 0
-                ),
-                resolver_watchdog_consecutive_failures=(
-                    self.resolver_watchdog.consecutive_failures
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else 0
-                ),
-                resolver_watchdog_last_result=(
-                    self.resolver_watchdog.last_result
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else None
-                ),
-                resolver_watchdog_last_failure=(
-                    self.resolver_watchdog.last_failure
-                    if getattr(self, "resolver_watchdog", None) is not None
-                    else None
-                ),
-                standdown=self._standdown.standing_down,
-                standdowns=self._standdown.standdowns,
-                standdown_recoveries=self._standdown.recoveries,
-                standdown_holds=self._standdown.holds,
-                standdown_reason=self._standdown.reason,
-                shaper_auto_rate=self.config.policy.shaper_auto_rate,
-                shaper_applied_kbit=self._shaper_applied_kbit,
-                pid=os.getpid(),
-                config_meta=dict(self.config_meta),
+            captured_legs = tuple(
+                (
+                    p.name,
+                    p.interface,
+                    p.wg_iface,
+                    self._leg_facts(
+                        p,
+                        totals,
+                        gateways={},
+                        overrides_by_leg={},
+                        peer_endpoints={},
+                    ),
+                )
+                for p in self.paths
             )
+            fields: dict[str, Any] = {
+                "mode": self.config.policy.mode.value,
+                "datapath": self.config.policy.datapath.value,
+                "transport_stats": stats,
+                "economy": self._economy_facts(stats),
+                "metered_while_free": tuple(self._metered_while_free_last),
+                "primary": self.primary,
+                "pairing_requests": self.pairing.pending(),
+                "uptime_s": time.time() - self._started,
+                "home": self.config.home.endpoint,
+                "home_ip": self._home_ip,
+                "addr_monitor_alive": self.addr_monitor.alive,
+                "addr_monitor_restarts": self.addr_monitor.restarts,
+                "resolver_kicks": self._resolver.kicks,
+                **self._resolver_watchdog_snapshot_fields(),
+                "standdown": self._standdown.standing_down,
+                "standdowns": self._standdown.standdowns,
+                "standdown_recoveries": self._standdown.recoveries,
+                "standdown_holds": self._standdown.holds,
+                "standdown_reason": self._standdown.reason,
+                "shaper_auto_rate": self.config.policy.shaper_auto_rate,
+                "shaper_applied_kbit": self._shaper_applied_kbit,
+                "config_meta": dict(self.config_meta),
+            }
+            return fields, captured_legs
+
+    def status_snapshot(self) -> status_doc.StatusSnapshot:
+        """Everything the status document says, with I/O performed outside the lock.
+
+        In-memory agent state, transport counters, and per-leg runtime fields are
+        captured once under `self._lock`, so `transport` and `economy` cannot
+        disagree within one document. Disk and subprocess reads (`build_info`,
+        watchdog files, `legs.json`, `wan_gateways`, `wg_peer_endpoint`) run
+        after releasing `self._lock` so status reads never block failover.
+        """
+        build_data = build.build_info(config_sha256=self.config_meta.get("sha256"))
+        fields, captured_legs = self._capture_status_memory()
+        watchdog = self._watchdog_facts()
+        overrides_by_leg = self._leg_store.load() if captured_legs else {}
+        gateways = net.wan_gateways() if any(iface for _, iface, _, _ in captured_legs) else {}
+        wg_ifaces = dict.fromkeys(wg for _, _, wg, _ in captured_legs if wg)
+        peer_endpoints = {wg: net.wg_peer_endpoint(wg) for wg in wg_ifaces}
+        legs = tuple(
+            replace(
+                facts,
+                peer_endpoint=peer_endpoints.get(wg_iface) if wg_iface else None,
+                has_gateway=bool(iface and iface in gateways),
+                overrides=dict(overrides_by_leg.get(name) or {}),
+            )
+            for name, iface, wg_iface, facts in captured_legs
+        )
+        return status_doc.StatusSnapshot(
+            version=__version__,
+            build=build_data,
+            legs=legs,
+            watchdog=watchdog,
+            pid=os.getpid(),
+            **fields,
+        )
 
     def status_dict(self) -> dict[str, Any]:
         """The published status document (#374: built by status_doc)."""
         return status_doc.build(self.status_snapshot())
 
-    def write_status_file(self) -> None:
+    def write_status_file(self, status: dict[str, Any] | None = None) -> None:
         _, run = self._state_paths()
         path = run / "status.json"
-        payload = json.dumps(self.status_dict(), indent=2)
+        payload = json.dumps(self.status_dict() if status is None else status, indent=2)
         if net.dry_run():
             log.info("[dry-run] status:\n%s", payload)
             return
@@ -3766,8 +3826,9 @@ class BondAgent:
                             self.telemetry.emit_count("resolver_watchdog_restart", 1, [])
                     except Exception:  # noqa: BLE001
                         log.exception("resolver watchdog tick failed")
-                self.write_status_file()
-                self.telemetry.emit_status(self.status_dict())
+                status = self.status_dict()
+                self.write_status_file(status)
+                self.telemetry.emit_status(status)
         finally:
             self._tick_station_cache = None
 
