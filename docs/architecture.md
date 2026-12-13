@@ -40,10 +40,10 @@ The sections below say which mode they describe wherever it matters.
 App on laptop
     |
     v
-UniFi UTR (travel LAN / "home SSID")
+Travel router LAN / Wi-Fi AP (GL-MT3000, or Pi eth0 + generic AP)
     |
     v
-Zippie client (Pi or GL-MT3000)
+Zippie client (GL-MT3000 or Pi)
     |         |          |
     | WG0     | WG1      | WG2
     v         v          v
@@ -171,11 +171,9 @@ With Starlink (~50-200 Mbps typical) + two phone hotspots, you are almost always
 Two complementary layers:
 
 1. **Internet exit via home** - Zippie full-tunnel (`AllowedIPs = 0.0.0.0/0`).
-2. **LAN presence** - UniFi UTR as travel AP/router:
-   - UTR WAN -> Zippie client LAN
-   - optional site-to-site WireGuard/IPsec from UTR (or Zippie) into home UniFi for printer/NAS/LAN as if you never left
-
-See [../travel/unifi-utr/README.md](../travel/unifi-utr/README.md).
+2. **LAN presence** - the travel router's LAN Ethernet or Wi-Fi AP (GL-MT3000 primary, or Pi `eth0` with direct Ethernet / generic AP):
+   - optional site-to-site WireGuard from the travel router into the home gateway for printer/NAS/LAN access
+   - historical note: a separate UniFi UTR was previously used behind the bond client; that hardware is retired (see [../travel/unifi-utr/README.md](../travel/unifi-utr/README.md)).
 
 ## Security model
 

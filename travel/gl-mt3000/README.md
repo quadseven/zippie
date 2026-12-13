@@ -239,6 +239,31 @@ because proving the re-arm by hand means killing the agent, and the agent
 carries the bond that the SSH session driving the test rides on - the test
 kills its own harness.
 
+### 6. Connect a laptop and verify bonded traffic
+
+Because the GL-MT3000 acts as both the bond client and your LAN AP, laptops
+bond by joining the router's LAN Ethernet or Wi-Fi AP (no standalone laptop
+binary exists). If you flashed stock OpenWrt 24.10.8, enable the LAN Wi-Fi AP
+first per Step 6 of
+[docs/rebuild-from-clean-openwrt.md](../../docs/rebuild-from-clean-openwrt.md)
+— remember that any radio also acting as a Wi-Fi WAN forces its AP onto the
+station's channel.
+
+From a laptop on the router's LAN or Wi-Fi AP (with the router on an external
+WAN, not home Wi-Fi):
+
+```sh
+# Must return your home public IP:
+curl https://ifconfig.me
+
+# Confirm legs are up and carrying traffic:
+ssh root@<router> 'zippie status'
+# Or inspect /api/status over an SSH tunnel to http://127.0.0.1:8787/api/status
+```
+
+See [docs/laptop-bonding-guide.md](../../docs/laptop-bonding-guide.md) for the
+complete zero-to-verified laptop onboarding flow.
+
 ## Who owns the WANs: mwan3 or the agent?
 
 **Pick one. Do not run both.** They both write default routes and both believe

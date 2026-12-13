@@ -144,6 +144,54 @@ infra#8894 <!-- leak-guard-allow -->). Before them, read the deploy's "checking 
 a leg that matches an interface this router does not have is printed as a
 warning.
 
+### 6. Enable the LAN Wi-Fi AP and verify from a laptop
+
+Stock OpenWrt 24.10.8 ships with **Wi-Fi radios disabled** (`disabled='1'`).
+Before connecting a laptop wirelessly, enable the LAN AP on the router with
+OpenWrt `uci` commands (or plug the laptop into the router's LAN Ethernet port):
+
+```sh
+ssh root@<router> "
+uci set wireless.radio0.disabled='0'
+uci set wireless.default_radio0.disabled='0'
+uci set wireless.default_radio0.network='lan'
+uci set wireless.default_radio0.mode='ap'
+uci set wireless.default_radio0.ssid='Zippie-2G'
+uci set wireless.default_radio0.encryption='psk2'
+uci set wireless.default_radio0.key='change-this-passphrase'
+
+uci set wireless.radio1.disabled='0'
+uci set wireless.default_radio1.disabled='0'
+uci set wireless.default_radio1.network='lan'
+uci set wireless.default_radio1.mode='ap'
+uci set wireless.default_radio1.ssid='Zippie-5G'
+uci set wireless.default_radio1.encryption='psk2'
+uci set wireless.default_radio1.key='change-this-passphrase'
+
+uci commit wireless
+wifi reload
+"
+```
+
+**Radio budget warning:** The GL-MT3000 has two radios (2.4 GHz and 5 GHz). On
+a radio that also runs a Wi-Fi WAN station, **the AP inherits the station's
+channel** (see [travel/gl-mt3000/README.md](../travel/gl-mt3000/README.md#the-radio-budget-read-this-first)).
+
+Join the new LAN Wi-Fi AP (or LAN Ethernet) from your laptop, ensure the router
+is using an external WAN (not home Wi-Fi), and verify both the home exit IP and
+active carrying legs:
+
+```sh
+# On the laptop: must return your home public IP
+curl https://ifconfig.me
+
+# On the router (or via SSH tunnel to http://127.0.0.1:8787/api/status):
+ssh root@<router> 'zippie status'
+```
+
+For the full end-to-end onboarding flow, see
+[docs/laptop-bonding-guide.md](laptop-bonding-guide.md).
+
 ## Proof run
 
 `scripts/openwrt-vm-proof.sh` runs steps 2 to 5 against the stock aarch64 rootfs
