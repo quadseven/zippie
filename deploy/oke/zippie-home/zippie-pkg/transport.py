@@ -842,9 +842,10 @@ class Transport:
 
     # ---- link membership, changeable at any time ------------------------
 
-    def add_link(self, link: LinkEndpoint) -> None:
+    def add_link(self, link: LinkEndpoint) -> bool:
         """Attach a link. Safe mid-stream: sequence numbers are global, so the
-        far end cannot tell the set changed."""
+        far end cannot tell the set changed. Returns True on success, False if
+        the socket failed to open/bind."""
         if link.path_id in self._socks:
             self.remove_link(link.path_id)
         try:
@@ -853,7 +854,7 @@ class Transport:
             # A link that will not bind is simply not available yet -- an
             # unplugged dongle must not stop the bond from running.
             log.warning("link %s: cannot open socket (%s); skipping", link.name, exc)
-            return
+            return False
         self._links[link.path_id] = link
         self._socks[link.path_id] = sock
         # Rebuilt on every add so a cap change takes effect on the next link
@@ -869,6 +870,7 @@ class Transport:
         # would evict it before it ever had a chance to prove itself.
         self._link_rx[link.path_id] = self._clock()
         log.info("link up: %s via %s -> %s", link.name, link.device or "default", link.remote)
+        return True
 
     def link_bytes(self) -> dict[int, tuple[int, int]]:
         """Per-link estimated metered (tx, rx) totals since process start.

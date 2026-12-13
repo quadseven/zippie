@@ -543,9 +543,11 @@ class BondAgent:
         # (monotonic, delivered, delivered_bytes) samples for the route gate's
         # rolling window. Appended once per gate evaluation (~1s).
         self._deliver_samples: deque[tuple[float, int, int]] = deque()
-        # What each transport link is currently dialling, so a changed home
-        # address can be detected and the link rebuilt.
+        # What each transport link is currently dialling and bound to, so a
+        # changed home address or interface swap can be detected and the link
+        # rebuilt.
         self._link_remotes: dict[int, tuple[str, int]] = {}
+        self._link_devices: dict[int, str | None] = {}
         self._started = time.time()
         # Metrics ride the very links being measured, so this is
         # fire-and-forget UDP that can never block or fail the bond.
@@ -2028,6 +2030,7 @@ class BondAgent:
                 log.debug("remove_link %s: %s", name, exc)
             self._transport_links.discard(pid)
         self._link_remotes.pop(pid, None)
+        self._link_devices.pop(pid, None)
 
     def apply_leg_overrides(self) -> None:
         """Let legs.json win over zippie.toml. See LegRoster.apply_overrides."""
@@ -3179,6 +3182,7 @@ class BondAgent:
         self._transport.remove_link(pid)
         self._transport_links.discard(pid)
         self._link_remotes.pop(pid, None)
+        self._link_devices.pop(pid, None)
 
     def _masquerade_ifaces(self) -> list[str]:
         """Tunnel interfaces LAN client traffic must be source-NAT'd onto.
@@ -3266,12 +3270,23 @@ class BondAgent:
         """
         from zippie.datapath_port import LinkEndpoint
 
-        if usable and pid in self._transport_links and self._link_remotes.get(pid) != remote:
-            # Dynamic DNS moved the home endpoint. A link cannot be re-pointed
-            # in place, so rebuild it - rare enough that the dropped socket
-            # costs less than dialling a dead address.
-            log.info("link %s: home moved to %s, rebuilding", path.name, remote[0])
-            self._drop_link(pid)
+        if usable and pid in self._transport_links:
+            remote_changed = self._link_remotes.get(pid) != remote
+            device_changed = self._link_devices.get(pid) != path.interface
+            if remote_changed or device_changed:
+                # Dynamic DNS moved the home endpoint or the path swapped
+                # interfaces. A link cannot be re-pointed or re-bound in place,
+                # so rebuild it.
+                if remote_changed:
+                    log.info("link %s: home moved to %s, rebuilding", path.name, remote[0])
+                if device_changed:
+                    log.info(
+                        "link %s: interface changed %s -> %s, rebuilding",
+                        path.name,
+                        self._link_devices.get(pid),
+                        path.interface,
+                    )
+                self._drop_link(pid)
 
         if not usable:
             if pid in self._transport_links:
@@ -3281,7 +3296,7 @@ class BondAgent:
             return
 
         if pid not in self._transport_links:
-            self._transport.add_link(
+            attached = self._transport.add_link(
                 LinkEndpoint(
                     path_id=pid,
                     name=path.name,
@@ -3295,8 +3310,11 @@ class BondAgent:
                     max_kbps=path.config.max_kbps,
                 )
             )
+            if attached is False:
+                return
             self._transport_links.add(pid)
             self._link_remotes[pid] = remote
+            self._link_devices[pid] = path.interface
 
         # ALWAYS, INCLUDING THE PASS THAT ADDED THE LINK. This used to be the
         # `elif` arm of the add, so a newly added link never had its health set
