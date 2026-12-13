@@ -135,6 +135,8 @@ PACKET_PROVE_BULK_PAYLOAD = 1184
 # it can move; five minutes bounds how long the bond dials a dead address while
 # keeping resolution far away from the per-packet path.
 _HOME_IP_TTL_S = 300.0
+_HOME_IP_FAIL_BACKOFF_INITIAL_S = 15.0
+_HOME_IP_FAIL_BACKOFF_MAX_S = 300.0
 
 # MUST EQUAL `REARM_WINDOW` in travel/gl-mt3000/watchdog.sh. The watchdog owns
 # the budget; this agent only REPORTS it, and reporting it with a different
@@ -539,6 +541,8 @@ class BondAgent:
         # in place of a live resolve. The failure path already returns the last
         # known good address, so a dead resolver still gets the seeded one.
         self._home_ip_at = float("-inf")
+        self._home_ip_retry_at = float("-inf")
+        self._home_ip_fail_streak = 0
         self._delivered_seen = 0
         self._delivered_at = 0.0
         # (monotonic, delivered, delivered_bytes) samples for the route gate's
@@ -755,7 +759,7 @@ class BondAgent:
         _, run = self._state_paths()
         return run / f"{self._wg_iface(path)}.conf"
 
-    def _pin_packet_endpoint(self) -> None:
+    def _pin_packet_endpoint(self, allow_resolve: bool = True) -> None:
         """Keep the home address reachable off-tunnel while packet mode runs.
 
         Pinned to the highest-weight carrying leg. The transport's own sockets
@@ -763,7 +767,7 @@ class BondAgent:
         per leg - but everything else on the box uses the main table, and
         without the /32 that table sends the home endpoint into pbz0.
         """
-        home_ip = self._resolve_home_ip()
+        home_ip = self._resolve_home_ip() if allow_resolve else self._home_ip
         if not home_ip:
             return
         legs = [p for p in policy.packet_mode_legs(self.paths) if p.interface]
@@ -867,7 +871,7 @@ class BondAgent:
             # the other order there is a window where `default dev pbz0` is
             # live and the home address already resolves into it, which is the
             # exact recursion the pin exists to prevent.
-            self._pin_packet_endpoint()
+            self._pin_packet_endpoint(allow_resolve=False)
             # The route waits for the TUNNEL, not for the legs. Legs bootstrap
             # on physical availability so the transport can start at all (see
             # policy.packet_mode_legs); if the route trusted that same signal
@@ -2236,6 +2240,8 @@ class BondAgent:
         return changed
 
     def apply_policy(self) -> None:
+        if self.config.policy.datapath is Datapath.PACKET:
+            self._resolve_home_ip()
         with self._lock:
             self.primary = policy.recompute(
                 self.paths,
@@ -3162,6 +3168,14 @@ class BondAgent:
         self._transport.close()
         self._transport = None
 
+    def _record_home_ip_failure(self) -> None:
+        self._home_ip_fail_streak += 1
+        delay = min(
+            _HOME_IP_FAIL_BACKOFF_INITIAL_S * (2 ** (self._home_ip_fail_streak - 1)),
+            _HOME_IP_FAIL_BACKOFF_MAX_S,
+        )
+        self._home_ip_retry_at = time.monotonic() + delay
+
     def _resolve_home_ip(self) -> str | None:
         """The home endpoint as an ADDRESS, resolved here and cached.
 
@@ -3182,10 +3196,13 @@ class BondAgent:
         The address is cached for `_HOME_IP_TTL_S`, and a failed lookup keeps
         the last known good one rather than falling back to a hostname - the
         endpoint is dynamic DNS, so a stale address is worth retrying against,
-        while a hostname is a per-packet tax with no upside.
+        while a hostname is a per-packet tax with no upside. Failed lookups
+        back off exponentially so a hanging resolver cannot stall every tick.
         """
         now = time.monotonic()
         if self._home_ip and (now - self._home_ip_at) < _HOME_IP_TTL_S:
+            return self._home_ip
+        if now < self._home_ip_retry_at:
             return self._home_ip
         host = self.config.home.endpoint
         if ":" in host and host.count(":") == 1:
@@ -3194,6 +3211,7 @@ class BondAgent:
             ip = net.resolve_host(host)
         except Exception as exc:  # noqa: BLE001
             log.debug("home endpoint %s did not resolve: %s", host, exc)
+            self._record_home_ip_failure()
             return self._home_ip
         if ip:
             if ip != self._home_ip:
@@ -3201,6 +3219,11 @@ class BondAgent:
             self._persist_home_ip(ip)
             self._home_ip = ip
             self._home_ip_at = now
+            self._home_ip_fail_streak = 0
+            self._home_ip_retry_at = float("-inf")
+        else:
+            log.debug("home endpoint %s resolved to empty address", host)
+            self._record_home_ip_failure()
         return self._home_ip
 
     def _persist_home_ip(self, ip: str) -> None:
