@@ -1262,13 +1262,11 @@ class Transport:
 
     def _healthy_path_ids(self) -> list[int]:
         with self._adaptive_lock:
-            return [path.path_id for path in self.scheduler.healthy_paths]
+            return [path.path_id for path in self.scheduler.carrying_paths]
 
     def _carrying_path_ids(self) -> list[int]:
         with self._adaptive_lock:
-            healthy = self.scheduler.healthy_paths
-            carrying = [path for path in healthy if path.weight > 0] or healthy
-            return [path.path_id for path in carrying]
+            return [path.path_id for path in self.scheduler.carrying_paths]
 
     def _send_nack(self, seq: int, healthy_paths: list[int] | None = None) -> None:
         """Ask the far end for a missing sequence, on any healthy link."""
@@ -1579,9 +1577,10 @@ class Transport:
         # frame silently dropped, while the wg server was visibly replying
         # on loopback. The bond looked alive from both ends and moved
         # nothing.
-        path = self.scheduler._paths.get(path_id)
-        if path is not None and path.healthy:
-            return
+        with self._adaptive_lock:
+            path = self.scheduler._paths.get(path_id)
+            if path is None or path.healthy or path.weight <= 0:
+                return
         if not self._home_downstream or not self._home_probe_overdue(path_id):
             self.set_link_health(path_id, True)
 

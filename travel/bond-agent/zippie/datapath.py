@@ -311,6 +311,11 @@ class Scheduler:
     def healthy_paths(self) -> list[PathState]:
         return [p for p in self._paths.values() if p.healthy]
 
+    @property
+    def carrying_paths(self) -> list[PathState]:
+        healthy = self.healthy_paths
+        return [p for p in healthy if p.weight > 0] or healthy
+
     def next_seq(self) -> int:
         seq = self._seq
         self._seq += 1
@@ -323,9 +328,6 @@ class Scheduler:
         total outage every packet returns empty, and that is exactly the moment
         the code must stay calm and keep trying.
         """
-        healthy = self.healthy_paths
-        if not healthy:
-            return []
         # WEIGHT ZERO MEANS CARRY NOTHING, and until 2026-08-05 it did not.
         #
         # The policy layer sets weight 0 to hold a leg OUT of the bond - the
@@ -345,7 +347,9 @@ class Scheduler:
         # traffic can flow and the legs can earn their weight. Keepalives are
         # unaffected either way - send_keepalives bypasses the scheduler
         # entirely and probes every link, so a weight-0 leg can still recover.
-        carrying = [p for p in healthy if p.weight > 0] or healthy
+        carrying = self.carrying_paths
+        if not carrying:
+            return []
         if mode is SendMode.DUPLICATE:
             return self._duplicate_targets(carrying)
         if mode is SendMode.SINGLE:
@@ -366,8 +370,7 @@ class Scheduler:
         band avoid oscillating around the threshold; a changed set must earn
         widening afresh so an unmeasured new path never inherits it.
         """
-        healthy = self.healthy_paths
-        carrying = [p for p in healthy if p.weight > 0] or healthy
+        carrying = self.carrying_paths
         members = frozenset(p.path_id for p in carrying)
         if members != self._duplicate_carrying:
             self._reset_duplicate_loss()

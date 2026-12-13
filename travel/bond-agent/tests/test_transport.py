@@ -1074,3 +1074,90 @@ def test_tick_hoists_healthy_path_lookup_across_due_nacks(monkeypatch):
     sent_seqs = [Frame.unpack(wire).seq for wire, _addr in created[1].sent]
     assert sent_seqs == [1, 2, 3]
     transport.close()
+
+
+def _deliver_keepalive_reply(transport, path_id):
+    sock = transport._socks[path_id]
+    probe = Frame.unpack(sock.sent[-1][0]).seq
+    sock.deliver(
+        Frame(
+            seq=probe,
+            path_id=path_id,
+            payload=b"",
+            flags=FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY,
+        ).pack()
+    )
+    transport.run_once()
+
+
+def test_keepalive_reply_does_not_reenable_shed_leg_for_nack_traffic():
+    clock = _Clock()
+    transport, _ = _transport(_clock=clock)
+    transport.add_link(LinkEndpoint(0, "shed", "eth0", ("127.0.0.1", 51900), weight=0))
+    transport.add_link(LinkEndpoint(1, "good", "eth1", ("127.0.0.1", 51901), weight=100))
+    transport.set_link_health(0, False)
+
+    transport.send_keepalives()
+    clock.advance(0.02)
+    _deliver_keepalive_reply(transport, 0)
+
+    assert not transport.scheduler._paths[0].healthy
+    assert transport.link_rtt_ms(0) == pytest.approx(20.0, abs=0.5)
+    assert transport._healthy_path_ids() == [1]
+
+    transport._socks[0].sent.clear()
+    transport._socks[1].sent.clear()
+    transport._send_nack(42)
+    assert transport._socks[0].sent == []
+    assert [Frame.unpack(wire).seq for wire, _addr in transport._socks[1].sent] == [42]
+
+    transport._socks[0].sent.clear()
+    transport._socks[1].sent.clear()
+    transport.retransmit.record(7, b"lost-packet", 1)
+    transport._answer_nack(7)
+    assert transport._socks[0].sent == []
+    retransmits = [Frame.unpack(wire) for wire, _addr in transport._socks[1].sent]
+    assert [(f.seq, f.flags, f.payload) for f in retransmits] == [(7, 0x40, b"lost-packet")]
+    transport.close()
+
+
+def test_keepalive_reply_on_shed_leg_preserves_widened_duplicate_fanout(monkeypatch):
+    from zippie.datapath import SendMode
+
+    clock = _Clock()
+    transport, _ = _transport(_clock=clock, adaptive_duplicate_loss_pct=20)
+    transport.add_link(LinkEndpoint(0, "shed", "eth0", ("127.0.0.1", 51900), weight=0))
+    for path_id in (1, 2, 3):
+        transport.add_link(
+            LinkEndpoint(
+                path_id,
+                f"good{path_id}",
+                f"eth{path_id}",
+                ("127.0.0.1", 51900 + path_id),
+                weight=100,
+            )
+        )
+    transport.set_link_health(0, False)
+
+    losses = {1: 30.0, 2: 30.0, 3: 30.0}
+    for _ in range(3):
+        transport.scheduler.update_duplicate_loss(losses, 20.0)
+    assert transport.scheduler.select(SendMode.DUPLICATE) == [1, 2, 3]
+
+    resets = []
+    real_reset = transport.scheduler._reset_duplicate_loss
+    monkeypatch.setattr(
+        transport.scheduler,
+        "_reset_duplicate_loss",
+        lambda: (resets.append(1), real_reset()),
+    )
+
+    for _ in range(3):
+        transport.send_keepalives()
+        clock.advance(0.02)
+        _deliver_keepalive_reply(transport, 0)
+
+    assert not transport.scheduler._paths[0].healthy
+    assert resets == []
+    assert transport.scheduler.select(SendMode.DUPLICATE) == [1, 2, 3]
+    transport.close()
