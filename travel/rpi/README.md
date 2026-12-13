@@ -8,7 +8,7 @@
 ## Install
 
 ```bash
-git clone git@github.com:quadseven/zippie.git && cd zippie
+git clone https://github.com/quadseven/zippie.git && cd zippie
 sudo ./scripts/install-travel.sh
 ```
 
@@ -43,8 +43,8 @@ From the connected laptop, verify the home exit IP with `curl https://ifconfig.m
 
 ```bash
 sudo zippie import ./travel-pi.client.json
-sudoeditor /etc/zippie/zippie.toml   # fix SSIDs
-sudoeditor /etc/zippie/wifi-secrets.json
+sudoedit /etc/zippie/zippie.toml   # fix SSIDs
+sudoedit /etc/zippie/wifi-secrets.json
 sudo systemctl enable --now zippie
 zippie status
 ```

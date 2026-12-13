@@ -1,4 +1,4 @@
-Moved from README.md on 2026-11-01 and not rechecked.
+Last checked against the code: 2026-12-13.
 
 # Setup reference
 
@@ -43,9 +43,16 @@ front as WAN health / SSID joiner even when OMR owns the tunnels.
 ssh root@<router> '/etc/init.d/zippie start'
 ```
 
-- Local: `http://<router-tailnet-ip>:8787/`
-- Fronted at `zippie.<your-tailnet-domain>` via a Caddy wildcard for
-  `*.<your-tailnet-domain>`.
+- Default (loopback-only): `http://127.0.0.1:8787/` (bound to `127.0.0.1` by
+  default in `travel/bond-agent/zippie/config.py` and `cli.py`). Reach it from
+  a laptop over an SSH tunnel:
+  `ssh -N -L 8787:127.0.0.1:8787 <user>@<travel-host>`.
+- LAN access (optional): to let phones or LAN clients reach the dashboard on
+  `<router-lan-ip>:8787`, follow [phone-setup.md](phone-setup.md) to bind
+  `dashboard_host` to the router LAN bridge IP under `[agent]` and configure
+  `<state_dir>/console_token`. Do not bind `0.0.0.0` on a travel router.
+- Optional tailnet proxy: if fronted at `zippie.<your-tailnet-domain>` via a
+  Caddy wildcard for `*.<your-tailnet-domain>`, proxy to the loopback listener.
 
 It shows per-path RTT, loss, bytes, weight, tier and which path is primary.
 The cap bar is currently a **placeholder**; see
@@ -60,7 +67,10 @@ at top level it is silently ignored.
 
 - All path traffic is **WireGuard** (Noise_IK, modern crypto).
 - The home server only accepts provisioned peer public keys.
-- Keys live in `/var/lib/zippie/` (0600). Never commit real keys.
+- Travel WireGuard private keys live in `/etc/zippie/keys.json` (0600, per
+  `travel/bond-agent/zippie/cli.py`), travel runtime state lives in
+  `/var/lib/zippie/`, and home server state lives in `/var/lib/zippie-home`
+  (per `home/bond-server/zippie_home.py`). Never commit real keys.
 - Optional: lock home `AllowedIPs` and use a separate LAN for travel exit.
 
 ## Device drift check
@@ -120,7 +130,7 @@ What you bring (none of it ships with the repo):
 | Role | Device | Notes |
 |---|---|---|
 | Primary bond client + travel LAN AP | [GL-MT3000 (Beryl AX)](https://www.gl-inet.com/en-us/products/gl-mt3000) | Dual-band Wi-Fi 6, OpenWrt-based; does double duty as bond client and LAN Wi-Fi AP. **One** USB port (the 2.0 and 3.0 buses share one connector) |
-| Alternative bond client | Raspberry Pi 4/5 | USB NICs / Wi-Fi dongles for 3+ Wi-Fi WANs; connect a laptop or generic AP to `eth0` (see `travel/rpi/README.md`). The UniFi UTR previously used here is retired |
+| Optional bond client | Raspberry Pi 4/5 | Optional alternative: USB NICs / Wi-Fi dongles for 3+ Wi-Fi WANs; connect a laptop or generic AP to `eth0` (see `travel/rpi/README.md`). The UniFi UTR previously used here is retired |
 | WAN sources | Starlink, phone hotspots (T-Mo, VZ) | Agent auto-joins preferred SSIDs |
 | **Phone legs** | iPhone / Android on the router's wifi | Run the Companion relay; the phone lends its cellular. **Both platforms announce**; a phone that is present is a leg and a phone that is absent is not |
 | **Phone power** | USB-C PD source, not the router | The router cannot keep a relaying phone charged ([why](hardware.md#powering-phone-legs)) |
