@@ -7,6 +7,7 @@ the real test; these pin each fix so a refactor cannot quietly take it out.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -17,6 +18,8 @@ DEPLOY = ROOT / "scripts" / "deploy-openwrt.sh"
 FIRST_BOOT = ROOT / "scripts" / "openwrt-first-boot.sh"
 IMAGE = ROOT / "scripts" / "openwrt-image.sh"
 PACKAGES = ROOT / "travel" / "gl-mt3000" / "packages.list"
+REBUILD_DOC = ROOT / "docs" / "rebuild-from-clean-openwrt.md"
+MT3000_README = ROOT / "travel" / "gl-mt3000" / "README.md"
 
 
 @pytest.fixture(scope="module")
@@ -123,3 +126,73 @@ def test_the_image_script_pins_a_hash_and_checks_upstream() -> None:
     assert "243aca6136dad4d56915d47fbf8eff344588389639cc7421fccde90ddb7286cb" in body
     assert "sha256sums" in body
     assert "was deleted" in body
+
+
+def _sh_code_blocks(markdown: str) -> list[str]:
+    return re.findall(r"```(?:sh|bash)\n(.*?)```", markdown, flags=re.DOTALL)
+
+
+def _markdown_section(markdown: str, heading: str) -> str:
+    start = markdown.index(heading)
+    level = heading.split(" ", 1)[0]
+    rest = markdown[start + len(heading) :]
+    m = re.search(rf"^#{{1,{len(level)}}} ", rest, flags=re.MULTILINE)
+    return rest[: m.start()] if m else rest
+
+
+def test_rebuild_doc_schedules_restart_via_cron_not_inline_ssh() -> None:
+    body = REBUILD_DOC.read_text()
+    step5 = _markdown_section(body, "### 5. Restart onto the keys and check")
+    blocks = _sh_code_blocks(body)
+    for block in blocks:
+        for line in block.splitlines():
+            assert not re.match(r"^\s*ssh\s+\S+\s+/etc/zippie/restart-once\.sh\s*$", line)
+    assert "crontab -l" in step5
+    assert "/etc/zippie/restart-once.sh" in step5
+    assert "/etc/init.d/cron reload" in step5
+    assert "grep restart-once" in step5
+
+
+def test_rebuild_doc_documents_stock_openwrt_wifi_sta_setup() -> None:
+    body = REBUILD_DOC.read_text()
+    assert "network.wwan" in body
+    assert "mode='sta'" in body or "mode=sta" in body
+    assert "ip -br link" in body
+    assert "iwinfo" in body
+    assert "apclix0" in body and "apcli0" in body
+
+
+def test_mt3000_readme_lists_required_python_packages() -> None:
+    body = MT3000_README.read_text()
+    opkg_blocks = [b for b in _sh_code_blocks(body) if "opkg install" in b]
+    assert opkg_blocks
+    install_block = opkg_blocks[0]
+    assert "python3-openssl" in install_block
+    assert "python3-pynacl" in install_block
+    assert "travel/gl-mt3000/packages.list" in body
+
+
+def test_mt3000_readme_documents_identity_flag_for_fresh_routers() -> None:
+    body = MT3000_README.read_text()
+    deploy_blocks = [b for b in _sh_code_blocks(body) if "scripts/deploy-openwrt.sh" in b]
+    assert deploy_blocks
+    assert any("--identity" in b for b in deploy_blocks)
+    assert "omit\n# --identity" in body or "omit `--identity`" in body
+
+
+def test_mt3000_readme_avoids_bare_post_deploy_zippie_import() -> None:
+    body = MT3000_README.read_text()
+    for block in _sh_code_blocks(body):
+        for line in block.splitlines():
+            if re.match(r"^\s*(?:/usr/bin/)?zippie\s+import\b", line):
+                assert "--dest" in line
+    assert "scripts/openwrt-first-boot.sh secrets" in body
+    assert "keys.json" in body
+
+
+def test_mt3000_readme_requires_interface_only_matching() -> None:
+    body = MT3000_README.read_text()
+    section = _markdown_section(body, "## Interface naming")
+    assert "interface only" in section.lower()
+    assert "Prefer **SSID match**" not in body
+    assert "match them by SSID" not in body
