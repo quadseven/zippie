@@ -294,12 +294,18 @@ func (f Frame) PackAuth(id *Identity, level AuthLevel) []byte {
 // ordering is what makes "accept both" safe - the presence of a MAC is never
 // optional for a frame that claims to have one.
 func UnpackAuth(raw []byte, id *Identity, level AuthLevel) (Frame, bool, error) {
+	return UnpackAuthInto(raw, id, level, nil)
+}
+
+// UnpackAuthInto is UnpackAuth with a caller-owned plaintext buffer for sealed
+// v3 frames. See UnpackAsInto for buffer ownership and anti-aliasing rules.
+func UnpackAuthInto(raw []byte, id *Identity, level AuthLevel, dst []byte) (Frame, bool, error) {
 	if id == nil || !level.Verifies() {
 		f, err := Unpack(raw)
 		return f, false, err
 	}
 	if len(raw) >= 3 && raw[0] == magic[0] && raw[1] == magic[1] && raw[2] == wireVersionV3 {
-		f, err := UnpackAs(raw, id)
+		f, err := UnpackAsInto(raw, id, dst)
 		return f, err == nil, err
 	}
 	// Not v3. Let Unpack produce its own specific error for genuine garbage -

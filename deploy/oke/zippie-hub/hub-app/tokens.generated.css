@@ -13,7 +13,7 @@
   /* supporting text, tinted from the ground and never neutral gray */
   --c-secondary: #5C5F66;
   /* the quietest text; a reserve leg is not news */
-  --c-tertiary: #8C8F99;
+  --c-tertiary: #6E717A;
   /* hairlines, the structural device in place of cards */
   --c-rule: #E0E0E0;
   /* CARRYING TRAFFIC RIGHT NOW - the only accent, and it means exactly one thing */
@@ -45,7 +45,7 @@
     --c-raised: #1B1B1B;
     --c-primary: #F5F5F5;
     --c-secondary: #9EA3AE;
-    --c-tertiary: #737882;
+    --c-tertiary: #828792;
     --c-rule: #333333;
     --c-live: #70A3FF;
     --c-degraded: #FAB840;

@@ -40,10 +40,10 @@ The sections below say which mode they describe wherever it matters.
 App on laptop
     |
     v
-UniFi UTR (travel LAN / "home SSID")
+Travel router LAN / Wi-Fi AP (GL-MT3000, or Pi eth0 + generic AP)
     |
     v
-Zippie client (Pi or GL-MT3000)
+Zippie client (GL-MT3000 or Pi)
     |         |          |
     | WG0     | WG1      | WG2
     v         v          v
@@ -171,11 +171,9 @@ With Starlink (~50-200 Mbps typical) + two phone hotspots, you are almost always
 Two complementary layers:
 
 1. **Internet exit via home** - Zippie full-tunnel (`AllowedIPs = 0.0.0.0/0`).
-2. **LAN presence** - UniFi UTR as travel AP/router:
-   - UTR WAN -> Zippie client LAN
-   - optional site-to-site WireGuard/IPsec from UTR (or Zippie) into home UniFi for printer/NAS/LAN as if you never left
-
-See [../travel/unifi-utr/README.md](../travel/unifi-utr/README.md).
+2. **LAN presence** - the travel router's LAN Ethernet or Wi-Fi AP (GL-MT3000 primary, or Pi `eth0` with direct Ethernet / generic AP):
+   - optional site-to-site WireGuard from the travel router into the home gateway for printer/NAS/LAN access
+   - historical note: a separate UniFi UTR was previously used behind the bond client; that hardware is retired (see [../travel/unifi-utr/README.md](../travel/unifi-utr/README.md)).
 
 ## Security model
 
@@ -203,6 +201,61 @@ Enable the HTTPS listener and set `dashboard_client_ca` and
 settings. Restart the agent after changing the settings or the CA bundle.
 Clients using certificates must connect directly to the agent's HTTPS listener
 or through TLS passthrough so the agent verifies the client itself.
+
+#### Generating the CA, router certificate, and phone certificate
+
+Run these commands on your home admin machine (keep `phone-ca.key` off the
+travel router). Replace `ROUTER_LAN_IP` with your travel router's LAN bridge IP
+(`192.0.2.1` below is an RFC 5737 documentation address):
+
+```bash
+mkdir -p zippie-tls && cd zippie-tls
+ROUTER_LAN_IP="192.0.2.1"
+
+# 1. Create the home CA (EC P-256)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout phone-ca.key -out phone-ca.pem -days 3650 \
+  -subj "/CN=Zippie Home Phone CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+# 2. Generate the router console TLS certificate (serverAuth + SAN IP)
+cat > server.ext <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=IP:${ROUTER_LAN_IP}
+EOF
+
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout console.key -out console.csr \
+  -subj "/CN=zippie-travel-console"
+
+openssl x509 -req -in console.csr -CA phone-ca.pem -CAkey phone-ca.key \
+  -CAcreateserial -out console.crt -days 825 -extfile server.ext
+
+# 3. Issue a phone client certificate (clientAuth)
+cat > client.ext <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout phone.key -out phone.csr \
+  -subj "/CN=example-phone"
+
+openssl x509 -req -in phone.csr -CA phone-ca.pem -CAkey phone-ca.key \
+  -CAcreateserial -out phone.crt -days 825 -extfile client.ext
+
+# 4. Extract the lowercase DER SHA-256 fingerprint for authorized-devices.json
+openssl x509 -in phone.crt -outform DER | openssl dgst -sha256 | awk '{print $NF}'
+```
+
+Copy `phone-ca.pem`, `console.crt`, and `console.key` (mode `0600`) to
+`/etc/zippie/tls/` on the travel router, and install `authorized-devices.json`
+under `/etc/zippie/state/`. Never copy `phone-ca.key` or `phone.key` to the
+travel router.
 
 Home supplies a versioned JSON snapshot of its phone records.
 
@@ -233,19 +286,45 @@ without restarting it. A presented certificate must pass TLS verification and
 match exactly one active record with a unique device ID. An unauthorized
 certificate cannot fall back to a bearer token on that request.
 
+#### Verifying certificate authorization on the router
+
 Before completing #344, verify the expected fingerprint and ID on the router.
 With the phone's certificate and no bearer header, send a test write over HTTPS
-and confirm success and `by=device:<device_id>` in the agent log. Change the test
-record to `revoked` in the home snapshot and install the update. Confirm a write
-with that certificate gets HTTP 403, a second active certificate still gets
-HTTP 200, and `/api/status` returns HTTP 200 with no certificate. Repeat after
-an agent restart. Home can mark a verified phone `migrated`; migration status
-tracks rollout progress independently of the authorization status.
+and confirm HTTP 200 and `by=device:<device_id>` in the agent log:
 
-The shared bearer path, including plain HTTP, stays available to clients that
-omit a certificate. Revocation blocks writes that present the revoked phone's
-certificate. Anyone who still has the shared bearer can use the legacy path.
-The local bearer rollback and its field verification are tracked by #344.
+```bash
+# Active client cert write (expect HTTP 200)
+curl -i --cacert phone-ca.pem --cert phone.crt --key phone.key \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"example-phone","host":"192.0.2.2","port":51999}' \
+  "https://${ROUTER_LAN_IP}:8788/api/legs/announce"
+
+# Open status read with no client cert (expect HTTP 200)
+curl -i --cacert phone-ca.pem "https://${ROUTER_LAN_IP}:8788/api/status"
+```
+
+Change the test record to `revoked` in the home snapshot and install the update
+by atomic rename. Confirm a write with that certificate gets HTTP 403, a second
+active certificate still gets HTTP 200, and `/api/status` returns HTTP 200 with
+no certificate. Repeat after an agent restart. Home can mark a verified phone
+`migrated`; migration status tracks rollout progress independently of the
+authorization status.
+
+#### Current mobile app support boundaries
+
+- **Router side (implemented):** The travel agent's HTTPS mTLS listener,
+  `dashboard_client_ca` verification, and `authorized-devices.json` fingerprint
+  and revocation checks are implemented and tested in `travel/bond-agent`.
+- **iOS and Android Companion apps (not wired yet):** Neither mobile app
+  currently ships client-certificate presentation UI or automated
+  `client home enrollment`. Today, both iOS and Android Companion apps
+  authenticate writes with the shared `<state_dir>/console_token` bearer token
+  (see [docs/phone-setup.md](phone-setup.md)).
+- **Shared bearer fallback:** The shared bearer path, including plain HTTP,
+  stays available to clients that omit a certificate. Revocation blocks writes
+  that present the revoked phone's certificate. Anyone who still has the shared
+  bearer can use the legacy path. The local bearer rollback and its field
+  verification are tracked by #344.
 
 ## Failure modes
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"time"
 )
 
 // The home end for PHONE CLIENTS, as distinct from the travel router.
@@ -35,6 +36,9 @@ import (
 // The clientID travels WITH the packet rather than being implied by the
 // handler, because return traffic has to find its way back to the right phone
 // and nothing in a raw IP packet says which one it came from.
+//
+// Implementations must consume or copy packet before returning: in-order
+// payloads may alias the caller's read buffer.
 type PacketHandler interface {
 	HandlePacket(clientID uint32, packet []byte)
 }
@@ -178,7 +182,7 @@ func (c *ClientHome) noteReturnPath(clientID uint32, from *net.UDPAddr) {
 	if from == nil {
 		return
 	}
-	c.home.NoteSource(clientID, from.String())
+	c.home.noteSourceAddr(clientID, from)
 }
 
 // Reply frames a packet destined for a client, returning the bytes to send and
@@ -223,6 +227,14 @@ func (c *ClientHome) Tick() []Datagram {
 	return send
 }
 
+// NextDeadline returns the earliest reassembler or NACK deadline across all
+// clients, or false when all streams are in order with no pending unasked NACKs.
+func (c *ClientHome) NextDeadline() (time.Time, bool) { return c.home.NextDeadline() }
+
+// Wake returns a channel signaled whenever any client stream needs the
+// event-driven deadline timer armed or re-evaluated.
+func (c *ClientHome) Wake() <-chan struct{} { return c.home.Wake() }
+
 // appendNacks frames one client's due NACKs. A client revoked since its gap
 // opened is asked nothing: its next frame is refused anyway.
 func (c *ClientHome) appendNacks(send []Datagram, t clientTick) []Datagram {
@@ -244,17 +256,12 @@ func (c *ClientHome) appendNacks(send []Datagram, t clientTick) []Datagram {
 	return send
 }
 
-// frame stamps home's epoch on f, seals it for id, and resolves where it goes.
+// frame stamps home's epoch on f, seals it for id, and attaches where it goes.
 // Both failures are counted here, so callers only decide whether to carry on.
-func (c *ClientHome) frame(id *Identity, f Frame, target string) (Datagram, error) {
-	if target == "" {
+func (c *ClientHome) frame(id *Identity, f Frame, target *net.UDPAddr) (Datagram, error) {
+	if target == nil {
 		c.bump(&c.stats.NoReturnPath)
 		return Datagram{}, ErrNoReturnPath
-	}
-	addr, err := net.ResolveUDPAddr("udp", target)
-	if err != nil {
-		c.bump(&c.stats.NoReturnPath)
-		return Datagram{}, err
 	}
 	f.Epoch = c.epoch
 	wire := f.PackAs(id)
@@ -262,7 +269,7 @@ func (c *ClientHome) frame(id *Identity, f Frame, target string) (Datagram, erro
 		c.bump(&c.stats.SealFailed)
 		return Datagram{}, ErrSealFailed
 	}
-	return Datagram{Wire: wire, To: addr}, nil
+	return Datagram{Wire: wire, To: target}, nil
 }
 
 func (c *ClientHome) Stats() ClientHomeStats {

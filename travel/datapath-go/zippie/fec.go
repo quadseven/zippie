@@ -262,8 +262,9 @@ type FECDecoder struct {
 	have []int
 
 	// scratch is the reconstruction buffer. Reused, so a repair costs no
-	// allocation; the caller must consume the result before the next OnParity,
-	// which the reassembler does because Push copies.
+	// allocation; the caller must consume or copy the result before releasing
+	// the decoder lock or calling OnParity again, because Reassembler.Push
+	// returns slices aliasing f.Payload on its in-order fast path.
 	scratch []byte
 
 	Stats FECStats
@@ -274,6 +275,21 @@ func NewFECDecoder() *FECDecoder {
 		slots: make([]fecSlot, fecHistoryFrames),
 		index: make(map[uint64]int, fecHistoryFrames),
 		have:  make([]int, 0, MaxFECGroup),
+	}
+}
+
+// ResetStream forgets cached payloads from a previous stream while preserving
+// preallocated slot buffers and cumulative Stats counters. Called on peer
+// restart (epoch takeover) when sequence numbers restart at zero.
+func (d *FECDecoder) ResetStream() {
+	clear(d.index)
+	d.next = 0
+	d.have = d.have[:0]
+	d.scratch = d.scratch[:0]
+	for i := range d.slots {
+		d.slots[i].used = false
+		d.slots[i].seq = 0
+		d.slots[i].buf = d.slots[i].buf[:0]
 	}
 }
 

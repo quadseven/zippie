@@ -551,6 +551,7 @@ enum TunnelSupervisionError: LocalizedError {
 actor RelayStatusReporter {
     private let defaults: UserDefaults?
     private var latest = CellularRelay.Stats()
+    private var flushPolicy = RelayStatusFlushPolicy()
     init(defaults: UserDefaults?) {
         self.defaults = defaults
     }
@@ -559,12 +560,13 @@ actor RelayStatusReporter {
 
     func snapshot() -> CellularRelay.Stats { latest }
 
-    func flush() {
+    func flush(at now: Date = Date()) {
         guard let defaults else { return }
-        RelayStatusStore.write(latest, to: defaults)
+        RelayStatusStore.writeIfNeeded(latest, to: defaults, policy: &flushPolicy, at: now)
     }
 
     func clear() {
+        flushPolicy.reset()
         guard let defaults else { return }
         RelayStatusStore.clear(from: defaults)
     }

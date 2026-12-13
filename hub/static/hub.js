@@ -9,17 +9,48 @@ const STALE_AFTER_MS = 30_000;
 
 // WHICH NODES THE READER HAS OPENED, kept OUTSIDE the DOM on purpose.
 //
-// render() rebuilds the whole list every poll with replaceChildren, and
-// nodeRow() returns a fresh <details> each time. So a node the reader had
-// opened was not being collapsed - it was being DESTROYED and replaced by a
-// closed one, within 5 seconds, every time. Measured in the live page
-// 2026-08-08: t=0 open=true, t=3s open=false with sameNode=false. Reported as
-// "try clicking, it auto closes" (#56), which is exactly what it looked like.
-//
-// Keyed on node.name and NOT on position: `ordered` sorts by worry, so a node
-// changing state moves in the list, and an index-keyed set would hand one
-// node's open state to whichever node took its slot.
+// render() reconciles rows in place keyed on node.name so existing <details>
+// and <summary> elements stay mounted across polls (preserving keyboard focus).
+// Keeping the open set outside the DOM still handles departed/returning nodes
+// and ensures a node changing worry rank keeps its own open state rather than
+// handing it to whichever node takes its slot.
 const expanded = new Set();
+
+function scheduleFrame(fn) {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(fn);
+  else setTimeout(fn, 0);
+}
+
+function createAnnouncer() {
+  let lastKey = null;
+  let lastLevel = null;
+  const lastText = { polite: '', assertive: '' };
+  let pendingId = 0;
+
+  return (key, message, level) => {
+    if (key === lastKey && level === lastLevel) return false;
+    lastKey = key;
+    lastLevel = level;
+    const target = document.getElementById(level === 'assertive' ? 'live-assertive' : 'live-polite');
+    if (!target) return false;
+    const other = document.getElementById(level === 'assertive' ? 'live-polite' : 'live-assertive');
+    if (other && other.textContent) other.textContent = '';
+    const token = ++pendingId;
+    const repeat = lastText[level] === message;
+    lastText[level] = message;
+    if (repeat) {
+      target.textContent = '';
+      scheduleFrame(() => {
+        if (token === pendingId) target.textContent = message;
+      });
+    } else {
+      target.textContent = message;
+    }
+    return true;
+  };
+}
+
+const announceStatus = createAnnouncer();
 
 /** Worry, high first. The whole design is this function.
  *
@@ -80,8 +111,10 @@ function render(nodes) {
   const ordered = [...nodes].sort((a, b) => worry(a) - worry(b) || a.name.localeCompare(b.name));
   const needing = ordered.filter((n) => worry(n) < NEEDS_ATTENTION).length;
 
-  document.getElementById('headline').textContent =
-    needing === 0 ? 'All quiet' : `${needing} needing attention`;
+  const headlineText = needing === 0 ? 'All quiet' : `${needing} needing attention`;
+  document.getElementById('headline').textContent = headlineText;
+  const stateKey = needing === 0 ? 'quiet' : `needing:${needing}`;
+  announceStatus(stateKey, headlineText, 'polite');
   const degraded = ordered.filter((n) => !node_bad(n) && n.degraded).length;
   document.getElementById('subhead').textContent =
     needing > 0
@@ -97,16 +130,87 @@ function render(nodes) {
   for (const name of expanded) if (!present.has(name)) expanded.delete(name);
 
   const list = document.getElementById('nodes');
-  list.replaceChildren(...ordered.map(nodeRow));
+  reconcileList(list, ordered);
   document.getElementById('stamp').textContent = `Updated ${age(0)}`;
 }
 
-function nodeRow(node) {
+function focusedRowState(list) {
+  const active = document.activeElement;
+  if (!active || active === list) return null;
+  const rows = Array.from(list.children);
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i].contains(active)) {
+      return { name: rows[i].dataset.node, index: i };
+    }
+  }
+  return null;
+}
+
+function restoreFocus(list, focusState, nextRows) {
+  if (!focusState) return;
+  const matched = nextRows.find((li) => li.dataset.node === focusState.name);
+  if (matched) {
+    const summary = matched.querySelector('summary');
+    if (summary && document.activeElement !== summary) {
+      summary.focus({ preventScroll: true });
+    }
+    return;
+  }
+  if (nextRows.length > 0) {
+    const fallbackIndex = Math.min(focusState.index, nextRows.length - 1);
+    const summary = nextRows[fallbackIndex].querySelector('summary');
+    if (summary) summary.focus({ preventScroll: true });
+    return;
+  }
+  list.tabIndex = -1;
+  list.focus({ preventScroll: true });
+}
+
+function reconcileList(list, ordered) {
+  const focusState = focusedRowState(list);
+  const existing = new Map();
+  for (const li of Array.from(list.children)) {
+    const key = li.dataset?.node;
+    if (key) existing.set(key, li);
+  }
+
+  const nextRows = ordered.map((node) => {
+    const li = existing.get(node.name);
+    if (li) {
+      existing.delete(node.name);
+      updateNodeRow(li, node);
+      return li;
+    }
+    return createNodeRow(node);
+  });
+
+  for (const li of existing.values()) li.remove();
+
+  nextRows.forEach((li, index) => {
+    const current = list.children[index];
+    if (current !== li) list.insertBefore(li, current || null);
+  });
+
+  restoreFocus(list, focusState, nextRows);
+}
+
+function updateTicks(legsEl, legs) {
+  const ticks = legs.map((leg) => {
+    const t = document.createElement('span');
+    t.className = `tick ${legClass(leg)}`.trim();
+    t.title = leg.label || leg.name;
+    return t;
+  });
+  legsEl.replaceChildren(...ticks);
+}
+
+function createNodeRow(node) {
   const li = document.createElement('li');
+  li.dataset.node = node.name;
   const d = document.createElement('details');
   d.className = 'node';
   // Re-apply what the reader chose, BEFORE the element is in the document, so
-  // the row never renders closed for a frame and then pop open.
+  // the row never renders closed for a frame and then pops open.
   d.open = expanded.has(node.name);
   // `toggle` fires for both directions, so collapsing persists too - without
   // the delete, a node closed by the reader would spring back open on the next
@@ -117,34 +221,50 @@ function nodeRow(node) {
   });
 
   const s = document.createElement('summary');
-  const word = stateWord(node);
-  s.innerHTML =
-    `<span><span class="name"></span><span class="kind"></span></span>` +
-    `<span class="word${word === 'carrying' ? ' carrying' : ''}"></span>` +
-    `<span class="age"></span>` +
-    `<span class="legs"></span>`;
-  s.querySelector('.name').textContent = node.label || node.name;
-  // A router is a PLACE, a client is a PERSON. Naming the kind is what stops
-  // the two being read as the same thing at different sizes.
-  s.querySelector('.kind').textContent = node.kind === 'client' ? 'phone' : 'router';
-  s.querySelector('.word').textContent = word;
-  s.querySelector('.age').textContent = age(node.staleMs);
-  const legs = s.querySelector('.legs');
-  for (const leg of node.legs || []) {
-    const t = document.createElement('span');
-    t.className = `tick ${legClass(leg)}`.trim();
-    t.title = leg.label || leg.name;
-    legs.append(t);
-  }
+  const title = document.createElement('span');
+  const nameEl = document.createElement('span');
+  nameEl.className = 'name';
+  const kindEl = document.createElement('span');
+  kindEl.className = 'kind';
+  title.append(nameEl, kindEl);
+
+  const wordEl = document.createElement('span');
+  wordEl.className = 'word';
+  const ageEl = document.createElement('span');
+  ageEl.className = 'age';
+  const legsEl = document.createElement('span');
+  legsEl.className = 'legs';
+  s.append(title, wordEl, ageEl, legsEl);
   d.append(s);
 
   const detail = document.createElement('div');
   detail.className = 'detail';
-  for (const leg of node.legs || []) detail.append(legRow(leg));
   d.append(detail);
 
   li.append(d);
+  updateNodeRow(li, node);
   return li;
+}
+
+function updateNodeRow(li, node) {
+  const d = li.querySelector('details');
+  const shouldOpen = expanded.has(node.name);
+  if (d.open !== shouldOpen) d.open = shouldOpen;
+
+  const s = d.querySelector('summary');
+  const word = stateWord(node);
+  s.querySelector('.name').textContent = node.label || node.name;
+  // A router is a PLACE, a client is a PERSON. Naming the kind is what stops
+  // the two being read as the same thing at different sizes.
+  s.querySelector('.kind').textContent = node.kind === 'client' ? 'phone' : 'router';
+  const wordEl = s.querySelector('.word');
+  wordEl.className = word === 'carrying' ? 'word carrying' : 'word';
+  wordEl.textContent = word;
+  s.querySelector('.age').textContent = age(node.staleMs);
+  updateTicks(s.querySelector('.legs'), node.legs || []);
+
+  const detail = d.querySelector('.detail');
+  detail.replaceChildren(...(node.legs || []).map(legRow));
 }
 
 function legRow(leg) {
@@ -187,6 +307,7 @@ async function tick() {
     document.getElementById('headline').textContent = 'Hub not answering';
     document.getElementById('subhead').textContent =
       'The hub itself could not be reached, so nothing below can be trusted.';
+    announceStatus('hub-unreachable', 'Hub not answering', 'assertive');
     return;
   }
   render((await res.json()).nodes || []);

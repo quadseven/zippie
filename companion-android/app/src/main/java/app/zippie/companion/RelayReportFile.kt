@@ -55,19 +55,27 @@ class RelayReportFile(
      * alive can never be read back from disk as NotReporting.
      */
     private val persistIntervalMs: Long = RelayReport.STALENESS_MS / 2,
+    /**
+     * Slower keepalive floor for unchanged idle reports. Must remain strictly
+     * below [RelayReport.STALENESS_MS] and [RelayLiveness.FROZEN_AFTER_MS] so a
+     * healthy idle relay never reads back as stale or frozen.
+     */
+    private val idleKeepaliveMs: Long = maxOf(persistIntervalMs, RelayReport.IDLE_KEEPALIVE_MS),
 ) {
     /** Null until the first publish() in this instance's lifetime - see the
      *  "writes immediately" note on [publish]. */
     @Volatile private var lastWrittenAtMs: Long? = null
+    @Volatile private var lastWrittenStats: RelayStats? = null
 
     /**
-     * Record the relay's latest report, throttled per [persistIntervalMs].
+     * Record the relay's latest report using change-gated persistence.
      *
-     * THE FIRST CALL AFTER CONSTRUCTION ALWAYS WRITES. A process that just
-     * started relaying - or a fresh RelayReportFile built for a process that
-     * has never published before - must not leave a stale-or-absent disk
-     * record sitting for up to [persistIntervalMs] before anything reads
-     * it honestly.
+     * - The first call after construction or [clear] always writes immediately.
+     * - State transitions (listening, cellular ready, budget exhausted,
+     *   announce text, or errors) always write immediately.
+     * - Active counter updates are throttled per [persistIntervalMs].
+     * - Unchanged idle reports skip disk writes until [idleKeepaliveMs]
+     *   elapses (or if the clock steps backwards).
      *
      * NEVER THROWS, same posture as BootLogFile.append. RelayService calls
      * this from its heartbeat thread on every tick, the SAME thread that also
@@ -77,11 +85,11 @@ class RelayReportFile(
      */
     @Synchronized
     fun publish(report: RelayReport) {
-        val last = lastWrittenAtMs
-        if (last != null && report.updatedAtMs - last < persistIntervalMs) return
+        if (!shouldWrite(report)) return
         try {
             writeAtomic(encode(report))
             lastWrittenAtMs = report.updatedAtMs
+            lastWrittenStats = report.stats
         } catch (e: IOException) {
             // Best-effort. lastWrittenAtMs deliberately NOT updated: the
             // write did not land, so the next heartbeat should try again
@@ -89,6 +97,16 @@ class RelayReportFile(
         } catch (e: SecurityException) {
             // ditto
         }
+    }
+
+    private fun shouldWrite(report: RelayReport): Boolean {
+        val lastAt = lastWrittenAtMs ?: return true
+        val lastStats = lastWrittenStats ?: return true
+        if (isStateTransition(lastStats, report.stats)) return true
+        val elapsed = report.updatedAtMs - lastAt
+        if (elapsed < 0) return true
+        val threshold = if (report.stats != lastStats) persistIntervalMs else idleKeepaliveMs
+        return elapsed >= threshold
     }
 
     /**
@@ -104,6 +122,7 @@ class RelayReportFile(
     @Synchronized
     fun clear() {
         lastWrittenAtMs = null
+        lastWrittenStats = null
         try {
             file.delete()
         } catch (e: SecurityException) {
@@ -162,6 +181,13 @@ class RelayReportFile(
          *  for the same reason: a misread here should fail toward "nothing
          *  trustworthy", not toward invented counters. */
         private const val VERSION = 1
+
+        internal fun isStateTransition(previous: RelayStats, current: RelayStats): Boolean =
+            previous.listening != current.listening ||
+                previous.cellularReady != current.cellularReady ||
+                previous.budgetExhausted != current.budgetExhausted ||
+                previous.announce != current.announce ||
+                previous.lastError != current.lastError
 
         private fun encode(report: RelayReport): String {
             val s = report.stats

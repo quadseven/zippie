@@ -39,17 +39,80 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(HERE, '..', 'static', 'hub.js');
 
-/** The smallest element that render() and nodeRow() can tell from a real one. */
+function detach(child) {
+  if (!child.parentNode) return;
+  const siblings = child.parentNode.children;
+  const idx = siblings.indexOf(child);
+  if (idx !== -1) siblings.splice(idx, 1);
+  child.parentNode = null;
+}
+
+function matchesSelector(el, sel) {
+  if (sel.startsWith('.')) {
+    return el.className.split(/\s+/).includes(sel.slice(1));
+  }
+  return el.tagName.toLowerCase() === sel.toLowerCase();
+}
+
+/** The smallest element that render() and reconciliation can tell from a real one. */
 function makeEl(tag) {
   const el = {
     tagName: tag, className: '', title: '', textContent: '',
-    children: [], _l: {}, _open: false,
-    append(...kids) { this.children.push(...kids); },
+    dataset: {}, parentNode: null, tabIndex: undefined,
+    children: [], _l: {}, _open: false, _focusOpts: null,
+    contains(target) {
+      return this === target || this.children.some((c) => c.contains(target));
+    },
+    append(...kids) {
+      for (const k of kids) {
+        detach(k);
+        k.parentNode = this;
+        this.children.push(k);
+      }
+    },
+    insertBefore(child, ref) {
+      if (child.contains(document.activeElement)) {
+        // Model browser reorder blur when moving a focused element's ancestor.
+        document.activeElement = document.body;
+      }
+      detach(child);
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx === -1) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    },
+    remove() {
+      if (this.contains(document.activeElement)) {
+        document.activeElement = document.body;
+      }
+      detach(this);
+    },
+    replaceChildren(...kids) {
+      for (const old of [...this.children]) old.remove();
+      this.append(...kids);
+    },
+    focus(opts) {
+      this._focusOpts = opts ?? null;
+      document.activeElement = this;
+    },
     addEventListener(type, fn) { (this._l[type] ||= []).push(fn); },
-    // nodeRow only ever sets textContent on what it finds, so one generic stub
-    // per lookup is enough and a selector engine would be scaffolding.
-    querySelector() { return makeEl('span'); },
-    set innerHTML(_v) {},
+    querySelector(sel) {
+      for (const c of this.children) {
+        if (matchesSelector(c, sel)) return c;
+        const found = c.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    },
+    set innerHTML(v) {
+      this.replaceChildren();
+      for (const [, t, cls] of String(v).matchAll(/<(\w+)(?:\s+class="([^"]*)")?><\/\1>/g)) {
+        const c = makeEl(t);
+        c.className = cls || '';
+        this.append(c);
+      }
+    },
     get innerHTML() { return ''; },
   };
   Object.defineProperty(el, 'open', {
@@ -69,11 +132,32 @@ function makeEl(tag) {
 }
 
 const byId = {};
-for (const id of ['headline', 'subhead', 'nodes', 'stamp']) {
+for (const id of ['headline', 'subhead', 'nodes', 'stamp', 'live-polite', 'live-assertive']) {
   byId[id] = makeEl('div');
-  byId[id].replaceChildren = function (...kids) { this.children = kids; };
 }
-globalThis.document = { createElement: makeEl, getElementById: (id) => byId[id] };
+function trackWrites(el) {
+  const writes = [];
+  let text = el.textContent;
+  Object.defineProperty(el, 'textContent', {
+    get() { return text; },
+    set(v) { text = String(v); writes.push(text); },
+  });
+  return writes;
+}
+const politeWrites = trackWrites(byId['live-polite']);
+const assertiveWrites = trackWrites(byId['live-assertive']);
+const pendingFrames = [];
+globalThis.requestAnimationFrame = (fn) => { pendingFrames.push(fn); return pendingFrames.length; };
+function flushFrames() {
+  while (pendingFrames.length) pendingFrames.shift()();
+}
+const body = makeEl('body');
+globalThis.document = {
+  body,
+  activeElement: body,
+  createElement: makeEl,
+  getElementById: (id) => byId[id],
+};
 // hub.js calls tick() at import time and then every 5 s. Neither is under test
 // here, and a live interval would keep the process alive forever.
 globalThis.fetch = async () => ({ ok: true, json: async () => ({ nodes: [] }) });
@@ -83,10 +167,10 @@ globalThis.setInterval = () => 0;
 // scope. Rewriting it to add exports would mean testing a file that is not the
 // one the hub serves.
 const src = fs.readFileSync(SRC, 'utf8');
-const probe = '\nglobalThis.__probe = { render, expanded, worry, stateWord, legClass };\n';
+const probe = '\nglobalThis.__probe = { render, tick, expanded, worry, stateWord, legClass };\n';
 await import('data:text/javascript;base64,'
   + Buffer.from(src + probe).toString('base64'));
-const { render, expanded, worry, stateWord, legClass } = globalThis.__probe;
+const { render, tick, expanded, worry, stateWord, legClass } = globalThis.__probe;
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
 const node = (name, extra = {}) => ({
@@ -192,6 +276,164 @@ check('a weighted leg OUT of the bond does not',
       legClass({ effective_weight: 5, state: 'up', in_bond: false }), '');
 check('a shed leg that is down still reads down',
       legClass({ effective_weight: 0, state: 'down', in_bond: false }), 'down');
+
+// ----------------------------------------------------- keyboard focus stability
+const summaryFor = (name) => {
+  const li = byId.nodes.children.find((el) => el.dataset.node === name);
+  return li ? li.querySelector('summary') : null;
+};
+
+render([
+  node('alpha', { staleMs: 0, legs: [{ name: 'eth0', effective_weight: 5, state: 'up', in_bond: true }] }),
+  node('beta', { staleMs: 5_000, legs: [{ name: 'wlan0', effective_weight: 3, state: 'up', in_bond: true }] }),
+]);
+await settle();
+const betaLiBefore = byId.nodes.children[1];
+const betaSummaryBefore = summaryFor('beta');
+betaSummaryBefore.focus();
+
+// Steady-state poll: same order, updated telemetry and legs.
+render([
+  node('alpha', { staleMs: 1_000, legs: [{ name: 'eth0', effective_weight: 5, state: 'up', in_bond: true }] }),
+  node('beta', { staleMs: 12_000, legs: [{ name: 'wlan0', effective_weight: 3, state: 'degraded', in_bond: true }] }),
+]);
+await settle();
+check('steady-state poll reuses the same <li> element', byId.nodes.children[1] === betaLiBefore, true);
+check('steady-state poll reuses the same <summary> element', summaryFor('beta') === betaSummaryBefore, true);
+check('steady-state poll keeps focus on the active <summary>', document.activeElement === betaSummaryBefore, true);
+check('steady-state poll patches age text in place', betaSummaryBefore.querySelector('.age').textContent, '12s ago');
+check('steady-state poll patches leg tick class in place',
+      betaSummaryBefore.querySelector('.legs').children[0].className, 'tick degraded');
+check('steady-state poll attaches only one toggle listener', rows()[1]._l.toggle.length, 1);
+
+// Reorder via worry(): focused node moves from index 1 to index 0.
+render([
+  node('alpha', { staleMs: 1_000 }),
+  node('beta', { unreachable: true }),
+]);
+await settle();
+check('worry() reorder moves beta to the top',
+      byId.nodes.children.map((li) => li.dataset.node), ['beta', 'alpha']);
+check('worry() reorder preserves focus on the moved node <summary>',
+      document.activeElement === betaSummaryBefore, true);
+check('focus restoration passes preventScroll: true',
+      betaSummaryBefore._focusOpts, { preventScroll: true });
+
+// Reorder where another node moves ahead of the focused node.
+const alphaSummary = summaryFor('alpha');
+alphaSummary.focus();
+render([
+  node('alpha', { staleMs: 0 }),
+  node('beta', { staleMs: 0 }),
+]);
+await settle();
+check('focus stays on alpha when beta returns to quiet order',
+      document.activeElement === alphaSummary, true);
+
+// Departed focused node: middle row leaves -> focus moves to adjacent row at clamped index.
+render([node('alpha'), node('beta'), node('gamma')]);
+await settle();
+summaryFor('beta').focus();
+render([node('alpha'), node('gamma')]);
+await settle();
+check('when middle focused node departs, focus moves to adjacent row at same index',
+      document.activeElement === summaryFor('gamma'), true);
+
+// Departed focused node: last row leaves -> focus clamps to previous row.
+summaryFor('gamma').focus();
+render([node('alpha')]);
+await settle();
+check('when last focused node departs, focus clamps to remaining adjacent row',
+      document.activeElement === summaryFor('alpha'), true);
+
+// Fleet empties while a row is focused -> focus falls back to #nodes with tabIndex = -1.
+summaryFor('alpha').focus();
+render([]);
+await settle();
+check('when fleet empties, #nodes gets tabIndex = -1', byId.nodes.tabIndex, -1);
+check('when fleet empties, focus falls back to #nodes', document.activeElement === byId.nodes, true);
+
+// Focus outside #nodes is never stolen during polls or reorders.
+document.activeElement = document.body;
+render([node('alpha'), node('beta')]);
+render([node('alpha'), node('beta', { unreachable: true })]);
+await settle();
+check('polls do not steal focus when activeElement is outside #nodes',
+      document.activeElement === document.body, true);
+
+// -------------------------------------------------- live region announcements
+async function checkHubLiveTransitions() {
+  render([node('alpha'), node('beta')]);
+  flushFrames();
+  politeWrites.length = 0;
+  assertiveWrites.length = 0;
+
+  // Unchanged polls and routine degraded fluctuations stay silent while needing === 0.
+  render([node('alpha'), node('beta')]);
+  render([node('alpha', { degraded: true }), node('beta')]);
+  render([node('alpha', { degraded: true }), node('beta', { degraded: true })]);
+  flushFrames();
+  check('unchanged quiet polls and degraded fluctuations emit no polite writes',
+        politeWrites.slice(), []);
+  check('unchanged quiet polls and degraded fluctuations emit no assertive writes',
+        assertiveWrites.slice(), []);
+
+  // Fleet transition from All quiet to 1 needing attention announces once politely.
+  document.activeElement = document.body;
+  render([node('alpha', { unreachable: true }), node('beta')]);
+  render([node('alpha', { unreachable: true }), node('beta')]);
+  flushFrames();
+  check('transition to 1 needing attention writes one polite announcement',
+        politeWrites.slice(), ['1 needing attention']);
+  check('polite announcement does not move focus', document.activeElement === document.body, true);
+
+  // Escalation to 2 needing attention announces once politely.
+  politeWrites.length = 0;
+  render([node('alpha', { unreachable: true }), node('beta', { staleMs: 60_000 })]);
+  render([node('alpha', { unreachable: true }), node('beta', { staleMs: 60_000 })]);
+  flushFrames();
+  check('transition to 2 needing attention writes one polite announcement',
+        politeWrites.slice(), ['2 needing attention']);
+
+  // Recovery to All quiet announces once politely.
+  politeWrites.length = 0;
+  render([node('alpha'), node('beta')]);
+  flushFrames();
+  check('recovery to All quiet writes one polite announcement',
+        politeWrites.slice(), ['All quiet']);
+}
+
+async function checkHubOutageAndRecovery() {
+  politeWrites.length = 0;
+  assertiveWrites.length = 0;
+
+  // Repeated /api/nodes failures emit one assertive Hub not answering alert.
+  globalThis.fetch = async () => { throw new Error('network down'); };
+  await tick();
+  await tick();
+  flushFrames();
+  check('hub outage writes one assertive alert across repeated failures',
+        assertiveWrites.slice(), ['Hub not answering']);
+  check('hub outage clears polite live region', politeWrites.slice(), ['']);
+
+  // Recovery back to the same prior phrase clears first, then writes on next animation frame.
+  politeWrites.length = 0;
+  assertiveWrites.length = 0;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ nodes: [node('alpha'), node('beta')] }),
+  });
+  await tick();
+  check('hub recovery clears polite region before animation frame when repeating phrase',
+        byId['live-polite'].textContent, '');
+  flushFrames();
+  check('hub recovery writes polite phrase after animation frame',
+        byId['live-polite'].textContent, 'All quiet');
+  check('hub recovery clears assertive region', assertiveWrites.slice(), ['']);
+}
+
+await checkHubLiveTransitions();
+await checkHubOutageAndRecovery();
 
 for (const r of results) {
   console.log(`${r.ok ? 'pass' : 'FAIL'}  ${r.name}`

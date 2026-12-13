@@ -1,0 +1,144 @@
+# Zippie Companion for iOS
+
+Contributor mode works on a travel router's LAN today (see
+[docs/phone-setup.md](../docs/phone-setup.md) for the end-to-end phone setup
+guide). Standalone Client mode is **planned and not runnable yet** (blocked on
+`#31`, `#138`, and `#2246`; see [docs/ios-client-mode.md](../docs/ios-client-mode.md)
+and [PRODUCT.md](PRODUCT.md)).
+
+If you only need a cellular phone leg right away without installing or building
+an iOS app, connect your phone to the travel router via Wi-Fi hotspot or USB
+tethering (`RNDIS/NCM`) using [travel/gl-mt3000/README.md](../travel/gl-mt3000/README.md).
+
+## Building and installing from source
+
+Operator TestFlight builds are private. External users build and install the
+iOS Companion app from source with their own Apple Developer Team ID and bundle
+prefix.
+
+### Prerequisites
+
+- macOS with full **Xcode** installed (Command Line Tools alone do not include
+  `xcodebuild`, `XCTest`, or the iOS SDK; confirm with `xcode-select -p` and
+  `xcodebuild -version`).
+- **Go** matching the version in `travel/datapath-go/mobile/go.mod`.
+- **XcodeGen** (`brew install xcodegen`).
+- **gomobile** and **gobind** (installed automatically at the pinned module
+  version by `companion/scripts/setup-gomobile.sh`).
+- An **Apple Developer Program** account with a Team ID.
+
+### Required Apple Developer capabilities
+
+Three targets ship together and share one App Group:
+
+| Target | Bundle ID | Required capabilities |
+|---|---|---|
+| `ZippieCompanion` | `<prefix>.companion` | `Network Extensions` (`packet-tunnel-provider`, `dns-settings`), `App Groups` |
+| `ZippieCompanionTunnel` | `<prefix>.companion.tunnel` | `Network Extensions` (`packet-tunnel-provider`), `App Groups` |
+| `ZippieCompanionWidgetExtension` | `<prefix>.companion.widget` | `App Groups` |
+
+Notes:
+- `Network Extensions` (`packet-tunnel-provider` and `dns-settings`) is
+  self-serve in the Apple Developer portal on a paid account, but free personal
+  teams cannot sign `NEPacketTunnelProvider` extensions.
+- Register the App Group `group.<prefix>.companion` and enable it on all three
+  App IDs. The `Debug` build configuration uses `Automatic` signing so Xcode
+  can manage development provisioning profiles once your Team ID and bundle
+  prefix are configured.
+
+### 1. Configure local signing and bundle identifiers
+
+Copy the gitignored local override file and fill in your own Team ID and
+reverse-DNS bundle prefix. You do not need to edit `project.yml`,
+`.entitlements`, or Swift source files:
+
+```bash
+cp companion/Local.xcconfig.example companion/Local.xcconfig
+```
+
+Edit `companion/Local.xcconfig`:
+
+```xcconfig
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+ZIPPIE_BUNDLE_ID_PREFIX = com.example
+```
+
+`companion/Base.xcconfig` includes `Local.xcconfig` optionally (`#include?`)
+for all three targets. Setting `ZIPPIE_BUNDLE_ID_PREFIX` automatically derives:
+- `ZIPPIE_APP_BUNDLE_ID = $(ZIPPIE_BUNDLE_ID_PREFIX).companion`
+- `ZIPPIE_APP_GROUP_ID = group.$(ZIPPIE_APP_BUNDLE_ID)`
+- Tunnel bundle ID `$(ZIPPIE_APP_BUNDLE_ID).tunnel`
+- Widget bundle ID `$(ZIPPIE_APP_BUNDLE_ID).widget`
+
+These build settings flow into `PRODUCT_BUNDLE_IDENTIFIER`, all three
+`.entitlements` files, and all three `Info.plist` files (`ZippieAppGroupIdentifier`
+and `ZippieTunnelBundleIdentifier`), which `RelayConfiguration` reads at
+runtime. Override `ZIPPIE_APP_GROUP_ID` explicitly in `Local.xcconfig` only if
+you use a custom App Group name.
+
+### 2. Build the Go datapath framework
+
+From the repository root, install the pinned `gomobile` / `gobind` tools and
+bind `Frameworks/Zippie.xcframework` (gitignored):
+
+```bash
+source companion/scripts/setup-gomobile.sh
+companion/scripts/build-datapath-framework.sh
+```
+
+`setup-gomobile.sh` falls back to `mktemp -d` when `RUNNER_TEMP` is unset, so
+no CI environment variables are required locally.
+
+### 3. Generate the Xcode project
+
+`ZippieCompanion.xcodeproj` is generated from `companion/project.yml` and
+gitignored:
+
+```bash
+cd companion
+xcodegen generate
+```
+
+### 4. Build and install on your iPhone
+
+Open the generated project in Xcode:
+
+```bash
+open ZippieCompanion.xcodeproj
+```
+
+Select the `ZippieCompanion` scheme, choose your connected iPhone, and press
+**Run** (the `Debug` configuration uses `Automatic` signing with your
+`DEVELOPMENT_TEAM` from `Local.xcconfig`).
+
+To verify an unsigned simulator build from the command line:
+
+```bash
+xcodebuild -project ZippieCompanion.xcodeproj \
+  -scheme ZippieCompanion \
+  -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+To run the Swift package unit tests (no Xcode project or signing required):
+
+```bash
+cd ZippieCompanionKit
+swift test
+```
+
+### 5. Configure Contributor mode on the phone
+
+Once installed, follow [docs/phone-setup.md](../docs/phone-setup.md) to bind
+`dashboard_host` on the travel router, read `<state_dir>/console_token`, paste
+the token into the **Diagnostics** tab, and start the relay from the **Relay**
+tab.
+
+## Operator TestFlight releases
+
+Operator builds are distributed via private internal TestFlight using
+`.github/workflows/app.companion-ios.testflight.yml` (`workflow_dispatch` only).
+That workflow runs without `Local.xcconfig`, substitutes `__APPLE_TEAM_ID__` in
+`project.yml` and `ci/ExportOptions.plist`, and builds the `Release`
+configuration with manual `Apple Distribution` signing and operator provisioning
+profiles.

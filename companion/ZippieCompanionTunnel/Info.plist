@@ -44,6 +44,10 @@
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>ZippieAppGroupIdentifier</key>
+    <string>$(ZIPPIE_APP_GROUP_ID)</string>
+    <key>ZippieTunnelBundleIdentifier</key>
+    <string>$(ZIPPIE_APP_BUNDLE_ID).tunnel</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key>

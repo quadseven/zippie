@@ -166,6 +166,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 - Leak scan: reads the diff and the PR title and body, and a scan that cannot run is red. It has 9 rules: tailnet hosts, tailnet IPs, private-range IPs, server names, node names, user paths, MAC addresses, the stray mention, and cross-repo refs. A ref of the form `name#N` or `owner/name#N` to any other repo fails, public or not, unless the leak scan's `allowed-repo-refs` input lists that repo. Bare `#N` means this repo. A line with `leak-guard-allow` is exempt and visible in review; use it only for a real false positive.
 - Leak scan commit history: `leak-scan` inspects individual commit patches and messages as well as the PR diff, so clearing a hit introduced in an earlier commit requires amending or rebasing that commit rather than adding a follow-up fix commit.
 - Bare stdlib CI tests: repos with bare stdlib `python3 -m unittest` CI jobs run without third-party virtualenv packages (such as `PyYAML` or `urllib3`), so test stdlib automation modules with bare `python3 -m unittest` before pushing.
+- Runners: this repo is public, so its Actions minutes on GitHub-hosted runners are free, and the self-hosted pools are shared capacity that private repos depend on. Every job runs on a hosted label (`ubuntu-latest`, `ubuntu-24.04-arm`, a hosted macOS or Windows label) unless it needs a private network or cluster, a real device, a secret that must not leave owned machines, or a signing identity held on one. Checks, lint, tests and debug builds never take a self-hosted label here, and a reusable's `runner` input keeps its hosted default.
 - Trust gate: a job on self-hosted workflows that admits collaborators only and can reject an App token. A repo with no self-hosted jobs has none.
 - Other guards, where a repo calls them: workflow hygiene, size ratchet, CI config freshness, and close completeness, which reopens an issue closed with unticked boxes.
 - Agent Apps cannot push `.github/workflows` changes.
@@ -186,10 +187,46 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 
 **When stuck.** Labels and stages: `docs/BRAIN.md` in `quadseven/loom`. Reusable workflows: `docs/reusables.md` in `quadseven/infra-public`. Chief's rules and every `/grug` verb: the README in `quadseven/grug`, whose `make chief-check` tests a body before posting. Fleet log: issue 30 in `quadseven/loom`. File a factory fault there as `loom:factory`. Poll `gh` at most once per 5 minutes.
 
+## Pull requests (Grug Chief and Elder)
+
+Every agent writes PRs that pass `Grug - Chief` and `Grug - Elder` on the first push, including agents that read only this file.
+
+- Never write the at-sign followed by `grug`: that handle is an unrelated person. The bot is `grug-tribe[bot]`. `/grug improve` re-runs Elder; `/grug recheck` re-runs Chief.
+- Chief reads the PR body and holds the merge until each gate passes:
+  - `## Why` (or `## Summary`) with at least 5 words.
+  - `## Acceptance criteria` (or `## Test plan`) with at least 3 non-empty bullets.
+  - A `Size: XS|S|M|L` line. `XL` fails: split the work.
+  - `## Out of scope`, not empty.
+  - A plain-text ticket link: `Refs #N` or `Part of #N` (`Refs owner/name#N` across repos), never a markdown link. Every ticket named is an epic or sits under one.
+  - linked-issue-completeness: a closing keyword (`Closes`, `Fixes`, `Resolves`) requires every box on that issue to be ticked, so partial work uses `Part of #N`. The scan ignores negation: never write a closing keyword in prose to disclaim it.
+  - An unticked `## Operator steps before merge` step holds the PR for the operator.
+- Text in HTML comments counts for nothing, so a repo PR template is not a DoR body. Editing the body re-runs Chief.
+- Elder reviews the code. Answer every thread with "fixed in <sha>" or a concrete reason. Fix a real finding with a test that fails on the old code. A push dismisses the approval, so the new head needs a new review.
+- Run the repo's tests locally before pushing. Bodies are never hard-wrapped. One change per PR. Merge only through the repo's merge gate, never `--admin`.
+
+## High availability by default
+
+Every Kubernetes workload that a change adds or alters ships highly available from its first commit. The bar:
+
+- `replicas` of 2 or more.
+- Required pod anti-affinity on the node hostname topology key, or a topology spread on that key with `whenUnsatisfiable: DoNotSchedule`.
+- A PodDisruptionBudget.
+- No hostname pin and no node-local state. State lives in a replicated database cluster or on replicated storage.
+- A single writer runs behind a leader lease, so a second replica waits instead of writing.
+- Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check (`make continuity-check NODE=<node>` in the infrastructure repo) does not list the workload.
+
+The bar holds at every stage. A spec for a deployed service states replicas, spread, disruption budget, state location, the single-writer strategy and the probe. A ticket that creates or changes a workload carries them as acceptance criteria. Review checks each manifest against them, and work is done only when the probe passes. A real exception is a comment on or directly above the workload's `metadata.name`, `# ha-exempt: <reason> (infra#N)`, with a non-empty reason and the ticket that owns it. An exception without a ticket is a gap, not an exception. In the infrastructure repo, ADR 0031 holds the bar and its manifest hygiene check enforces it with the `ha-replicas`, `ha-spread`, `ha-pdb` and `ha-pin:*` rules.
+
 <!-- Everything above the next line is synced from quadseven/infra-public and replaced on every sync. Put this repo's own content below it. -->
 <!-- repo-specific below -->
+<!-- BEGIN fleet-rules v1.4.0 (managed by Pulumi): this block is replaced on every provisioning run. Edit below the END line. -->
+## Fleet rules
 
-# AGENTS.md
+This repo follows the fleet rules, version 1.4.0. Sessions with the fleet plugin load them; any other engine reads the fleet's `FLEET.md` at that version.
+
+When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` below in the same PR, plus a regression test or check where code can catch it. When this file or `README.md` is wrong, stale or missing a needed step (a wrong name, a dead path, a command that fails, a status no longer true), fix it in the same PR and update its "Last checked against the code" date when it has one. File an improvement outside the task as a ticket under the repo's epic.
+<!-- END fleet-rules -->
+
 
 For anyone changing this code, human or model. zippie is self-hosted per-packet multipath bonding: a travel router joins every WAN it can reach and carries traffic over them to an exit on the operator's home uplink.
 
@@ -229,6 +266,7 @@ node hub/tests/hub_js.mjs
 bash scripts/check-no-operator-hosts.sh --self-test
 bash scripts/check-no-operator-hosts.sh
 python3 travel/bond-agent/tests/test_readme_standard.py
+bash scripts/check-no-datadog-intake.sh
 
 python3 design/generate.py --check   # design/ or generated tokens
 make sync-home-pkg                   # after editing a module shipped to the home pod
@@ -238,38 +276,21 @@ pre-commit run --all-files           # the managed hooks; same ruff pin as CI
 
 Prove a guard fails without its fix. Run mutations with `python -B` and clear `__pycache__` first: a same-second `.pyc` otherwise serves stale bytecode and reports a mutant as killed when nothing ran.
 
-Local traps:
+## Checks
 
-- On macOS, 14 tests in `test_transport.py` fail on Python 3.9 because `socket.SO_BINDTODEVICE` does not exist there, so the lane check is red on a Mac. `TestPacedLoopbackSurvivesSlowTravelReader` also timed out on macOS on 2026-10-31. CI runs Linux and is the judge.
-- `make lint` ends in `|| true` and cannot fail, and `make test` uses the system Python. Use the commands above.
-- `scripts/smoke-test.sh` needs its own `travel/bond-agent/.venv`. A venv left by `uv run` has no `pip`; delete it and rerun.
+Required on `main`: a PR, `zippie datapath go test`, `android verdict` and `Grug - Chief` (read them live with `gh api repos/quadseven/zippie/rules/branches/main`). Most other jobs are not required, and the binding set is the merge gate in the shared section above. Other PR checks: the leak scan, `operator hosts ratchet`, `zippie agent pytest` and the hub and deploy suites (path-filtered), `ruff (check + format)` on Python changes, the design token check, and the Android and iOS builds on their paths. This repo calls no workflow hygiene, size ratchet, CI config freshness or close completeness guard.
 
-## Checks and shipping
+**Runners and the trust route here.** Every lint, test and build check runs on a GitHub-hosted runner for every PR, trusted or not (#538): hosted minutes are free on a public repo, and the self-hosted pool and the mac mini are shared capacity the private repos depend on. That covers `zippie datapath go test`, the agent, hub and deploy suites, ruff, the design token check, `operator hosts ratchet`, the Android classifier, gradle tests and `android verdict`, and the throwaway-key signing check on `ubuntu-latest`, and the iOS kit and app builds and the gomobile bind on hosted macOS. None of them reads a secret or calls the route. A new check goes on a hosted runner too; a job stays self-hosted only when it needs our network, the cluster, a device or a signing secret. Those jobs are the release and TestFlight workflows (dispatch only), the router deploy, the device drift check and `deploy.oke-manifests.yml`. The last is the one PR workflow that still calls `.github/workflows/_route.yml`, the only copy of the trusted list. A trusted run is a push or schedule; a dispatch on main by the owner or a listed App; or a PR from a branch of this repo (never a fork) by `OWNER`, `MEMBER`, `COLLABORATOR` or a listed App, when the pusher and the account that started the run are each the owner, a listed App, or the collaborator author pushing their own PR. The listed Apps are the fleet agent Apps, the Gemini and Datadog Apps, and `loom-lanes[bot]`; `agent-free-models[bot]` is not one. Any other PR skips the OKE render and deploy. `test_trust_gates.py` pins all of this.
 
-Required on `main`: a PR, `zippie datapath go test` and `Grug - Chief`. Most other jobs are not required, and the binding set is the merge gate below. Other PR checks: the leak scan, `operator hosts ratchet`, `zippie agent pytest` and the hub and deploy suites (path-filtered), `ruff (check + format)` on Python changes, the design token check, and the Android and iOS builds on their paths. This repo calls no workflow hygiene, size ratchet, CI config freshness or close completeness guard.
+## Traps
 
-**Trust route here.** Every self-hosted PR workflow first calls `.github/workflows/_route.yml`, the only copy of the trusted list. A trusted run uses `arc-zippie`: a push or schedule; a dispatch on main by the owner or a listed App; or a PR from a branch of this repo (never a fork) by `OWNER`, `MEMBER`, `COLLABORATOR` or a listed App, when the pusher and the account that started the run are each the owner, a listed App, or the collaborator author pushing their own PR. The listed Apps are the fleet agent Apps and `loom-lanes[bot]`; `agent-free-models[bot]` is not one. Every routed job also checks `trusted` in its own `runs-on`, so a wrong runner output still lands hosted. The iOS, Android and Android signing workflows leave the Gemini and Datadog Apps out. Any other PR, including the free-model lanes and every fork, runs the lint and test jobs on `ubuntu-latest` with no secrets, no OIDC and a read-only token: `zippie datapath go test`, the agent, hub and deploy suites, ruff, the design token check, `operator hosts ratchet` and the Android classifier. The mac mini jobs and the OKE deploy workflow skip for it, so `android verdict` fails on an untrusted PR that touches the Android app. `test_trust_gates.py` pins all of this.
-
-What a merge does:
-
-| Path | Effect |
-|---|---|
-| `travel/**` except `*.md` and tests, `scripts/deploy-openwrt.sh` | `deploy.travel-router.yml` deploys to the live router |
-| `deploy/oke/**` | `deploy.oke-manifests.yml` applies to the cluster; it also reconciles every 6 hours |
-| `travel/datapath-go/**`, `deploy/oke/zippie-clienthome/**` | `build.clienthome-image.yml` publishes the image |
-| `companion/`, `companion-android/` | nothing ships |
-
-TestFlight and the Android release are `workflow_dispatch` only. Run them only on an operator's ask.
-
-Issue numbers restarted on 2026-08-28, so a `#N` in older text can mean the earlier repo. `docs/agents/issue-tracker.md` lists the live epics.
-
-## The one thing that makes this repo different
+### The one thing that makes this repo different
 
 **The travel router's only uplink is the bond this code implements.** Its default route is `dev pbz0`. There is no separate management path, no WAN sitting there as a backstop, and no console reachable from anywhere else.
 
 So a change that breaks the agent removes the router's own route to the internet, and with it every way of fixing it. That has happened. It is why the deploy has its shape, and why the rules below are not ceremony.
 
-## Before touching anything under `travel/`
+### Before touching anything under `travel/`
 
 **Merging to `main` deploys to a live router.** There is no staging device. If the operator is traveling, the operator is traveling on the thing that just changed.
 
@@ -285,7 +306,7 @@ Three specific traps, each found the hard way:
 
 `scripts/deploy-openwrt.sh` now refuses to ship reserved-range values. Do not work around it. A value that is dialed, resolved or compared at runtime gets a parameter or is read from the router, never a plausible fake.
 
-## The datapath is shipped twice, and the copies must match
+### The datapath is shipped twice, and the copies must match
 
 `travel/bond-agent/zippie/transport.py` and `deploy/oke/zippie-home/zippie-pkg/transport.py` are the same file for the travel end and the home end. `deploy.oke-manifests.yml` enforces that the running pod matches the commit, and the file list is held *equal* to the `configMapGenerator` in `deploy/oke/zippie-home/kustomization.yaml` rather than merely overlapping.
 
@@ -293,7 +314,7 @@ Three specific traps, each found the hard way:
 
 Merging anything under `deploy/oke/**` rolls the home pod, which is the far end of the bond. Expect the tunnel to drop while it restarts. Measured recovery has ranged from about 95 seconds to about 6 minutes.
 
-## Datapath authentication
+### Datapath authentication
 
 `travel/bond-agent/zippie/auth.py`. Four rungs: `OFF`, `OBSERVE`, `SIGN`, `REQUIRE`.
 
@@ -303,15 +324,7 @@ Residual risks are documented in the module: no replay protection (the MAC canno
 
 **Rotating the key is a four-step overlap, home first at every step.** An end signs with `<auth_key_file>` and also accepts `<auth_key_file>.previous` while that file exists; each step is a file change at one end followed by a restart of that end, because the key files are read once when the identity is built. Home: new key into `.previous`. Router: new key to current, old key to `.previous`. Home: new key to current, remove `.previous`. Router: remove `.previous`. The new key goes into `.previous` at home first because home moving its signing key first would have it signing with a key the router cannot yet verify. Removing `.previous` is the operator's act; the router's key refresh writes it and never deletes it.
 
-## This repository is public
-
-`scripts/check-no-operator-hosts.sh` and the `operator hosts ratchet` check exist because a scrub removed the topology and nothing stopped it returning. No real hostnames, addresses, SSIDs or personal identifiers: not in code, comments or fixtures.
-
-**The guard checks ADDRESSES, not names, and a hostname has already come back through that gap.** PART 2 of that script is an allowlist of permitted IP ranges, because a guard that failed on the household /24 would have to write the household /24 in a public file. It has no equivalent for a bare word, so the travel router's own name walked back into `musterwrt.py`, its test and an ADR, twelve occurrences, and passed CI each time.
-
-Names are caught by the leak scan's deny-list layer (`.github/workflows/check.leak-scan.yml`, #38), which reads host codenames and other shapeless terms at run time from SSM and fails the PR on a hit. It reads each PR's diff, title and body, not the whole tree or issue bodies, and it only knows the terms on its list. Grep before pushing anyway, and write "the travel router", which is also what its certificate says.
-
-## There is a shaper on the bond, and the agent sets its rate
+### There is a shaper on the bond, and the agent sets its rate
 
 `sqm-scripts` runs cake on `pbz0`, the bond after decryption, where every client flow is visible. On `apclix0` the traffic is one WireGuard conversation, so cake would see a single flow and could not do its job.
 
@@ -323,7 +336,7 @@ The deploy creates the `sqm.pbz0` section once and never re-pins it. With `shape
 
 **Check the qdisc, not the config.** `uci get` proves a file was written. sqm silently does nothing when its interface is absent at start, and the bond can come up after the init script, which is why the agent restarts sqm from the place that creates `pbz0`. A shaper that is configured and not running looks like a working one until a download starts. `tc qdisc show dev pbz0` is the only proof.
 
-## The router renews its own certificate
+### The router renews its own certificate
 
 `travel/gl-mt3000/muster-refresh.sh` runs hourly and does three things: checks how long the certificate has left, tries a renewal once a day, then refreshes the datapath key. All three are safe to fail: `musterwrt` keeps what is on disk on every failing path, and the agent never waits for any of it.
 
@@ -335,6 +348,39 @@ The deploy creates the `sqm.pbz0` section once and never re-pins it. With `shape
 
 **A 403 means revoked, and it deletes nothing.** `musterwrt.Revoked` is loud; before it existed a 403 came back as `Unreachable` and was logged at the same volume as a hotel captive portal. It keeps the cached key: a router that wiped its own key on a 403 would island itself the moment somebody revoked the wrong key_id.
 
+### Local
+
+- The bond-agent suite passes on macOS since #412 (2131 passed on 2026-12-12), but some datapath behavior is Linux only. CI runs Linux and is the judge.
+- `make lint` ends in `|| true` and cannot fail, and `make test` uses the system Python. Use the commands above.
+- `scripts/smoke-test.sh` needs its own `travel/bond-agent/.venv`. A venv left by `uv run` has no `pip`; delete it and rerun.
+
+## Deploy
+
+What a merge does:
+
+| Path | Effect |
+|---|---|
+| `travel/**` except `*.md` and tests, `scripts/deploy-openwrt.sh` | `deploy.travel-router.yml` deploys to the live router |
+| `deploy/oke/**` | `deploy.oke-manifests.yml` applies to the cluster; it also reconciles every 6 hours |
+| `travel/datapath-go/**`, `deploy/oke/zippie-clienthome/**` | `build.clienthome-image.yml` publishes the image |
+| `companion/`, `companion-android/` | nothing ships |
+
+TestFlight and the Android release are `workflow_dispatch` only. Run them only on an operator's ask.
+
+## Ownership
+
+- The operator owns the travel router, the home exit, the cluster, the store listings and every key and credential. Agents never create, rotate or enter one, and never dispatch TestFlight or the Android release without the operator's ask.
+- Open work sits under the goal #205. Issue numbers restarted on 2026-08-28, so a `#N` in older text can mean the earlier repo. `docs/agents/issue-tracker.md` lists the live epics.
+- Agents claim a ticket and its PR with their own `claim:<name>` label and merge only through the gated merge path. A merge under `travel/**` or `deploy/oke/**` changes live devices, so read Traps first.
+
+## This repository is public
+
+`scripts/check-no-operator-hosts.sh` and the `operator hosts ratchet` check exist because a scrub removed the topology and nothing stopped it returning. No real hostnames, addresses, SSIDs or personal identifiers: not in code, comments or fixtures.
+
+**The guard checks ADDRESSES, not names, and a hostname has already come back through that gap.** PART 2 of that script is an allowlist of permitted IP ranges, because a guard that failed on the household /24 would have to write the household /24 in a public file. It has no equivalent for a bare word, so the travel router's own name walked back into `musterwrt.py`, its test and an ADR, twelve occurrences, and passed CI each time.
+
+Names are caught by the leak scan's deny-list layer (`.github/workflows/check.leak-scan.yml`, #38), which reads host codenames and other shapeless terms at run time from SSM and fails the PR on a hit. It reads each PR's diff, title and body, not the whole tree or issue bodies, and it only knows the terms on its list. Grep before pushing anyway, and write "the travel router", which is also what its certificate says.
+
 ## Related
 
 [muster](https://github.com/quadseven/muster) exists because of a decision made here: a device should fetch its own identity over its own credential rather than have a deploy pipeline splice a static secret into its config. It does not use mTLS, and its README explains why. Read that before assuming a TLS handshake is available at that end.
@@ -345,3 +391,18 @@ The section `How work moves here` above is synced. These lines are where this re
 
 - Leak scan: exceptions are in `allowed-repo-refs` in `check.leak-scan.yml`.
 - Keep README.md to the sections its test pins, plus How it deploys, Layout and Docs, with a last-checked date; a change that makes it false fixes it in the same PR.
+
+## Pitfalls
+
+One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+
+- Docs that still said 14 transport tests fail on macOS: an agent skipped the bond-agent suite on a Mac; the suite passes there since #412, so run it.
+- A Python file added under `travel/bond-agent/zippie/` and shipped to the home pod: the pod runs without it and nothing reports drift; list it in `deploy/oke/zippie-home/kustomization.yaml` and `test_manifest_copy_in_sync.py`, then run `make sync-home-pkg`.
+- A reserved placeholder such as a `.invalid` host in router config: the bond dials nothing away from home and the house leg hides it; take the value as a parameter, and leave the `deploy-openwrt.sh` refusal in place.
+- `make smoke` right after the lane check: it stops with `.venv/bin/pip: No such file or directory` (Error 127), because `uv run` in `travel/bond-agent` left a venv with no pip; `rm -rf travel/bond-agent/.venv` and rerun.
+- A cross-repo issue ref (`owner/repo#N` or bare `repo#N`) to a repo outside `allowed-repo-refs` (only infra-public and muster here), in the diff, a commit message, the title or the body: `check.leak-scan` fails with `[private-issue-ref]` (21 runs on 10 PRs, such as #481, #497, #528); cite this repo's `#N` or write "the infrastructure repo", and scan before pushing with `f=$(mktemp) && gh api -H 'Accept: application/vnd.github.raw' repos/quadseven/infra-public/contents/.github/scripts/check_private_leaks.py > "$f" && python3 -I "$f" --diff origin/main...HEAD --allow-repo-ref infra-public --allow-repo-ref muster` (and `--text-file` on the PR body file).
+- `eval` or a fixed `/tmp` path in Python, mostly in `travel/bond-agent/tests/test_trust_gates.py`: the repo's ruff config does not select those S rules, so CI passes and Elder flags `lint-security` (S307, S108, S310: 11 hits on 6 PRs, such as #473, #503, #519); before pushing run `git diff --name-only --diff-filter=AM origin/main...HEAD -- '*.py' | xargs -r uvx ruff@0.15.10 check --select S,B,ASYNC --ignore S101,B008,S603,S607` and fix what the branch adds.
+- Deleting tests from `test_trust_gates.py` when the trust route changes: Elder flags `weakened-test` (4 hits on #483, #518, #539); replace each removed test with one that pins the new rule, and name both in the PR body.
+- An expected value built by the code under test, such as `NearbyLeg.edit(peer)` as the oracle for the choose path: Elder flags `unsourced-test-oracle` (7 hits on #483, #495, #516, #525); write the expected bytes, JSON or list literally in the test.
+- `catch (e: RuntimeException)`, a `runCatching` or a broad `except` that returns null or a default without a log, in `companion-android` or `travel/bond-agent`: Elder flags `silent-exception-swallow` or `broad-except-masks-bug` (13 hits on 8 PRs, such as #495, #516, #526); catch the specific exception and log it before the fallback.
+- A test name, comment or doc line that promises more than the code does (a test named for a behavior whose body calls only a helper, a doc claiming a watch nobody set): Elder flags `unsupported-claim` (15 hits on 7 PRs, such as #483, #516, #520); rename it to what the body asserts, or add the assertion.

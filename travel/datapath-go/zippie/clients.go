@@ -2,6 +2,7 @@ package zippie
 
 import (
 	"errors"
+	"net"
 	"sync"
 	"time"
 )
@@ -137,11 +138,12 @@ type clientState struct {
 	ring          *RetransmitBuffer
 	nacksReceived uint64
 
-	// replyTarget is where this client was last heard from. Per client, because
+	// replyAddr is where this client was last heard from. Per client, because
 	// home hears each peer across whichever ISP delivered last and a single
 	// shared target would send every reply to whoever spoke most recently.
-	replyTarget string
-	lastSeen    time.Time
+	// Treated as immutable once stored; noteSourceAddr clones on first sight or roam.
+	replyAddr *net.UDPAddr
+	lastSeen  time.Time
 }
 
 // newClientState sizes one client's state the way Transport sizes the travel
@@ -266,6 +268,7 @@ type MultiClientHome struct {
 	registry  *ClientRegistry
 	clients   map[uint32]*clientState
 	reorderMS int
+	wake      chan struct{}
 	// now is handed to every client's reassembler, tracker and ring, so tests
 	// can cross their deadlines without sleeping.
 	now func() time.Time
@@ -276,9 +279,22 @@ func NewMultiClientHome(registry *ClientRegistry, reorderMS int) *MultiClientHom
 		registry:  registry,
 		clients:   make(map[uint32]*clientState),
 		reorderMS: reorderMS,
+		wake:      make(chan struct{}, 1),
 		now:       time.Now,
 	}
 }
+
+func (h *MultiClientHome) signalWake() {
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Wake returns a channel that receives a signal whenever any client stream
+// opens a gap, adds a pending NACK, or advances a leg mark while gaps remain
+// pending.
+func (h *MultiClientHome) Wake() <-chan struct{} { return h.wake }
 
 // stateLocked returns a client's state, creating it on first contact.
 // Requires h.mu.
@@ -324,7 +340,12 @@ func (h *MultiClientHome) receive(f Frame, out [][]byte) ([][]byte, bool) {
 	}
 	cs.adoptEpoch(f.Epoch)
 	cs.lastSeen = h.now()
-	return cs.push(f, out), true
+	var needWake bool
+	out, needWake = pushAndTrackWithWake(cs.reassembler, cs.nacks, f, out)
+	if needWake {
+		h.signalWake()
+	}
+	return out, true
 }
 
 // resend returns the payload a client NACKed and where to send it.
@@ -333,32 +354,36 @@ func (h *MultiClientHome) receive(f Frame, out [][]byte) ([][]byte, bool) {
 // packet that was sent to the client asking. The ring's per-sequence cap
 // (MaxResendsPerSeq) still bounds how often one sequence is answered. The path
 // to avoid is ignored: home answers on its one socket.
-func (h *MultiClientHome) resend(clientID uint32, seq uint64) ([]byte, string, bool) {
+func (h *MultiClientHome) resend(clientID uint32, seq uint64) ([]byte, *net.UDPAddr, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cs := h.clients[clientID]
 	if cs == nil {
-		return nil, "", false
+		return nil, nil, false
 	}
 	cs.nacksReceived++
 	payload, _, ok := cs.ring.OnNack(seq)
-	return payload, cs.replyTarget, ok
+	return payload, cs.replyAddr, ok
 }
 
 // nextReply numbers a packet for a client and keeps a copy in that client's
 // ring so a NACK for it can be answered. Returns the sequence and where to
 // send it, or false when home has never heard from the client.
-func (h *MultiClientHome) nextReply(clientID uint32, packet []byte) (uint64, string, bool) {
+func (h *MultiClientHome) nextReply(clientID uint32, packet []byte) (uint64, *net.UDPAddr, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cs := h.clients[clientID]
-	if cs == nil || cs.replyTarget == "" {
-		return 0, "", false
+	if cs == nil || cs.replyAddr == nil {
+		return 0, nil, false
 	}
 	seq := cs.outSeq
 	cs.outSeq++
+	wasEmpty := cs.ring.Len() == 0
 	cs.ring.Record(seq, packet, 0)
-	return seq, cs.replyTarget, true
+	if wasEmpty {
+		h.signalWake()
+	}
+	return seq, cs.replyAddr, true
 }
 
 // clientTick is one client's share of a tick: payloads released from behind a
@@ -367,7 +392,7 @@ type clientTick struct {
 	clientID uint32
 	released [][]byte
 	due      []uint64
-	target   string
+	target   *net.UDPAddr
 }
 
 // tick advances every client's deadlines independently. A gap in one stream
@@ -381,27 +406,96 @@ func (h *MultiClientHome) tick() []clientTick {
 		// A gap the deadline just gave up on is not worth a NACK any more.
 		cs.nacks.ForgetBefore(cs.reassembler.nextSeq)
 		due := cs.nacks.Due(nil)
+		cs.ring.Sweep()
 		if len(released) > 0 || len(due) > 0 {
 			ticks = append(ticks, clientTick{clientID: id, released: released,
-				due: due, target: cs.replyTarget})
+				due: due, target: cs.replyAddr})
 		}
 	}
 	return ticks
 }
 
-// NoteSource records where a client was last heard from, so replies follow it
-// across carrier changes. Per client; see clientState.replyTarget.
-func (h *MultiClientHome) NoteSource(clientID uint32, addr string) {
+// NextDeadline returns the earliest reassembler or NACK deadline across all
+// known clients, or false when every client stream is in order with no unasked
+// pending NACKs.
+func (h *MultiClientHome) NextDeadline() (time.Time, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.stateLocked(clientID).replyTarget = addr
+	var earliest time.Time
+	have := false
+	consider := func(t time.Time, ok bool) {
+		if ok && (!have || t.Before(earliest)) {
+			earliest, have = t, true
+		}
+	}
+	for _, cs := range h.clients {
+		consider(cs.reassembler.NextDeadline())
+		consider(cs.nacks.NextDeadline())
+		consider(cs.ring.NextDeadline())
+	}
+	return earliest, have
+}
+
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Port == b.Port && a.Zone == b.Zone && a.IP.Equal(b.IP)
+}
+
+func cloneUDPAddr(a *net.UDPAddr) *net.UDPAddr {
+	if a == nil {
+		return nil
+	}
+	var ip net.IP
+	if len(a.IP) > 0 {
+		ip = make(net.IP, len(a.IP))
+		copy(ip, a.IP)
+	}
+	return &net.UDPAddr{
+		IP:   ip,
+		Port: a.Port,
+		Zone: a.Zone,
+	}
+}
+
+// noteSourceAddr records where a client was last heard from, skipping writes
+// when IP, Port, and Zone match the stored address and cloning IP bytes on
+// first sight or roam so caller mutations cannot corrupt stored state.
+func (h *MultiClientHome) noteSourceAddr(clientID uint32, addr *net.UDPAddr) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cs := h.stateLocked(clientID)
+	if addr == nil {
+		cs.replyAddr = nil
+		return
+	}
+	if sameUDPAddr(cs.replyAddr, addr) {
+		return
+	}
+	cs.replyAddr = cloneUDPAddr(addr)
+}
+
+// NoteSource records where a client was last heard from, so replies follow it
+// across carrier changes. Per client; see clientState.replyAddr.
+func (h *MultiClientHome) NoteSource(clientID uint32, addr string) {
+	if addr == "" {
+		h.noteSourceAddr(clientID, nil)
+		return
+	}
+	parsed, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		h.noteSourceAddr(clientID, nil)
+		return
+	}
+	h.noteSourceAddr(clientID, parsed)
 }
 
 func (h *MultiClientHome) ReplyTarget(clientID uint32) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if cs := h.clients[clientID]; cs != nil {
-		return cs.replyTarget
+	if cs := h.clients[clientID]; cs != nil && cs.replyAddr != nil {
+		return cs.replyAddr.String()
 	}
 	return ""
 }

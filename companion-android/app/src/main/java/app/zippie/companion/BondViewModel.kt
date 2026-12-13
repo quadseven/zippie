@@ -4,7 +4,9 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -88,18 +90,13 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
      * nobody observed.
      */
     private var history = ThroughputHistory(maxIntervalMs = CONSOLE_INTERVAL_MS * 4)
+    private val poller = ForegroundPoller(
+        scope = viewModelScope,
+        intervalMs = CONSOLE_INTERVAL_MS,
+        onPoll = { refresh() },
+    )
 
     init {
-        // The console is polled far more slowly than the local relay report. It
-        // is a network round trip to a small router that is also forwarding
-        // every packet in the car; a one-second poll would be self-inflicted
-        // load for data that changes on the order of seconds.
-        viewModelScope.launch {
-            while (true) {
-                refresh()
-                delay(CONSOLE_INTERVAL_MS)
-            }
-        }
         // The relay reports on its own heartbeat, and the screen must follow it
         // rather than the console poll: it is the one number the phone itself
         // measured.
@@ -111,6 +108,15 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
         }
+    }
+
+    /**
+     * Starts or stops the 5-second console and telephony polling loop to match
+     * the activity's `STARTED` foreground lifecycle. Returning to foreground
+     * triggers an immediate [refresh].
+     */
+    fun setForeground(foreground: Boolean) {
+        poller.setForeground(foreground)
     }
 
     fun refresh() {
@@ -287,7 +293,45 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
-        private const val CONSOLE_INTERVAL_MS = 5_000L
+        internal const val CONSOLE_INTERVAL_MS = 5_000L
         private const val TAG = "ZippieBond"
+    }
+}
+
+/**
+ * Lifecycle-scoped poller for [BondViewModel].
+ *
+ * Runs [onPoll] immediately when entering the foreground and repeats every
+ * [intervalMs] until [setForeground] is called with `false`, cancelling the
+ * coroutine so backgrounded activities stop polling router HTTP and telephony.
+ */
+internal class ForegroundPoller(
+    private val scope: CoroutineScope,
+    private val intervalMs: Long,
+    private val onPoll: () -> Unit,
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
+) {
+    private var job: Job? = null
+
+    val isPolling: Boolean
+        get() = job?.isActive == true
+
+    fun setForeground(foreground: Boolean) {
+        if (foreground) start() else stop()
+    }
+
+    private fun start() {
+        if (job?.isActive == true) return
+        job = scope.launch {
+            while (true) {
+                onPoll()
+                delayFn(intervalMs)
+            }
+        }
+    }
+
+    private fun stop() {
+        job?.cancel()
+        job = null
     }
 }

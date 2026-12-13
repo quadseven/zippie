@@ -484,9 +484,16 @@ router can route to; the router does not have to guess, because the packet
 demonstrably arrived from somewhere.
 
 Announcing accepts the legacy console write token or a home-authorized
-certificate over HTTPS. See the [console authorization setup](docs/architecture.md#router-console-device-authorization).
-The legacy flow in `zippie/pairing.py` lets a phone plugged in by ethernet
-request a token.
+certificate over HTTPS. See the [console authorization setup](docs/architecture.md#router-console-device-authorization)
+and [docs/phone-setup.md](docs/phone-setup.md).
+The legacy **`console token pairing`** flow in `zippie/pairing.py` lets a phone
+plugged in by ethernet request a router console token. It is **router-side only
+today**: `PairingClient` in
+`companion/ZippieCompanionKit/Sources/ZippieCompanionKit/PairingClient.swift`
+has no app UI caller, and `companion-android` has no pairing client (so phones
+currently receive `<state_dir>/console_token` manually). This router ethernet
+flow is distinct from **`client home enrollment`**, the planned home-issued
+mTLS ceremony for standalone Client mode (ADR 0022, #31).
 
 ```
   phone     --POST /api/legs/pair {name, link: ethernet}------->  console
@@ -505,10 +512,10 @@ ethernet-only rule limits who is offered the flow. It does not secure anything.
 
 The device credential is the phone's own discovery secret and a client id
 (`zippie/device_keys.py`). The router stores both, keeps the id when the same
-name pairs again, and replaces the secret, so pairing again retires a lost
-phone's key. `GET /api/discovery/roster` needs write authority and serves each
-paired device's one-way discovery key under its stored id, never a secret and
-never a key derived from the console token.
+name completes console token pairing again, and replaces the secret, so
+re-pairing retires a lost phone's key. `GET /api/discovery/roster` needs write
+authority and serves each enrolled device's one-way discovery key under its
+stored id, never a secret and never a key derived from the console token.
 
 ## 11. The relay, and the phone's own honesty
 

@@ -130,6 +130,41 @@ class TestReassemblerTick:
         )
         assert len(r._seq_heap) <= 1
 
+    def test_in_order_stream_leaves_no_stale_index_entries_without_tick(self):
+        """With zero origin grace, an in-order stream bypasses the buffer and
+        indexes from packet zero, even when `tick` is never called."""
+        r = Reassembler(reorder_deadline_ms=250)
+        for seq in range(5000):
+            delivered = r.push(Frame(seq=seq, path_id=0, payload=PAYLOAD, epoch=1))
+            assert delivered == [PAYLOAD]
+        assert r._buffer == {}
+        assert len(r._arrivals) == 0
+        assert len(r._seq_heap) == 0
+        assert r.stats.delivered == 5000
+        assert r.stats.delivered_bytes == 1_000_000
+
+    def test_in_order_fast_path_drains_buffered_packets_when_gap_closes(self):
+        r = Reassembler(reorder_deadline_ms=250)
+        assert r.push(Frame(seq=0, path_id=0, payload=b"p0", epoch=1)) == [b"p0"]
+        assert r.push(Frame(seq=2, path_id=0, payload=b"p2", epoch=1)) == []
+        assert r.push(Frame(seq=3, path_id=0, payload=b"p3", epoch=1)) == []
+        assert r.push(Frame(seq=1, path_id=0, payload=b"p1", epoch=1)) == [b"p1", b"p2", b"p3"]
+        assert r._buffer == {}
+        assert r._next_seq == 4
+        assert r.stats.delivered == 4
+        assert r.stats.delivered_bytes == 8
+
+    def test_nonzero_origin_grace_still_buffers_until_deadline(self):
+        clock = [100.0]
+        r = Reassembler(reorder_deadline_ms=250, origin_grace_ms=50, _clock=lambda: clock[0])
+        assert r.push(Frame(seq=2, path_id=0, payload=b"p2", epoch=1)) == []
+        assert not r._origin_committed
+        assert r.push(Frame(seq=1, path_id=0, payload=b"p1", epoch=1)) == []
+        assert r._next_seq == 1
+        clock[0] += 0.06
+        assert r.tick() == [b"p1", b"p2"]
+        assert r._origin_committed
+
 
 class TestForceSkip:
     """Abandoning a gap must not scan the buffer to find its lowest sequence."""
@@ -252,6 +287,47 @@ class TestNackTracker:
         n.note_gap(list(range(10_000)))
         assert len(n._pending) == 100
         assert n.stats.dropped > 0, "refusals must be counted, never silent"
+
+    def test_forget_before_cost_does_not_follow_the_pending_count(self):
+        """Advancing `seq` with pending gaps far above it must stay O(1)."""
+        flat = 3.0
+
+        def measure(depth: int) -> float:
+            n = NackTracker(60, max_pending=depth)
+            n.note_gap([1_000_000 + i for i in range(depth)])
+            cursor = [1]
+
+            def step() -> None:
+                n.forget_before(cursor[0])
+                cursor[0] += 1
+
+            return _timed(step, 2000)
+
+        t_shallow = measure(SHALLOW)
+        t_deep = measure(DEEP)
+        ratio = t_deep / t_shallow if t_shallow else float("inf")
+        assert ratio < flat, (
+            f"NackTracker.forget_before got {ratio:.1f}x more expensive holding "
+            f"{DEEP} pending sequences instead of {SHALLOW} "
+            f"({t_shallow:.2f}us -> {t_deep:.2f}us); it is scanning _pending again"
+        )
+
+    def test_seq_heap_stays_empty_after_all_gaps_resolve(self):
+        """Lazy deletions must not leak stale heap entries once pending empties."""
+        n = NackTracker(60)
+        n.note_gap([30, 10, 20])
+        for seq in (10, 20, 30):
+            n.resolve(seq)
+        n.forget_before(0)
+        assert n._pending == {}
+        assert n._seq_heap == []
+
+        for seq in range(1, 5001):
+            n.note_gap([seq])
+            n.resolve(seq)
+            n.forget_before(seq + 1)
+        assert n._pending == {}
+        assert n._seq_heap == []
 
 
 class TestNackTrackerParity:

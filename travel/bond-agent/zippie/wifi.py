@@ -110,6 +110,8 @@ def _pending_ssid_paths(paths: list[PathConfig]) -> list[tuple[str, PathConfig]]
     wanted = [
         (p.match.ssid, p) for p in paths if p.enabled and p.match.type == "ssid" and p.match.ssid
     ]
+    if not wanted:
+        return []
     already = {link.ssid for link in net.list_links() if link.ssid}
     return [(s, p) for s, p in wanted if s and s not in already]
 
@@ -188,14 +190,11 @@ def auto_join_configured(
         _auto_join_uci(paths, secrets)
         return
 
+    pending = _pending_ssid_paths(paths)
+    if not pending:
+        return
     visible = scan_ssids()
-    already = {link.ssid for link in net.list_links() if link.ssid}
-    for path in paths:
-        if not path.enabled or path.match.type != "ssid" or not path.match.ssid:
-            continue
-        ssid = path.match.ssid
-        if ssid in already:
-            continue
+    for ssid, path in pending:
         if visible and ssid not in visible:
             log.debug("SSID %s not in scan results", ssid)
             continue

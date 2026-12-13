@@ -54,12 +54,18 @@ sticky_rtt_slack_ms = 40
 # Loopback by default. This agent runs on a TRAVEL device that attaches to
 # untrusted networks (hotel, airport, cafe wifi). Binding 0.0.0.0 exposes the
 # dashboard - link state, SSIDs, interface names, home endpoint - to every
-# other device on that LAN, unauthenticated. Reach it over the bonded tunnel
-# or an SSH port-forward instead. If you must override, put an authenticated
-# proxy in front; do not simply set 0.0.0.0.
+# other device on that WAN, unauthenticated. Reach it over the bonded tunnel
+# or an SSH port-forward when using loopback.
+#
+# To let phones on the travel router's LAN announce as Contributor legs, bind
+# dashboard_host under [agent] to the router's LAN bridge IP (for example the
+# br-lan address, "<router-lan-ip>") instead of 127.0.0.1 or 0.0.0.0. See
+# docs/phone-setup.md for the full phone setup steps. If you must bind wider
+# than the LAN bridge, put an authenticated proxy in front; do not set 0.0.0.0.
 dashboard_host = "127.0.0.1"
 dashboard_port = 8787
-# Optional HTTPS listener and home-issued phone authorization. See docs/architecture.md.
+# Optional HTTPS listener and home-issued phone authorization.
+# See docs/architecture.md#router-console-device-authorization.
 # dashboard_tls_port = 8788
 # dashboard_tls_cert = "/etc/zippie/tls/console.crt"
 # dashboard_tls_key = "/etc/zippie/tls/console.key"

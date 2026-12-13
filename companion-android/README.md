@@ -1,29 +1,76 @@
 # Zippie Companion for Android
 
-Same two modes as the iOS app, same bond.
+Contributor mode works on a travel router's LAN today (see
+[docs/phone-setup.md](../docs/phone-setup.md) for the single end-to-end phone
+setup guide). Standalone Client mode is **planned and not runnable yet**
+(blocked on `#31`, `#138`, and `#2246`; see `ZippieVpnService.kt`,
+[docs/ios-client-mode.md](../docs/ios-client-mode.md), and
+[README.md](../README.md)).
 
-## Status: BUILDS AND TESTS GREEN, NOT YET RUN ON A DEVICE (2026-08-05)
+If you only need a cellular phone leg right away without building or installing
+an app, connect your phone to the travel router via Wi-Fi hotspot or USB
+tethering (`RNDIS/NCM`) using
+[travel/gl-mt3000/README.md](../travel/gl-mt3000/README.md).
 
-Built on the self-hosted macOS runner (JDK 17 Temurin, SDK platform 34, build-tools 34,
-Gradle 8.9 via the checked-in wrapper):
+## Building and installing from source
 
+Operator releases are distributed privately through managed Google Play.
+External users build and sideload the debug APK from source.
+
+### Prerequisites
+
+- **JDK 17** (AGP 8.5 rejects newer JDKs such as JDK 26).
+- **Android SDK** with platform 34 and build-tools 34, plus `adb`.
+- **Android NDK `26.3.11579264`** installed under `$ANDROID_HOME/ndk/26.3.11579264`.
+- **Go** matching `travel/datapath-go/mobile/go.mod` (`scripts/bind-datapath-aar.sh`
+  installs the pinned `gomobile` / `gobind` tools automatically).
+
+### 1. Point the build at your Android SDK
+
+Export `ANDROID_HOME` (and `JAVA_HOME` if your default JDK is not 17), and
+create `companion-android/local.properties` (gitignored):
+
+```properties
+sdk.dir=/path/to/your/Android/Sdk
 ```
-JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home \
-  ./gradlew clean assembleDebug testDebugUnitTest
+
+### 2. Set your router LAN IP in `network_security_config.xml`
+
+Cleartext HTTP is permitted only to the literal router LAN IP compiled into
+`companion-android/app/src/main/res/xml/network_security_config.xml` (plus
+`localhost` / `127.0.0.1` for `adb` forwarding). Before building, replace the
+`<domain>` entry in `app/src/main/res/xml/network_security_config.xml` with
+your travel router's `<router-lan-ip>`; otherwise Android refuses console
+requests with `Cleartext HTTP traffic not permitted`.
+
+### 3. Bind the Go datapath library
+
+From `companion-android/`, build the gitignored gomobile `.aar` into
+`app/libs/zippie.aar` (required to compile `GoPeerCrypto.kt`):
+
+```bash
+cd companion-android
+bash scripts/bind-datapath-aar.sh
 ```
 
-`BUILD SUCCESSFUL`, 41 unit tests, 0 failures, `app-debug.apk` 20.6 MB, signed
-with the debug key (v2 scheme; there is no v1 signature because `minSdk 29` does
-not need one). It has **never run on a phone** - compiling and passing unit
-tests proves the manifest, resources, decoding and budget arithmetic are
-coherent, and proves nothing about whether a packet crosses this relay.
+### 4. Build and test the debug APK
 
-Nothing here builds on the laptop: it has no Android SDK, and its JDK is 26,
-which AGP 8.5 does not accept. The mini is the build host - and since
-`check.android.yml` runs `testDebugUnitTest` plus `assembleDebug` on that same
-mini for every PR that touches the app, CI is now the thing that proves a change compiles. Work
-added after the date above (announcing, 2026-08-08) has been proven that way and
-not by a local build.
+```bash
+./gradlew assembleDebug
+./gradlew testDebugUnitTest
+```
+
+### 5. Install on your phone
+
+```bash
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+On the phone, grant the notification permission when asked (so the foreground
+relay notification stays visible), confirm the router console address matches
+your `<router-lan-ip>:8787`, and follow
+[docs/phone-setup.md](../docs/phone-setup.md) to configure
+`<state_dir>/console_token`.
 
 ## What it does
 
@@ -40,9 +87,14 @@ list. See "Announcing" below.
 **STATUS (`StatusScreen`)** - the whole bond, read from the router console. This
 is the part that ships working today.
 
-**CLIENT (`ZippieVpnService`)** - a deliberate skeleton. The tunnel establishes;
-there is no datapath behind it until the gomobile build of the Go core exists
-(#2246), and the screen says so rather than hiding it behind a disabled button.
+**CLIENT (`ZippieVpnService`)** - **planned, not runnable yet** (deliberate
+skeleton in `app/src/main/java/app/zippie/companion/ZippieVpnService.kt`). The
+tunnel establishes; there is no datapath behind it until the gomobile build of
+the Go core is wired (`#2246`), `client home enrollment` exists (`#31`), and
+phone clients connect to `zippie-clienthome` (`#138`, see
+[README.md](../README.md) and
+[docs/ios-client-mode.md](../docs/ios-client-mode.md)), and the screen says so
+rather than hiding it behind a disabled button.
 
 ## The three things that are easy to get wrong
 
@@ -165,6 +217,9 @@ bridge and left DOWN with no interface. Announcing is the only route in.
 
 ### The token
 
+For the full router LAN `dashboard_host` bind and phone onboarding sequence,
+see [docs/phone-setup.md](../docs/phone-setup.md).
+
 Announce is authenticated - unauthenticated is a 401, and a public (non-RFC1918)
 host is a 400. The token is the router's own
 `/var/lib/zippie/console_token`, which it generates on first use. Paste it into
@@ -185,18 +240,26 @@ arithmetic outcome that switches a cap off silently.
 There is no settings screen yet. The budget is whatever is in `SharedPreferences`
 under `zippie`, which means unlimited on a fresh install.
 
-## Building
+## Operator release and fleet deployment
 
-1. Android SDK with platform 34 + build-tools 34, and JDK 17.
-2. `local.properties` with `sdk.dir=...` (gitignored, per machine).
-3. Go, plus NDK 26.3.11579264 in the SDK, then `bash scripts/bind-datapath-aar.sh`
-   to build the gomobile `.aar` into `app/libs/` (gitignored).
-4. `./gradlew assembleDebug`
+The sections below document operator-managed release signing, CI artifacts, and
+fleet deployment to operator handsets. External self-builders only need the
+source build steps at the top of this file.
 
-The `.aar` is needed to compile: peer verification calls the Go core through
-it (`GoPeerCrypto.kt`). Client mode does not use it yet.
+### Operator runner build notes (2026-08-05)
 
-## Release builds and signing
+Originally verified on the operator's self-hosted macOS runner (JDK 17 Temurin,
+SDK platform 34, build-tools 34, Gradle 8.9 via the checked-in wrapper):
+
+```
+JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home \
+  ./gradlew clean assembleDebug testDebugUnitTest
+```
+
+`check.android.yml` now runs `testDebugUnitTest` and `assembleDebug` on
+GitHub-hosted runners for every PR touching `companion-android/`.
+
+### Release builds and signing
 
 ### What CI produces today
 
@@ -430,7 +493,7 @@ is `zippie` on every key this project has used, throwaway keys included, so only
 the digest tells them apart - a build whose file name, version name and artifact
 name all said TESTKEY reached the fleet once anyway. Naming is not a control.
 
-## Getting a build onto the handsets
+### Getting a build onto the handsets (operator fleet)
 
     ci/install-to-handsets.sh <apk> --router <ssh-target> [--dry-run]
 
@@ -484,17 +547,11 @@ Without those, `assembleRelease` fails on purpose. AGP's default behaviour is to
 write `app-release-unsigned.apk` and exit 0 - a green build producing a file no
 phone will install.
 
-## Installing on a Pixel
+### Installing a CI release artifact (operator fleet)
 
-Debug build, straight from a local build:
-
-```
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-Release build, from a CI artifact. This is the delivery route - there is no
-store and no update channel, so getting a build onto the two Pixels is: download
-the artifact, `adb install`, once per phone.
+Release build, from a CI artifact. This is the operator delivery route - there
+is no public store and no public update channel, so getting a CI build onto
+operator handsets is: download the artifact, `adb install`, once per phone.
 
 ```
 # the newest signing run, whatever branch it came from
@@ -512,7 +569,9 @@ itself, so the phone and the filename agree about which commit and which key:
 Then, on the phone: grant the notification permission when asked (the relay runs
 without it, but its notification - the only visible sign it is spending cellular,
 and the only way to stop it from the shade - is hidden), and confirm the router
-console address if it is not `10.99.0.1:8787`.
+console address matches the `<router-lan-ip>:8787` configured in
+`companion-android/app/src/main/res/xml/network_security_config.xml` before
+building.
 
 ## Verified on hardware (2026-09-01, build 157, two Pixel 6a)
 

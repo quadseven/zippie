@@ -299,3 +299,85 @@ func TestFECIsDisabledByDefault(t *testing.T) {
 		t.Fatal("the travel default enables FEC; the home end is Python")
 	}
 }
+
+func assertFECStats(t *testing.T, got, want FECStats) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("FECStats = %+v, want %+v", got, want)
+	}
+}
+
+func assertFECRecovered(t *testing.T, d *FECDecoder, parity []byte, wantSeq uint64, wantPayload []byte) {
+	t.Helper()
+	seq, got, ok := d.OnParity(parity)
+	if !ok || seq != wantSeq {
+		t.Fatalf("OnParity = (seq=%d, ok=%v), want seq=%d ok=true", seq, ok, wantSeq)
+	}
+	if !bytes.Equal(got, wantPayload) {
+		t.Fatalf("recovered seq %d mismatch: got %d bytes %x, want %d bytes %x",
+			seq, len(got), got[:min(8, len(got))], len(wantPayload), wantPayload[:min(8, len(wantPayload))])
+	}
+}
+
+func assertFECSlotCleared(t *testing.T, s fecSlot, wantCap int) {
+	t.Helper()
+	if s.used || s.seq != 0 || len(s.buf) != 0 || cap(s.buf) != wantCap {
+		t.Fatalf("slot not cleanly reset with capacity preserved: used=%v seq=%d len=%d cap=%d want cap=%d",
+			s.used, s.seq, len(s.buf), cap(s.buf), wantCap)
+	}
+}
+
+func TestFECDecoderResetStreamClearsStalePayloads(t *testing.T) {
+	// ResetStream on a fresh decoder must be a safe no-op.
+	d := NewFECDecoder()
+	d.ResetStream()
+
+	oldPayloads := [][]byte{
+		bytes.Repeat([]byte{0x11}, 64),
+		bytes.Repeat([]byte{0x22}, 64),
+		bytes.Repeat([]byte{0x33}, 64),
+		bytes.Repeat([]byte{0x44}, 64),
+	}
+	oldPar := encodeGroup(t, 0, oldPayloads, []uint8{0})
+
+	d.Observe(0, oldPayloads[0])
+	d.Observe(1, oldPayloads[1])
+	d.Observe(2, oldPayloads[2])
+
+	assertFECRecovered(t, d, oldPar.Payload, 3, bytes.Repeat([]byte{0x44}, 64))
+	slot0Cap := cap(d.slots[0].buf)
+	slot0Ptr := &d.slots[0].buf[0]
+
+	d.ResetStream()
+
+	if len(d.index) != 0 || d.next != 0 {
+		t.Fatalf("after ResetStream: len(index)=%d next=%d, want 0, 0", len(d.index), d.next)
+	}
+	assertFECSlotCleared(t, d.slots[0], slot0Cap)
+	assertFECStats(t, d.Stats, FECStats{ParityReceived: 1, Recovered: 1})
+
+	// An old-epoch parity frame arriving right after ResetStream must not
+	// reconstruct anything and must count as unrecoverable.
+	if _, _, ok := d.OnParity(oldPar.Payload); ok {
+		t.Fatal("old-epoch parity reconstructed a frame immediately after ResetStream")
+	}
+	assertFECStats(t, d.Stats, FECStats{ParityReceived: 2, Recovered: 1, Unrecoverable: 1})
+
+	newPayloads := [][]byte{
+		bytes.Repeat([]byte{0xaa}, 64),
+		bytes.Repeat([]byte{0xbb}, 64),
+		bytes.Repeat([]byte{0xcc}, 64),
+		bytes.Repeat([]byte{0xdd}, 64),
+	}
+	newPar := encodeGroup(t, 0, newPayloads, []uint8{0})
+
+	d.Observe(0, newPayloads[0])
+	d.Observe(1, newPayloads[1])
+	d.Observe(2, newPayloads[2])
+	if cap(d.slots[0].buf) != slot0Cap || &d.slots[0].buf[0] != slot0Ptr {
+		t.Fatal("ResetStream did not reuse preallocated slot 0 backing buffer")
+	}
+
+	assertFECRecovered(t, d, newPar.Payload, 3, bytes.Repeat([]byte{0xdd}, 64))
+	assertFECStats(t, d.Stats, FECStats{ParityReceived: 3, Recovered: 2, Unrecoverable: 1})
+}

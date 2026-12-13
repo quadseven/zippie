@@ -231,15 +231,24 @@ object RelayBondStore {
         // The same redraw the relay report triggers. A leg list that stops
         // updating under a verdict sentence which still looks current is just
         // as wrong as a stale sentence, and the leg list is most of what the
-        // medium size draws. Throttled inside.
-        RelayWidgetRefresh.request(context)
+        // medium size draws. Gated inside on widget-visible changes.
+        RelayWidgetRefresh.request(
+            context = context,
+            source = WidgetRefreshSource.BOND,
+            visibleKey = WidgetContent.legsOfBond(snapshot.status),
+        )
     }
 
     fun clear(context: Context) {
         file(context).clear()
         // Forced, for the reason RelayStatusStore.clear is: the tile is holding
         // a bond nobody can reach, and every second of that is a claim.
-        RelayWidgetRefresh.request(context, force = true)
+        RelayWidgetRefresh.request(
+            context = context,
+            force = true,
+            source = WidgetRefreshSource.BOND,
+            visibleKey = null,
+        )
     }
 
     /** What a widget process reads. Never consults in-memory state, so a brand

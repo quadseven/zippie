@@ -19,9 +19,11 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.util.Log
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
+import java.net.UnknownHostException
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
@@ -72,6 +74,7 @@ class RelayService : Service() {
 
         private const val MAX_DATAGRAM = 65_535
         private const val LEDGER_SAVE_INTERVAL_MS = 30_000L
+        private const val BATTERY_EXEMPTION_REFRESH_MS = BatteryExemptionCache.DEFAULT_REFRESH_INTERVAL_MS
     }
 
     @Volatile private var running = false
@@ -92,10 +95,12 @@ class RelayService : Service() {
     private var wifiPinCallback: ConnectivityManager.NetworkCallback? = null
     private var wifiPinThread: HandlerThread? = null
 
-    /** Replaced whenever the radio hands us a new cellular network, so every use
-     *  of it must be a fresh read - hence @Volatile rather than a local captured
-     *  by the pump threads. */
-    @Volatile private var cellSocket: DatagramSocket? = null
+    /** Condition-signaled holder for the bound cellular socket. Hot paths read
+     *  the volatile reference directly; pumpDown blocks here while cellular is
+     *  absent instead of busy-sleeping. */
+    private val cellularGate = CellularSocketGate<DatagramSocket>()
+    private val cellSocket: DatagramSocket?
+        get() = cellularGate.socket
     @Volatile private var homeAddress: InetSocketAddress? = null
 
     /**
@@ -160,6 +165,10 @@ class RelayService : Service() {
     @Volatile private var legName: String? = null
 
     private lateinit var ledger: BudgetLedger
+    private val ledgerSaveGate = LedgerSaveGate()
+    private val batteryExemptionCache = BatteryExemptionCache(BATTERY_EXEMPTION_REFRESH_MS) {
+        readIgnoringBatteryOptimizations()
+    }
 
     private var connectivity: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -171,6 +180,8 @@ class RelayService : Service() {
      * callback gets its own thread.
      */
     private var callbackThread: HandlerThread? = null
+    private var callbackHandler: Handler? = null
+    private var cellularController: CellularBindingController<Network, DatagramSocket>? = null
 
     private var notificationText: String? = null
 
@@ -248,10 +259,14 @@ class RelayService : Service() {
             return START_NOT_STICKY
         }
         config = validated
-        ledger = BudgetLedgerCodec.decode(
+        val decodedLedger = BudgetLedgerCodec.decode(
             RelayConfiguration.prefs(this).getString(KEY_LEDGER, null),
             validated.budget,
-        ) ?: BudgetLedger(validated.budget)
+        )
+        ledger = decodedLedger ?: BudgetLedger(validated.budget)
+        ledgerSaveGate.seed(currentLedgerSnapshot())
+        batteryExemptionCache.refresh()
+        cellularGate.reset()
         carrier = CarrierInfo.read(this)
 
         running = true
@@ -519,79 +534,123 @@ class RelayService : Service() {
 
         val handlerThread = HandlerThread("zippie-relay-net").apply { start() }
         callbackThread = handlerThread
+        val handler = Handler(handlerThread.looper)
+        callbackHandler = handler
+
+        val controller = buildCellularController(handler)
+        cellularController = controller
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                bindCellular(network)
+                controller.onAvailable(network)
             }
 
             override fun onLost(network: Network) {
-                // Aeroplane mode, no data plan, or the radio dropped. Say so
-                // rather than sitting in a state that looks like "starting".
-                closeCellular()
-                cellularReady = false
-                lastError = "cellular lost; the relay is not carrying"
-                BootLog.record(this@RelayService, "cellular",
-                    "LOST: the relay is no longer carrying")
-                publish()
+                controller.onLost(network)
             }
         }
         networkCallback = callback
         try {
-            cm.requestNetwork(request, callback, Handler(handlerThread.looper))
+            cm.requestNetwork(request, callback, handler)
         } catch (e: SecurityException) {
             fail("cannot request cellular: ${e.message}")
             stopSelf()
         }
     }
 
-    private fun bindCellular(network: Network) {
-        try {
-            val socket = DatagramSocket()
-            network.bindSocket(socket)
-            // Resolved ON the cellular network rather than with the default
-            // resolver. A captive portal on the wifi this phone is joined to
-            // answers every DNS query with its own address, and a relay that
-            // believed it would spray the bond's frames at a landing page.
-            val resolved = network.getByName(config.homeHost)
-                ?: throw java.net.UnknownHostException(config.homeHost)
-            closeCellular()
-            homeAddress = InetSocketAddress(resolved, config.homePort)
-            cellSocket = socket
-            cellularReady = true
-            lastError = null
-            // THE TRANSITION, not the per-packet drop. `dropped upstream:
-            // cellular not ready` sits inside the pump loop, and recording
-            // there would write thousands of lines a second to flash. This is
-            // the moment the answer changes, which is the only moment worth a
-            // line: it is the timestamp that says how long after boot the
-            // phone actually became able to carry.
-            BootLog.record(this, "cellular",
-                "bound: home=${config.homeHost} resolved on the cellular network")
-            carrier = CarrierInfo.read(this)
-            // The radio has only now said which network it registered on. A
-            // phone that started the relay in a tunnel would otherwise keep
-            // announcing a label with no carrier in it, which is the very thing
-            // an Android leg exists to stop doing.
-            relabelAnnouncement()
-        } catch (e: Exception) {
-            cellularReady = false
-            lastError = "cellular bind failed: ${e.message}"
-            errors.incrementAndGet()
-            Log.w(TAG, "cellular bind failed", e)
-        }
+    private fun buildCellularController(
+        handler: Handler,
+    ): CellularBindingController<Network, DatagramSocket> =
+        CellularBindingController(
+            openSocket = { DatagramSocket() },
+            bindAndResolve = { network, socket ->
+                network.bindSocket(socket)
+                // Resolved ON the cellular network rather than with the default
+                // resolver. A captive portal on the wifi this phone is joined to
+                // answers every DNS query with its own address, and a relay that
+                // believed it would spray the bond's frames at a landing page.
+                val resolved = network.getByName(config.homeHost)
+                    ?: throw UnknownHostException(config.homeHost)
+                InetSocketAddress(resolved, config.homePort)
+            },
+            scheduler = CellularBindingController.RetryScheduler { delayMs, action ->
+                val runnable = Runnable { action() }
+                handler.postDelayed(runnable, delayMs)
+                CellularBindingController.Cancellable { handler.removeCallbacks(runnable) }
+            },
+            listener = object : CellularBindingController.Listener<DatagramSocket> {
+                override fun onBound(socket: DatagramSocket, homeAddress: InetSocketAddress) {
+                    onCellularBound(socket, homeAddress)
+                }
+
+                override fun onBindFailed(error: IOException, nextRetryDelayMs: Long) {
+                    onCellularBindFailed(error, nextRetryDelayMs)
+                }
+
+                override fun onLost() {
+                    onCellularLost()
+                }
+
+                override fun onStopped() {
+                    cellularGate.set(null)
+                    homeAddress = null
+                    cellularReady = false
+                }
+
+                override fun onCloseError(error: IOException) {
+                    Log.w(TAG, "closing cellular socket: ${error.message}")
+                }
+            },
+        )
+
+    private fun onCellularBound(socket: DatagramSocket, resolvedHome: InetSocketAddress) {
+        homeAddress = resolvedHome
+        cellularGate.set(socket)
+        cellularReady = true
+        lastError = null
+        // THE TRANSITION, not the per-packet drop. `dropped upstream:
+        // cellular not ready` sits inside the pump loop, and recording
+        // there would write thousands of lines a second to flash. This is
+        // the moment the answer changes, which is the only moment worth a
+        // line: it is the timestamp that says how long after boot the
+        // phone actually became able to carry.
+        BootLog.record(
+            this,
+            "cellular",
+            "bound: home=${config.homeHost} resolved on the cellular network",
+        )
+        carrier = CarrierInfo.read(this)
+        // The radio has only now said which network it registered on. A
+        // phone that started the relay in a tunnel would otherwise keep
+        // announcing a label with no carrier in it, which is the very thing
+        // an Android leg exists to stop doing.
+        relabelAnnouncement()
         publish()
     }
 
-    private fun closeCellular() {
-        val old = cellSocket
-        cellSocket = null
-        // Closing is what unblocks a pump parked in receive() on it.
-        try {
-            old?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "closing cellular socket: ${e.message}")
-        }
+    private fun onCellularBindFailed(error: IOException, nextRetryDelayMs: Long) {
+        cellularGate.set(null)
+        homeAddress = null
+        cellularReady = false
+        lastError = "cellular bind failed: ${error.message}"
+        errors.incrementAndGet()
+        Log.w(TAG, "cellular bind failed; retrying in ${nextRetryDelayMs}ms", error)
+        publish()
+    }
+
+    private fun onCellularLost() {
+        // Aeroplane mode, no data plan, or the radio dropped. Say so
+        // rather than sitting in a state that looks like "starting".
+        cellularGate.set(null)
+        homeAddress = null
+        cellularReady = false
+        lastError = "cellular lost; the relay is not carrying"
+        BootLog.record(
+            this,
+            "cellular",
+            "LOST: the relay is no longer carrying",
+        )
+        publish()
     }
 
     // ---- forwarding ------------------------------------------------------
@@ -651,17 +710,7 @@ class RelayService : Service() {
     private fun pumpDown() {
         val buffer = ByteArray(MAX_DATAGRAM)
         while (running) {
-            val cell = cellSocket
-            if (cell == null) {
-                // Only reached while cellular is absent, which is also the only
-                // time there is no socket to block on.
-                try {
-                    Thread.sleep(200)
-                } catch (e: InterruptedException) {
-                    return
-                }
-                continue
-            }
+            val cell = cellularGate.awaitSocket() ?: break
             val packet = DatagramPacket(buffer, buffer.size)
             try {
                 cell.receive(packet)
@@ -800,10 +849,22 @@ class RelayService : Service() {
      * warning on the screen of a phone that is fine, and a warning that cries
      * wolf is worse than none - the router's own view is the backstop.
      */
-    private fun isIgnoringBatteryOptimizations(): Boolean = runCatching {
+    private fun readIgnoringBatteryOptimizations(): Boolean = try {
         val pm = getSystemService(android.os.PowerManager::class.java)
         pm?.isIgnoringBatteryOptimizations(packageName) ?: true
-    }.getOrDefault(true)
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "could not read battery optimization status", e)
+        true
+    }
+
+    private fun currentLedgerSnapshot(): LedgerSnapshot {
+        val verdict = ledger.verdict()
+        return LedgerSnapshot(
+            dayUsed = ledger.dayUsed,
+            monthUsed = ledger.monthUsed,
+            budgetExhausted = !verdict.isAllowed,
+        )
+    }
 
     private fun snapshot(): RelayStats {
         val ledgerReady = ::ledger.isInitialized
@@ -828,7 +889,7 @@ class RelayService : Service() {
             carrier = carrier,
             announce = announceState,
             lastRouterInboundAtMs = lastRouterInboundAtMs,
-            ignoringBatteryOptimizations = isIgnoringBatteryOptimizations(),
+            ignoringBatteryOptimizations = batteryExemptionCache.get(),
         )
     }
 
@@ -847,6 +908,12 @@ class RelayService : Service() {
     private fun saveLedger() {
         if (!::ledger.isInitialized) return
         val verdict = ledger.verdict()
+        val current = LedgerSnapshot(
+            dayUsed = ledger.dayUsed,
+            monthUsed = ledger.monthUsed,
+            budgetExhausted = !verdict.isAllowed,
+        )
+        if (!ledgerSaveGate.shouldPersist(current)) return
         val encoded = BudgetLedgerCodec.encode(ledger)
         RelayConfiguration.prefs(this).edit()
             .putString(KEY_LEDGER, encoded)
@@ -854,6 +921,7 @@ class RelayService : Service() {
         if (!verdict.isAllowed && !BootConfigStore.persistExhaustedLedger(this, encoded)) {
             Log.e(TAG, "could not persist exhausted data budget for locked boot")
         }
+        ledgerSaveGate.markPersisted(current)
     }
 
     // ---- foreground plumbing --------------------------------------------
@@ -938,6 +1006,10 @@ class RelayService : Service() {
             }
         }
         networkCallback = null
+        cellularController?.stop()
+        cellularController = null
+        callbackHandler?.removeCallbacksAndMessages(null)
+        callbackHandler = null
         callbackThread?.quitSafely()
         callbackThread = null
         wifiPinCallback?.let { callback ->
@@ -954,7 +1026,8 @@ class RelayService : Service() {
         legPinned = false
         lanSocket?.close()
         lanSocket = null
-        closeCellular()
+        cellularGate.stop()
+        homeAddress = null
         cellularReady = false
         // Cleared rather than zeroed: absent means "nothing is running", which
         // is the truth after a stop, whereas a zeroed report reads as "running

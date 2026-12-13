@@ -21,13 +21,14 @@
      Deliberately single-theme: this is an instrument panel, and a light
      version would be unusable in the situation it exists for. */
   :root {
-    --ground:       #0E1319;
-    --panel:        #151C25;
-    --panel-raised: #1B242F;
-    --line:         #24303D;
-    --ink:          #E8EDF2;
-    --ink-dim:      #93A2B4;
-    --ink-faint:    #5D6E80;
+    --ground:         #0E1319;
+    --panel:          #151C25;
+    --panel-recessed: #121820;
+    --panel-raised:   #1B242F;
+    --line:           #24303D;
+    --ink:            #E8EDF2;
+    --ink-dim:        #93A2B4;
+    --ink-faint:      #7B8C9F;
 
     --up:       #4ADE80;
     --degraded: #FBBF24;
@@ -107,15 +108,15 @@
   .chart-wrap { position: relative; }
   .tip {
     position: absolute; pointer-events: none; z-index: 5;
-    background: #0C1218F2; border: 1px solid var(--line); border-radius: 8px;
+    background: #0C1218F2; color: var(--ink); border: 1px solid var(--line); border-radius: 8px;
     padding: 8px 10px; font-size: 12px; line-height: 1.5; min-width: 168px;
     box-shadow: 0 6px 24px #0008;
   }
   .tip[hidden] { display: none; }
-  .tip .tip-t { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+  .tip .tip-t { color: var(--ink-dim); font-size: 11px; margin-bottom: 4px; }
   .tip .tip-row { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
   .tip .tip-row .sw { width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
-  .tip .tip-row .nm { flex: 1 1 auto; color: var(--muted); }
+  .tip .tip-row .nm { flex: 1 1 auto; color: var(--ink-dim); }
   .tip .tip-row .vl { font-variant-numeric: tabular-nums; }
   .tip .tip-row .st { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
 
@@ -128,10 +129,10 @@
     border-radius: 12px;
     padding: 14px 16px;
   }
-  .link.is-down { opacity: .62; }
-  /* Standby is healthy-but-unused. Dimmed so it recedes, but NOT as far
-     as down -- it is working, and it is the thing that will save you. */
-  .link.is-standby { opacity: .78; border-left-style: dashed; }
+  .link.is-down { background: var(--panel-recessed); border-left-color: var(--down); }
+  /* Standby is healthy-but-unused. Recessed surface and dashed rail distinguish
+     it from active cards without lowering text contrast below WCAG AA. */
+  .link.is-standby { background: var(--panel-recessed); border-left-style: dashed; }
   .tier-badge {
     font-family: var(--mono); font-size: 10.5px; color: var(--ink-faint);
     border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px;
@@ -183,6 +184,17 @@
 
   .notice { margin-top: 14px; padding: 11px 14px; border: 1px dashed var(--line); border-radius: 10px; color: var(--ink-dim); font-size: 12.5px; }
   .notice b { color: var(--degraded); font-weight: 620; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
 </style>
 </head>
 <body>
@@ -221,6 +233,8 @@
   </div>
 
   <div class="notice" id="notice" hidden></div>
+  <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 </div>
 
 <script>
@@ -257,6 +271,49 @@
   let seeded = false;
 
   const $ = (id) => document.getElementById(id);
+
+  function scheduleFrame(fn) {
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(fn);
+    else setTimeout(fn, 0);
+  }
+
+  function createAnnouncer() {
+    let lastKey = null;
+    let lastLevel = null;
+    const lastText = { polite: "", assertive: "" };
+    let pendingId = 0;
+
+    return (key, message, level) => {
+      if (key === lastKey && level === lastLevel) return false;
+      lastKey = key;
+      lastLevel = level;
+      const target = $(level === "assertive" ? "live-assertive" : "live-polite");
+      if (!target) return false;
+      const other = $(level === "assertive" ? "live-polite" : "live-assertive");
+      if (other && other.textContent) other.textContent = "";
+      const token = ++pendingId;
+      const repeat = lastText[level] === message;
+      lastText[level] = message;
+      if (repeat) {
+        target.textContent = "";
+        scheduleFrame(() => {
+          if (token === pendingId) target.textContent = message;
+        });
+      } else {
+        target.textContent = message;
+      }
+      return true;
+    };
+  }
+
+  const announceStatus = createAnnouncer();
+
+  function announceBondStatus(state, headlineText, primary) {
+    const key = state + "|" + headlineText + "|" + primary;
+    const level = state === "down" ? "assertive" : "polite";
+    const message = state === "down" ? headlineText : headlineText + ". Primary " + primary + ".";
+    announceStatus(key, message, level);
+  }
 
   const fmtRate = (bps) => {
     if (!isFinite(bps) || bps <= 0) return ["0", "bps"];
@@ -355,17 +412,20 @@
     // label. Weight alone counts a leg held out of the bond (#369).
     const carryingCount = s.legs_carrying;
     const standbyCount = paths.filter((p) => linkState(p, tier) === "standby").length;
-    $("beacon").dataset.state = state;
-    $("headline").textContent =
+    const headlineText =
       state === "up"   ? "Bonded across " + upCount + " link" + (upCount === 1 ? "" : "s")
     : state === "down" ? "No link carrying traffic"
     :                    "Degraded — " + carryingCount + " of " + (paths.length - standbyCount) + " carrying";
+    const primary = s.primary ?? "none";
+    $("beacon").dataset.state = state;
+    $("headline").textContent = headlineText;
 
     const sub = $("subline");
     sub.textContent = "";
     const modeB = document.createElement("b"); modeB.textContent = s.mode ?? "—";
-    const primB = document.createElement("b"); primB.textContent = s.primary ?? "none";
+    const primB = document.createElement("b"); primB.textContent = primary;
     sub.append("mode ", modeB, " · primary ", primB);
+    announceBondStatus(state, headlineText, primary);
 
     const economy = $("economy");
     if (s.economy) {
@@ -753,6 +813,7 @@
       n.textContent = "";
       const b = document.createElement("b"); b.textContent = "No data. ";
       n.append(b, "Could not read /api/status — " + String(err && err.message ? err.message : err) + ". The agent may be stopped.");
+      announceStatus("agent-unreachable", "Agent unreachable. Showing nothing rather than stale numbers.", "assertive");
     }
   }
 

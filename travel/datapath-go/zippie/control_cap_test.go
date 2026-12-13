@@ -21,19 +21,19 @@ func cappedSpec(t *testing.T, id int, name string, kbps int) LinkSpec {
 
 func limiterOf(t *testing.T, tr *Transport, id uint8) *RateLimiter {
 	t.Helper()
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	tr.linkMu.RLock()
+	defer tr.linkMu.RUnlock()
 	l, ok := tr.links[id]
 	if !ok {
 		t.Fatalf("link %d is not live", id)
 	}
-	return l.limiter
+	return l.limiter.Load()
 }
 
 func sourcePort(t *testing.T, tr *Transport, id uint8) int {
 	t.Helper()
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	tr.linkMu.RLock()
+	defer tr.linkMu.RUnlock()
 	return tr.links[id].conn.LocalAddr().(*net.UDPAddr).Port
 }
 

@@ -27,20 +27,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  route:
-    # Trusted runs get arc-zippie, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
-    name: trust route
-    uses: ./.github/workflows/_route.yml
-    permissions: {}
-
   hosts:
-    needs: route
     name: operator hosts ratchet
     # Linux, not the mac mini: this is grep and find, it needs no SDK, and the
     # mini is the scarce runner. No secret and no cluster either, so an
     # untrusted pull request runs it too, on a hosted runner.
-    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     timeout-minutes: 5

@@ -55,14 +55,15 @@ from zippie.auth import (
 from zippie.classify import Classifier, ClassifierConfig
 from zippie.datapath import (
     DEFAULT_DUPLICATE_FANOUT,
+    FLAG_DUPLICATE,
     FLAG_KEEPALIVE,
     FLAG_KEEPALIVE_REPLY,
+    MAX_FORWARD_JUMP,
     DatapathError,
     Frame,
     PathState,
     Reassembler,
     Scheduler,
-    frame_seq,
 )
 from zippie.retransmit import NackTracker, RetransmitBuffer, RetransmitConfig
 
@@ -841,9 +842,10 @@ class Transport:
 
     # ---- link membership, changeable at any time ------------------------
 
-    def add_link(self, link: LinkEndpoint) -> None:
+    def add_link(self, link: LinkEndpoint) -> bool:
         """Attach a link. Safe mid-stream: sequence numbers are global, so the
-        far end cannot tell the set changed."""
+        far end cannot tell the set changed. Returns True on success, False if
+        the socket failed to open/bind."""
         if link.path_id in self._socks:
             self.remove_link(link.path_id)
         try:
@@ -852,7 +854,7 @@ class Transport:
             # A link that will not bind is simply not available yet -- an
             # unplugged dongle must not stop the bond from running.
             log.warning("link %s: cannot open socket (%s); skipping", link.name, exc)
-            return
+            return False
         self._links[link.path_id] = link
         self._socks[link.path_id] = sock
         # Rebuilt on every add so a cap change takes effect on the next link
@@ -868,6 +870,7 @@ class Transport:
         # would evict it before it ever had a chance to prove itself.
         self._link_rx[link.path_id] = self._clock()
         log.info("link up: %s via %s -> %s", link.name, link.device or "default", link.remote)
+        return True
 
     def link_bytes(self) -> dict[int, tuple[int, int]]:
         """Per-link estimated metered (tx, rx) totals since process start.
@@ -1191,6 +1194,23 @@ class Transport:
             log.debug("send failed on %s: %s", link.name, exc)
             return False
 
+    def _send_backup(self, seq: int, payload: bytes, attempted: set[int]) -> int | None:
+        for backup_id in self._carrying_path_ids():
+            if backup_id in attempted:
+                continue
+            wire = self._pack(
+                Frame(
+                    seq=seq,
+                    path_id=backup_id,
+                    payload=payload,
+                    flags=0,
+                    epoch=self._epoch,
+                )
+            )
+            if self._send_on(backup_id, wire):
+                return backup_id
+        return None
+
     def send_payload(self, payload: bytes) -> int:
         """Frame a WireGuard datagram and put it on the wire. Returns copies sent."""
         client_bytes = _wireguard_client_bytes_estimate(payload)
@@ -1201,37 +1221,62 @@ class Transport:
             mode = self.classifier.mode_for(
                 len(payload), paths_available=len(self.scheduler.healthy_paths), overhead=overhead
             )
-            targets, frames = self.scheduler.build(payload, mode, self._epoch, pack=self._pack)
-        if not targets:
-            self.stats.no_path += 1
-            return 0
+            targets = self.scheduler.select(mode)
+            if not targets:
+                self.stats.no_path += 1
+                return 0
+            seq = self.scheduler.next_seq()
 
-        # Reads the eight header bytes in place. Frame.unpack would copy the
-        # whole payload and build a dataclass to hand back a number the packer
-        # already had -- once per packet, on the hot path. See datapath.frame_seq.
-        seq = frame_seq(frames[0])
+        flags = FLAG_DUPLICATE if len(targets) > 1 else 0
         sent = 0
-        for path_id, wire in zip(targets, frames):
+        first_sent_path: int | None = None
+        for path_id in targets:
+            wire = self._pack(
+                Frame(
+                    seq=seq,
+                    path_id=path_id,
+                    payload=payload,
+                    flags=flags,
+                    epoch=self._epoch,
+                )
+            )
             if self._send_on(path_id, wire):
                 sent += 1
-        if sent:
-            if client_bytes is not None:
-                self.stats.client_payload_tx_bytes += client_bytes
-            # Only remember what actually went out; a NACK for a packet that
-            # never left is unanswerable anyway.
-            self.retransmit.record(seq, payload, targets[0])
+                if first_sent_path is None:
+                    first_sent_path = path_id
+        if sent == 0:
+            first_sent_path = self._send_backup(seq, payload, set(targets))
+            if first_sent_path is not None:
+                sent = 1
+        if sent and client_bytes is not None:
+            self.stats.client_payload_tx_bytes += client_bytes
+        recorded_path = first_sent_path if first_sent_path is not None else targets[0]
+        self.retransmit.record(seq, payload, recorded_path)
         return sent
 
     def _healthy_path_ids(self) -> list[int]:
         with self._adaptive_lock:
             return [path.path_id for path in self.scheduler.healthy_paths]
 
-    def _send_nack(self, seq: int) -> None:
+    def _carrying_path_ids(self) -> list[int]:
+        with self._adaptive_lock:
+            healthy = self.scheduler.healthy_paths
+            carrying = [path for path in healthy if path.weight > 0] or healthy
+            return [path.path_id for path in carrying]
+
+    def _send_nack(self, seq: int, healthy_paths: list[int] | None = None) -> None:
         """Ask the far end for a missing sequence, on any healthy link."""
-        frame = self._pack(
-            Frame(seq=seq, path_id=0, payload=b"", flags=FLAG_NACK, epoch=self._epoch)
-        )
-        for path_id in self._healthy_path_ids():
+        paths = self._healthy_path_ids() if healthy_paths is None else healthy_paths
+        for path_id in paths:
+            frame = self._pack(
+                Frame(
+                    seq=seq,
+                    path_id=path_id,
+                    payload=b"",
+                    flags=FLAG_NACK,
+                    epoch=self._epoch,
+                )
+            )
             if self._send_on(path_id, frame):
                 return
 
@@ -1241,22 +1286,22 @@ class Transport:
             return
         payload, avoid = answer
         # Resending down the link that just lost it turns one loss into three.
-        healthy = self._healthy_path_ids()
-        candidates = [path_id for path_id in healthy if path_id != avoid]
-        if not candidates:
-            candidates = healthy
-        if not candidates:
-            return
-        wire = self._pack(
-            Frame(
-                seq=seq,
-                path_id=candidates[0],
-                payload=payload,
-                flags=FLAG_RETRANSMIT,
-                epoch=self._epoch,
+        carrying = self._carrying_path_ids()
+        candidates = [path_id for path_id in carrying if path_id != avoid]
+        if avoid in carrying:
+            candidates.append(avoid)
+        for path_id in candidates:
+            wire = self._pack(
+                Frame(
+                    seq=seq,
+                    path_id=path_id,
+                    payload=payload,
+                    flags=FLAG_RETRANSMIT,
+                    epoch=self._epoch,
+                )
             )
-        )
-        self._send_on(candidates[0], wire)
+            if self._send_on(path_id, wire):
+                return
 
     def _on_link_data(
         self, raw: bytes, path_id: int | None = None, addr: tuple[str, int] | None = None
@@ -1312,12 +1357,19 @@ class Transport:
         # on: it was deliberately routed AWAY from the leg that lost it, so it
         # carries a sequence that leg's own traffic has not reached yet. See
         # FLAG_RETRANSMIT.
-        self.nacks.resolve(
-            frame.seq,
-            None if frame.flags & (FLAG_RETRANSMIT | _LEGACY_PYTHON_RETRANSMIT) else frame.path_id,
-        )
+        reanchors_before = self.reassembler.stats.reanchors
+        implausible_before = self.reassembler.stats.implausible_seq
         delivered = self.reassembler.push(frame)
-        self._note_gaps(frame.seq)
+        if self.reassembler.stats.reanchors != reanchors_before:
+            self._reset_gap_tracking()
+        if self.reassembler.stats.implausible_seq == implausible_before:
+            self.nacks.resolve(
+                frame.seq,
+                None
+                if frame.flags & (FLAG_RETRANSMIT | _LEGACY_PYTHON_RETRANSMIT)
+                else frame.path_id,
+            )
+            self._note_gaps(frame.seq)
         return delivered
 
     def _verify_mac(self, raw: bytes) -> Frame | None:
@@ -1496,6 +1548,9 @@ class Transport:
         # frame silently dropped, while the wg server was visibly replying
         # on loopback. The bond looked alive from both ends and moved
         # nothing.
+        path = self.scheduler._paths.get(path_id)
+        if path is not None and path.healthy:
+            return
         if not self._home_downstream or not self._home_probe_overdue(path_id):
             self.set_link_health(path_id, True)
 
@@ -1628,6 +1683,10 @@ class Transport:
         nxt = r._next_seq
         if nxt is None:
             return
+        if self._gap_high_water - nxt > MAX_FORWARD_JUMP:
+            self._reset_gap_tracking()
+        if seq - nxt > MAX_FORWARD_JUMP:
+            return
 
         if seq > self._gap_high_water:
             self._gap_high_water = seq
@@ -1748,8 +1807,11 @@ class Transport:
                 }
                 self.scheduler.update_duplicate_loss(losses, self._adaptive_duplicate_loss_pct)
         self._deliver_to_wireguard(self.reassembler.tick())
-        for seq in self.nacks.due():
-            self._send_nack(seq)
+        due = self.nacks.due()
+        if due:
+            healthy_paths = self._healthy_path_ids()
+            for seq in due:
+                self._send_nack(seq, healthy_paths)
         self._maybe_adapt_recovery()
 
     def _adaptive_loss_pct(self, path_id: int, now: float) -> float | None:

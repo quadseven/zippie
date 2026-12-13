@@ -46,6 +46,7 @@ build/
 # generated from that project's info: block - committing either creates a
 # second source of truth that silently wins on the next open.
 companion/*.xcodeproj/
+companion/Local.xcconfig
 companion/ZippieCompanionKit/.build/
 companion/**/DerivedData/
 companion/ZippieCompanionApp/Info.plist

@@ -68,6 +68,18 @@ _VERSION = 2
 # cheaper than the bug.
 _SEQ_MAX = 2**64 - 1
 
+# Sequence bounds mirroring travel/datapath-go/zippie/reassembler.go.
+# MAX_FORWARD_JUMP caps how far ahead of the expected sequence a frame may
+# claim to be, and how far below the anchor triggers mis-anchored detection.
+MAX_FORWARD_JUMP = 65536
+# MAX_PLAUSIBLE_ORIGIN bounds the sequence a stream's first frame may claim
+# (~9 years at 1M packets/s), preventing a single spoofed frame near 2**64-1
+# from anchoring the stream above all legitimate traffic.
+MAX_PLAUSIBLE_ORIGIN = 1 << 48
+# Consecutive frames more than MAX_FORWARD_JUMP below a committed anchor
+# before the reassembler concludes the anchor is bogus and re-anchors.
+MAX_MISANCHORED_STREAK = 32
+
 # path_id is the single "B" between flags and seq, so the id space a leg can be
 # given is 0..255 and nothing larger can be put on the wire. Named because the
 # ALLOCATOR has to respect it too: ids are recycled rather than counted upward
@@ -161,7 +173,7 @@ class Frame:
         """
         if len(raw) < HEADER_LEN:
             raise DatapathError(f"short frame: {len(raw)} < {HEADER_LEN}")
-        magic, version, flags, path_id, seq, epoch = _HEADER.unpack(raw[:HEADER_LEN])
+        magic, version, flags, path_id, seq, epoch = _HEADER.unpack_from(raw, 0)
         if magic != _MAGIC:
             raise DatapathError(f"bad magic: {magic!r}")
         if version != _VERSION:
@@ -529,6 +541,7 @@ class Reassembler:
         # SEQUENCE ORDER, so `_force_skip` can find the lowest buffered
         # sequence without looking at all of them. Swept the same lazy way.
         self._seq_heap: list[int] = []
+        self._misanchored_streak = 0
         self.stats = ReassemblerStats()
 
     def _remember(self, seq: int) -> bool:
@@ -554,40 +567,74 @@ class Reassembler:
         self._next_seq = None
         self._origin_committed = False
         self._origin_deadline = 0.0
+        self._misanchored_streak = 0
         self.stats.stream_restarts += 1
+
+    def _reanchor_to(self, seq: int) -> None:
+        """Move a mis-anchored stream onto the sequence the peer is actually sending."""
+        self._buffer.clear()
+        self._arrivals.clear()
+        del self._seq_heap[:]
+        self._next_seq = seq
+        self._misanchored_streak = 0
+        self.stats.reanchors += 1
+
+    def _accept_sequence(self, seq: int) -> bool:
+        """Validate sequence plausibility and handle origin/re-anchoring.
+
+        Runs before `_remember` so rejected sequences cannot evict real entries
+        from `_seen`.
+        """
+        if self._next_seq is None:
+            if seq > MAX_PLAUSIBLE_ORIGIN:
+                self.stats.implausible_seq += 1
+                return False
+            self._next_seq = seq
+            if self.origin_grace_s == 0:
+                self._origin_committed = True
+            else:
+                self._origin_deadline = self._clock() + self.origin_grace_s
+            return True
+        if seq < self._next_seq:
+            if not self._origin_committed:
+                # Still inside the grace window: this is an earlier packet
+                # that simply took a slower path. Rewind to it.
+                self._next_seq = seq
+                return True
+            self.stats.too_late_dropped += 1
+            if self._next_seq - seq > MAX_FORWARD_JUMP:
+                self._misanchored_streak += 1
+                if self._misanchored_streak >= MAX_MISANCHORED_STREAK:
+                    self._reanchor_to(seq)
+                    return True
+            return False
+        if seq - self._next_seq > MAX_FORWARD_JUMP:
+            self.stats.implausible_seq += 1
+            return False
+        return True
 
     def push(self, frame: Frame) -> list[bytes]:
         """Feed one received frame; returns payloads ready to deliver, in order."""
         if frame.is_keepalive:
             return []
-        if not self._remember(frame.seq):
+        if frame.seq in self._seen:
             self.stats.duplicates_dropped += 1
             return []
+        if not self._accept_sequence(frame.seq):
+            return []
 
-        if self._next_seq is None:
-            # DO NOT commit the stream origin to the first arrival.
-            #
-            # On a bond the first packet to ARRIVE is routinely not the first
-            # packet SENT: a later packet on a fast link overtakes an earlier
-            # one on a slow link, and the more links there are the worse it
-            # gets. Committing to the first arrival silently discards every
-            # earlier packet as "too late" -- with 5 paths a five-link test
-            # lost seqs 0,1,2 at every stream start.
-            #
-            # Instead buffer without delivering until `origin_grace_s` has
-            # passed, then start from the LOWEST sequence actually seen. Costs
-            # one reorder-deadline of latency once per stream; the alternative
-            # is losing real packets every time one starts.
-            self._origin_deadline = self._clock() + self.origin_grace_s
-            self._next_seq = frame.seq
-        elif frame.seq < self._next_seq:
-            if not self._origin_committed:
-                # Still inside the grace window: this is an earlier packet
-                # that simply took a slower path. Rewind to it.
-                self._next_seq = frame.seq
-            else:
-                self.stats.too_late_dropped += 1
-                return []
+        self._misanchored_streak = 0
+        self._remember(frame.seq)
+
+        if self._origin_committed and frame.seq == self._next_seq:
+            self._next_seq += 1
+            self.stats.delivered += 1
+            self.stats.delivered_bytes += len(frame.payload)
+            if not self._buffer:
+                return [frame.payload]
+            out = [frame.payload]
+            out.extend(self._drain())
+            return out
 
         arrived = self._clock()
         self._buffer[frame.seq] = (frame.payload, arrived)
@@ -717,6 +764,8 @@ class ReassemblerStats:
     gaps_abandoned: int = 0
     lost_estimate: int = 0
     stream_restarts: int = 0
+    implausible_seq: int = 0
+    reanchors: int = 0
     _reserved: tuple = field(default=(), repr=False)
 
     def as_dict(self) -> dict[str, int]:
@@ -728,4 +777,6 @@ class ReassemblerStats:
             "gaps_abandoned": self.gaps_abandoned,
             "lost_estimate": self.lost_estimate,
             "stream_restarts": self.stream_restarts,
+            "implausible_seq": self.implausible_seq,
+            "reanchors": self.reanchors,
         }

@@ -41,17 +41,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  route:
-    # Trusted runs get arc-zippie, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
-    name: trust route
-    uses: ./.github/workflows/_route.yml
-    permissions: {}
-
   drift:
-    needs: route
     name: generated tokens match tokens.json
-    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     timeout-minutes: 5

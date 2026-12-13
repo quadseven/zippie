@@ -7,7 +7,8 @@ mobile_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../travel/datapath-go/mobile
 version="$(cd "$mobile_dir" && go list -m -f '{{.Version}}' golang.org/x/mobile)"
 gopath="$(go env GOPATH)"
 gopath="${gopath%%:*}"
-export GOBIN="${RUNNER_TEMP:?RUNNER_TEMP must be set}/zippie-gomobile-bin"
+gomobile_tmp="${RUNNER_TEMP:-$(mktemp -d)}"
+export GOBIN="$gomobile_tmp/zippie-gomobile-bin"
 mkdir -p "$GOBIN" "$gopath/pkg/gomobile"
 go version
 echo "x/mobile: $version"

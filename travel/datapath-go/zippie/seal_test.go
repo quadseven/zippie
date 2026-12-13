@@ -2,6 +2,9 @@ package zippie
 
 import (
 	"bytes"
+	"crypto/rand"
+	"errors"
+	"sync"
 	"testing"
 )
 
@@ -165,5 +168,87 @@ func TestTheTrafficKeyIsNotTheRawSecret(t *testing.T) {
 func TestEmptySecretIsRefused(t *testing.T) {
 	if _, err := NewSealer(nil); err == nil {
 		t.Fatal("an empty secret produced a working sealer")
+	}
+}
+
+func TestPooledNoncesAreUniqueAcrossRefills(t *testing.T) {
+	s := testSealer(t, "client-one-key-client-one-key-32b")
+	const workers = 4
+	const perWorker = 150 // 600 nonces = 7200 bytes > 4096-byte pool buffer
+	results := make(chan [12]byte, workers*perWorker)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dst := make([]byte, 0, 64)
+			for i := 0; i < perWorker; i++ {
+				var err error
+				dst, err = s.Seal(dst[:0], []byte("msg"), []byte("hdr"))
+				if err != nil {
+					t.Errorf("Seal: %v", err)
+					return
+				}
+				var n [12]byte
+				copy(n[:], dst[:12])
+				results <- n
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	seen := make(map[[12]byte]struct{}, workers*perWorker)
+	for n := range results {
+		if _, dup := seen[n]; dup {
+			t.Fatal("duplicate nonce produced across pooled refills")
+		}
+		seen[n] = struct{}{}
+	}
+	if len(seen) != 600 {
+		t.Fatalf("unique nonces = %d, want 600", len(seen))
+	}
+}
+
+type failingRandReader struct{}
+
+func (failingRandReader) Read([]byte) (int, error) {
+	return 0, errors.New("entropy source failed")
+}
+
+func TestSealAndAppendAsHandleRandReaderFailure(t *testing.T) {
+	origReader := rand.Reader
+	origPool := noncePool
+	rand.Reader = failingRandReader{}
+	noncePool = &sync.Pool{
+		New: func() any {
+			return &nonceBuf{off: noncePoolBufSize}
+		},
+	}
+	defer func() {
+		rand.Reader = origReader
+		noncePool = origPool
+	}()
+
+	s := testSealer(t, "client-one-key-client-one-key-32b")
+	prefix := append(make([]byte, 0, 128), []byte("keep")...)
+	if _, err := s.Seal(prefix, []byte("plain"), []byte("hdr")); err == nil {
+		t.Fatal("Seal succeeded with failing rand.Reader")
+	}
+	if !bytes.Equal(prefix, []byte("keep")) {
+		t.Fatalf("Seal mutated dst prefix: got %q, want %q", prefix, "keep")
+	}
+
+	id, err := NewSealedIdentity(1, []byte("client-one-key-client-one-key-32b"))
+	if err != nil {
+		t.Fatalf("NewSealedIdentity: %v", err)
+	}
+	out := Frame{Seq: 1, Payload: []byte("plain")}.AppendAs(prefix, id)
+	if !bytes.Equal(out, []byte("keep")) {
+		t.Fatalf("AppendAs on entropy failure = %q, want %q", out, "keep")
+	}
+	if packed := (Frame{Seq: 1, Payload: []byte("plain")}).PackAs(id); len(packed) != 0 {
+		t.Fatalf("PackAs on entropy failure len = %d, want 0", len(packed))
 	}
 }

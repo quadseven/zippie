@@ -56,15 +56,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # An untrusted pull request runs the Linux suites below on a hosted runner
-  # and skips the mac mini.
-  route:
-    # Trusted runs get arc-zippie, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
-    name: trust route
-    uses: ./.github/workflows/_route.yml
-    permissions: {}
-
+  # Every job here runs on a GitHub-hosted runner for every pull request,
+  # trusted or not (#538): none needs a secret, the cluster or our network,
+  # and hosted minutes are free on a public repo. No job reads a secret, so
+  # there is no trust route to call.
   # Replaces the pull_request path filter (see `on:`). Two answers:
   #   agent    - the PR touches any path the old filter named. Gates every job
   #              except gotest, so they keep exactly the scope they had.
@@ -74,9 +69,8 @@ jobs:
   # Fails closed: if the diff cannot be computed the job fails, and gotest
   # (which requires this job to succeed) fails with it, rather than skipping.
   changes:
-    needs: route
     name: changed paths
-    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
       contents: read
@@ -120,14 +114,14 @@ jobs:
           echo "datapath=$datapath" >> "$GITHUB_OUTPUT"
 
   pytest:
-    needs: [route, changes]
+    needs: changes
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie agent pytest
     permissions:
       contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+      runner: ubuntu-latest
       working-directory: travel/bond-agent
       install-cmd: "true"
       ruff: false
@@ -148,14 +142,14 @@ jobs:
       timeout-minutes: 6
 
   hubtest:
-    needs: [route, changes]
+    needs: changes
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie hub pytest
     permissions:
       contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+      runner: ubuntu-latest
       working-directory: hub
       # No pyproject in hub/ and none wanted: the hub is stdlib-only on
       # purpose, so there is nothing to sync and nothing to lock.
@@ -188,10 +182,10 @@ jobs:
   # execute JS actions, but it is not on PATH, so relying on it would be a
   # coin flip that reads as a passing job when it lands wrong.
   hubjs:
-    needs: [route, changes]
+    needs: changes
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie hub js
-    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     timeout-minutes: 5
@@ -217,14 +211,14 @@ jobs:
   # caught by running it against production - it would just quietly move a
   # live ConfigMap into the "referenced by NOTHING" list.
   deploytest:
-    needs: [route, changes]
+    needs: changes
     if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie deploy tooling pytest
     permissions:
       contents: read
     uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
     with:
-      runner: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+      runner: ubuntu-latest
       working-directory: deploy/oke
       # Stdlib-only operator tooling: no pyproject, nothing to sync.
       install-cmd: "true"
@@ -249,44 +243,40 @@ jobs:
   #
   # REQUIRED CHECK on main (#120). So this job must REPORT on every PR, and
   # report the truth. It always starts (`!cancelled()`), fails outright unless
-  # the trust route and the change detection both succeeded, and when the PR
-  # touches no datapath file it succeeds in seconds with a log line saying the
-  # tests were skipped and why. It deliberately does NOT use a job-level `if:`
-  # on the datapath answer: a skipped job counts as passing a required check,
-  # and so would one skipped because `route` or `changes` failed.
+  # the change detection succeeded, and when the PR touches no datapath file
+  # it succeeds in seconds with a log line saying the tests were skipped and
+  # why. It deliberately does NOT use a job-level `if:` on the datapath
+  # answer: a skipped job counts as passing a required check, and so would one
+  # skipped because `changes` failed.
   gotest:
-    needs: [route, changes]
+    needs: changes
     if: ${{ !cancelled() }}
     name: zippie datapath go test
-    # Hosted when the route failed too: this job always starts, and then
-    # reports the failure below instead of running anything.
-    runs-on: ${{ needs.route.outputs.trusted == 'true' && needs.route.outputs.runner || 'ubuntu-latest' }}
+    # Hosted for every run (#538), and when `changes` failed too: this job
+    # always starts, and then reports the failure below instead of running
+    # anything.
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     defaults:
       run:
         working-directory: travel/datapath-go
-    # The race detector needs cgo, and cgo needs a C compiler. infra#3905
-    # (merged edb7a441) added gcc + libc6-dev to the arc-infra-runner image
-    # this job runs on, proven on both arm64 and amd64 with CGO_ENABLED=1: a
-    # clean test passes under -race, a deliberately racy one reports
-    # "WARNING: DATA RACE". Set here at job scope so it also covers `go vet`
-    # harmlessly and both `go test` steps below. ubuntu-latest ships gcc,
-    # so the hosted route runs -race as well.
+    # The race detector needs cgo, and cgo needs a C compiler. ubuntu-latest
+    # ships gcc, so -race runs here. Set at job scope so it also covers
+    # `go vet` harmlessly and both `go test` steps below.
     env:
       CGO_ENABLED: 1
     steps:
       # These two run before checkout, so they cannot use the job's default
       # working directory, which does not exist yet.
-      - name: require the trust route and change detection
+      - name: require change detection
         working-directory: ${{ runner.temp }}
         env:
-          ROUTE: ${{ needs.route.result }}
           CHANGES: ${{ needs.changes.result }}
         run: |
-          if [ "$ROUTE" != "success" ] || [ "$CHANGES" != "success" ]; then
-            echo "::error::trust route is '$ROUTE' and change detection is '$CHANGES'; both must succeed before this check can pass."
+          if [ "$CHANGES" != "success" ]; then
+            echo "::error::change detection is '$CHANGES'; it must succeed before this check can pass."
             exit 1
           fi
       - name: decide whether the datapath changed
@@ -334,8 +324,7 @@ jobs:
       #
       # Run here rather than in the gomobile job on purpose: this runner is
       # Linux and fast, the module is stdlib-only so it needs no gomobile
-      # toolchain, and gating every PR should not depend on the one mac mini
-      # that also holds the signing keychain.
+      # toolchain, and the required check should not wait on a macOS runner.
       - name: go test (mobile bind module)
         if: ${{ steps.scope.outputs.run == 'true' }}
         working-directory: travel/datapath-go/mobile
@@ -348,19 +337,17 @@ jobs:
         run: go test ./zippie/ -run 'Fuzz' -count=1
 
   gomobile:
-    # The trusted check is NOT optional here. The route exists to keep
-    # untrusted PRs off self-hosted runners, and this job runs on the mac
-    # mini - the machine holding the Apple Distribution identity and the CI
-    # signing keychain. It is the WORST runner in the fleet to leave ungated,
-    # and it was, until a commit security review caught it.
-    needs: [route, changes]
-    # Trusted runs only, and the fleet agent Apps' PRs stay off the
-    # persistent mac mini too.
-    if: ${{ needs.route.outputs.trusted == 'true' && needs.changes.outputs.agent == 'true' && github.event.pull_request.user.login != 'agent-anthropic-claude-code[bot]' && github.event.pull_request.user.login != 'agent-openai-codex[bot]' && github.event.pull_request.user.login != 'agent-google-gemini[bot]' && github.event.pull_request.user.login != 'agent-meta-muse[bot]' && github.event.pull_request.user.login != 'agent-openai-dot[bot]' && github.event.pull_request.user.login != 'datadog[bot]' }}
+    # A GitHub-hosted macOS runner (#538): the bind needs Xcode for the iOS
+    # framework and the Android NDK for the aar. The hosted macOS image
+    # carries Xcode and the SDK, and the job installs the pinned NDK. It needs no secret, so every PR that touches the agent
+    # paths runs it, trusted or not; until #538 it ran only on the mac mini,
+    # and only for trusted non-agent PRs, to keep strangers off that machine.
+    needs: changes
+    if: ${{ needs.changes.outputs.agent == 'true' }}
     name: zippie datapath mobile bind (xcframework + aar)
-    # The mac mini: the ONLY machine with both Xcode and the Android SDK/NDK.
-    # A hosted Linux runner cannot do this.
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    runs-on: macos-15
+    permissions:
+      contents: read
     timeout-minutes: 45
     defaults:
       run:
@@ -375,25 +362,14 @@ jobs:
           # safe here even though the core gate must keep cache: false.
           cache-dependency-path: travel/datapath-go/mobile/go.sum
 
-      - name: locate Xcode
-        # gomobile -target=ios shells out to xcrun, and `xcode-select -p` on
-        # this machine points at /Library/Developer/CommandLineTools - the CLI
-        # tools, not a full Xcode. gomobile rejects that with the unhelpful
-        # "gomobile: -target=\"ios\" requires Xcode", which reads as "Xcode is
-        # not installed" when it is (/Applications/Xcode-26.5.0.app).
-        #
-        # DEVELOPER_DIR rather than `sudo xcode-select -s`: this mini also runs
-        # the macchina and infra runners, and switching the machine-wide
-        # developer dir from inside one repo's job would reach into theirs.
-        #
-        # Same discovery the companion app job uses - find, not ls, so an
-        # unusual filename cannot mangle the glob (SC2012).
+      - name: show the selected Xcode
+        # gomobile -target=ios shells out to xcrun and rejects the bare
+        # command line tools. The hosted image selects a full Xcode by
+        # default; print it so a bind failure names the toolchain it used.
         run: |
           set -euo pipefail
-          XAPP=$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort | head -1)
-          [ -n "$XAPP" ] || { echo "::error::no Xcode.app found - run 'xcodes install'"; exit 1; }
-          echo "DEVELOPER_DIR=$XAPP/Contents/Developer" >> "$GITHUB_ENV"
-          echo "using $XAPP"
+          xcode-select -p
+          xcodebuild -version
 
       - name: Install pinned mobile tools
         run: |
@@ -411,16 +387,29 @@ jobs:
           grep -rq "NewClient" "$RUNNER_TEMP/Zippie.xcframework" \
             || { echo "::error::xcframework exports no NewClient"; exit 1; }
 
-      - name: Bind the Android aar
-        # Resolved in the shell, not in an `env:` map - a map value is a
-        # LITERAL, so `$HOME` would not expand there, and hardcoding the path
-        # would publish the runner account's name into a public repo. The
-        # runner's own .env wins if it exports these; otherwise fall back to
-        # the standard macOS location under whatever $HOME the runner has.
+      - name: Install Android NDK 26.3.11579264
+        # The aar bind pins this NDK release, and the hosted images carry
+        # newer ones only, so it is installed from the SDK's own package
+        # manager when it is missing. `yes` answers the license prompt through
+        # a process substitution, not a pipe: under pipefail its broken pipe
+        # would fail the step once sdkmanager exits.
         run: |
           set -euo pipefail
-          export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
-          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/26.3.11579264}"
+          : "${ANDROID_HOME:?ANDROID_HOME is not set on this runner}"
+          if [ ! -d "$ANDROID_HOME/ndk/26.3.11579264" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264" < <(yes 2> /dev/null) > /dev/null
+          fi
+          test -d "$ANDROID_HOME/ndk/26.3.11579264"
+
+      - name: Bind the Android aar
+        # NDK 26.3.11579264 by name, the version the app bind pins in
+        # companion-android/scripts/bind-datapath-aar.sh. The hosted image
+        # sets ANDROID_NDK_HOME to its own default NDK, which is a different
+        # release, so it is overridden here rather than inherited.
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?ANDROID_HOME is not set on this runner}"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
           test -d "$ANDROID_NDK_HOME" \
             || { echo "::error::Android NDK not found at $ANDROID_NDK_HOME"; exit 1; }
           gomobile bind -target=android -androidapi 29 -o "$RUNNER_TEMP/zippie.aar" \

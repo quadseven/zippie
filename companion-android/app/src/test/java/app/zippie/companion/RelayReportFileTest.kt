@@ -219,4 +219,81 @@ class RelayReportFileTest {
             RelayReportFile(f).read(),
         )
     }
+
+    // ---- change-gated persistence & idle keepalive ------------------------
+
+    @Test
+    fun `unchanged idle publishes skip disk writes until idle keepalive elapses`() {
+        val path = File(tmp.newFolder(), "relay_report.json")
+        val s = RelayReportFile(path)
+        val idleStats = RelayStats(listening = true, cellularReady = true, announce = "Announced")
+
+        s.publish(RelayReport(idleStats, updatedAtMs = 1_000L))
+        assertEquals(1_000L, RelayReportFile(path).read()!!.updatedAtMs)
+
+        // 6s later: past the 5s active throttle, still under the 8s idle keepalive.
+        s.publish(RelayReport(idleStats, updatedAtMs = 7_000L))
+        assertEquals(1_000L, RelayReportFile(path).read()!!.updatedAtMs)
+
+        // 8s later: idle keepalive elapsed, disk timestamp advances.
+        s.publish(RelayReport(idleStats, updatedAtMs = 9_000L))
+        assertEquals(9_000L, RelayReportFile(path).read()!!.updatedAtMs)
+    }
+
+    @Test
+    fun `idle keepalive keeps a live relay fresher than staleness and frozen thresholds`() {
+        val path = File(tmp.newFolder(), "relay_report.json")
+        val s = RelayReportFile(path)
+        val idleStats = RelayStats(listening = true, cellularReady = true)
+
+        s.publish(RelayReport(idleStats, updatedAtMs = 0L))
+        // Simulate 2s heartbeats at 2s, 4s, 6s, 8s; check disk freshness before each tick.
+        for (tickMs in listOf(2_000L, 4_000L, 6_000L, 8_000L, 10_000L, 12_000L, 14_000L)) {
+            s.publish(RelayReport(idleStats, updatedAtMs = tickMs))
+            val onDisk = RelayReportFile(path).read()!!
+            assertFalse(
+                "persisted report at $tickMs ms must not read as stale",
+                onDisk.isStale(tickMs + 1_500L),
+            )
+            assertEquals(
+                RelayLiveness.Healthy,
+                RelayLiveness.evaluate(onDisk, tickMs + 1_500L),
+            )
+        }
+    }
+
+    @Test
+    fun `state transitions write immediately inside the throttle window`() {
+        val path = File(tmp.newFolder(), "relay_report.json")
+        val s = RelayReportFile(path, persistIntervalMs = 60_000L, idleKeepaliveMs = 60_000L)
+        val base = RelayStats(listening = true, cellularReady = false)
+
+        s.publish(RelayReport(base, updatedAtMs = 1_000L))
+        assertFalse(RelayReportFile(path).read()!!.stats.cellularReady)
+
+        // cellularReady transition
+        val ready = base.copy(cellularReady = true)
+        s.publish(RelayReport(ready, updatedAtMs = 1_500L))
+        assertTrue(RelayReportFile(path).read()!!.stats.cellularReady)
+
+        // announce transition
+        val announced = ready.copy(announce = "Announced as phone-1, lease 45s.")
+        s.publish(RelayReport(announced, updatedAtMs = 2_000L))
+        assertEquals("Announced as phone-1, lease 45s.", RelayReportFile(path).read()!!.stats.announce)
+
+        // budgetExhausted transition
+        val exhausted = announced.copy(budgetExhausted = "Daily data cap reached")
+        s.publish(RelayReport(exhausted, updatedAtMs = 2_500L))
+        assertEquals("Daily data cap reached", RelayReportFile(path).read()!!.stats.budgetExhausted)
+
+        // lastError transition
+        val errored = exhausted.copy(lastError = "cellular lost")
+        s.publish(RelayReport(errored, updatedAtMs = 3_000L))
+        assertEquals("cellular lost", RelayReportFile(path).read()!!.stats.lastError)
+
+        // listening transition
+        val stoppedListening = errored.copy(listening = false)
+        s.publish(RelayReport(stoppedListening, updatedAtMs = 3_500L))
+        assertFalse(RelayReportFile(path).read()!!.stats.listening)
+    }
 }

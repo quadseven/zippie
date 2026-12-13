@@ -39,11 +39,21 @@ app proves this fits the extension memory ceiling.
 
 ### One app, two modes, switched automatically by SSID
 
+> **Current implementation status:** Standalone Client mode is **planned and
+> not runnable yet**. Contributor mode works today on iOS and Android (see
+> [docs/phone-setup.md](../phone-setup.md)). Standalone Client mode remains
+> blocked on `#31` (`client home enrollment`), `#138` (phone client wiring to
+> `zippie-clienthome`), and `#2246` (Android datapath wiring): on iOS,
+> `RelayScreen.swift` passes `client: nil` because nothing can mint a
+> `ClientConfig` yet ([docs/ios-client-mode.md](../ios-client-mode.md)); on
+> Android, `ZippieVpnService.kt` is a deliberate skeleton with no packet loop;
+> and `zippie-clienthome` has no phone clients yet ([README.md](../../README.md)).
+
 On the travel router's SSID the app CONTRIBUTES to the router's bond (today's
-behavior); anywhere else it runs CLIENT mode, bonding the phone's own
-cellular + whatever wifi it is on. The user does not pick a mode; the
-network does. The UI's only job is to say plainly which way traffic is
-flowing right now.
+behavior); anywhere else it is designed to run CLIENT mode once built, bonding
+the phone's own cellular + whatever wifi it is on. The user does not pick a
+mode; the network does. The UI's only job is to say plainly which way traffic
+is flowing right now.
 
 ### Exit is the home LAN, and that constrains Tailscale
 
@@ -53,17 +63,23 @@ tunnel at a time, so zippie client mode and the Tailscale app can never be
 up together on the phone. The two sections below close that gap
 server-side, so the phone rarely has a reason to toggle.
 
-### Client identity comes from a pairing ceremony, not a config file
+### Client identity comes from client home enrollment, not a config file
 
 Amended 2026-08-05, same day: multi-client home means AUTHORIZATION, and
 hand-copied keys do not scale past one operator. Mirror macchina's
-companion PKI (ADR 0018): an operator-APPROVED mTLS-style pairing ceremony
-issues each phone a device identity, and that one ceremony provisions
-everything the client needs - its WireGuard keypair registration, its
-datapath client id and MAC key (the #2172 / #2244 header identity), and its
-per-client egress policy. The wire identity is the datapath's problem; the
-ceremony is the trust bootstrap ABOVE it. Revocation = deleting the device
-record, exactly as macchina revokes a companion cert.
+companion PKI (ADR 0018): an operator-APPROVED mTLS-style **client home
+enrollment** ceremony (blocked on `#31`) issues each phone a device identity,
+and that one ceremony provisions everything the client needs - its WireGuard
+keypair registration, its datapath client id and MAC key (the #2172 / #2244
+header identity), and its per-client egress policy. The wire identity is the
+datapath's problem; the ceremony is the trust bootstrap ABOVE it. Revocation =
+deleting the device record, exactly as macchina revokes a companion cert.
+
+This planned **`client home enrollment`** flow is distinct from the travel
+router's ethernet **`console token pairing`** flow (`zippie/pairing.py`,
+`POST /api/legs/pair`), which is router-side only today (`PairingClient` in
+`companion/ZippieCompanionKit/Sources/ZippieCompanionKit/PairingClient.swift`
+has no app UI caller, and `companion-android` has no pairing client).
 
 ### Tailnet reachability THROUGH the bond
 

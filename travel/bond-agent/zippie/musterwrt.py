@@ -449,12 +449,24 @@ def read_keys(path: Path) -> dict:
 # ---------------------------------------------------------------- the client
 
 
+# Every openssl step here is local and quick: a signature, a date, a public key,
+# a CSR. One that runs past this is stuck, for example waiting for entropy early
+# after boot or on a passphrase prompt, and `muster-refresh.sh` runs hourly from
+# cron with no lock and no outer timeout, so an unbounded step would hold that
+# run forever and the next run would stack beside it (#536).
+_OPENSSL_TIMEOUT_S = 30.0
+
+
 def _openssl(args, stdin: bytes | None = None) -> bytes:
     """One openssl invocation, or Unreachable.
 
     THE KEY IS PASSED BY PATH, NEVER ON THE COMMAND LINE. `ps` is readable by
     anything on this box, and an argument list is the one place a secret cannot
     be taken back from.
+
+    BOUNDED, AND A STEP THAT RUNS PAST THE BOUND IS KILLED AND REPORTED AS
+    Unreachable, the same as one that fails, so every caller keeps what is on
+    disk and the hourly run ends.
     """
     try:
         done = subprocess.run(
@@ -462,7 +474,12 @@ def _openssl(args, stdin: bytes | None = None) -> bytes:
             input=stdin,
             capture_output=True,
             check=False,
+            timeout=_OPENSSL_TIMEOUT_S,
         )
+    except subprocess.TimeoutExpired as stuck:
+        raise Unreachable(
+            f"openssl {args[0]} did not finish within {_OPENSSL_TIMEOUT_S:g} s"
+        ) from stuck
     except OSError as missing:
         raise Unreachable(f"openssl is not usable on this device: {missing}") from missing
     if done.returncode != 0:
