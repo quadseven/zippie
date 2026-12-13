@@ -16,6 +16,11 @@ words are used precisely, and the distinctions in them are load-bearing.
 [DECISIONS.md](DECISIONS.md) records why the system has the shape described
 here, incident by incident.
 
+This file is the canonical system design reference. For operational setup,
+home server requirements, router console device authorization, and a
+side-by-side comparison of route mode (`datapath = "route"`) and packet mode
+(`datapath = "packet"`), see [docs/architecture.md](docs/architecture.md).
+
 ---
 
 ## 1. The problem
@@ -356,9 +361,17 @@ The agent runs a control loop roughly twice a second. Each pass:
 
 1. **Join** configured wifi networks that are visible.
 2. **Match** each configured leg to a live interface with an address.
-3. **Ensure** a WireGuard interface per leg, with the kernel routing table off,
-   and pin a host route for the home endpoint out that leg's own uplink - so the
-   tunnel's UDP really leaves the link it is supposed to.
+3. **Ensure** tunnels and pin the home endpoint route:
+   - In **route mode** (`datapath = "route"`, the code default in
+     `zippie/models.py`), ensure one WireGuard interface per leg (`pb0`,
+     `pb1`, ...) with the kernel routing table off, and pin a host route for
+     the home endpoint out each leg's own uplink - so each tunnel's UDP really
+     leaves the link it is supposed to.
+   - In **packet mode** (`datapath = "packet"`, what the live travel router
+     runs), ensure one WireGuard interface (`pbz0`) over the per-packet
+     transport (no per-leg WireGuard tunnels) and pin one host route for the
+     home endpoint via the highest-weight carrying leg so tunnel UDP does not
+     recurse into `pbz0`.
 4. **Probe** each leg's latency and loss.
 5. **Classify** each leg as up, degraded or down.
 6. **Weight** each leg, and install the route.
@@ -665,10 +678,16 @@ diffs clean, so a scheduled run that finds a difference says so by name.
 
 ## 15. What this deliberately does not do
 
-- **Single-flow TCP aggregation.** One TCP stream still rides one path within
-  the bonded tunnel. Splitting a single flow across links is MPTCP's job, and
-  the repo documents running a MPTCP router in front of or instead of this
-  where that specific property is needed.
+- **MPTCP-grade single-flow TCP aggregation.** In **route mode**
+  (`datapath = "route"`), kernel ECMP hashes each TCP flow onto one leg, so a
+  single stream rides one path. In **packet mode** (`datapath = "packet"`),
+  per-packet spraying over `pbz0` can aggregate a single TCP flow in principle,
+  but practical single-stream throughput is bounded by link skew and reorder or
+  NACK overhead (see [docs/architecture.md](docs/architecture.md) and
+  [docs/state-of-play.md](docs/state-of-play.md)). Where sustained
+  single-flow throughput beyond packet mode's measured ceiling is needed, the
+  repo documents running OpenMPTCProuter ([docs/openmptcprouter.md](docs/openmptcprouter.md))
+  in front of or instead of Zippie.
 - **Discover data caps.** No carrier exposes them. Caps are typed in by hand;
   the *usage* measured against them is real, accumulated from tunnel counters
   and rolled at the carrier's billing day rather than the calendar month.

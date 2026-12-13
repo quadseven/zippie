@@ -1,16 +1,40 @@
-# Zippie: state of play (2026-07-30)
+# Zippie: state of play
 
-Where this actually stands after the first night of running it against real
-links, as opposed to what the design intends. Everything below was measured on
-the GL-MT3000 travel router. NOTE, 2026-08-08: the cellular USB dongle referenced
-throughout this document is gone and its leg was removed from the config. Read
-any dongle measurement below as history.
+## Current status (2026-12-13)
 
-Read this before picking the work back up. Several things that look finished
-are not, and one thing that looks like an improvement is currently a
-regression.
+- **Live router (`GL-MT3000`)**: runs `datapath = "packet"` (`pbz0` single
+  tunnel, per-packet spraying) with exact-interface matching (`apclix0` and
+  `apcli0`, replacing the old `apcli*` glob in `travel/gl-mt3000/zippie.toml`).
+- **Phone relays (Android & iOS)**: both platforms announce on the 15 s / 45 s
+  lease and carry traffic. On Pixel 6a hardware, `RETIRED_HISTORY_COMMITS`
+  (166) resolved the `versionCode` downgrade block (2026-09-02) and release
+  build 195 upgraded in place over build 157 on 2026-09-03 with counters
+  preserved and `MY_PACKAGE_REPLACED` restart verified.
+- **Resolved since the 2026-07-30 baseline**:
+  - WAN address-loss failover: completed (2026-07-30, measured at 23 ms).
+  - Datadog log shipping: completed (`telemetry.DatadogLogHandler` ships
+    `WARNING+` records directly from the router).
+  - `apcli*` glob replacement: completed (`travel/gl-mt3000/zippie.toml` splits
+    5 GHz `apclix0` and 2.4 GHz `apcli0` into explicit interface-matched paths).
+  - Console write API: completed (authenticated POST endpoints accept a
+    home-authorized client certificate over HTTPS or the legacy bearer token in
+    `<state_dir>/console_token`).
+- **Active gaps**:
+  - Data caps remain manually entered in config (no carrier API exists).
+  - Standalone Client mode on mobile is not runnable yet (`zippie-clienthome`
+    has no phone client yet; tracked by `#31`, `#138`, `#2246`).
+  - Credential-locked branch of Android `BootReceiver.kt` remains unexercised
+    (no handset has a PIN).
+  - On-device verification of the packet-mode throughput ceiling (`#22`) and
+    shaper boot-order behavior remains tracked separately.
 
-## Summary as of 2026-09-01 (moved from the README)
+The sections below are dated **historical snapshots** kept intact as an audit
+trail of live measurements. Always check each section's date against current
+code and live telemetry before acting on it.
+
+---
+
+## Historical snapshot: 2026-09-01 summary (moved from the README)
 
 Zippie runs a phone-inclusive multipath bond on a GL-MT3000 travel router
 today. The packet datapath carries traffic continuously across several legs
@@ -47,7 +71,7 @@ authentication are still being hardened. The sections below hold the exact
 numbers, the current known-broken list, and the traps already paid for. Each
 is dated, so check that date against what you observe live before trusting it.
 
-## Update (2026-08-07)
+## Historical snapshot: Update (2026-08-07)
 
 All of the following was measured on the live router, not inferred.
 
@@ -83,7 +107,7 @@ Two items above have moved since 2026-07-30:
   datapath but is OFF by default and does nothing until it is enabled a rung
   at a time at both ends - see the ladder in `travel/datapath-go/zippie/auth.go`.
 
-## Update (2026-09-01): Android announces, and was carrying the household
+## Historical snapshot: Update (2026-09-01) - Android announces, and was carrying the household
 
 Measured on the live router, not inferred. The agent was 35.2 h into its uptime,
 `datapath: packet`, transport holding 3 links.
@@ -266,7 +290,12 @@ router both said carrying. That screen's rows are its own probe from the
 phone, not the router's word; it is not the goal, and it is not on main's
 code either way.
 
-## Verified working
+## Historical snapshot: 2026-07-30 baseline (verified working)
+
+Where this stood after the first night of running against real links on the
+GL-MT3000 travel router. NOTE, 2026-08-08: the cellular USB dongle referenced
+below is gone and its leg was removed from the config; read any dongle
+measurement below as history.
 
 Measured live, not inferred:
 
@@ -283,7 +312,7 @@ Measured live, not inferred:
 Failover detection went **never -> 18s -> ~7s** over the night (keepalive
 15->3, staleness 25->7).
 
-## Known broken / not what it looks like
+## Historical snapshot: Known broken / not what it looks like (2026-07-30 baseline)
 
 ### 1. WAN-failover regression: FIXED 2026-07-30, measured at 23 ms
 
@@ -347,7 +376,13 @@ Postgres, the intended shape is:
 That also gives the fleet view for free: future edge routers write the same
 table, so one page can render all of them without polling each router live.
 
-### 4. Console is read-only
+### 4. Console is read-only — RESOLVED
+
+**Completed:** the console now implements authenticated write endpoints (`POST`
+for leg announce/withdraw, pairing, and config actions) using a home-authorized
+client certificate over HTTPS or the legacy bearer token in
+`<state_dir>/console_token` (see [docs/architecture.md](architecture.md#router-console-device-authorization)).
+The paragraph below is kept as the 2026-07-30 historical record:
 
 The handler implements `do_GET` and nothing else. Editing names, tiers or caps
 means SSH and a TOML edit. Making it writable needs POST endpoints **and** auth
@@ -476,16 +511,12 @@ Recorded in code comments and in memory; repeated here so they are findable.
 - **`iptables -I OUTPUT` blocks only outbound.** The far end keeps feeding the
   receive counter, so the link still looks alive. Block INPUT too.
 
-## Live config note (2026-07-30)
+## Historical snapshot: Live config note (2026-07-30)
 
-**Superseded 2026-08-12 (#154), NOT YET DEPLOYED.** The `apcli*` glob below
-matches both station radios (apcli0 2.4GHz, apclix0 5GHz), so it is only ever
-correct while just one of them is associated. The fix - one explicit path per
-interface - is tracked at `travel/gl-mt3000/zippie.toml`, but deploying it
-means restarting the agent on the travel router while it is someone's only internet, so
-that is a deliberate operator step, not something this commit does. Until
-that deploy happens, the router is still running exactly what this paragraph
-describes.
+**RESOLVED (#154):** the `apcli*` glob below has been replaced in
+`travel/gl-mt3000/zippie.toml` with two explicit interface-matched paths
+(`hotspot` on `apclix0` and `hotspot-2ghz` on `apcli0`). The 2026-07-30 record
+below is kept for history:
 
 Paths on the device: `ethernet` (eth0, priority 10, free) and `hotspot`
 (`apcli*` glob, priority 20, metered), plus whatever phones announce
@@ -501,18 +532,21 @@ The router's GL LAN was renumbered 2026-07-30: LAN `192.0.2.1/24`, guest
 `198.51.100.1/24` (documentation examples; also unbroke the Ethernet WAN,
 which collided with an upstream GL router's identical `192.168.8.0/24`).
 
-## Next, in order
+## Historical snapshot: Next, in order (2026-07-30 backlog)
 
 1. ~~Withdraw the route on interface address loss~~ DONE 2026-07-30, 23 ms
-   measured (see item 1 above).
+   measured (see item 1 above); Datadog log shipping (`telemetry.DatadogLogHandler`)
+   is also DONE.
 2. Real usage accounting from wg counters + Postgres persistence; stop
-   rendering fabricated cap numbers in the meantime.
-3. Own heartbeat through the tunnel for sub-second detection of a tunnel that
-   is up-but-dead (address loss is now instant; a sick-but-addressed link
-   still takes ~3 probe misses).
+   rendering fabricated cap numbers in the meantime (per-leg usage accounting
+   is live; caps remain hand-entered).
+3. ~~Own heartbeat through the tunnel for sub-second detection~~ DONE in packet
+   mode via transport keepalives.
 4. `add-path` command for zippie_home.py (the ethernet path above was
    hand-provisioned).
-5. Editable console (POST + auth) backed by Postgres rather than the router's TOML.
+5. ~~Editable console (POST + auth)~~ DONE for router console write API
+   (authenticated POST with mTLS client cert or bearer token); Postgres backing
+   remains optional.
 6. `/29` gateway derivation.
 7. Fleet view once a second edge router exists.
 

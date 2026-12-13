@@ -1,5 +1,10 @@
 # Architecture
 
+This file is the operational setup reference (datapath comparison, control-plane
+setup, home server requirements, and router console device authorization). For
+the canonical system design reference (wire format, reassembly, NACK recovery,
+and self-healing design), see [ARCHITECTURE.md](../ARCHITECTURE.md).
+
 ## Goal
 
 Always-on internet while traveling by bonding:

@@ -2,10 +2,15 @@
 
 Contributor mode works on a travel router's LAN today (see
 [docs/phone-setup.md](../docs/phone-setup.md) for the single end-to-end phone
-setup guide). Standalone Client mode is **planned and not runnable yet**
-(blocked on `#31`, `#138`, and `#2246`; see `ZippieVpnService.kt`,
-[docs/ios-client-mode.md](../docs/ios-client-mode.md), and
-[README.md](../README.md)).
+setup guide). **Verified on hardware (Pixel 6a):** builds `0.1.0-157-735a31b`
+(installed 2026-08-23; proven announcing, carrying traffic, and recovering
+across unattended cold boots on 2026-09-01) and `195` (upgraded in place over
+157 on 2026-09-03 with `DataBudget` counters preserved and
+`MY_PACKAGE_REPLACED` auto-restart observed — see "The upgrade path" and
+"Getting a build onto the handsets" below). Standalone Client mode is **planned
+and not runnable yet** (blocked on `#31`, `#138`, and `#2246`; see
+`ZippieVpnService.kt`, [docs/ios-client-mode.md](../docs/ios-client-mode.md),
+and [README.md](../README.md)).
 
 If you only need a cellular phone leg right away without building or installing
 an app, connect your phone to the travel router via Wi-Fi hotspot or USB
