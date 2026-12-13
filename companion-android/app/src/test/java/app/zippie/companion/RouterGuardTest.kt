@@ -2,6 +2,8 @@ package app.zippie.companion
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
@@ -96,5 +98,30 @@ class RouterGuardTest {
         assertTrue(guard.accept(addr("10.99.0.1"), 40000, nowMs = 8_000))
         assertFalse("the window is measured from the last packet, not from adoption",
             guard.accept(addr("10.99.0.99"), 40000, nowMs = 9_000))
+    }
+
+    @Test
+    fun `repeated packets from the same router reuse the peer instance without allocating`() {
+        val guard = RouterGuard(takeoverIdleMs = 5_000)
+        val router = addr("127.0.0.1")
+        val intruder = addr("127.0.0.2")
+
+        assertTrue(guard.accept(router, 40000, nowMs = 1_000))
+        val initialPeer = guard.peer!!
+
+        for (i in 1..100) {
+            assertTrue(guard.accept(router, 40000, nowMs = 1_000L + i * 100L))
+            assertSame("fast path must reuse the existing InetSocketAddress", initialPeer, guard.peer)
+        }
+
+        // Fast path updated lastActivityMs, so a hijack attempt is still refused.
+        assertFalse(guard.accept(intruder, 40000, nowMs = 12_000))
+        assertSame(initialPeer, guard.peer)
+        assertEquals(1L, guard.rejected)
+
+        // A port change from the same router is followed immediately with a new peer instance.
+        assertTrue(guard.accept(router, 41234, nowMs = 12_500))
+        assertNotSame(initialPeer, guard.peer)
+        assertEquals(41234, guard.peer!!.port)
     }
 }

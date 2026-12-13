@@ -141,7 +141,81 @@ public actor CellularRelay {
         }
     }
 
-    private let config: Config
+    private let core: RelayCore
+
+    public init(config: Config) {
+        self.core = RelayCore(config: config)
+    }
+
+    public func currentStats() -> Stats {
+        core.queue.sync { core.stats }
+    }
+
+    public func start(onChange: @escaping @Sendable (Stats) -> Void) throws {
+        try core.queue.sync { try core.start(onChange: onChange) }
+    }
+
+    public func stop() {
+        core.queue.sync { core.stop() }
+    }
+
+    /// Exposed for the UI and for tests: how much of the cap is spent.
+    public func budgetLedger() -> BudgetLedger {
+        core.queue.sync { core.ledger }
+    }
+
+    // MARK: - test seams
+    //
+    // The socket paths cannot be driven off-device, and the gate is only
+    // meaningful if it can be shown to REFUSE. These drive the REAL upstream
+    // path, so a missing guard shows up as a datagram that was forwarded
+    // rather than as a policy quietly disagreeing with itself.
+
+    public func testSpend(bytes: Int) {
+        core.queue.sync { core.testSpend(bytes: bytes) }
+    }
+
+    public func testForwardUpstream(_ data: Data) {
+        core.queue.sync { core.forwardToHome(data) }
+    }
+
+    internal func testForwardUpstream(_ data: Data, at now: Date) {
+        core.queue.sync { core.forwardToHome(data, now: now) }
+    }
+
+    internal func testSetOnChange(_ handler: @escaping @Sendable (Stats) -> Void) {
+        core.queue.sync { core.setOnChange(handler) }
+    }
+
+    /// `NWListener.State` itself needs no device - it is a plain enum, not a
+    /// live socket - so this drives `listenerState(_:)` directly rather than
+    /// standing up a real listener, the same way `testForwardUpstream` drives
+    /// the forwarding path without a real socket underneath it.
+    public func testListenerState(_ state: NWListener.State) {
+        core.queue.sync { core.listenerState(state) }
+    }
+
+    /// Drives the actual restart `retryListenerIfStillStuck` performs, once,
+    /// without waiting the real `cellularWaitingTimeout` for the generation
+    /// gate to allow it - that gate is `CellularWaitingRetry`'s own job and
+    /// is already fully covered by `CellularWaitingRetryTests`. This proves
+    /// only what `restartListener()` itself does: increments the counter
+    /// exactly once and attempts a fresh bind, regardless of whether that
+    /// bind succeeds in whatever environment the test runs in.
+    public func testRestartListener() {
+        core.queue.sync { core.restartListener() }
+    }
+}
+
+/// Serial-queue core for `CellularRelay`.
+///
+/// All mutable state and every `NWConnection` / `NWListener` callback execute
+/// on `queue`, eliminating per-packet `Task` allocations and actor hops on the
+/// forwarding hot path.
+private final class RelayCore: @unchecked Sendable {
+    let queue = DispatchQueue(label: "app.zippie.companion.cellular-relay", qos: .userInitiated)
+
+    private let config: CellularRelay.Config
     private var listener: NWListener?
     private var cellular: NWConnection?
     /// Where to send replies. Learned from the first inbound datagram rather
@@ -154,9 +228,9 @@ public actor CellularRelay {
     /// Counts BOTH directions against the cap. Counting only upstream would
     /// leave the download half of a bonded session unmetered, which on a phone
     /// is the larger half.
-    private var ledger: BudgetLedger
-    private var stats = Stats()
-    private var onChange: (@Sendable (Stats) -> Void)?
+    var ledger: BudgetLedger
+    var stats = CellularRelay.Stats()
+    private var onChange: (@Sendable (CellularRelay.Stats) -> Void)?
     /// The pure half of #92's fix - see that type for why it is separate.
     private var waitingRetry = CellularWaitingRetry()
     /// The SAME pure gate, a second instance, for the wifi listener - see
@@ -165,35 +239,40 @@ public actor CellularRelay {
     /// the cellular connection it was named for.
     private var listenerWaitingRetry = CellularWaitingRetry()
 
+    /// Rate-limit state for repeating packet-loop drop/send errors so a
+    /// cellular outage does not fire `onChange` on every datagram.
+    private var lastNoteAt: Date = .distantPast
+    private var lastNoteText: String?
+
     /// How long a stuck `.waiting` cellular connection is tolerated before
     /// giving up on Network.framework's own automatic recovery and forcing a
-    /// fresh `NWConnection`. REASONED, not measured against a replayed
-    /// incident - there is no equivalent profile to tune this against the
-    /// way bufferbloat_spread_ratio's 1.5 was on the router side. 45s is long
-    /// enough that an ordinary interface handoff (wifi/cellular arbitration,
-    /// a brief radio state change) resolves on its own without a needless
-    /// reconnect, and short enough that a genuinely stuck connection - the
-    /// 2026-09-12 incident, 14+ minutes with strong signal - does not sit
-    /// unusable for anywhere near as long as it takes a person to notice and
-    /// go looking. #69 made the REASON legible; this makes the connection
-    /// stop trusting Network.framework's own retry indefinitely regardless
-    /// of what that reason turns out to be.
+    /// fresh `NWConnection`.
     private static let cellularWaitingTimeout: TimeInterval = 45
 
-    public init(config: Config) {
+    /// How long the current router must be silent before a different source is
+    /// allowed to take its place. Mirrors the datapath's `epochTakeoverIdle`.
+    private static let routerTakeoverIdle: TimeInterval = 5
+
+    /// Minimum interval between repeated `publish()` notifications for the
+    /// same packet-loop error message (matches Android's `RENOTE_MS`).
+    private static let renoteInterval: TimeInterval = 30
+
+    init(config: CellularRelay.Config) {
         self.config = config
         self.ledger = BudgetLedger(budget: config.budget)
     }
 
-    public func currentStats() -> Stats { stats }
+    func setOnChange(_ handler: @escaping @Sendable (CellularRelay.Stats) -> Void) {
+        onChange = handler
+    }
 
-    public func start(onChange: @escaping @Sendable (Stats) -> Void) throws {
+    func start(onChange: @escaping @Sendable (CellularRelay.Stats) -> Void) throws {
         self.onChange = onChange
         try startCellular()
         try startListener()
     }
 
-    public func stop() {
+    func stop() {
         listener?.cancel(); listener = nil
         cellular?.cancel(); cellular = nil
         routerPeer?.cancel(); routerPeer = nil
@@ -203,6 +282,10 @@ public actor CellularRelay {
         waitingRetry.invalidate()
         listenerWaitingRetry.invalidate()
         publish()
+    }
+
+    func testSpend(bytes: Int) {
+        ledger.record(bytes: UInt64(bytes))
     }
 
     // MARK: - cellular side
@@ -221,9 +304,9 @@ public actor CellularRelay {
             using: params
         )
         conn.stateUpdateHandler = { [weak self] state in
-            Task { await self?.cellularState(state) }
+            self?.cellularState(state)
         }
-        conn.start(queue: .global(qos: .userInitiated))
+        conn.start(queue: queue)
         cellular = conn
         receiveFromHome(conn)
     }
@@ -240,27 +323,8 @@ public actor CellularRelay {
             stats.errors += 1
             waitingRetry.leftWaiting()
         case let .waiting(reason):
-            // THE STATE CARRIES THE REASON AND THIS USED TO THROW IT AWAY.
-            //
-            // It reported a fixed string, "cellular unavailable (interface not
-            // usable)", and the comment here guessed at three causes:
-            // aeroplane mode, no data plan, Low Data Mode. On 2026-09-11 a
-            // phone sat in this state indefinitely with 5G showing in the
-            // status bar, the app granted cellular (9.69 GB attributed to it
-            // in Settings) and Local Network granted - all three guesses
-            // false, and the true cause sitting unread in the NWError that
-            // `.waiting` hands over.
-            //
-            // `.waiting` is also not necessarily fatal: Network.framework uses
-            // it for "cannot be satisfied YET" and retries on its own, so the
-            // wording no longer implies a permanent verdict.
             stats.cellularReady = false
-            stats.lastError = "cellular not usable yet: " + Self.describe(reason)
-            // NOT NECESSARILY FATAL, #69's own words - but not necessarily
-            // TEMPORARY either. Live 2026-09-12, 14+ minutes stuck with none
-            // of the causes describe() now names actually present. Give
-            // Network.framework's own recovery a bounded amount of time, then
-            // stop trusting it and force a fresh connection.
+            stats.lastError = "cellular not usable yet: " + CellularRelay.describe(reason)
             let generation = waitingRetry.enteredWaiting(now: Date())
             scheduleWaitingRetry(generation: generation)
         default:
@@ -269,15 +333,9 @@ public actor CellularRelay {
         publish()
     }
 
-    /// Waits `cellularWaitingTimeout`, then asks `waitingRetry` whether this
-    /// is still the same uninterrupted waiting period that scheduled it. One
-    /// `Task` per entry into `.waiting` - see `CellularWaitingRetry`'s own
-    /// doc for why a stale one is always safe to no-op rather than needing to
-    /// be cancelled explicitly.
     private func scheduleWaitingRetry(generation: Int) {
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.cellularWaitingTimeout * 1_000_000_000))
-            await self?.retryCellularIfStillStuck(generation: generation)
+        queue.asyncAfter(deadline: .now() + Self.cellularWaitingTimeout) { [weak self] in
+            self?.retryCellularIfStillStuck(generation: generation)
         }
     }
 
@@ -297,22 +355,7 @@ public actor CellularRelay {
 
     // MARK: - wifi listener health
 
-    /// The wifi-side twin of `cellularState(_:)`, and deliberately matching
-    /// its exact split between the two failure states:
-    ///
-    ///   - `.failed` is logged and counted, NEVER auto-retried - mirroring
-    ///     `cellularState`'s own `.failed` case exactly. A restart that
-    ///     immediately re-fails re-enters `.failed` and, without a rate
-    ///     limit, that is an unbounded tight loop rather than a fix - caught
-    ///     by this file's own test spinning `restartListener()` tens of
-    ///     thousands of times in ten seconds before this comment existed.
-    ///   - `.waiting` gets the same bounded, generation-gated patience the
-    ///     cellular side already has: Network.framework's own recovery gets
-    ///     `cellularWaitingTimeout` to work before this forces a fresh
-    ///     listener, and the generation gate means at most one forced
-    ///     restart per timeout window, however many times `.waiting` refires
-    ///     in between.
-    private func listenerState(_ state: NWListener.State) {
+    func listenerState(_ state: NWListener.State) {
         switch state {
         case .ready:
             listenerWaitingRetry.leftWaiting()
@@ -321,7 +364,7 @@ public actor CellularRelay {
             stats.lastError = "wifi listener: \(e.localizedDescription)"
             listenerWaitingRetry.leftWaiting()
         case let .waiting(reason):
-            stats.lastError = "wifi listener not usable yet: " + Self.describe(reason)
+            stats.lastError = "wifi listener not usable yet: " + CellularRelay.describe(reason)
             let generation = listenerWaitingRetry.enteredWaiting(now: Date())
             scheduleListenerWaitingRetry(generation: generation)
         default:
@@ -331,9 +374,8 @@ public actor CellularRelay {
     }
 
     private func scheduleListenerWaitingRetry(generation: Int) {
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.cellularWaitingTimeout * 1_000_000_000))
-            await self?.retryListenerIfStillStuck(generation: generation)
+        queue.asyncAfter(deadline: .now() + Self.cellularWaitingTimeout) { [weak self] in
+            self?.retryListenerIfStillStuck(generation: generation)
         }
     }
 
@@ -344,12 +386,7 @@ public actor CellularRelay {
         restartListener()
     }
 
-    /// Tears down and recreates the listener. Deliberately does NOT touch
-    /// `routerPeer`: the accepted connection that peer rides on is a
-    /// separate `NWConnection` the listener handed off already, and a
-    /// listener restart does not by itself invalidate a connection already
-    /// accepted from it.
-    private func restartListener() {
+    func restartListener() {
         stats.listenerRetries += 1
         listener?.cancel()
         listener = nil
@@ -361,6 +398,177 @@ public actor CellularRelay {
         }
     }
 
+    private func receiveFromHome(_ conn: NWConnection) {
+        conn.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.forwardToRouter(data)
+            }
+            if error == nil {
+                self.receiveFromHome(conn)
+            }
+        }
+    }
+
+    // MARK: - wifi side
+
+    private func startListener() throws {
+        let params = NWParameters.udp
+        // SINGLE-RELAY INVARIANT. Only one listener may own this port: with
+        // endpoint reuse on, a second relay instance binds happily and the two
+        // split the router's flow between them, silently. With it off, a second
+        // bind is refused, that listener enters .failed, and the conflict is
+        // surfaced in this relay's own stats (errors / lastError) rather than
+        // being mistaken for a working leg.
+        params.allowLocalEndpointReuse = false
+        let l = try NWListener(using: params,
+                               on: NWEndpoint.Port(rawValue: config.listenPort)!)
+        l.newConnectionHandler = { [weak self] conn in
+            guard let self else { return }
+            conn.stateUpdateHandler = { _ in }
+            conn.start(queue: self.queue)
+            self.adoptRouter(conn)
+        }
+        l.stateUpdateHandler = { [weak self] state in
+            self?.listenerState(state)
+        }
+        l.start(queue: queue)
+        listener = l
+    }
+
+    private func adoptRouter(_ conn: NWConnection) {
+        guard CellularRelay.isLocalEndpoint(conn.endpoint) else {
+            stats.rejectedSources += 1
+            stats.lastError = "refused a non-local source"
+            conn.cancel()
+            publish()
+            return
+        }
+        if routerPeer != nil,
+           Date().timeIntervalSince(lastRouterActivity) < Self.routerTakeoverIdle {
+            // A router is live. Do NOT let a second source displace it.
+            stats.rejectedSources += 1
+            conn.cancel()
+            publish()
+            return
+        }
+        routerPeer?.cancel()
+        routerPeer = conn
+        noteRouterActivity()
+        // Published here, once per adoption rather than per datagram: this is
+        // the first moment the app can be told the router exists at all, and
+        // the heartbeat only flushes what the last publish recorded.
+        publish()
+        receiveFromRouter(conn)
+    }
+
+    private func noteRouterActivity() {
+        let now = Date()
+        lastRouterActivity = now
+        stats.lastRouterInboundAt = now
+    }
+
+    private func receiveFromRouter(_ conn: NWConnection) {
+        conn.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.noteRouterActivity()
+                self.forwardToHome(data)
+            }
+            if error == nil {
+                self.receiveFromRouter(conn)
+            }
+        }
+    }
+
+    // MARK: - forwarding
+
+    /// True while the relay may still spend cellular. Checked on the way UP,
+    /// which is the only direction we can actually refuse: once home has sent
+    /// something down, the bytes are already paid for.
+    private func withinBudget(now: Date = Date()) -> Bool {
+        let verdict = ledger.verdict(now: now)
+        if verdict.isAllowed {
+            if stats.budgetExhausted != nil {
+                // A rollover re-opened the tap; say so rather than leaving the
+                // old message sitting there describing a state that has ended.
+                stats.budgetExhausted = nil
+                publish()
+            }
+            return true
+        }
+        if stats.budgetExhausted != verdict.reason {
+            stats.budgetExhausted = verdict.reason
+            publish()
+        }
+        return false
+    }
+
+    func forwardToHome(_ data: Data, now: Date = Date()) {
+        // THE CAP IS ENFORCED, NOT DISPLAYED. A budget that only warns is what
+        // produces a surprise bill, and the phone is the one place in this
+        // system where the data is metered and someone else pays for it.
+        guard withinBudget(now: now) else {
+            stats.budgetBlocked += 1
+            return
+        }
+        guard let cellular, stats.cellularReady else {
+            // Dropped on purpose rather than queued. A relay that buffers while
+            // its uplink is down delivers a burst of stale packets when it
+            // recovers, which is worse for a reordering transport than the loss.
+            noteRateLimited(error: "dropped upstream: cellular not ready", now: now)
+            return
+        }
+        cellular.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.noteRateLimited(error: "up: \(error.localizedDescription)")
+            } else {
+                self.count(up: data.count)
+            }
+        })
+    }
+
+    private func forwardToRouter(_ data: Data) {
+        guard let routerPeer else { return }
+        routerPeer.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.noteRateLimited(error: "down: \(error.localizedDescription)")
+            } else {
+                self.count(down: data.count)
+            }
+        })
+    }
+
+    private func count(up: Int? = nil, down: Int? = nil) {
+        if let up { stats.upDatagrams += 1; stats.upBytes += up }
+        if let down { stats.downDatagrams += 1; stats.downBytes += down }
+        // BOTH directions count against the cap. The carrier bills for the
+        // download too, and on a phone that is the larger half - metering only
+        // what we sent would undercount a bonded session by most of its volume.
+        ledger.record(bytes: UInt64((up ?? 0) + (down ?? 0)))
+    }
+
+    private func noteRateLimited(error: String, now: Date = Date()) {
+        stats.errors += 1
+        stats.lastError = error
+        let elapsed = now.timeIntervalSince(lastNoteAt)
+        if error == lastNoteText && elapsed >= 0 && elapsed < Self.renoteInterval {
+            return
+        }
+        lastNoteText = error
+        lastNoteAt = now
+        publish()
+    }
+
+    private func publish() {
+        let snapshot = stats
+        onChange?(snapshot)
+    }
+}
+
+extension CellularRelay {
     /// Why Network.framework is holding this connection, in words that name
     /// the actual fault rather than a list of suspects.
     ///
@@ -393,117 +601,6 @@ public actor CellularRelay {
         }
     }
 
-    private func receiveFromHome(_ conn: NWConnection) {
-        conn.receiveMessage { [weak self] data, _, _, error in
-            guard let self else { return }
-            Task {
-                if let data, !data.isEmpty {
-                    await self.forwardToRouter(data)
-                }
-                if error == nil { await self.receiveFromHome(conn) }
-            }
-        }
-    }
-
-    // MARK: - wifi side
-
-    private func startListener() throws {
-        let params = NWParameters.udp
-        // SINGLE-RELAY INVARIANT. Only one listener may own this port: with
-        // endpoint reuse on, a second relay instance binds happily and the two
-        // split the router's flow between them, silently. With it off, a second
-        // bind is refused, that listener enters .failed, and the conflict is
-        // surfaced in this relay's own stats (errors / lastError) rather than
-        // being mistaken for a working leg.
-        params.allowLocalEndpointReuse = false
-        let l = try NWListener(using: params,
-                               on: NWEndpoint.Port(rawValue: config.listenPort)!)
-        l.newConnectionHandler = { [weak self] conn in
-            conn.stateUpdateHandler = { _ in }
-            conn.start(queue: .global(qos: .userInitiated))
-            Task { await self?.adoptRouter(conn) }
-        }
-        // UNTIL THIS LINE, NOTHING EVER ASKED. The cellular side has watched
-        // its own connection since #69/#92; this listener - the one thing
-        // that actually hears the router - had no equivalent. Live
-        // 2026-09-12: router inbound went silently stale for a phone
-        // contributing while also plugged into a CarPlay Ethernet adapter,
-        // with `errors` at 0 and `cellularReady` still true the whole time,
-        // because neither counter has anything to do with this listener
-        // being alive.
-        l.stateUpdateHandler = { [weak self] state in
-            Task { await self?.listenerState(state) }
-        }
-        l.start(queue: .global(qos: .userInitiated))
-        listener = l
-    }
-
-    /// How long the current router must be silent before a different source is
-    /// allowed to take its place. Long enough that a real router restart is
-    /// never blocked, short enough to recover from one that genuinely went
-    /// away. Mirrors the datapath's `epochTakeoverIdle` for the same reason.
-    private static let routerTakeoverIdle: TimeInterval = 5
-
-    /// WHO IS ALLOWED TO SPEAK TO THE RELAY.
-    ///
-    /// Two holes were open here until 2026-08-05, and both were live in the
-    /// shipped build:
-    ///
-    ///  1. OPEN RELAY. The listener binds every interface, so any host on
-    ///     whatever wifi the phone is joined to could send a datagram and have
-    ///     it forwarded over the user's CELLULAR to the home endpoint. On a
-    ///     hotel or coffee-shop network that is a stranger spending your data
-    ///     plan and delivering bytes of their choosing to your home transport.
-    ///  2. REPLY HIJACK. `routerPeer` was replaced by whatever connected most
-    ///     recently, so one datagram from anyone on the LAN redirected home's
-    ///     replies to them, mid-session.
-    ///
-    /// The relay must stay a DUMB HOP - it never parses a frame, which is what
-    /// lets the wire format change without an app release - so it cannot
-    /// authenticate what it carries. Restricting WHO may talk to it is
-    /// therefore the only layer available, and it is done here:
-    ///
-    ///  - the source must be link-local or RFC1918. The router is always on
-    ///    the same LAN; a public source is definitionally not it.
-    ///  - once a router is adopted, another source may only take over after
-    ///    `routerTakeoverIdle` of silence, so a live session cannot be stolen.
-    private func adoptRouter(_ conn: NWConnection) {
-        guard Self.isLocalEndpoint(conn.endpoint) else {
-            stats.rejectedSources += 1
-            stats.lastError = "refused a non-local source"
-            conn.cancel()
-            publish()
-            return
-        }
-        if routerPeer != nil,
-           Date().timeIntervalSince(lastRouterActivity) < Self.routerTakeoverIdle {
-            // A router is live. Do NOT let a second source displace it.
-            stats.rejectedSources += 1
-            conn.cancel()
-            publish()
-            return
-        }
-        routerPeer?.cancel()
-        routerPeer = conn
-        noteRouterActivity()
-        // Published here, once per adoption rather than per datagram: this is
-        // the first moment the app can be told the router exists at all, and
-        // the heartbeat only flushes what the last publish recorded.
-        publish()
-        receiveFromRouter(conn)
-    }
-
-    /// The ONE place inbound evidence is recorded. A UDP listener only creates
-    /// a connection because a datagram arrived from that source, so adoption
-    /// counts too - and it is recorded BEFORE the forwarding decision, so a
-    /// router that is dialling a phone whose cellular is dead still shows up as
-    /// a router that is dialling (#44).
-    private func noteRouterActivity() {
-        let now = Date()
-        lastRouterActivity = now
-        stats.lastRouterInboundAt = now
-    }
-
     /// True for link-local and RFC1918 sources - the only places the router can
     /// legitimately be. Deliberately strict: CGNAT (100.64/10) is excluded even
     /// though a carrier could hand it out, because the ROUTER is never reached
@@ -514,136 +611,12 @@ public actor CellularRelay {
         let b = addr.rawValue
         guard b.count == 4 else { return false }
         switch (b[0], b[1]) {
-        case (10, _):                       return true   // 10.0.0.0/8
-        case (192, 168):                    return true   // 192.168.0.0/16
-        case (172, 16...31):                return true   // 172.16.0.0/12
-        case (169, 254):                    return true   // 169.254.0.0/16
+        case (10, _):                       return true   // RFC1918 /8
+        case (192, 168):                    return true   // RFC1918 /16
+        case (172, 16...31):                return true   // RFC1918 /12
+        case (169, 254):                    return true   // link-local /16
         case (127, _):                      return true   // loopback, for tests
         default:                            return false
         }
-    }
-
-    private func receiveFromRouter(_ conn: NWConnection) {
-        conn.receiveMessage { [weak self] data, _, _, error in
-            guard let self else { return }
-            Task {
-                if let data, !data.isEmpty {
-                    await self.noteRouterActivity()
-                    await self.forwardToHome(data)
-                }
-                if error == nil { await self.receiveFromRouter(conn) }
-            }
-        }
-    }
-
-    // MARK: - forwarding
-
-    /// True while the relay may still spend cellular. Checked on the way UP,
-    /// which is the only direction we can actually refuse: once home has sent
-    /// something down, the bytes are already paid for.
-    private func withinBudget() -> Bool {
-        let verdict = ledger.verdict()
-        if verdict.isAllowed {
-            if stats.budgetExhausted != nil {
-                // A rollover re-opened the tap; say so rather than leaving the
-                // old message sitting there describing a state that has ended.
-                stats.budgetExhausted = nil
-                publish()
-            }
-            return true
-        }
-        if stats.budgetExhausted != verdict.reason {
-            stats.budgetExhausted = verdict.reason
-            publish()
-        }
-        return false
-    }
-
-    private func forwardToHome(_ data: Data) {
-        // THE CAP IS ENFORCED, NOT DISPLAYED. A budget that only warns is what
-        // produces a surprise bill, and the phone is the one place in this
-        // system where the data is metered and someone else pays for it.
-        guard withinBudget() else {
-            stats.budgetBlocked += 1
-            publish()
-            return
-        }
-        guard let cellular, stats.cellularReady else {
-            // Dropped on purpose rather than queued. A relay that buffers while
-            // its uplink is down delivers a burst of stale packets when it
-            // recovers, which is worse for a reordering transport than the loss.
-            stats.errors += 1
-            stats.lastError = "dropped upstream: cellular not ready"
-            publish()
-            return
-        }
-        cellular.send(content: data, completion: .contentProcessed { [weak self] error in
-            Task {
-                guard let self else { return }
-                if let error { await self.note(error: "up: \(error.localizedDescription)") }
-                else { await self.count(up: data.count) }
-            }
-        })
-    }
-
-    private func forwardToRouter(_ data: Data) {
-        guard let routerPeer else { return }
-        routerPeer.send(content: data, completion: .contentProcessed { [weak self] error in
-            Task {
-                guard let self else { return }
-                if let error { await self.note(error: "down: \(error.localizedDescription)") }
-                else { await self.count(down: data.count) }
-            }
-        })
-    }
-
-    private func count(up: Int? = nil, down: Int? = nil) {
-        if let up { stats.upDatagrams += 1; stats.upBytes += up }
-        if let down { stats.downDatagrams += 1; stats.downBytes += down }
-        // BOTH directions count against the cap. The carrier bills for the
-        // download too, and on a phone that is the larger half - metering only
-        // what we sent would undercount a bonded session by most of its volume.
-        ledger.record(bytes: UInt64((up ?? 0) + (down ?? 0)))
-        publish()
-    }
-
-    /// Exposed for the UI and for tests: how much of the cap is spent.
-    public func budgetLedger() -> BudgetLedger { ledger }
-
-    // MARK: - test seams
-    //
-    // The socket paths cannot be driven off-device, and the gate is only
-    // meaningful if it can be shown to REFUSE. These drive the REAL upstream
-    // path, so a missing guard shows up as a datagram that was forwarded
-    // rather than as a policy quietly disagreeing with itself.
-
-    public func testSpend(bytes: Int) { ledger.record(bytes: UInt64(bytes)) }
-
-    public func testForwardUpstream(_ data: Data) { forwardToHome(data) }
-
-    /// `NWListener.State` itself needs no device - it is a plain enum, not a
-    /// live socket - so this drives `listenerState(_:)` directly rather than
-    /// standing up a real listener, the same way `testForwardUpstream` drives
-    /// the forwarding path without a real socket underneath it.
-    public func testListenerState(_ state: NWListener.State) { listenerState(state) }
-
-    /// Drives the actual restart `retryListenerIfStillStuck` performs, once,
-    /// without waiting the real `cellularWaitingTimeout` for the generation
-    /// gate to allow it - that gate is `CellularWaitingRetry`'s own job and
-    /// is already fully covered by `CellularWaitingRetryTests`. This proves
-    /// only what `restartListener()` itself does: increments the counter
-    /// exactly once and attempts a fresh bind, regardless of whether that
-    /// bind succeeds in whatever environment the test runs in.
-    public func testRestartListener() { restartListener() }
-
-    private func note(error: String) {
-        stats.errors += 1
-        stats.lastError = error
-        publish()
-    }
-
-    private func publish() {
-        let snapshot = stats
-        onChange?(snapshot)
     }
 }

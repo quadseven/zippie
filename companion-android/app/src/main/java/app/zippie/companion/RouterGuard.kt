@@ -42,23 +42,41 @@ class RouterGuard(
     var peer: InetSocketAddress? = null
         private set
 
+    @Volatile
     private var lastActivityMs = 0L
 
     @Volatile
     var rejected: Long = 0L
         private set
 
-    @Synchronized
     fun accept(
         address: InetAddress,
         port: Int,
         nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val current = peer
+        if (current != null && current.port == port && current.address == address) {
+            lastActivityMs = nowMs
+            return true
+        }
+        return acceptSlow(address, port, nowMs)
+    }
+
+    @Synchronized
+    private fun acceptSlow(
+        address: InetAddress,
+        port: Int,
+        nowMs: Long,
     ): Boolean {
         if (!isPlausibleRouter(address)) {
             rejected++
             return false
         }
         val current = peer
+        if (current != null && current.port == port && current.address == address) {
+            lastActivityMs = nowMs
+            return true
+        }
         if (current != null && current.address != address &&
             nowMs - lastActivityMs < takeoverIdleMs
         ) {

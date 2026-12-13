@@ -127,8 +127,15 @@ class RelayService : Service() {
     private val downDroppedNoSocket = AtomicLong()
     private val downDroppedSendError = AtomicLong()
 
-    private var lastNoteAtMs = 0L
-    private var lastNoteText: String? = null
+    private val dropNoteLimiter = DropNoteRateLimiter(
+        renoteMs = RENOTE_MS,
+        onErrorCounted = { errors.incrementAndGet() },
+        onRecordLastError = { lastError = it },
+        onEmit = { message ->
+            Log.w(TAG, message)
+            publish()
+        },
+    )
 
     @Volatile private var lastError: String? = null
     @Volatile private var budgetExhausted: String? = null
@@ -657,16 +664,18 @@ class RelayService : Service() {
 
     private fun pumpUp() {
         val buffer = ByteArray(MAX_DATAGRAM)
+        val rxPacket = DatagramPacket(buffer, buffer.size)
+        val txPacket = DatagramPacket(buffer, 0)
         while (running) {
             val lan = lanSocket ?: break
-            val packet = DatagramPacket(buffer, buffer.size)
+            rxPacket.setData(buffer, 0, buffer.size)
             try {
-                lan.receive(packet)
+                lan.receive(rxPacket)
             } catch (e: Exception) {
-                if (running) note("upstream receive: ${e.message}")
+                if (running) noteRateLimited("upstream receive: ${e.message}")
                 continue
             }
-            if (!guard.accept(packet.address, packet.port)) continue
+            if (!guard.accept(rxPacket.address, rxPacket.port)) continue
 
             // THE ONE PLACE INBOUND EVIDENCE IS RECORDED, and BEFORE the
             // forwarding decision below - so a router dialling a phone whose
@@ -691,33 +700,37 @@ class RelayService : Service() {
                 // Dropped rather than queued. A relay that buffers while its
                 // uplink is down delivers a burst of stale packets when it
                 // recovers, which is worse for a reordering transport than loss.
-                note("dropped upstream: cellular not ready")
+                noteRateLimited("dropped upstream: cellular not ready")
                 continue
             }
             try {
-                cell.send(DatagramPacket(buffer, packet.length, home))
+                txPacket.setData(buffer, 0, rxPacket.length)
+                txPacket.socketAddress = home
+                cell.send(txPacket)
                 upDatagrams.incrementAndGet()
-                upBytes.addAndGet(packet.length.toLong())
+                upBytes.addAndGet(rxPacket.length.toLong())
                 // BOTH directions count against the cap. The carrier bills for
                 // the download too, and on a phone that is the larger half.
-                ledger.record(packet.length.toLong())
+                ledger.record(rxPacket.length.toLong())
             } catch (e: Exception) {
-                note("up: ${e.message}")
+                noteRateLimited("up: ${e.message}")
             }
         }
     }
 
     private fun pumpDown() {
         val buffer = ByteArray(MAX_DATAGRAM)
+        val rxPacket = DatagramPacket(buffer, buffer.size)
+        val txPacket = DatagramPacket(buffer, 0)
         while (running) {
             val cell = cellularGate.awaitSocket() ?: break
-            val packet = DatagramPacket(buffer, buffer.size)
+            rxPacket.setData(buffer, 0, buffer.size)
             try {
-                cell.receive(packet)
+                cell.receive(rxPacket)
             } catch (e: Exception) {
                 // Expected when the socket is swapped out under us; the next
                 // iteration picks up the replacement.
-                if (running && cellSocket === cell) note("downstream receive: ${e.message}")
+                if (running && cellSocket === cell) noteRateLimited("downstream receive: ${e.message}")
                 continue
             }
             // THE TWO SILENT DROPS (#186).
@@ -745,13 +758,15 @@ class RelayService : Service() {
                 continue
             }
             try {
-                lan.send(DatagramPacket(buffer, packet.length, peer.address, peer.port))
+                txPacket.setData(buffer, 0, rxPacket.length)
+                txPacket.socketAddress = peer
+                lan.send(txPacket)
                 downDatagrams.incrementAndGet()
-                downBytes.addAndGet(packet.length.toLong())
-                ledger.record(packet.length.toLong())
+                downBytes.addAndGet(rxPacket.length.toLong())
+                ledger.record(rxPacket.length.toLong())
             } catch (e: Exception) {
                 downDroppedSendError.incrementAndGet()
-                note("down: ${e.message}")
+                noteRateLimited("down: ${e.message}")
             }
         }
     }
@@ -789,6 +804,10 @@ class RelayService : Service() {
         thread(name = "zippie-relay-heartbeat") {
             var sinceSaveMs = 0L
             while (running) {
+                // Refresh battery-exemption status only on the heartbeat thread
+                // so packet threads calling publish() never invoke PowerManager
+                // Binder IPC.
+                batteryExemptionCache.get()
                 publish()
                 sinceSaveMs += RelayReport.HEARTBEAT_MS
                 if (sinceSaveMs >= LEDGER_SAVE_INTERVAL_MS) {
@@ -814,23 +833,13 @@ class RelayService : Service() {
     /**
      * note() for something that can happen on EVERY datagram.
      *
-     * The downstream drops live in the packet loop, so an unconditional note()
-     * there would call publish() thousands of times a second and bury the very
-     * signal it is reporting. This keeps the first occurrence and then at most
-     * one per RENOTE_MS, which is what makes "it started at 03:47 and never
-     * stopped" readable.
+     * Packet-loop errors can fire thousands of times a second during a cellular
+     * outage or socket fault, so an unconditional note() would bury the signal
+     * in logs and status publishes. This counts every error while emitting at
+     * most one Log.w + publish() per RENOTE_MS.
      */
-    @Synchronized
     private fun noteRateLimited(message: String) {
-        val now = System.currentTimeMillis()
-        if (message == lastNoteText && now - lastNoteAtMs < RENOTE_MS) {
-            errors.incrementAndGet()
-            lastError = message
-            return
-        }
-        lastNoteText = message
-        lastNoteAtMs = now
-        note(message)
+        dropNoteLimiter.record(message)
     }
 
     private fun fail(message: String) {
@@ -889,7 +898,7 @@ class RelayService : Service() {
             carrier = carrier,
             announce = announceState,
             lastRouterInboundAtMs = lastRouterInboundAtMs,
-            ignoringBatteryOptimizations = batteryExemptionCache.get(),
+            ignoringBatteryOptimizations = batteryExemptionCache.cachedValue(),
         )
     }
 
@@ -1085,4 +1094,37 @@ class RelayService : Service() {
         restrictionsReceiver = null
     }
 
+}
+
+/**
+ * Rate-limits repeating packet-loop error notifications (`Log.w` + `publish`)
+ * to at most once per [renoteMs] while still counting every error and updating
+ * `lastError`.
+ */
+internal class DropNoteRateLimiter(
+    private val renoteMs: Long = DEFAULT_RENOTE_MS,
+    private val onErrorCounted: () -> Unit,
+    private val onRecordLastError: (String) -> Unit,
+    private val onEmit: (String) -> Unit,
+) {
+    private var lastNoteAtMs: Long = 0L
+    private var lastNoteText: String? = null
+
+    @Synchronized
+    fun record(message: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        onErrorCounted()
+        onRecordLastError(message)
+        val elapsed = nowMs - lastNoteAtMs
+        if (message == lastNoteText && elapsed >= 0L && elapsed < renoteMs) {
+            return false
+        }
+        lastNoteText = message
+        lastNoteAtMs = nowMs
+        onEmit(message)
+        return true
+    }
+
+    companion object {
+        const val DEFAULT_RENOTE_MS: Long = 30_000L
+    }
 }

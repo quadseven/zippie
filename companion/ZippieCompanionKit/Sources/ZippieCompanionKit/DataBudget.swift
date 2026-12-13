@@ -74,6 +74,25 @@ public struct BudgetLedger: Sendable, Equatable, Codable {
     public private(set) var dayStamp: Int
     public private(set) var monthStamp: Int
 
+    /// Cached reference-date bounds for the current day and month so steady-state
+    /// packets compare two Doubles instead of running Calendar.dateComponents.
+    private var dayStart: TimeInterval?
+    private var nextDayBoundary: TimeInterval?
+    private var monthStart: TimeInterval?
+    private var nextMonthBoundary: TimeInterval?
+    private var cachedCalendar: Calendar?
+
+    internal var cachedNextDayBoundary: TimeInterval? { nextDayBoundary }
+    internal var cachedNextMonthBoundary: TimeInterval? { nextMonthBoundary }
+
+    private enum CodingKeys: String, CodingKey {
+        case budget
+        case dayUsed
+        case monthUsed
+        case dayStamp
+        case monthStamp
+    }
+
     public init(budget: DataBudget = .unlimited, now: Date = Date(),
                 calendar: Calendar = .current) {
         self.budget = budget
@@ -81,6 +100,15 @@ public struct BudgetLedger: Sendable, Equatable, Codable {
         self.monthUsed = 0
         self.dayStamp = Self.dayIndex(now, calendar)
         self.monthStamp = Self.monthIndex(now, calendar)
+        cacheBoundaries(for: now, calendar: calendar)
+    }
+
+    public static func == (lhs: BudgetLedger, rhs: BudgetLedger) -> Bool {
+        lhs.budget == rhs.budget
+            && lhs.dayUsed == rhs.dayUsed
+            && lhs.monthUsed == rhs.monthUsed
+            && lhs.dayStamp == rhs.dayStamp
+            && lhs.monthStamp == rhs.monthStamp
     }
 
     static func dayIndex(_ d: Date, _ c: Calendar) -> Int {
@@ -93,9 +121,43 @@ public struct BudgetLedger: Sendable, Equatable, Codable {
         return (comps.year ?? 0) * 100 + (comps.month ?? 0)
     }
 
+    private mutating func cacheBoundaries(for now: Date, calendar: Calendar) {
+        let dayBegin = calendar.startOfDay(for: now)
+        let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayBegin)
+        let monthComps = calendar.dateComponents([.year, .month], from: now)
+        let monthBegin = calendar.date(from: monthComps)
+        let monthEnd = monthBegin.flatMap { calendar.date(byAdding: .month, value: 1, to: $0) }
+        if let dayEnd, let monthBegin, let monthEnd {
+            dayStart = dayBegin.timeIntervalSinceReferenceDate
+            nextDayBoundary = dayEnd.timeIntervalSinceReferenceDate
+            monthStart = monthBegin.timeIntervalSinceReferenceDate
+            nextMonthBoundary = monthEnd.timeIntervalSinceReferenceDate
+            cachedCalendar = calendar
+        } else {
+            dayStart = nil
+            nextDayBoundary = nil
+            monthStart = nil
+            nextMonthBoundary = nil
+            cachedCalendar = nil
+        }
+    }
+
+    private func isWithinCachedBounds(_ now: Date, calendar: Calendar) -> Bool {
+        guard let dayStart, let nextDayBoundary,
+              let monthStart, let nextMonthBoundary,
+              cachedCalendar == calendar
+        else { return false }
+        let ts = now.timeIntervalSinceReferenceDate
+        return ts >= dayStart && ts < nextDayBoundary
+            && ts >= monthStart && ts < nextMonthBoundary
+    }
+
     /// Rolls the day and month counters if the calendar has moved on.
     /// Idempotent, and safe to call on every datagram.
     public mutating func rollover(now: Date = Date(), calendar: Calendar = .current) {
+        if isWithinCachedBounds(now, calendar: calendar) {
+            return
+        }
         let d = Self.dayIndex(now, calendar)
         let m = Self.monthIndex(now, calendar)
         if d != dayStamp {
@@ -106,6 +168,7 @@ public struct BudgetLedger: Sendable, Equatable, Codable {
             monthUsed = 0
             monthStamp = m
         }
+        cacheBoundaries(for: now, calendar: calendar)
     }
 
     public mutating func record(bytes: UInt64, now: Date = Date(),
@@ -119,13 +182,21 @@ public struct BudgetLedger: Sendable, Equatable, Codable {
     }
 
     public func verdict(now: Date = Date(), calendar: Calendar = .current) -> BudgetVerdict {
+        guard budget.isConfigured else { return .allowed }
+        if isWithinCachedBounds(now, calendar: calendar) {
+            return evaluateCounters(dayUsed: dayUsed, monthUsed: monthUsed)
+        }
         var probe = self
         probe.rollover(now: now, calendar: calendar)
-        if probe.budget.monthlyBytes > 0 && probe.monthUsed >= probe.budget.monthlyBytes {
-            return .monthlyExhausted(used: probe.monthUsed, limit: probe.budget.monthlyBytes)
+        return probe.evaluateCounters(dayUsed: probe.dayUsed, monthUsed: probe.monthUsed)
+    }
+
+    private func evaluateCounters(dayUsed: UInt64, monthUsed: UInt64) -> BudgetVerdict {
+        if budget.monthlyBytes > 0 && monthUsed >= budget.monthlyBytes {
+            return .monthlyExhausted(used: monthUsed, limit: budget.monthlyBytes)
         }
-        if probe.budget.dailyBytes > 0 && probe.dayUsed >= probe.budget.dailyBytes {
-            return .dailyExhausted(used: probe.dayUsed, limit: probe.budget.dailyBytes)
+        if budget.dailyBytes > 0 && dayUsed >= budget.dailyBytes {
+            return .dailyExhausted(used: dayUsed, limit: budget.dailyBytes)
         }
         return .allowed
     }
