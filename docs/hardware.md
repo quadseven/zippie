@@ -2,31 +2,41 @@
 
 ## Recommended travel topology
 
+Primary setup (GL-MT3000 does double duty as both bond client and LAN Wi-Fi AP):
+
 ```
-[Starlink dish/router] --Wi-Fi--> \
-[T-Mobile phone hotspot] --Wi-Fi--> +--> [ Zippie client ] --LAN--> [ UniFi UTR ] --Wi-Fi--> laptops/phones
-[Verizon phone hotspot] --Wi-Fi--> /         Pi 5 or MT3000
+[Starlink dish/router]    --WAN/Wi-Fi--> \
+[T-Mobile phone hotspot]  --Wi-Fi------> +--> [ GL-MT3000 (Zippie agent + LAN AP) ] --LAN/Wi-Fi--> laptops/phones
+[Verizon phone hotspot]   --Wi-Fi------> /
 ```
 
-### Raspberry Pi 5 (best Zippie client)
+Alternative high-throughput or 3+ Wi-Fi WAN setup (Raspberry Pi 5 bond client with direct Ethernet or a generic AP on `eth0`):
+
+```
+[Starlink / phone hotspots] --Wi-Fi/USB--> [ Raspberry Pi 5 (Zippie agent) ] --eth0 LAN--> laptop or generic AP
+```
+
+See [laptop-bonding-guide.md](laptop-bonding-guide.md) for the end-to-end laptop connection flow.
+
+### GL.iNet GL-MT3000 (Beryl AX — primary travel router)
+
+- Pocketable, Wi-Fi 6, dual-duty bond client and LAN Wi-Fi AP
+- Multi-WAN via Ethernet WAN, USB tether, Companion phone relays, and up to two Wi-Fi stations (see the two-radio channel inheritance rule in `travel/gl-mt3000/README.md`)
+- Run Zippie agent via OpenWrt packages / scripts in `travel/gl-mt3000/` or clean OpenWrt 24.10.8 in `docs/rebuild-from-clean-openwrt.md`
+- If CPU-bound on WireGuard at high rates, prefer Pi 5 for the bond and use MT3000 as AP only
+
+### Raspberry Pi 5 (alternative high-throughput client)
 
 - Pi 5 8GB + official PSU + good SD or NVMe
 - Onboard Wi-Fi for one path (e.g. Starlink)
 - USB Wi-Fi adapters for T-Mobile + Verizon hotspots (prefer chipsets with good Linux AP/client support: MT76, ATH9K/10K, RTL8821/8832 — avoid flaky RTL8152-class Wi-Fi)
 - Optional: USB Ethernet for a wired modem/hotspot
+- Share `eth0` (`10.50.0.1/24`) directly to a laptop or to a generic AP (see `travel/rpi/README.md`)
 
-### GL.iNet GL-MT3000 (Beryl AX)
+### UniFi UTR (retired)
 
-- Pocketable, Wi-Fi 6, solid OpenWrt-based UI
-- Great as travel router with multi-WAN (repeater + tether + ethernet)
-- Run Zippie agent via OpenWrt packages / scripts in `travel/gl-mt3000/`
-- If CPU-bound on WireGuard at high rates, prefer Pi 5 for the bond and use MT3000 as AP only
-
-### UniFi UTR
-
-- Acts as the **familiar UniFi network** while away
-- WAN port → Zippie client LAN (DHCP from Pi/MT3000)
-- Optional: site-to-site back to home UniFi for true "I'm on my LAN"
+- **Retired:** The UniFi UTR was dropped as a travel target because it cannot emit 2.4 GHz and 5 GHz simultaneously (see `travel/gl-mt3000/README.md` and `travel/unifi-utr/README.md`).
+- Do not buy or configure a UniFi UTR for new setups. Use the GL-MT3000 built-in LAN/Wi-Fi AP, or connect laptops directly to a Raspberry Pi `eth0` LAN / generic AP.
 
 ## Home
 

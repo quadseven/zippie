@@ -1,6 +1,17 @@
-# UniFi UTR — "be at home" while bonded
+# UniFi UTR (Retired) — historical travel LAN notes
 
-The UTR is the **user-facing LAN**. Zippie is the **WAN engine**.
+> **Retired:** The UniFi UTR is no longer an active or supported travel target.
+> It was dropped because it cannot emit 2.4 GHz and 5 GHz simultaneously (see
+> [README.md](../../README.md#status) and
+> [travel/gl-mt3000/README.md](../gl-mt3000/README.md)).
+>
+> For new setups, use the **GL-MT3000** as both bond client and LAN Wi-Fi AP,
+> or connect laptops directly to a Raspberry Pi `eth0` shared LAN / generic AP.
+> Follow [docs/laptop-bonding-guide.md](../../docs/laptop-bonding-guide.md).
+
+The historical notes below are kept for reference only.
+
+The UTR was the **user-facing LAN** while Zippie acted as the **WAN engine**.
 
 ## Topology
 

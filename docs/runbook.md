@@ -35,11 +35,17 @@ sudo zippie-home add-client travel-pi | tee travel-pi.client.json
 4. `zippie status` — expect paths to come up as you join networks.
 5. From Pi: `curl https://ifconfig.me` should show **home public IP**.
 
-## Day 0 — UTR
+## Day 0 — connect a laptop and verify
 
-1. Pi `eth0` shared LAN `10.50.0.1/24`.
-2. UTR WAN → Pi eth0.
-3. Join UTR Wi-Fi; `curl ifconfig.me` = home IP.
+1. **GL-MT3000 (primary):** Join the router's LAN Ethernet or Wi-Fi AP (enable
+   the LAN AP first if running stock OpenWrt 24.10.8; see
+   [laptop-bonding-guide.md](laptop-bonding-guide.md)).
+2. **Raspberry Pi (alternative):** Configure Pi `eth0` as a shared LAN
+   (`10.50.0.1/24`, see [travel/rpi/README.md](../travel/rpi/README.md)) and
+   plug your laptop or a generic AP into `eth0`.
+3. From the laptop, run `curl https://ifconfig.me` and confirm it returns your
+   **home public IP**, then confirm carrying legs with `zippie status` or
+   `/api/status`. (The UniFi UTR previously documented here is retired.)
 
 ## Before you rely on this (read first)
 
