@@ -6,7 +6,7 @@
 2. Install:
 
 ```bash
-git clone git@github.com:quadseven/zippie.git && cd zippie
+git clone https://github.com/quadseven/zippie.git && cd zippie
 sudo ./scripts/install-home.sh
 sudo zippie-home init --public-endpoint YOUR_DDNS_HOSTNAME
 sudo zippie-home up
@@ -14,25 +14,39 @@ sudo systemctl enable --now zippie-home
 ```
 
 3. On UniFi / gateway: forward UDP **51820–51823** → `bond-home` LAN IP.
-4. Confirm from a phone on LTE (not home Wi-Fi):
+4. After starting the travel client on an off-home link (such as a phone hotspot,
+   not home Wi-Fi), confirm WireGuard handshakes on both the home server and
+   travel host (WireGuard silently drops unauthenticated UDP probes, so check
+   handshakes directly):
 
 ```bash
-nc -vzu YOUR_DDNS_HOSTNAME 51820
+sudo wg show
 ```
 
-5. Provision travel client:
+5. Provision a travel client bundle:
 
 ```bash
 sudo zippie-home add-client travel-pi | tee travel-pi.client.json
-# copy travel-pi.client.json to the Pi (USB stick / scp)
+# OpenWrt: deploy via scripts/deploy-openwrt.sh (dropbear has no SFTP)
+# Raspberry Pi: copy travel-pi.client.json to the Pi (scp / USB stick)
 ```
 
-## Day 0 — travel Pi
+## Day 0 — travel router (OpenWrt / GL-MT3000, primary)
 
-1. Flash Pi OS, boot, SSH in.
-2. Install agent, import bundle, edit SSIDs + Wi-Fi secrets.
+1. Run `scripts/deploy-openwrt.sh` from your workstation to deploy the agent,
+   config, and `/etc/init.d/zippie` over SSH (dropbear has no SFTP).
+2. Confirm the service is running: `ssh root@<router> '/etc/init.d/zippie status'`
+   and `ssh root@<router> 'zippie status'`.
+3. Inspect Wi-Fi associations with `iwinfo` and agent logs with `logread -e zippie`.
+4. From the router (or a LAN client): `curl https://ifconfig.me` should show
+   **home public IP**.
+
+## Day 0 — travel Pi (Raspberry Pi, optional)
+
+1. Flash Pi OS, boot, SSH in, and copy `travel-pi.client.json` via `scp` (or USB stick).
+2. Install the agent (`sudo ./scripts/install-travel.sh`), run `sudo zippie import ./travel-pi.client.json`, and edit SSIDs + Wi-Fi secrets.
 3. `sudo systemctl enable --now zippie`
-4. `zippie status` — expect paths to come up as you join networks.
+4. `zippie status` — expect paths to come up as you join networks (check Wi-Fi with `nmcli dev wifi` and logs with `journalctl -u zippie -f`).
 5. From Pi: `curl https://ifconfig.me` should show **home public IP**.
 
 ## Day 0 — connect a laptop and verify
@@ -49,18 +63,29 @@ sudo zippie-home add-client travel-pi | tee travel-pi.client.json
 
 ## Before you rely on this (read first)
 
-The agent is **not enabled at boot**, deliberately. As of 2026-07-28 it makes
-plain WAN failover *worse*: its metric-1 route outranks the physical WANs and
-survives ~7-22s after the link beneath it dies, while a healthy WAN sits
-ignored at metric 20/30. The kernel alone fails over in under a second.
+On OpenWrt, `scripts/deploy-openwrt.sh` **enables `zippie` at boot**
+(`/etc/init.d/zippie enable` and `/etc/rc.d/S*zippie`) so a cold-booted router
+brings the bond back unattended. If you need to disable boot startup before
+rebooting with a suspect config, create the persistent safe-mode marker
+`/etc/zippie/safe-mode` (checked by `travel/gl-mt3000/zippie.init`):
 
-So: start it when you want bonding and a single home-exit IP, stop it when you
-are moving between networks, until the interface-address-loss fix lands.
+```bash
+ssh root@<router> 'touch /etc/zippie/safe-mode'
+# Later, remove it and start the service to resume the bond:
+ssh root@<router> 'rm -f /etc/zippie/safe-mode && /etc/init.d/zippie start'
+```
+
+To start or stop the service manually on OpenWrt:
 
 ```bash
 ssh root@<router> '/etc/init.d/zippie start'
-ssh root@<router> 'zippie down; /etc/init.d/zippie stop'
+ssh root@<router> '(/etc/init.d/zippie stop) >/dev/null 2>&1 &'
 ```
+
+`travel/gl-mt3000/zippie.init` runs bounded `zippie down` teardown internally
+inside `stop_service()`, so do not chain `zippie down` in front of it. Stopping
+`zippie` over an active bonded SSH session drops SSH as the tunnel tears down,
+so backgrounding `/etc/init.d/zippie stop` lets teardown finish cleanly.
 
 Do NOT test from home -- the tunnel endpoint IS home, so a router on home WiFi
 hairpins and tier 1 can never handshake. Use a phone hotspot.
@@ -115,15 +140,29 @@ Verified on the travel router 2026-08-19: `kernel.sysrq = 1`, `/proc/sysrq-trigg
 
 | Symptom | Check |
 |---|---|
-| No paths up | `nmcli dev wifi`, secrets, RF kill |
+| No paths up | OpenWrt: `iwinfo`, `/etc/zippie/wifi-secrets.json`; Raspberry Pi: `nmcli dev wifi`, secrets, `rfkill` |
 | Paths up, wrong public IP | default route / AllowedIPs; `ip route` |
 | Flapping | raise `failover_*` thresholds; sticky primary |
 | One path never used | weight 0? state degraded? `zippie status` |
-| Home unreachable | port forward, DDNS, home power, `wg show` on home |
+| Home unreachable | port forward, DDNS, home power, `wg show` on home and travel hosts |
+
+### OpenWrt (GL-MT3000)
 
 ```bash
-journalctl -u zippie -f
-journalctl -u zippie-home -f
+logread -e zippie -f
+iwinfo
+/etc/init.d/zippie status
+wg show
+ip route
+cat /run/zippie/status.json
+```
+
+### Raspberry Pi and home server (systemd)
+
+```bash
+journalctl -u zippie -f        # travel Pi
+journalctl -u zippie-home -f   # home server
+nmcli dev wifi                 # travel Pi
 sudo wg show
 ip route
 cat /run/zippie/status.json | jq .
