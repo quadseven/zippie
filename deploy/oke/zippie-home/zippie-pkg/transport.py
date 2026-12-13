@@ -440,6 +440,7 @@ PEER_SILENT_S = 30.0
 # six seconds stand a path down even if it still sends frames upstream.
 HOME_PROBE_INTERVAL_S = 2.0
 HOME_STANDDOWN_S = 6.0
+HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
 
 # WireGuard's public wire format leaves its message type and total length
 # visible. That is enough to separate its own handshakes and empty transport
@@ -984,6 +985,11 @@ class Transport:
         """
         return pack_auth(frame, self._identity, self._auth)
 
+    def _should_skip_home_probe(self, path_id: int) -> bool:
+        return self._home_downstream and (
+            path_id not in self._link_rx_bytes or not self._heard_recently(path_id)
+        )
+
     def send_keepalives(self) -> None:
         """Probe every link, including the ones currently marked unhealthy.
 
@@ -995,8 +1001,8 @@ class Transport:
         paths = self._links if self._home_downstream else self._socks
         for path_id in list(paths):
             # Home's path 0 starts with the listen address as a placeholder.
-            # Probe only paths that have actually sent a frame upstream.
-            if self._home_downstream and path_id not in self._link_rx_bytes:
+            # Probe only paths that have recently sent a frame upstream.
+            if self._should_skip_home_probe(path_id):
                 continue
             with self._adaptive_lock:
                 self._ka_probe += 1
@@ -1514,8 +1520,33 @@ class Transport:
             self.reassembler.reset_stream()
             self._reset_gap_tracking()
             self._peer_rtt.clear()
+            keep_probe = (path_id, frame.seq) if answered and path_id is not None else None
+            self._reset_probe_state_for_epoch(keep_probe)
         self._peer_epoch = frame.epoch
         return True
+
+    def _reset_probe_state_for_epoch(self, keep_probe: tuple[int, int] | None = None) -> None:
+        """Clear stale outstanding probes and adaptive evidence on peer restart.
+
+        When a keepalive reply itself triggered epoch adoption, preserve only
+        that matched probe so `_note_keepalive_reply` still records its RTT.
+        """
+        with self._adaptive_lock:
+            preserved: float | None = None
+            if keep_probe is not None:
+                keep_path, keep_seq = keep_probe
+                preserved = self._ka_sent.get(keep_path, {}).get(keep_seq)
+            affected = (
+                set(self._ka_sent)
+                | set(self._adaptive_ka)
+                | set(self._adaptive_pending)
+                | set(self._links)
+            )
+            self._ka_sent.clear()
+            for pid in affected:
+                self._clear_adaptive_evidence(pid)
+            if keep_probe is not None and preserved is not None:
+                self._ka_sent[keep_probe[0]] = {keep_probe[1]: preserved}
 
     def _credit_leg(self, path_id: int, wire_len: int) -> None:
         """Owns the decision "this leg round-trips". Sits after the gate
@@ -1767,6 +1798,9 @@ class Transport:
         if link is None or link.remote == addr:
             return
         self._links[path_id] = replace(link, remote=addr)
+        with self._adaptive_lock:
+            self._ka_sent.pop(path_id, None)
+            self._clear_adaptive_evidence(path_id)
         log.debug("link %s roamed to %s", link.name, addr)
 
     def _deliver_to_wireguard(self, payloads: list[bytes]) -> None:
@@ -1788,15 +1822,29 @@ class Transport:
 
     # ---- the loop --------------------------------------------------------
 
+    def _tick_home_downstream(self) -> None:
+        if self._clock() - self._last_home_probe_at >= HOME_PROBE_INTERVAL_S:
+            self.send_keepalives()
+            self._last_home_probe_at = self._clock()
+        for path_id in list(self._links):
+            age = self.link_rx_age_s(path_id)
+            if (
+                path_id != 0
+                and path_id not in self._socks
+                and age is not None
+                and age >= HOME_LINK_PRUNE_S
+            ):
+                self.remove_link(path_id)
+                self.forget_link(path_id)
+                self._peer_rtt.pop(path_id, None)
+                continue
+            if not self._heard_recently(path_id) or self._home_probe_overdue(path_id):
+                self.set_link_health(path_id, False)
+
     def tick(self) -> None:
         """Time-driven work: release stalled reorder gaps, send due NACKs."""
         if self._home_downstream:
-            if self._clock() - self._last_home_probe_at >= HOME_PROBE_INTERVAL_S:
-                self.send_keepalives()
-                self._last_home_probe_at = self._clock()
-            for path_id in self._links:
-                if not self._heard_recently(path_id) or self._home_probe_overdue(path_id):
-                    self.set_link_health(path_id, False)
+            self._tick_home_downstream()
         now = self._clock()
         if now - self._last_duplicate_loss_sample >= 2.0:
             self._last_duplicate_loss_sample = now

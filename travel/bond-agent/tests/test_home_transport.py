@@ -617,3 +617,143 @@ def test_only_a_reply_to_an_outstanding_probe_claims_a_restart():
         assert t._peer_epoch == 99
     finally:
         t.close()
+
+
+def _establish_answered_home_leg(home, sent, path_id, addr, epoch):
+    """Bring up a home logical leg and answer one home probe on it."""
+    upstream = Frame(
+        seq=1,
+        path_id=path_id,
+        payload=struct.pack("!H", 40),
+        flags=FLAG_KEEPALIVE,
+        epoch=epoch,
+    )
+    home._on_link_data(upstream.pack(), path_id=0, addr=addr)
+    sent.clear()
+    home.send_keepalives()
+    probe = _keepalive_probes(sent, addr)[-1]
+    reply = Frame(
+        seq=probe.seq,
+        path_id=path_id,
+        payload=b"",
+        flags=FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY,
+        epoch=epoch,
+    )
+    home._on_link_data(reply.pack(), path_id=0, addr=addr)
+
+
+def _drive_home_probe_outage(home, now, steps):
+    """Advance fake clock in 2 s steps without upstream frames so probes go overdue."""
+    for _ in range(steps):
+        now[0] += 2.0
+        home.tick()
+
+
+def _assert_immediate_downstream_delivery(home, sent, expected_addr):
+    sent.clear()
+    assert home.send_payload(b"reply") == 1
+    assert sent[0][1] == expected_addr
+    assert home.stats.no_path == 0
+
+
+def _verify_epoch_adoption_recovery(initial_addr, restart_addr):
+    home, sockets = _fake_home()
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    try:
+        _establish_answered_home_leg(home, sockets[1].sent, 3, initial_addr, epoch=10)
+        _drive_home_probe_outage(home, now, 4)
+        assert home._home_probe_overdue(3)
+
+        restarted = Frame(seq=1, path_id=3, payload=b"wg-handshake", flags=0, epoch=11)
+        home._on_link_data(restarted.pack(), path_id=0, addr=restart_addr)
+        assert not home._home_probe_overdue(3)
+        _assert_immediate_downstream_delivery(home, sockets[1].sent, restart_addr)
+    finally:
+        home.close()
+
+
+def test_home_roam_clears_stale_probe_state_after_outage():
+    """NAT rebinding after a >= 6 s outage clears stale probes and restores health immediately."""
+    home, sockets = _fake_home()
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    old_addr = ("198.51.100.10", 40003)
+    new_addr = ("203.0.113.20", 41003)
+    try:
+        _establish_answered_home_leg(home, sockets[1].sent, 3, old_addr, epoch=10)
+        _drive_home_probe_outage(home, now, 4)
+        assert home._home_probe_overdue(3)
+
+        roamed = Frame(seq=2, path_id=3, payload=b"wg-data", flags=0, epoch=10)
+        home._on_link_data(roamed.pack(), path_id=0, addr=new_addr)
+        assert not home._home_probe_overdue(3)
+        _assert_immediate_downstream_delivery(home, sockets[1].sent, new_addr)
+    finally:
+        home.close()
+
+
+def test_home_epoch_adoption_clears_stale_probe_state():
+    """Peer restart after an outage clears stale probes on both same and new NAT addresses."""
+    same_addr = ("198.51.100.10", 40003)
+    new_addr = ("203.0.113.20", 41003)
+    _verify_epoch_adoption_recovery(same_addr, same_addr)
+    _verify_epoch_adoption_recovery(same_addr, new_addr)
+
+
+def _assert_path_pruned(home, path_id):
+    assert path_id not in home._links
+    assert path_id not in home.scheduler._paths
+    assert path_id not in home._ka_sent
+    assert path_id not in home._ka_loss
+    assert path_id not in home._peer_rtt
+
+
+def _keep_home_leg_active(home, sent, path_id, addr, seq, epoch):
+    keepalive = Frame(seq=seq, path_id=path_id, payload=b"", flags=FLAG_KEEPALIVE, epoch=epoch)
+    home._on_link_data(keepalive.pack(), path_id=0, addr=addr)
+    sent.clear()
+    home.tick()
+    probes = _keepalive_probes(sent, addr)
+    if probes:
+        reply = Frame(
+            seq=probes[-1].seq,
+            path_id=path_id,
+            payload=b"",
+            flags=FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY,
+            epoch=epoch,
+        )
+        home._on_link_data(reply.pack(), path_id=0, addr=addr)
+
+
+def test_home_prunes_silent_retired_logical_links():
+    """Silent logical links are skipped in probes, pruned after 60 s, and recreate on return."""
+    home, sockets = _fake_home()
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    retired_addr = ("198.51.100.10", 40003)
+    active_addr = ("198.51.100.11", 40007)
+    returned_addr = ("203.0.113.30", 42003)
+    try:
+        _establish_answered_home_leg(home, sockets[1].sent, 3, retired_addr, epoch=10)
+        _establish_answered_home_leg(home, sockets[1].sent, 7, active_addr, epoch=10)
+
+        for step in range(7):
+            now[0] += 10.0
+            _keep_home_leg_active(home, sockets[1].sent, 7, active_addr, step + 2, epoch=10)
+
+        _assert_path_pruned(home, 3)
+        assert 0 in home._links and 0 in home._socks
+
+        sockets[1].sent.clear()
+        home.send_keepalives()
+        assert not _keepalive_probes(sockets[1].sent, retired_addr)
+        assert _keepalive_probes(sockets[1].sent, active_addr)
+
+        returned = Frame(seq=99, path_id=3, payload=b"back", flags=0, epoch=10)
+        home._on_link_data(returned.pack(), path_id=0, addr=returned_addr)
+        assert 3 in home._links
+        assert home._links[3].remote == returned_addr
+        _assert_downstream_targets(home, sockets[1].sent, {active_addr, returned_addr})
+    finally:
+        home.close()
