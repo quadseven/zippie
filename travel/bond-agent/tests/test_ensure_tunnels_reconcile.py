@@ -328,7 +328,7 @@ def test_complete_control_tick_uses_the_memory_tunnel_adapter(tmp_path, monkeypa
         "_sync_bootstrap_probe",
         "write_status_file",
     ):
-        monkeypatch.setattr(agent, name, lambda name=name: stages.append(name))
+        monkeypatch.setattr(agent, name, lambda *args, name=name: stages.append(name))
     monkeypatch.setattr(agent._isp_name_resolver, "update", lambda paths: {})
     monkeypatch.setattr(agent.telemetry, "emit_status", lambda status: stages.append("emit_status"))
     monkeypatch.setattr(agent, "status_dict", lambda: {})
