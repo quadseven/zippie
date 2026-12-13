@@ -630,3 +630,126 @@ func TestConcurrentFECRecoveryNoDataRace(t *testing.T) {
 		t.Fatal("expected non-zero FEC recovered count")
 	}
 }
+
+func sendFrameEpoch(t *testing.T, in *net.UDPConn, epoch uint32, f Frame) {
+	t.Helper()
+	f.Epoch = epoch
+	if _, err := in.Write(f.Pack()); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+}
+
+func backdateLastGoodFrame(tr *Transport, age time.Duration) {
+	tr.rxMu.Lock()
+	tr.lastGoodFrame = time.Now().Add(-age)
+	tr.rxMu.Unlock()
+}
+
+func assertDeliveredPayloads(t *testing.T, got, want [][]byte) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("wg received %d payloads, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("payload %d mismatch: got %d bytes (%x), want %d bytes (%x)",
+				i, len(got[i]), got[i][:min(8, len(got[i]))], len(want[i]), want[i][:min(8, len(want[i]))])
+		}
+	}
+}
+
+func TestFECEpochTakeoverAfterOutageRepairsNewStream(t *testing.T) {
+	const (
+		epoch1 uint32 = 1001
+		epoch2 uint32 = 2002
+	)
+	in, wg, tr := receiverWith(t, FECConfig{GroupSize: 4})
+
+	epoch1Payloads := [][]byte{
+		bytes.Repeat([]byte{0x11}, 120),
+		bytes.Repeat([]byte{0x22}, 120),
+		bytes.Repeat([]byte{0x33}, 120),
+		bytes.Repeat([]byte{0x44}, 120),
+	}
+	for i, p := range epoch1Payloads {
+		sendFrameEpoch(t, in, epoch1, Frame{Seq: uint64(i), PathID: 0, Payload: p})
+	}
+	got1 := drainWire(t, wg, 200*time.Millisecond)
+	assertDeliveredPayloads(t, got1, [][]byte{
+		bytes.Repeat([]byte{0x11}, 120),
+		bytes.Repeat([]byte{0x22}, 120),
+		bytes.Repeat([]byte{0x33}, 120),
+		bytes.Repeat([]byte{0x44}, 120),
+	})
+
+	backdateLastGoodFrame(tr, epochTakeoverIdle+time.Second)
+
+	epoch2Payloads := [][]byte{
+		bytes.Repeat([]byte{0xaa}, 120),
+		bytes.Repeat([]byte{0xbb}, 120),
+		bytes.Repeat([]byte{0xcc}, 120),
+		bytes.Repeat([]byte{0xdd}, 120),
+	}
+	par2 := encodeGroup(t, 0, epoch2Payloads, []uint8{0})
+
+	// Restart at seq 0 under epoch 2; drop seq 3 and repair via epoch-2 parity.
+	for i := 0; i < 3; i++ {
+		sendFrameEpoch(t, in, epoch2, Frame{Seq: uint64(i), PathID: 0, Payload: epoch2Payloads[i]})
+	}
+	sendFrameEpoch(t, in, epoch2, Frame{Seq: par2.BaseSeq, PathID: 0, Flags: FlagParity, Payload: par2.Payload})
+
+	got2 := drainWire(t, wg, 300*time.Millisecond)
+	assertDeliveredPayloads(t, got2, [][]byte{
+		bytes.Repeat([]byte{0xaa}, 120),
+		bytes.Repeat([]byte{0xbb}, 120),
+		bytes.Repeat([]byte{0xcc}, 120),
+		bytes.Repeat([]byte{0xdd}, 120),
+	})
+
+	fec := tr.StatsSnapshot()["fec"].(map[string]uint64)
+	if fec["recovered"] != 1 {
+		t.Fatalf("fec.recovered = %d, want 1", fec["recovered"])
+	}
+	if fec["malformed_parity"] != 0 {
+		t.Fatalf("fec.malformed_parity = %d, want 0", fec["malformed_parity"])
+	}
+	if n := nacksSent(tr); n != 0 {
+		t.Fatalf("nacksSent = %d, want 0", n)
+	}
+}
+
+func TestFECParityFrameDoesNotTriggerEpochTakeover(t *testing.T) {
+	const (
+		epoch1 uint32 = 1001
+		epoch2 uint32 = 2002
+	)
+	in, wg, tr := receiverWith(t, FECConfig{GroupSize: 4})
+
+	sendFrameEpoch(t, in, epoch1, Frame{Seq: 0, PathID: 0, Payload: bytes.Repeat([]byte{0x11}, 64)})
+	got1 := drainWire(t, wg, 150*time.Millisecond)
+	assertDeliveredPayloads(t, got1, [][]byte{bytes.Repeat([]byte{0x11}, 64)})
+
+	backdateLastGoodFrame(tr, epochTakeoverIdle+time.Second)
+
+	par2 := encodeGroup(t, 0, [][]byte{
+		bytes.Repeat([]byte{0xaa}, 64),
+		bytes.Repeat([]byte{0xbb}, 64),
+		bytes.Repeat([]byte{0xcc}, 64),
+		bytes.Repeat([]byte{0xdd}, 64),
+	}, []uint8{0})
+	sendFrameEpoch(t, in, epoch2, Frame{Seq: par2.BaseSeq, PathID: 0, Flags: FlagParity, Payload: par2.Payload})
+
+	if got2 := drainWire(t, wg, 150*time.Millisecond); len(got2) != 0 {
+		t.Fatalf("wg received %d payloads from rejected parity frame, want 0", len(got2))
+	}
+	if unauth := tr.Stats.Unauthenticated.Load(); unauth != 1 {
+		t.Fatalf("Unauthenticated = %d, want 1", unauth)
+	}
+	tr.rxMu.Lock()
+	peerEpoch := tr.peerEpoch
+	tr.rxMu.Unlock()
+	if peerEpoch != epoch1 {
+		t.Fatalf("peerEpoch = %d, want unchanged %d", peerEpoch, epoch1)
+	}
+}
