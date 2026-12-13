@@ -1,6 +1,7 @@
 package zippie
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -139,6 +140,70 @@ func TestMissingScanDoesNotRescanWhatItAlreadySaw(t *testing.T) {
 	second := r.MissingSince(nil)
 	if len(second) != 0 {
 		t.Fatalf("already-scanned sequences were reported again: %d", len(second))
+	}
+}
+
+func TestReassemblerNextDeadlineAndIndexLifecycle(t *testing.T) {
+	now := time.Unix(1000, 0)
+	r := NewReassembler(150 * time.Millisecond)
+	r.now = func() time.Time { return now }
+
+	if _, ok := r.NextDeadline(); ok {
+		t.Fatal("empty reassembler must have no deadline")
+	}
+
+	// In-order fast path skips buf and indexes.
+	push(r, 0, "a")
+	push(r, 1, "b")
+	if _, ok := r.NextDeadline(); ok {
+		t.Fatal("in-order stream must have no deadline")
+	}
+	if len(r.arrivalQueue) != 0 || len(r.seqHeap) != 0 {
+		t.Fatalf("in-order fast path populated indexes: arrivalQueue=%d seqHeap=%d",
+			len(r.arrivalQueue), len(r.seqHeap))
+	}
+
+	// Out-of-order frames open gaps at seq 2 and seq 4.
+	t0 := now
+	push(r, 3, "d")
+	now = now.Add(30 * time.Millisecond)
+	t1 := now
+	push(r, 5, "f")
+
+	dl, ok := r.NextDeadline()
+	if !ok || !dl.Equal(t0.Add(150*time.Millisecond)) {
+		t.Fatalf("NextDeadline = (%v, %v), want (%v, true)", dl, ok, t0.Add(150*time.Millisecond))
+	}
+
+	// Filling seq 2 drains 2 and 3, leaving only seq 5 (arrived at t1).
+	got := push(r, 2, "c")
+	if len(got) != 2 || string(got[0]) != "c" || string(got[1]) != "d" {
+		t.Fatalf("filling seq 2 delivered %q, want [c d]", got)
+	}
+	dl, ok = r.NextDeadline()
+	if !ok || !dl.Equal(t1.Add(150*time.Millisecond)) {
+		t.Fatalf("NextDeadline after partial drain = (%v, %v), want (%v, true)", dl, ok, t1.Add(150*time.Millisecond))
+	}
+
+	// Filling seq 4 drains 4 and 5 and clears indexes.
+	got = push(r, 4, "e")
+	if len(got) != 2 || string(got[0]) != "e" || string(got[1]) != "f" {
+		t.Fatalf("filling seq 4 delivered %q, want [e f]", got)
+	}
+	if _, ok := r.NextDeadline(); ok {
+		t.Fatal("drained reassembler must have no deadline")
+	}
+	if len(r.arrivalQueue) != 0 || len(r.seqHeap) != 0 {
+		t.Fatalf("drained reassembler left indexes: arrivalQueue=%d seqHeap=%d",
+			len(r.arrivalQueue), len(r.seqHeap))
+	}
+
+	// ResetStream clears indexes.
+	push(r, 10, "k")
+	r.ResetStream()
+	if len(r.arrivalQueue) != 0 || len(r.seqHeap) != 0 {
+		t.Fatalf("ResetStream left indexes: arrivalQueue=%d seqHeap=%d",
+			len(r.arrivalQueue), len(r.seqHeap))
 	}
 }
 
@@ -289,6 +354,29 @@ func TestTransportTickForgetsAbandonedGapsBeforeNackDue(t *testing.T) {
 	if tr.nacks.Abandoned != 2 || tr.nacks.Pending() != 1 {
 		t.Fatalf("nacks = (abandoned=%d, pending=%d), want (2, 1)",
 			tr.nacks.Abandoned, tr.nacks.Pending())
+	}
+}
+
+func BenchmarkReassemblerTick(b *testing.B) {
+	depths := []int{0, 64, 256, 512, 2048}
+	for _, depth := range depths {
+		b.Run(fmt.Sprintf("depth=%d", depth), func(b *testing.B) {
+			now := time.Unix(1000, 0)
+			r := NewReassembler(150 * time.Millisecond)
+			r.now = func() time.Time { return now }
+			push(r, 0, "a")
+			// Leave seq 1 missing and buffer `depth` out-of-order packets.
+			for i := 0; i < depth; i++ {
+				push(r, uint64(2+i), "x")
+			}
+			now = now.Add(50 * time.Millisecond) // below 150ms deadline
+			out := make([][]byte, 0, 8)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out = r.Tick(out[:0])
+			}
+		})
 	}
 }
 
