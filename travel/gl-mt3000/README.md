@@ -297,6 +297,12 @@ ssh root@<router> 'zippie status'
 See [docs/laptop-bonding-guide.md](../../docs/laptop-bonding-guide.md) for the
 complete zero-to-verified laptop onboarding flow.
 
+## Python on the vendor firmware: the pinned runtime
+
+The vendor's current firmware ships no Python, and its frozen package feed only offers an end-of-life interpreter. `scripts/install-runtime.sh <host>` installs a standalone CPython 3.13 for aarch64 musl under `/opt/python`, with PyNaCl from pinned wheels, and points `/usr/bin/python3` at it. Every input and its sha256 are in `runtime.lock`; bump a line there and re-run. The script stages the build in RAM and runs the agent's import check and an HTTPS request before it swaps anything, and a re-run on a current router changes nothing. Measured: about 36 MB installed, and it runs on the firmware's older musl 1.1 (ssl, sqlite3, ctypes and PyNaCl all load).
+
+`scripts/deploy-openwrt.sh` skips the feed's `python3-*` packages once the pinned runtime is in place. Stock OpenWrt keeps using its own feed's Python.
+
 ## Who owns the WANs: mwan3 or the agent?
 
 **Pick one. Do not run both.** They both write default routes and both believe
