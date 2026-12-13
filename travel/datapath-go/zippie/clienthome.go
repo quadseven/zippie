@@ -179,7 +179,7 @@ func (c *ClientHome) noteReturnPath(clientID uint32, from *net.UDPAddr) {
 	if from == nil {
 		return
 	}
-	c.home.NoteSource(clientID, from.String())
+	c.home.noteSourceAddr(clientID, from)
 }
 
 // Reply frames a packet destined for a client, returning the bytes to send and
@@ -253,17 +253,12 @@ func (c *ClientHome) appendNacks(send []Datagram, t clientTick) []Datagram {
 	return send
 }
 
-// frame stamps home's epoch on f, seals it for id, and resolves where it goes.
+// frame stamps home's epoch on f, seals it for id, and attaches where it goes.
 // Both failures are counted here, so callers only decide whether to carry on.
-func (c *ClientHome) frame(id *Identity, f Frame, target string) (Datagram, error) {
-	if target == "" {
+func (c *ClientHome) frame(id *Identity, f Frame, target *net.UDPAddr) (Datagram, error) {
+	if target == nil {
 		c.bump(&c.stats.NoReturnPath)
 		return Datagram{}, ErrNoReturnPath
-	}
-	addr, err := net.ResolveUDPAddr("udp", target)
-	if err != nil {
-		c.bump(&c.stats.NoReturnPath)
-		return Datagram{}, err
 	}
 	f.Epoch = c.epoch
 	wire := f.PackAs(id)
@@ -271,7 +266,7 @@ func (c *ClientHome) frame(id *Identity, f Frame, target string) (Datagram, erro
 		c.bump(&c.stats.SealFailed)
 		return Datagram{}, ErrSealFailed
 	}
-	return Datagram{Wire: wire, To: addr}, nil
+	return Datagram{Wire: wire, To: target}, nil
 }
 
 func (c *ClientHome) Stats() ClientHomeStats {
