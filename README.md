@@ -112,6 +112,9 @@ The agent reads `/etc/zippie/zippie.toml`. Start from
 [configs/examples/zippie.toml](configs/examples/zippie.toml). Set the home
 endpoint, its UDP ports and one `[[paths]]` entry per link.
 `dashboard_host` must be set under `[agent]`; at top level it is ignored.
+To connect an iOS or Android phone as a Contributor leg, follow
+[docs/phone-setup.md](docs/phone-setup.md) to bind `dashboard_host` to the
+router LAN bridge IP and configure `<state_dir>/console_token`.
 For home-issued phone certificates, see the
 [console authorization setup](docs/architecture.md#router-console-device-authorization).
 
@@ -183,6 +186,9 @@ configs/, scripts/   samples, installers, deploy, guards
 
 - [docs/laptop-bonding-guide.md](docs/laptop-bonding-guide.md): end-to-end
   home exit, travel router, LAN AP, and laptop verification guide.
+- [docs/phone-setup.md](docs/phone-setup.md): end-to-end iOS and Android
+  Contributor-mode phone setup, LAN `dashboard_host` binding, and
+  `console_token` configuration.
 - [ARCHITECTURE.md](ARCHITECTURE.md): the system and a packet's path.
 - [DECISIONS.md](DECISIONS.md): decisions and the incidents behind them.
 - [CONTEXT.md](CONTEXT.md): the vocabulary.

@@ -3,14 +3,22 @@
 ## What it is
 
 An iOS app that makes a phone part of a bonded internet connection. Two
-directions, and the app is the only place a person can see which one is
+planned directions, and the app is the only place a person can see which one is
 happening:
 
-- **Contribute** - on the travel router's wifi, the phone lends its cellular
-  to the router's bond. Other devices in the car get faster, more reliable
-  internet because this phone is in it.
-- **Client** - anywhere else, the phone bonds its OWN wifi and cellular back
-  to the home lab (planned, #2247).
+- **Contribute (working today)** - on the travel router's wifi, the phone lends
+  its cellular to the router's bond. Other devices in the car get faster, more
+  reliable internet because this phone is in it. For end-to-end phone setup,
+  LAN `dashboard_host` binding, and `<state_dir>/console_token` configuration,
+  see [docs/phone-setup.md](../docs/phone-setup.md).
+- **Client (planned, not runnable yet)** - anywhere else, the phone is planned
+  to bond its OWN wifi and cellular back to the home lab. Standalone Client
+  mode is not functional yet and remains blocked on `#31`, `#138`, and `#2246`:
+  iOS still passes `client: nil` because nothing can mint a `ClientConfig`
+  ([docs/ios-client-mode.md](../docs/ios-client-mode.md)), Android's
+  [ZippieVpnService.kt](../companion-android/app/src/main/java/app/zippie/companion/ZippieVpnService.kt)
+  is a skeleton with no packet loop, and `zippie-clienthome` has no phone
+  client yet ([README.md](../README.md)).
 
 The bond itself is real infrastructure: a GL-MT3000 travel router running a
 per-packet datapath that sprays traffic across every available link and
