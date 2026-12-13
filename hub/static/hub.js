@@ -16,6 +16,42 @@ const STALE_AFTER_MS = 30_000;
 // handing it to whichever node takes its slot.
 const expanded = new Set();
 
+function scheduleFrame(fn) {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(fn);
+  else setTimeout(fn, 0);
+}
+
+function createAnnouncer() {
+  let lastKey = null;
+  let lastLevel = null;
+  const lastText = { polite: '', assertive: '' };
+  let pendingId = 0;
+
+  return (key, message, level) => {
+    if (key === lastKey && level === lastLevel) return false;
+    lastKey = key;
+    lastLevel = level;
+    const target = document.getElementById(level === 'assertive' ? 'live-assertive' : 'live-polite');
+    if (!target) return false;
+    const other = document.getElementById(level === 'assertive' ? 'live-polite' : 'live-assertive');
+    if (other && other.textContent) other.textContent = '';
+    const token = ++pendingId;
+    const repeat = lastText[level] === message;
+    lastText[level] = message;
+    if (repeat) {
+      target.textContent = '';
+      scheduleFrame(() => {
+        if (token === pendingId) target.textContent = message;
+      });
+    } else {
+      target.textContent = message;
+    }
+    return true;
+  };
+}
+
+const announceStatus = createAnnouncer();
+
 /** Worry, high first. The whole design is this function.
  *
  * DEGRADED-BUT-CARRYING IS NOT WORRY. Legs on this bond read degraded
@@ -75,8 +111,10 @@ function render(nodes) {
   const ordered = [...nodes].sort((a, b) => worry(a) - worry(b) || a.name.localeCompare(b.name));
   const needing = ordered.filter((n) => worry(n) < NEEDS_ATTENTION).length;
 
-  document.getElementById('headline').textContent =
-    needing === 0 ? 'All quiet' : `${needing} needing attention`;
+  const headlineText = needing === 0 ? 'All quiet' : `${needing} needing attention`;
+  document.getElementById('headline').textContent = headlineText;
+  const stateKey = needing === 0 ? 'quiet' : `needing:${needing}`;
+  announceStatus(stateKey, headlineText, 'polite');
   const degraded = ordered.filter((n) => !node_bad(n) && n.degraded).length;
   document.getElementById('subhead').textContent =
     needing > 0
@@ -269,6 +307,7 @@ async function tick() {
     document.getElementById('headline').textContent = 'Hub not answering';
     document.getElementById('subhead').textContent =
       'The hub itself could not be reached, so nothing below can be trusted.';
+    announceStatus('hub-unreachable', 'Hub not answering', 'assertive');
     return;
   }
   render((await res.json()).nodes || []);

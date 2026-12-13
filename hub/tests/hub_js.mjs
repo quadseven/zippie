@@ -132,8 +132,24 @@ function makeEl(tag) {
 }
 
 const byId = {};
-for (const id of ['headline', 'subhead', 'nodes', 'stamp']) {
+for (const id of ['headline', 'subhead', 'nodes', 'stamp', 'live-polite', 'live-assertive']) {
   byId[id] = makeEl('div');
+}
+function trackWrites(el) {
+  const writes = [];
+  let text = el.textContent;
+  Object.defineProperty(el, 'textContent', {
+    get() { return text; },
+    set(v) { text = String(v); writes.push(text); },
+  });
+  return writes;
+}
+const politeWrites = trackWrites(byId['live-polite']);
+const assertiveWrites = trackWrites(byId['live-assertive']);
+const pendingFrames = [];
+globalThis.requestAnimationFrame = (fn) => { pendingFrames.push(fn); return pendingFrames.length; };
+function flushFrames() {
+  while (pendingFrames.length) pendingFrames.shift()();
 }
 const body = makeEl('body');
 globalThis.document = {
@@ -151,10 +167,10 @@ globalThis.setInterval = () => 0;
 // scope. Rewriting it to add exports would mean testing a file that is not the
 // one the hub serves.
 const src = fs.readFileSync(SRC, 'utf8');
-const probe = '\nglobalThis.__probe = { render, expanded, worry, stateWord, legClass };\n';
+const probe = '\nglobalThis.__probe = { render, tick, expanded, worry, stateWord, legClass };\n';
 await import('data:text/javascript;base64,'
   + Buffer.from(src + probe).toString('base64'));
-const { render, expanded, worry, stateWord, legClass } = globalThis.__probe;
+const { render, tick, expanded, worry, stateWord, legClass } = globalThis.__probe;
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
 const node = (name, extra = {}) => ({
@@ -344,6 +360,80 @@ render([node('alpha'), node('beta', { unreachable: true })]);
 await settle();
 check('polls do not steal focus when activeElement is outside #nodes',
       document.activeElement === document.body, true);
+
+// -------------------------------------------------- live region announcements
+async function checkHubLiveTransitions() {
+  render([node('alpha'), node('beta')]);
+  flushFrames();
+  politeWrites.length = 0;
+  assertiveWrites.length = 0;
+
+  // Unchanged polls and routine degraded fluctuations stay silent while needing === 0.
+  render([node('alpha'), node('beta')]);
+  render([node('alpha', { degraded: true }), node('beta')]);
+  render([node('alpha', { degraded: true }), node('beta', { degraded: true })]);
+  flushFrames();
+  check('unchanged quiet polls and degraded fluctuations emit no polite writes',
+        politeWrites.slice(), []);
+  check('unchanged quiet polls and degraded fluctuations emit no assertive writes',
+        assertiveWrites.slice(), []);
+
+  // Fleet transition from All quiet to 1 needing attention announces once politely.
+  document.activeElement = document.body;
+  render([node('alpha', { unreachable: true }), node('beta')]);
+  render([node('alpha', { unreachable: true }), node('beta')]);
+  flushFrames();
+  check('transition to 1 needing attention writes one polite announcement',
+        politeWrites.slice(), ['1 needing attention']);
+  check('polite announcement does not move focus', document.activeElement === document.body, true);
+
+  // Escalation to 2 needing attention announces once politely.
+  politeWrites.length = 0;
+  render([node('alpha', { unreachable: true }), node('beta', { staleMs: 60_000 })]);
+  render([node('alpha', { unreachable: true }), node('beta', { staleMs: 60_000 })]);
+  flushFrames();
+  check('transition to 2 needing attention writes one polite announcement',
+        politeWrites.slice(), ['2 needing attention']);
+
+  // Recovery to All quiet announces once politely.
+  politeWrites.length = 0;
+  render([node('alpha'), node('beta')]);
+  flushFrames();
+  check('recovery to All quiet writes one polite announcement',
+        politeWrites.slice(), ['All quiet']);
+}
+
+async function checkHubOutageAndRecovery() {
+  politeWrites.length = 0;
+  assertiveWrites.length = 0;
+
+  // Repeated /api/nodes failures emit one assertive Hub not answering alert.
+  globalThis.fetch = async () => { throw new Error('network down'); };
+  await tick();
+  await tick();
+  flushFrames();
+  check('hub outage writes one assertive alert across repeated failures',
+        assertiveWrites.slice(), ['Hub not answering']);
+  check('hub outage clears polite live region', politeWrites.slice(), ['']);
+
+  // Recovery back to the same prior phrase clears first, then writes on next animation frame.
+  politeWrites.length = 0;
+  assertiveWrites.length = 0;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ nodes: [node('alpha'), node('beta')] }),
+  });
+  await tick();
+  check('hub recovery clears polite region before animation frame when repeating phrase',
+        byId['live-polite'].textContent, '');
+  flushFrames();
+  check('hub recovery writes polite phrase after animation frame',
+        byId['live-polite'].textContent, 'All quiet');
+  check('hub recovery clears assertive region', assertiveWrites.slice(), ['']);
+}
+
+await checkHubLiveTransitions();
+await checkHubOutageAndRecovery();
 
 for (const r of results) {
   console.log(`${r.ok ? 'pass' : 'FAIL'}  ${r.name}`
