@@ -269,9 +269,10 @@ class WifiPinnedConsoleTest {
                 assertTrue("expected local Ok, got $result", result is ConsoleResult.Ok)
                 assertTrue("expected fromLocal = true", (result as ConsoleResult.Ok).fromLocal)
                 assertEquals(RouterProximity.LOCAL, proximity)
+                val maxElapsedMs = remoteTimeoutMs.toLong() / 2
                 assertTrue(
-                    "probe waited ${elapsedMs}ms for stalled remote (remoteTimeoutMs=$remoteTimeoutMs)",
-                    elapsedMs < 1_500L,
+                    "probe waited ${elapsedMs}ms for stalled remote (expected < ${maxElapsedMs}ms, remoteTimeoutMs=$remoteTimeoutMs)",
+                    elapsedMs < maxElapsedMs,
                 )
             } finally {
                 acceptedSocket?.close()

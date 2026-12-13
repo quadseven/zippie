@@ -136,7 +136,7 @@ object BondStatusClient {
 
     private fun disconnectAsync(connection: HttpURLConnection) {
         Dispatchers.IO.dispatch(EmptyCoroutineContext) {
-            connection.disconnect()
+            runCatching { connection.disconnect() }
         }
     }
 
