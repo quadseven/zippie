@@ -757,3 +757,77 @@ def test_home_prunes_silent_retired_logical_links():
         _assert_downstream_targets(home, sockets[1].sent, {active_addr, returned_addr})
     finally:
         home.close()
+
+
+def _healthy_path_ids(home):
+    ids = []
+    for path in home.scheduler.healthy_paths:
+        ids.append(path.path_id)
+    return ids
+
+
+def _assert_roamed_path_send_and_probe(home, sent, path_id, addr):
+    sent.clear()
+    assert home.send_payload(b"reply" * 100) == 1
+    assert len(sent) == 1
+    assert sent[0][1] == addr
+    assert Frame.unpack(sent[0][0]).path_id == path_id
+
+    sent.clear()
+    home.send_keepalives()
+    probes = _keepalive_probes(sent, addr)
+    assert any(probe.path_id == path_id for probe in probes)
+
+
+def test_home_roam_stores_new_path_matching_path0_remote():
+    """A new roamed path sharing path 0's remote must be stored, probed, and liveness-checked."""
+    home, sockets = _fake_home()
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    addr = ("198.51.100.1", 40000)
+    try:
+        frame0 = Frame(seq=1, path_id=0, payload=b"up0", flags=0, epoch=10)
+        home._on_link_data(frame0.pack(), path_id=0, addr=addr)
+        home.set_link_health(0, False)
+
+        frame1 = Frame(seq=2, path_id=1, payload=b"up1", flags=0, epoch=10)
+        home._on_link_data(frame1.pack(), path_id=0, addr=addr)
+
+        assert 1 in home._links
+        assert home._links[1].remote == addr
+        assert 1 in _healthy_path_ids(home)
+        _assert_roamed_path_send_and_probe(home, sockets[1].sent, 1, addr)
+
+        now[0] += 31.0
+        home.tick()
+        assert 1 not in _healthy_path_ids(home)
+    finally:
+        home.close()
+
+
+def test_home_roam_without_path0_template_is_noop():
+    """Without path 0 as a template, _roam_link does not mutate _links or scheduler."""
+    home, _sockets = _fake_home()
+    try:
+        home._links.pop(0)
+        home._roam_link(1, ("198.51.100.1", 40000))
+        assert 1 not in home._links
+        assert 1 not in home.scheduler._paths
+    finally:
+        home.close()
+
+
+def test_home_roam_path1_matching_initial_path0_placeholder_remote():
+    """Path 1 arriving from path 0's initial placeholder address still gets its own link entry."""
+    home, sockets = _fake_home()
+    placeholder_addr = ("127.0.0.1", 51901)
+    try:
+        home.set_link_health(0, False)
+        frame1 = Frame(seq=1, path_id=1, payload=b"up1", flags=0, epoch=10)
+        home._on_link_data(frame1.pack(), path_id=0, addr=placeholder_addr)
+
+        assert 1 in home._links
+        assert home._links[1].remote == placeholder_addr
+        _assert_immediate_downstream_delivery(home, sockets[1].sent, placeholder_addr)
+    finally:
+        home.close()
