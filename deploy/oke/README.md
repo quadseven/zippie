@@ -1,5 +1,11 @@
 # deploy/oke - how these manifests reach the cluster
 
+> **Scope note (maintainer reference estate):** These Kubernetes manifests,
+> `quadseven/infra` workflows, AWS IAM/SSM prerequisites, and CNPG Postgres
+> setup reflect the maintainer's live cluster estate and are not a prerequisite
+> for self-hosting Zippie. Self-hosted users can run a standalone Linux home
+> exit with `scripts/install-home.sh` (see `README.md` Quick start).
+
 Everything here is applied to **k8s-oke** by
 [`.github/workflows/deploy.oke-manifests.yml`](../../.github/workflows/deploy.oke-manifests.yml)
 on push to `main`, **and re-applied every six hours whether anything changed or

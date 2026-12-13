@@ -35,19 +35,19 @@ Weighted multipath across all healthy tunnels. Good when you want **max throughp
 
 Reserved for packet duplication. Routing behaves like aggregate today.
 
-## Your family kit (~250GB soft pool)
+## Example multi-carrier kit (~250GB soft pool)
 
 Example (also in `configs/examples/zippie.toml`):
 
 | Path | Cap | cost_class | Role |
 |---|---|---|---|
 | Starlink | 50GB | `metered` | Fast when available; demote after ~85% |
-| Operator Google Fi | 50GB | `metered` | Cellular A |
-| Operator Verizon | 50GB | `throttle_ok` | Prefer after metered soft-caps; still OK if throttled |
-| Co-operator Google Fi | 50GB | `metered` | Extra pool |
-| Co-operator Verizon | 50GB | `throttle_ok` | Extra throttle-ok pool |
+| Phone A (Carrier A) | 50GB | `metered` | Primary metered cellular leg |
+| Phone A (Carrier B) | 50GB | `throttle_ok` | Prefer after metered soft-caps; still OK if throttled |
+| Phone B (Carrier A) | 50GB | `metered` | Secondary metered cellular pool |
+| Phone B (Carrier B) | 50GB | `throttle_ok` | Secondary throttle-ok cellular pool |
 
-**Prefer-mode day trip:** burns Starlink first (priority 10) until soft cap or loss, then Fi lines, then Verizon lines as workhorses.
+**Prefer-mode day trip:** burns Starlink first (priority 10) until soft cap or loss, then metered Carrier A lines, then throttle-ok Carrier B lines as workhorses.
 
 **Aggregate-mode hotel siege:** set `mode = "aggregate"` and watch the dashboard weights; expect higher GB burn across all SIMs.
 

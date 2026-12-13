@@ -7,14 +7,18 @@ Last checked against the code: 2026-12-13.
 Zippie spreads traffic across every link a traveling household has, such as
 Starlink, hotel ethernet, repeated wifi and phones, and reassembles it at one
 exit. It runs on one travel router today: see [Status](#status). Device
-identity lives in [muster](https://github.com/quadseven/muster).
+identity (certificate issuance and key rotation) lives in
+[muster](https://github.com/quadseven/muster). New to the project? Read
+[CONTEXT.md](CONTEXT.md) first for the vocabulary (legs, bond, home transport,
+fleet hub, console, and relay).
 
 ## What it does
 
 - Keeps connections up when a link dies. Address-loss failover measured in the
   tens of milliseconds on 2026-09-01; a captive portal or half-dead wifi waits
-  for the probes.
-- Phones can join as cellular legs with zero app install via Wi-Fi hotspot
+  for the periodic health probes (keepalive pings that detect dead links).
+- Phones can join as cellular legs (individual WAN links in the bond) with zero
+  app install via Wi-Fi hotspot
   or USB tethering (`RNDIS/NCM`; see
   [travel/gl-mt3000/README.md](travel/gl-mt3000/README.md)), or by running a
   self-built Companion app on the router's wifi so the phone becomes a leg when
@@ -25,7 +29,8 @@ identity lives in [muster](https://github.com/quadseven/muster).
 ## Quick start
 
 There is no standalone laptop binary (`travel/datapath-go/cmd/` contains only
-the router datapath and server-side `zippie-clienthome`). Laptops bond by
+the router datapath and server-side `zippie-clienthome`, the standalone home
+exit for direct phone clients). Laptops bond by
 joining a travel router's LAN Ethernet or Wi-Fi AP. For the end-to-end path
 from home exit setup through LAN AP activation and laptop verification
 (`curl https://ifconfig.me` and `/api/status` or `zippie status`), follow
@@ -83,8 +88,11 @@ them. Phones can supply a leg with zero app install over Wi-Fi hotspot or USB
 tethering (`RNDIS/NCM`; see
 [travel/gl-mt3000/README.md](travel/gl-mt3000/README.md)), or over the router's
 LAN Wi-Fi with the Companion app. WireGuard encrypts once, above the bond; the
-home end reorders packets, recovers losses and passes them to its WireGuard
-server. It uses Noise_IK.
+home end (`zippie-home`, the home transport) reorders packets, recovers losses
+and passes them to its WireGuard server. It uses Noise_IK (WireGuard's
+authenticated key-exchange handshake). An optional fleet hub (`zippie-hub`,
+labeled Hub above) polls routers from home to report status when the bond
+itself is down.
 WireGuard keys live in `/etc/zippie/keys.json` and runtime state lives in
 `/var/lib/zippie/`. [ARCHITECTURE.md](ARCHITECTURE.md) follows one packet end
 to end.
@@ -142,9 +150,15 @@ USB-C power for phones ([why](docs/hardware.md#powering-phone-legs)).
 
 ## Status
 
-- Live: the GL-MT3000 travel router, plus `zippie-home` and `zippie-hub` as
-  pods in a private Kubernetes cluster (both 1/1 on 2026-11-01). The exit pod
-  uses host networking, so `home/bond-server/` systemd setup is not what runs.
+This section tracks the maintainer's live reference deployment (not a
+prerequisite for self-hosting; self-hosted setups only need a travel router and
+a home exit host from [Quick start](#quick-start)).
+
+- Live: the GL-MT3000 travel router, plus `zippie-home` (home transport) and
+  `zippie-hub` (fleet hub) as pods in a private Oracle Kubernetes Engine (OKE)
+  cluster (both 1/1 on 2026-11-01). The exit pod uses host networking (binding
+  directly to the node's network stack instead of a pod overlay), so
+  `home/bond-server/` systemd setup is not what runs.
 - Android: operator binaries for Zippie Companion (`app.zippie.companion`) live
   in private managed Google Play Production (last updated 2026-08-18, per the
   operator; no public store page, 404 on 2026-11-01). `app.muster.agent` is
@@ -157,10 +171,12 @@ USB-C power for phones ([why](docs/hardware.md#powering-phone-legs)).
   or use Wi-Fi hotspot / USB tethering (`RNDIS/NCM`) with no app install.
 - Stubbed: the dashboard data-cap bar shows typed-in numbers.
 - Deployed, no client yet: `zippie-clienthome`, running beside `zippie-home`
-  since 2026-12-01 with one test client; phone clients come with #138.
-- Retired: the Fleet MDM (2026-10-16; `fleet/` is history) and the UniFi UTR as
-  primary target. The nightly device drift check and the agent tests were
-  green on `main` on 2026-12-12.
+  since 2026-12-01 with one test client; phone clients come with #138
+  (standalone phone client tracking issue).
+- Retired: the Fleet MDM (mobile device management for test handsets; retired
+  2026-10-16, `fleet/` is history) and the UniFi UTR (Ubiquiti travel router
+  hardware) as primary target. The nightly device drift check and the agent
+  tests were green on `main` on 2026-12-12.
 
 Open work: [goal issue](https://github.com/quadseven/zippie/issues/205).
 Measurements: [docs/state-of-play.md](docs/state-of-play.md). Conventions:
@@ -168,7 +184,10 @@ Measurements: [docs/state-of-play.md](docs/state-of-play.md). Conventions:
 
 ## How it deploys
 
-A merge deploys two things. There is no staging device.
+This section describes the maintainer's automated reference deployment to a
+live router and private OKE cluster; self-hosted users deploy manually using
+the [Quick start](#quick-start) installers or scripts. A merge deploys two
+things. There is no staging device.
 
 | Change | After a merge |
 |---|---|
@@ -183,7 +202,8 @@ uploads to Google Play, so a Play release is a manual console upload.
 ## Contributing
 
 Changes land through a pull request. `zippie datapath go test`,
-`android verdict` and `Grug - Chief` are the required checks; review by `grug-tribe[bot]` and the leak
+`android verdict` and `Grug - Chief` (the PR plan/metadata check) are the
+required checks; review by `grug-tribe[bot]` and the leak
 scan also run. Read [AGENTS.md](AGENTS.md) first: this repository is public,
 and the router's only uplink is the bond itself.
 

@@ -1,5 +1,11 @@
 # Zippie + Tailscale + k8s-oke
 
+> **Scope note (optional maintainer reference):** Tailscale, Caddy wildcard
+> reverse proxying, and `k8s-oke` are optional maintainer infrastructure
+> choices, not bonding requirements. Self-hosted users only need a travel
+> router and a home exit host reachable over inbound UDP (see `README.md`
+> Quick start).
+
 Zippie's **data plane** and your **tailnet** solve different problems. Use both.
 
 ## What rides where
