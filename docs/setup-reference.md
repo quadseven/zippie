@@ -120,7 +120,7 @@ What you bring (none of it ships with the repo):
 | Role | Device | Notes |
 |---|---|---|
 | Primary bond client + travel LAN AP | [GL-MT3000 (Beryl AX)](https://www.gl-inet.com/en-us/products/gl-mt3000) | Dual-band Wi-Fi 6, OpenWrt-based; does double duty as bond client and LAN Wi-Fi AP. **One** USB port (the 2.0 and 3.0 buses share one connector) |
-| Alternative bond client | Raspberry Pi 4/5 | USB NICs / Wi-Fi dongles for 3+ Wi-Fi WANs; connect a laptop or generic AP to `eth0` (`10.50.0.1/24`). The UniFi UTR previously used here is retired |
+| Alternative bond client | Raspberry Pi 4/5 | USB NICs / Wi-Fi dongles for 3+ Wi-Fi WANs; connect a laptop or generic AP to `eth0` (see `travel/rpi/README.md`). The UniFi UTR previously used here is retired |
 | WAN sources | Starlink, phone hotspots (T-Mo, VZ) | Agent auto-joins preferred SSIDs |
 | **Phone legs** | iPhone / Android on the router's wifi | Run the Companion relay; the phone lends its cellular. **Both platforms announce**; a phone that is present is a leg and a phone that is absent is not |
 | **Phone power** | USB-C PD source, not the router | The router cannot keep a relaying phone charged ([why](hardware.md#powering-phone-legs)) |

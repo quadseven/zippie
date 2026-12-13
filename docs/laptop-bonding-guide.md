@@ -63,7 +63,7 @@ Choose the path that matches your router's firmware:
 
 If you are using a Raspberry Pi instead of a GL-MT3000, follow
 [travel/rpi/README.md](../travel/rpi/README.md) to install the agent and share
-`eth0` (`10.50.0.1/24`) to your laptop or a generic AP.
+`eth0` as a LAN to your laptop or a generic AP.
 
 ## 3. Enable the LAN Wi-Fi AP (stock OpenWrt 24.10.8)
 

@@ -41,7 +41,7 @@ sudo zippie-home add-client travel-pi | tee travel-pi.client.json
    the LAN AP first if running stock OpenWrt 24.10.8; see
    [laptop-bonding-guide.md](laptop-bonding-guide.md)).
 2. **Raspberry Pi (alternative):** Configure Pi `eth0` as a shared LAN
-   (`10.50.0.1/24`, see [travel/rpi/README.md](../travel/rpi/README.md)) and
+   (see [travel/rpi/README.md](../travel/rpi/README.md)) and
    plug your laptop or a generic AP into `eth0`.
 3. From the laptop, run `curl https://ifconfig.me` and confirm it returns your
    **home public IP**, then confirm carrying legs with `zippie status` or

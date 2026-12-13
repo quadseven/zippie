@@ -31,7 +31,7 @@ See [laptop-bonding-guide.md](laptop-bonding-guide.md) for the end-to-end laptop
 - Onboard Wi-Fi for one path (e.g. Starlink)
 - USB Wi-Fi adapters for T-Mobile + Verizon hotspots (prefer chipsets with good Linux AP/client support: MT76, ATH9K/10K, RTL8821/8832 — avoid flaky RTL8152-class Wi-Fi)
 - Optional: USB Ethernet for a wired modem/hotspot
-- Share `eth0` (`10.50.0.1/24`) directly to a laptop or to a generic AP (see `travel/rpi/README.md`)
+- Share `eth0` directly to a laptop or to a generic AP (see `travel/rpi/README.md`)
 
 ### UniFi UTR (retired)
 

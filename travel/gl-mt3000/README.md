@@ -244,8 +244,8 @@ kills its own harness.
 Because the GL-MT3000 acts as both the bond client and your LAN AP, laptops
 bond by joining the router's LAN Ethernet or Wi-Fi AP (no standalone laptop
 binary exists). If you flashed stock OpenWrt 24.10.8, enable the LAN Wi-Fi AP
-first per
-[docs/rebuild-from-clean-openwrt.md](../../docs/rebuild-from-clean-openwrt.md#6-enable-the-lan-wi-fi-ap-and-verify-from-a-laptop)
+first per Step 6 of
+[docs/rebuild-from-clean-openwrt.md](../../docs/rebuild-from-clean-openwrt.md)
 — remember that any radio also acting as a Wi-Fi WAN forces its AP onto the
 station's channel.
 
