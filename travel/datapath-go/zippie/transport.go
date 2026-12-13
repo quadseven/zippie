@@ -213,6 +213,7 @@ type Transport struct {
 
 	local   *net.UDPConn
 	loopUS  atomic.Uint64 // rolling mean of processing time, microseconds x100
+	wake    chan struct{} // 1-buffered wakeup signal for event-driven deadline timer
 	stop    chan struct{}
 	wg      sync.WaitGroup
 	stopped atomic.Bool
@@ -256,6 +257,7 @@ func New(cfg Config) (*Transport, error) {
 		linkRTT:     make(map[uint8]time.Duration),
 		kaSent:      make(map[uint8]map[uint64]time.Time),
 		local:       local,
+		wake:        make(chan struct{}, 1),
 		stop:        make(chan struct{}),
 	}
 	if cfg.WGPeer != nil {
@@ -745,6 +747,7 @@ func (t *Transport) readLink(l *link) {
 				continue
 			}
 			seq, payload, ok := t.recoverLocked(f)
+			needWake := false
 			if ok {
 				// Resolve BEFORE anything else: the gap that was about to be NACKed
 				// is closed, and a NACK for a sequence FEC already repaired is a
@@ -759,9 +762,16 @@ func (t *Transport) readLink(l *link) {
 				// FLAG_RETRANSMIT exists to avoid (#108).
 				t.nacks.Resolve(seq, 0, false)
 				out = t.reassembler.Push(Frame{Seq: seq, Epoch: f.Epoch, Payload: payload}, out[:0])
+				if missing := t.reassembler.MissingSince(nil); len(missing) > 0 {
+					t.nacks.NoteGap(missing)
+				}
 				t.nacks.ForgetBefore(t.reassembler.nextSeq)
+				needWake = t.reassembler.Buffered() > 0 || t.nacks.Pending() > 0
 			}
 			t.rxMu.Unlock()
+			if needWake {
+				t.signalWake()
+			}
 			if !t.creditLink(l, addr, 0, false) {
 				continue
 			}
@@ -786,8 +796,12 @@ func (t *Transport) readLink(l *link) {
 			// The shared receive path: a resend is not credited to the leg it
 			// arrived on (#108, FlagRetransmit), and a re-anchor inside Push
 			// moves the NACK tracker into the new sequence space with it.
-			out = pushAndTrack(t.reassembler, t.nacks, f, out[:0])
+			var needWake bool
+			out, needWake = pushAndTrackWithWake(t.reassembler, t.nacks, f, out[:0])
 			t.rxMu.Unlock()
+			if needWake {
+				t.signalWake()
+			}
 			if !t.creditLink(l, addr, 0, false) {
 				continue
 			}
@@ -1057,27 +1071,93 @@ func (t *Transport) SendKeepalives() {
 	}
 }
 
+// signalWake notifies the event-driven deadline timer goroutine without
+// blocking when a wakeup is already pending.
+func (t *Transport) signalWake() {
+	select {
+	case t.wake <- struct{}{}:
+	default:
+	}
+}
+
+// nextDeadlineLocked returns the earliest deadline across the reassembler and
+// NACK tracker, or false when neither has a pending deadline. Requires t.rxMu.
+func (t *Transport) nextDeadlineLocked() (time.Time, bool) {
+	rd, hasR := t.reassembler.NextDeadline()
+	nd, hasN := t.nacks.NextDeadline()
+	if !hasR {
+		return nd, hasN
+	}
+	if !hasN || rd.Before(nd) {
+		return rd, true
+	}
+	return nd, true
+}
+
+func stopTimer(tm *time.Timer, armed *bool) {
+	if tm == nil || !*armed {
+		return
+	}
+	if !tm.Stop() {
+		select {
+		case <-tm.C:
+		default:
+		}
+	}
+	*armed = false
+}
+
 // ticker releases packets stuck behind a gap that has outlived the deadline,
-// and sends NACKs that have come due.
+// and sends NACKs that have come due. It sleeps completely with no active timer
+// when no gaps or NACKs are pending.
 func (t *Transport) ticker() {
 	defer t.wg.Done()
-	tk := time.NewTicker(TickInterval)
-	defer tk.Stop()
+	var tm *time.Timer
+	armed := false
+	defer func() { stopTimer(tm, &armed) }()
+
 	var due []uint64
 	out := make([][]byte, 0, 8)
 	for {
+		var timerC <-chan time.Time
+		if armed {
+			timerC = tm.C
+		}
 		select {
 		case <-t.stop:
 			return
-		case <-tk.C:
-			t.rxMu.Lock()
-			out = t.reassembler.Tick(out[:0])
-			due = t.nacks.Due(due[:0])
-			t.rxMu.Unlock()
-			for _, seq := range due {
-				t.sendNack(seq)
+		case <-t.wake:
+		case <-timerC:
+			armed = false
+		}
+
+		t.rxMu.Lock()
+		out = t.reassembler.Tick(out[:0])
+		// Abandoning a gap moves nextSeq past it; drop those sequences from
+		// nacks before Due so abandoned gaps never trigger stale NACKs or
+		// extra wakeups.
+		t.nacks.ForgetBefore(t.reassembler.nextSeq)
+		due = t.nacks.Due(due[:0])
+		deadline, hasDeadline := t.nextDeadlineLocked()
+		t.rxMu.Unlock()
+
+		for _, seq := range due {
+			t.sendNack(seq)
+		}
+		t.deliver(t.wgPeer.Load(), out)
+
+		stopTimer(tm, &armed)
+		if hasDeadline {
+			wait := time.Until(deadline)
+			if wait < 0 {
+				wait = 0
 			}
-			t.deliver(t.wgPeer.Load(), out)
+			if tm == nil {
+				tm = time.NewTimer(wait)
+			} else {
+				tm.Reset(wait)
+			}
+			armed = true
 		}
 	}
 }

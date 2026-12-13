@@ -228,11 +228,14 @@ func receiverWith(t *testing.T, fec FECConfig) (in *net.UDPConn, wg *net.UDPConn
 	tr, err = New(Config{
 		LocalBind:       &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
 		ReorderDeadline: 50 * time.Millisecond,
-		Roam:            true,
-		WGPeer:          wgConn.LocalAddr().(*net.UDPAddr),
-		Classifier:      DefaultClassifierConfig(),
-		Epoch:           42,
-		FEC:             fec,
+		// Keep NackDelay below ReorderDeadline so un-repaired gaps are NACKed
+		// before Tick abandons them and ForgetBefore drops them.
+		NackDelay:  20 * time.Millisecond,
+		Roam:       true,
+		WGPeer:     wgConn.LocalAddr().(*net.UDPAddr),
+		Classifier: DefaultClassifierConfig(),
+		Epoch:      42,
+		FEC:        fec,
 	})
 	if err != nil {
 		t.Fatalf("transport: %v", err)

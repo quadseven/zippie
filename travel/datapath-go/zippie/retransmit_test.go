@@ -221,6 +221,109 @@ func TestNackTrackerForgetBeforeScaling(t *testing.T) {
 	}
 }
 
+func TestNackTrackerNextDeadline(t *testing.T) {
+	now := time.Unix(1000, 0)
+	n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
+	n.now = func() time.Time { return now }
+
+	if _, ok := n.NextDeadline(); ok {
+		t.Fatal("empty tracker must have no deadline")
+	}
+
+	// Two legs in play: fastLeg at 100, slowLeg at 20.
+	n.Resolve(100, 0, true)
+	n.Resolve(20, 1, true)
+
+	// Gap at 30 noted at t=0 -> delay deadline is t+60ms.
+	t0 := now
+	n.NoteGap([]uint64{30})
+	dl, ok := n.NextDeadline()
+	if !ok || !dl.Equal(t0.Add(60*time.Millisecond)) {
+		t.Fatalf("delay NextDeadline = (%v, %v), want (%v, true)", dl, ok, t0.Add(60*time.Millisecond))
+	}
+
+	// At t+60ms, Due moves seq 30 into gatedHeap/maxDelayQueue (held by slowLeg at 20).
+	// legWatch records slowLeg at t+60ms, so maxDelay (t0+150ms) is earlier than legWatch stall (t0+210ms).
+	now = t0.Add(60 * time.Millisecond)
+	if due := n.Due(nil); len(due) != 0 {
+		t.Fatalf("Due = %v while gate-held, want empty", due)
+	}
+	dl, ok = n.NextDeadline()
+	if !ok || !dl.Equal(t0.Add(150*time.Millisecond)) {
+		t.Fatalf("gate-held NextDeadline = (%v, %v), want (%v, true)", dl, ok, t0.Add(150*time.Millisecond))
+	}
+
+	// When slowLeg advances past 30, NextDeadline becomes immediate (now).
+	now = t0.Add(80 * time.Millisecond)
+	n.Resolve(35, 1, true)
+	dl, ok = n.NextDeadline()
+	if !ok || !dl.Equal(now) {
+		t.Fatalf("unblocked NextDeadline = (%v, %v), want (%v, true)", dl, ok, now)
+	}
+
+	// Once Due emits seq 30, all pending gaps are asked -> no further deadline.
+	if due := n.Due(nil); len(due) != 1 || due[0] != 30 {
+		t.Fatalf("Due = %v, want [30]", due)
+	}
+	if _, ok := n.NextDeadline(); ok {
+		t.Fatal("tracker with only already-asked gaps must have no deadline")
+	}
+}
+
+func BenchmarkNackTrackerDue(b *testing.B) {
+	depths := []int{0, 64, 256, 512, 2048}
+
+	for _, depth := range depths {
+		b.Run(fmt.Sprintf("delay_wait/depth=%d", depth), func(b *testing.B) {
+			now := time.Unix(1000, 0)
+			n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
+			n.now = func() time.Time { return now }
+			if depth > 0 {
+				gaps := make([]uint64, depth)
+				for i := 0; i < depth; i++ {
+					gaps[i] = uint64(100 + i)
+				}
+				n.NoteGap(gaps)
+			}
+			now = now.Add(20 * time.Millisecond) // below 60ms delay
+			out := make([]uint64, 0, 8)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out = n.Due(out[:0])
+			}
+		})
+	}
+
+	for _, depth := range depths {
+		b.Run(fmt.Sprintf("gate_held/depth=%d", depth), func(b *testing.B) {
+			now := time.Unix(1000, 0)
+			n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
+			n.now = func() time.Time { return now }
+			n.Resolve(10000, 0, true)
+			n.Resolve(50, 1, true)
+			if depth > 0 {
+				gaps := make([]uint64, depth)
+				for i := 0; i < depth; i++ {
+					gaps[i] = uint64(100 + i)
+				}
+				n.NoteGap(gaps)
+			}
+			// Past 60ms delay, below 150ms maxDelay; first Due moves gaps to gatedHeap.
+			now = now.Add(80 * time.Millisecond)
+			out := n.Due(make([]uint64, 0, 8))
+			if len(out) != 0 {
+				b.Fatalf("expected 0 due while gate-held, got %d", len(out))
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out = n.Due(out[:0])
+			}
+		})
+	}
+}
+
 func BenchmarkForgetBefore(b *testing.B) {
 	depths := []int{0, 64, 256, 512, 1024}
 

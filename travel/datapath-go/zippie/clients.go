@@ -266,6 +266,7 @@ type MultiClientHome struct {
 	registry  *ClientRegistry
 	clients   map[uint32]*clientState
 	reorderMS int
+	wake      chan struct{}
 	// now is handed to every client's reassembler, tracker and ring, so tests
 	// can cross their deadlines without sleeping.
 	now func() time.Time
@@ -276,9 +277,22 @@ func NewMultiClientHome(registry *ClientRegistry, reorderMS int) *MultiClientHom
 		registry:  registry,
 		clients:   make(map[uint32]*clientState),
 		reorderMS: reorderMS,
+		wake:      make(chan struct{}, 1),
 		now:       time.Now,
 	}
 }
+
+func (h *MultiClientHome) signalWake() {
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Wake returns a channel that receives a signal whenever any client stream
+// opens a gap, adds a pending NACK, or advances a leg mark while gaps remain
+// pending.
+func (h *MultiClientHome) Wake() <-chan struct{} { return h.wake }
 
 // stateLocked returns a client's state, creating it on first contact.
 // Requires h.mu.
@@ -324,7 +338,12 @@ func (h *MultiClientHome) receive(f Frame, out [][]byte) ([][]byte, bool) {
 	}
 	cs.adoptEpoch(f.Epoch)
 	cs.lastSeen = h.now()
-	return cs.push(f, out), true
+	var needWake bool
+	out, needWake = pushAndTrackWithWake(cs.reassembler, cs.nacks, f, out)
+	if needWake {
+		h.signalWake()
+	}
+	return out, true
 }
 
 // resend returns the payload a client NACKed and where to send it.
@@ -387,6 +406,26 @@ func (h *MultiClientHome) tick() []clientTick {
 		}
 	}
 	return ticks
+}
+
+// NextDeadline returns the earliest reassembler or NACK deadline across all
+// known clients, or false when every client stream is in order with no unasked
+// pending NACKs.
+func (h *MultiClientHome) NextDeadline() (time.Time, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var earliest time.Time
+	have := false
+	consider := func(t time.Time, ok bool) {
+		if ok && (!have || t.Before(earliest)) {
+			earliest, have = t, true
+		}
+	}
+	for _, cs := range h.clients {
+		consider(cs.reassembler.NextDeadline())
+		consider(cs.nacks.NextDeadline())
+	}
+	return earliest, have
 }
 
 // NoteSource records where a client was last heard from, so replies follow it

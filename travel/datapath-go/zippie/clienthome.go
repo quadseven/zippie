@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"time"
 )
 
 // The home end for PHONE CLIENTS, as distinct from the travel router.
@@ -222,6 +223,14 @@ func (c *ClientHome) Tick() []Datagram {
 	}
 	return send
 }
+
+// NextDeadline returns the earliest reassembler or NACK deadline across all
+// clients, or false when all streams are in order with no pending unasked NACKs.
+func (c *ClientHome) NextDeadline() (time.Time, bool) { return c.home.NextDeadline() }
+
+// Wake returns a channel signaled whenever any client stream needs the
+// event-driven deadline timer armed or re-evaluated.
+func (c *ClientHome) Wake() <-chan struct{} { return c.home.Wake() }
 
 // appendNacks frames one client's due NACKs. A client revoked since its gap
 // opened is asked nothing: its next frame is refused anyway.

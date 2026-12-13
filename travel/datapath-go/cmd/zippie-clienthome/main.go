@@ -147,13 +147,52 @@ func readTUN(tun *tunDevice, home *zippie.ClientHome, owner *ownerTable, sock *n
 }
 
 // tickHome releases each phone's stream past an expired gap and sends the
-// NACKs that came due, each to the phone whose stream has the gap. Without it
-// one lost packet stalls that phone until its reorder buffer overflows.
+// NACKs that came due, each to the phone whose stream has the gap. It sleeps
+// completely with no active timer when all client streams are in order.
 func tickHome(home *zippie.ClientHome, sock *net.UDPConn) {
-	tk := time.NewTicker(zippie.TickInterval)
-	defer tk.Stop()
-	for range tk.C {
+	var tm *time.Timer
+	armed := false
+	stopTimer := func() {
+		if tm == nil || !armed {
+			return
+		}
+		if !tm.Stop() {
+			select {
+			case <-tm.C:
+			default:
+			}
+		}
+		armed = false
+	}
+	defer stopTimer()
+
+	wake := home.Wake()
+	for {
+		var timerC <-chan time.Time
+		if armed {
+			timerC = tm.C
+		}
+		select {
+		case <-wake:
+		case <-timerC:
+			armed = false
+		}
+
 		send(sock, home.Tick())
+
+		stopTimer()
+		if deadline, ok := home.NextDeadline(); ok {
+			wait := time.Until(deadline)
+			if wait < 0 {
+				wait = 0
+			}
+			if tm == nil {
+				tm = time.NewTimer(wait)
+			} else {
+				tm.Reset(wait)
+			}
+			armed = true
+		}
 	}
 }
 
