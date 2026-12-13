@@ -56,14 +56,15 @@ identity and credentials.
 > cellular interface, and the handset's persisted boot log showing the relay
 > up 12s after an unattended cold boot with `token=present`. An Android leg
 > carried the household alone (`primary=android-leg-a`). Numbers and method
-> in docs/state-of-play.md, "Update (2026-09-01)".
+> in docs/state-of-play.md.
 >
-> The four buckets, as of 2026-09-01 evening. DEPLOYED, NEVER EXERCISED: the
-> credential-locked branch of BootReceiver.kt (no handset has a PIN).
-> MERGED, NOT DEPLOYED: all of companion-android on main - the handsets run
-> build 157 from the history the clean-slate commit replaced, and this repo's
-> commit count (24) makes every build from it a refused downgrade. NOT BUILT:
-> a versionCode that clears 157. The status doc has the measurements.
+> Updated 2026-09-03: `RETIRED_HISTORY_COMMITS` (166) landed on 2026-09-02 so
+> builds from `main` clear `versionCode` 157, and release build 195 was
+> installed in place over 157 on both Pixel 6a handsets on 2026-09-03 with
+> counters preserved and `MY_PACKAGE_REPLACED` auto-restart verified. Remaining
+> deployed-but-unexercised path: the credential-locked branch of
+> `BootReceiver.kt` (no handset has a PIN). See `docs/state-of-play.md` and
+> `companion-android/README.md` for the measurements.
 
 **uplink** - anything the router can reach the internet through. The bond is one
 uplink; an ethernet cable is another.

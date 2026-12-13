@@ -89,9 +89,13 @@ WireGuard keys live in `/etc/zippie/keys.json` and runtime state lives in
 `/var/lib/zippie/`. [ARCHITECTURE.md](ARCHITECTURE.md) follows one packet end
 to end.
 
+In route mode (`datapath = "route"`, the default in `zippie/models.py`),
 `prefer` mode (default) uses one path and `aggregate` mode uses all healthy
-ones; the live router runs aggregate. See
-[docs/path-selection.md](docs/path-selection.md).
+ones. The live travel router runs `datapath = "packet"`
+(`travel/gl-mt3000/zippie.toml`), where traffic is sprayed per packet over
+`pbz0` and `[policy]` `mode` is not consulted. See
+[docs/path-selection.md](docs/path-selection.md) and
+[docs/architecture.md](docs/architecture.md).
 [docs/openmptcprouter.md](docs/openmptcprouter.md) covers the optional
 OpenMPTCProuter route. The agent binds the dashboard loopback-only on
 `http://127.0.0.1:8787/`, reached over an SSH tunnel.

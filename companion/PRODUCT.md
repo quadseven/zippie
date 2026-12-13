@@ -62,9 +62,10 @@ zero. The app must never say a comfortable thing it cannot back.
   reflect that distinction rather than flattening it into a green dot.
 - **Cellular data is metered and someone else pays.** Budget state is
   first-class, not buried in settings.
-- **Mode is chosen by the network, not the user** (SSID-based). The app's job
-  is to make plain which direction traffic flows right now, never to offer a
-  toggle that implies otherwise.
+- **Mode is chosen by the network, not the user** (`RouterProximity`
+  LAN-versus-tailnet reachability in `BondMode.swift`, not SSID matching). The
+  app's job is to make plain which direction traffic flows right now, never to
+  offer a toggle that implies otherwise.
 - **The relay is a dumb hop.** It never reads what it carries. That is a
   privacy property worth stating plainly in the UI, once.
 - **Nothing is fabricated.** No placeholder numbers, no simulated graphs, no
@@ -72,7 +73,7 @@ zero. The app must never say a comfortable thing it cannot back.
 
 ## Constraints
 
-- iOS 17+, SwiftUI, no third-party UI dependencies.
+- iOS 16.0+, SwiftUI, no third-party UI dependencies.
 - Data comes from a Network Extension across a process boundary; it can be
   stale or absent, and both states must render honestly.
 - Two-person internal TestFlight. No onboarding funnel, no marketing surface,
