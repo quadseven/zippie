@@ -47,7 +47,8 @@ skipped:
 `zippie-clienthome` runs beside `zippie-home` (#361). Its client list is the
 `zippie-clienthome-clients` Secret and its image pull secret is `ghcr`, both
 created out of band and never committed, so an apply cannot overwrite live
-pairing state. `.github/workflows/build.clienthome-image.yml` publishes
+pairing state. The client record shape is documented, with an example, in the
+manifest header. `.github/workflows/build.clienthome-image.yml` publishes
 `ghcr.io/quadseven/zippie-clienthome` with one immutable `sha-<12>` tag per
 commit, and the manifest pins a digest rather than a tag.
 
