@@ -132,11 +132,18 @@ kept, so the `zippie.toml` the deploy installed is not overwritten.
 
 ### 5. Restart onto the keys and check
 
-Restart from the router's own cron, never from the ssh session the restart would
-cut:
+Restart from the router's own cron, never inline from the ssh session the
+restart would cut (`/etc/zippie/restart-once.sh` runs `/etc/init.d/zippie stop`,
+which tears down `pbz0` and kills the ssh session). Schedule a one-shot minute
+matching `scripts/deploy-openwrt.sh`, reload cron, and read the crontab entry
+back (busybox cron accepts malformed lines silently):
 
 ```sh
-ssh root@<router> /etc/zippie/restart-once.sh
+RESTART_WHEN="$(ssh root@<router> "python3 -c 'import time; t=time.localtime(time.time()+70); print(\"%d %d\" % (t.tm_min, t.tm_hour))'")"
+ssh root@<router> "crontab -l 2>/dev/null | grep -v restart-once > /tmp/ct.\$\$; \
+  echo '${RESTART_WHEN} * * * /etc/zippie/restart-once.sh' >> /tmp/ct.\$\$; \
+  crontab /tmp/ct.\$\$; rm -f /tmp/ct.\$\$; /etc/init.d/cron reload"
+ssh root@<router> "crontab -l 2>/dev/null | grep restart-once"
 ```
 
 Then the live checks in the tickets that wait on this router (the list is in
@@ -192,6 +199,59 @@ ssh root@<router> 'zippie status'
 For the full end-to-end onboarding flow, see
 [docs/laptop-bonding-guide.md](laptop-bonding-guide.md).
 
+### 7. Configure stock OpenWrt Wi-Fi WAN stations
+
+Stock OpenWrt does not have the vendor firmware's `apclix0` and `apcli0`
+station interfaces (`travel/gl-mt3000/zippie.toml` defaults to those vendor
+names). On stock OpenWrt, Wi-Fi WAN stations are standard UCI `wifi-iface`
+sections with `mode=sta` attached to a DHCP `network.wwan` interface (matching
+`travel/bond-agent/zippie/wifi_uci.py`).
+
+1. Create the `network.wwan` DHCP client interface that stations attach to:
+
+```sh
+ssh root@<router> "
+uci set network.wwan=interface
+uci set network.wwan.proto='dhcp'
+uci commit network
+/etc/init.d/network reload
+"
+```
+
+2. Add a UCI station section (`mode=sta`) on the radio you want to use for a
+   Wi-Fi WAN (remembering that each radio supports one station and any AP on
+   the same radio inherits the station's channel). To let the agent's
+   `wifi_uci.py` manage stations automatically from
+   `/etc/zippie/wifi-secrets.json`, leave `wireless.pb_*` sections to the
+   agent; to join an upstream SSID manually with UCI:
+
+```sh
+ssh root@<router> "
+uci set wireless.pb_upstream=wifi-iface
+uci set wireless.pb_upstream.device='radio1'
+uci set wireless.pb_upstream.mode='sta'
+uci set wireless.pb_upstream.network='wwan'
+uci set wireless.pb_upstream.ssid='<upstream-ssid>'
+uci set wireless.pb_upstream.encryption='psk2'
+uci set wireless.pb_upstream.key='<upstream-passphrase>'
+uci set wireless.pb_upstream.disabled='0'
+uci commit wireless
+wifi reload
+"
+```
+
+3. Discover the stock OpenWrt station interface names (for example `phy1-sta0`
+   or `wlan1-1`) with `ip -br link` and `iwinfo`:
+
+```sh
+ssh root@<router> "ip -br link; iwinfo"
+```
+
+4. Update the Wi-Fi `[[paths]]` entries in `travel/gl-mt3000/zippie.toml` to
+   match those exact interface names (`match = { type = "interface", interface = "<sta-ifname>" }`)
+   instead of vendor `apclix0` / `apcli0`, then re-deploy with
+   `scripts/deploy-openwrt.sh <router>`.
+
 ## Proof run
 
 `scripts/openwrt-vm-proof.sh` runs steps 2 to 5 against the stock aarch64 rootfs
@@ -245,7 +305,7 @@ flashed and on the tailnet.
 | Needs the router | Why | Check |
 |---|---|---|
 | The flash itself and the bootloader recovery page | Hardware and the bootloader | The recovery page answers, the router boots, `cat /etc/openwrt_release` reads `24.10.8` and `mediatek/filogic`. |
-| Interface names for the legs | The repository config names the vendor firmware's station interfaces (`apclix0`, `apcli0`); stock OpenWrt names its station interfaces differently, and its WAN port is `eth0`. The deploy prints a warning for each leg whose interface is missing. | `ip -br link`, `iwinfo`, then correct `travel/gl-mt3000/zippie.toml` in a pull request (match by SSID or by the new interface names) before the live proofs. |
+| Interface names for the legs | The repository config names the vendor firmware's station interfaces (`apclix0`, `apcli0`); stock OpenWrt names its station interfaces differently, and its WAN port is `eth0`. The deploy prints a warning for each leg whose interface is missing. | `ip -br link`, `iwinfo`, then correct `travel/gl-mt3000/zippie.toml` in a pull request (match by the new interface names — interface-only matching, never SSID) before the live proofs. |
 | Radios and Wi-Fi station mode | No radios in a container | `iwinfo`; the agent's UCI station backend (`wifi_uci.py`) targets stock OpenWrt, so this is the first time it runs on the real hardware. |
 | BSSID pinning | The radio names in the deploy are the vendor firmware's; on stock OpenWrt the deploy skips them | Decide from the new radio names whether the option is needed at all, and add the names. |
 | WireGuard and the bond (`pbz0`, SQM cake qdisc) | The container host's kernel has no `pbz0`, and the deploy's SQM warning shows exactly that | `wg show`, `tc qdisc show dev pbz0`, `/api/status` shows paths in the bond. |

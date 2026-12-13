@@ -58,10 +58,13 @@ This exact set was installed and verified on the live device 2026-07-27
 
 ```sh
 opkg update
-opkg install python3-light python3-logging python3-urllib python3-email python3-codecs
+opkg install python3-light python3-logging python3-urllib python3-email python3-codecs python3-openssl python3-pynacl
 # wireguard-tools + kmod-wireguard are ALREADY present on GL 4.8.1 - check first
 opkg list-installed | grep -E 'wireguard|iwinfo|ip-full'
 ```
+
+See `travel/gl-mt3000/packages.list` for the full single-source-of-truth package
+list read by both `scripts/openwrt-first-boot.sh` and `scripts/deploy-openwrt.sh`.
 
 Package notes, each learned by hitting it:
 
@@ -71,6 +74,9 @@ Package notes, each learned by hitting it:
   - `python3-codecs` - **not optional.** Without it the dashboard dies with
     `LookupError: unknown encoding: idna` inside `socket.getfqdn()`. Easy to
     miss because the agent gets all the way to starting up first.
+  - `python3-openssl` - **not optional.** Stock OpenWrt Python omits `_ssl`,
+    so the agent fails to import without it.
+  - `python3-pynacl` - required for cryptographic signing and key operations.
 - `wireguard-tools` and `kmod-wireguard` ship with GL 4.8.1 already; so does
   `iwinfo`. Check before spending cellular data on them.
 - `iwinfo` is what the agent reads SSIDs with. There is **no `iwgetid`, no
@@ -113,6 +119,14 @@ uci commit network
 
 ```sh
 # from the repo root
+# Fresh router (no live /etc/zippie/zippie.toml yet): pass --identity FILE so
+# deploy-openwrt.sh can replace the scrubbed server_public_key and endpoint
+# placeholders in travel/gl-mt3000/zippie.toml:
+scripts/deploy-openwrt.sh <router> --identity ~/identity.toml --dry-run
+scripts/deploy-openwrt.sh <router> --identity ~/identity.toml
+
+# Existing router that already has a live /etc/zippie/zippie.toml: omit
+# --identity so the deploy preserves the router's live identity values:
 scripts/deploy-openwrt.sh <router> --dry-run   # what would change
 scripts/deploy-openwrt.sh <router>             # deploy, then prove it
 ```
@@ -187,10 +201,29 @@ Config is rendered from `travel/gl-mt3000/zippie.toml` and pushed by
 `scripts/deploy-openwrt.sh`, which refuses to ship a placeholder value. Do not
 `cat | ssh` it by hand.
 
-### 4. Import and start
+### 4. Import keys and start
+
+Do **not** run bare `zippie import /etc/zippie/client.json` after deploying:
+`zippie import` overwrites `[home]`, `[policy]`, and `[agent]` in
+`/etc/zippie/zippie.toml` (preserving only `[[paths]]`), wiping the deployed
+router config. Instead, import the client bundle with
+`scripts/openwrt-first-boot.sh secrets` from your workstation (preferred), which
+imports into a scratch `--dest` directory and copies only `keys.json` (mode
+`0600`) and `client.json`:
 
 ```sh
-zippie import /etc/zippie/client.json
+bash scripts/openwrt-first-boot.sh secrets <router> --client-bundle ~/client.json
+```
+
+Or, if running manually on the router, import into a scratch `--dest` directory
+and copy only `keys.json` so `/etc/zippie/zippie.toml` stays intact:
+
+```sh
+umask 077
+zippie import /etc/zippie/client.json --dest /tmp/zippie-import
+cp /tmp/zippie-import/keys.json /etc/zippie/keys.json
+chmod 600 /etc/zippie/keys.json
+rm -rf /tmp/zippie-import
 /etc/init.d/zippie enable
 /etc/init.d/zippie start
 zippie status
@@ -295,8 +328,13 @@ uci show wireless | grep '\.pb_'
 
 ## Interface naming
 
-GL interface names vary by mode (`wwan0`, `wlan-sta`, `apcli0`, `eth0`, `usb0`).
-Prefer **SSID match** in `zippie.toml` over hard-coded interface names.
+Match paths by **interface only** in `zippie.toml` (for example
+`match = { type = "interface", interface = "apclix0" }`), never by SSID. SSIDs
+are user-editable and can change at any time, which causes SSID-matched paths to
+drop out (see the rule at the top of `travel/gl-mt3000/zippie.toml`). Because
+interface names differ between vendor firmware (`apclix0`, `apcli0`, `eth0`,
+`usb0`) and stock OpenWrt (`phy0-sta0`, `phy1-sta0`, `eth0`), verify the exact
+names on your router with `ip -br link` and `iwinfo`.
 
 ## CPU / throughput
 
@@ -355,7 +393,8 @@ at all**.
 So `auto_join_configured()` now **detects the MediaTek stack and refuses**,
 rather than writing config that would look successful and join nothing. Until an
 apcli-native joiner exists, join upstream SSIDs through the GL UI (or its
-repeater config) and match them by SSID in `zippie.toml`.
+repeater config) and match their station interfaces (`apclix0` / `apcli0`) by
+interface in `zippie.toml`.
 
 Two bugs this survey caught, both of which would have shipped silently:
 
