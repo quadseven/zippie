@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import errno
 import socket
+import socketserver
 import urllib.error
 
 import pytest
@@ -83,3 +86,22 @@ def _reset_firewall_memo():
     _net._fw_applied = None
     yield
     _net._fw_applied = None
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _fast_http_server_shutdown():
+    """Lower BaseServer.serve_forever's default poll_interval during tests.
+
+    Python's socketserver.BaseServer.serve_forever polls for shutdown every
+    0.5s by default, stalling local HTTP server teardowns across the suite.
+    Patching only in pytest keeps production idle polling on the router at
+    0.5s while speeding up test teardowns.
+    """
+    original = socketserver.BaseServer.serve_forever
+
+    def _serve_forever(self: socketserver.BaseServer, poll_interval: float = 0.01) -> None:
+        return original(self, poll_interval=poll_interval)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(socketserver.BaseServer, "serve_forever", _serve_forever)
+        yield
