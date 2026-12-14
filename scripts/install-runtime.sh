@@ -85,27 +85,31 @@ done < <(grep -E '^WHEEL=' "${LOCK}" | cut -d= -f2-)
 printf '%s\n' "${LOCK_ID}" > "${WORK}/python/.lock-id"
 echo "  size: $(du -sh "${WORK}/python" | cut -f1)"
 
-say "staging in RAM on ${HOST}"
+say "staging beside /opt/python on ${HOST}"
+# A run that died mid-stage leaves these; they hold overlay space the check below counts.
+ssh_run 'rm -rf /opt/python.new /opt/python.old /opt/zippie-runtime.stage' || die "could not clear old staging on ${HOST}. Nothing has been changed."
 free_kb="$(ssh_run "df -k /overlay | awk 'NR==2 {print \$4}'")"
 need_kb="$(du -sk "${WORK}/python" | cut -f1)"
 (( free_kb > need_kb * 2 )) || die "${HOST} has ${free_kb} KB free on /overlay and the runtime needs ${need_kb} KB (twice that during the swap). Nothing has been changed."
-tar czf - -C "${WORK}" python | ssh_run 'rm -rf /tmp/zippie-runtime && mkdir -p /tmp/zippie-runtime && tar xzf - -C /tmp/zippie-runtime' \
-  || die "could not copy the runtime to ${HOST}. Nothing has been changed."
+# Staged under /opt, root-only and on the same filesystem as the live runtime, so the
+# swap is a rename and no path in a world-writable directory is ever executed.
+# COPYFILE_DISABLE stops macOS tar adding ._ metadata entries beside python/.
+COPYFILE_DISABLE=1 tar czf - -C "${WORK}" python | ssh_run 'set -e; rm -rf /opt/python.new /opt/zippie-runtime.stage; mkdir -m 700 /opt/zippie-runtime.stage; tar xzf - -C /opt/zippie-runtime.stage; mv /opt/zippie-runtime.stage/python /opt/python.new; rm -rf /opt/zippie-runtime.stage' \
+  || { ssh_run 'rm -rf /opt/python.new /opt/zippie-runtime.stage' || true; die "could not copy the runtime to ${HOST}. Nothing has been changed."; }
 CHECK='import sys, ssl, logging, urllib.request, email, codecs, json, hashlib, hmac, secrets, sqlite3, ctypes
 codecs.lookup("idna")
 import nacl.secret, nacl.utils
 assert nacl.secret.SecretBox(nacl.utils.random(32)).encrypt(b"x")
 assert urllib.request.urlopen("https://downloads.openwrt.org/", timeout=15).status == 200
 print(sys.version.split()[0], ssl.OPENSSL_VERSION)'
-staged="$(printf '%s\n' "${CHECK}" | ssh_run '/tmp/zippie-runtime/python/bin/python3 -')" \
-  || { ssh_run 'rm -rf /tmp/zippie-runtime' || true; die "the staged runtime failed its import or HTTPS check on ${HOST}. Nothing has been changed."; }
+staged="$(printf '%s\n' "${CHECK}" | ssh_run '/opt/python.new/bin/python3 -')" \
+  || { ssh_run 'rm -rf /opt/python.new' || true; die "the staged runtime failed its import or HTTPS check on ${HOST}. Nothing has been changed."; }
 echo "  staged runtime passes: ${staged}"
 
 say "swapping into /opt/python"
 ssh_run 'set -e
-rm -rf /opt/python.new /opt/python.old
-cp -a /tmp/zippie-runtime/python /opt/python.new
-rm -rf /tmp/zippie-runtime
+rm -rf /opt/python.old
+[ -d /opt/python.new ]
 [ -d /opt/python ] && mv /opt/python /opt/python.old
 mv /opt/python.new /opt/python
 ln -sf /opt/python/bin/python3 /usr/bin/python3

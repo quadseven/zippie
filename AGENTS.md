@@ -397,6 +397,7 @@ The section `How work moves here` above is synced. These lines are where this re
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
 - The vendor firmware's frozen feed offers only an end-of-life `python3`: installing it on a router with the pinned runtime puts a second interpreter over `/usr/bin/python3`; the deploy skips `python3-*` once `/opt/python` is linked, and `test_pinned_runtime.py` pins that.
+- `tar czf - -C DIR python | ssh ... tar xzf -` from a Mac also ships `._python` metadata entries, so a staging directory meant to hold only `python/` is not empty and `rmdir` on it fails the install: set `COPYFILE_DISABLE=1` on the Mac-side `tar`, as `scripts/install-runtime.sh` does.
 - Docs that still said 14 transport tests fail on macOS: an agent skipped the bond-agent suite on a Mac; the suite passes there since #412, so run it.
 - A Python file added under `travel/bond-agent/zippie/` and shipped to the home pod: the pod runs without it and nothing reports drift; list it in `deploy/oke/zippie-home/kustomization.yaml` and `test_manifest_copy_in_sync.py`, then run `make sync-home-pkg`.
 - A reserved placeholder such as a `.invalid` host in router config: the bond dials nothing away from home and the house leg hides it; take the value as a parameter, and leave the `deploy-openwrt.sh` refusal in place.

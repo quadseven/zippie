@@ -61,9 +61,11 @@ def test_install_script_verifies_and_stages_before_swapping() -> None:
     text = INSTALL.read_text()
     assert "runtime.lock" in text
     assert "sha256 mismatch" in text
-    staged = text.index("/tmp/zippie-runtime/python/bin/python3")
+    staged = text.index("/opt/python.new/bin/python3 -")
     swapped = text.index("mv /opt/python.new /opt/python")
     assert staged < swapped, "the staged runtime must pass its check before the swap"
+    # noqa reason: this literal is the path the assertion forbids, not a path in use.
+    assert "/tmp/" not in text, "nothing is staged or run from a world-writable directory"  # noqa: S108
 
 
 def test_deploy_skips_feed_python_under_the_pinned_runtime() -> None:
