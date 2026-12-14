@@ -10,7 +10,10 @@ why these are pinned as text.
 
 from __future__ import annotations
 
+import os
 import re
+import stat
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -93,3 +96,33 @@ def test_deploy_skips_feed_python_under_the_pinned_runtime() -> None:
     skip = text.index('"${pkg}" == python3-*')
     install = text.index("opkg install ${pkg}")
     assert skip < install
+
+
+def test_install_script_creates_opt_before_staging_dir() -> None:
+    text = INSTALL.read_text()
+    mk_opt = text.index("mkdir -p /opt")
+    mk_stage = text.index("mkdir -m 700 /opt/zippie-runtime.stage")
+    assert mk_opt < mk_stage
+
+
+def test_install_script_prints_ssh_key_hint_when_batchmode_fails(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub_ssh = bin_dir / "ssh"
+    stub_ssh.write_text("#!/usr/bin/env bash\nexit 255\n")
+    stub_ssh.chmod(stub_ssh.stat().st_mode | stat.S_IXUSR)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    res = subprocess.run(
+        ["bash", str(INSTALL), "198.51.100.10"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    output = res.stdout + res.stderr
+    assert res.returncode != 0
+    assert "BatchMode=yes" in output
+    assert "authorized_keys" in output
+    assert "travel/gl-mt3000/README.md" in output

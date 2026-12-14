@@ -23,6 +23,7 @@ reimplemented - against fixtures, so what is asserted is what ships.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -305,6 +306,22 @@ def test_ports_and_home_port_defaults_are_byte_identical_when_absent_or_matching
     assert "home_port = 51902\n" in rendered_a
 
 
+@pytest.fixture(scope="module")
+def bundle_extractor(tmp_path_factory) -> Path:
+    """The --client-bundle extractor as deploy-openwrt.sh actually runs it."""
+    text = DEPLOY.read_text()
+    body = text.split(
+        'python3 - "${CLIENT_BUNDLE_FILE}" "${LIVE_CONFIG}" <<\'BUNDLE\' \\\n'
+        '    || die "--client-bundle ${CLIENT_BUNDLE_FILE} could not be parsed. NOTHING was sent."\n',
+        1,
+    )
+    assert len(body) == 2, "the client-bundle extractor is no longer a BUNDLE heredoc"
+    script = body[1].split("\nBUNDLE\n", 1)[0]
+    out = tmp_path_factory.mktemp("bundle_extractor") / "extract.py"
+    out.write_text(script)
+    return out
+
+
 def test_invalid_identity_port_stops_the_deploy(renderer, tmp_path):
     identity = (
         '[home]\nendpoint = "dns-e.realhome.net"\n'
@@ -315,3 +332,135 @@ def test_invalid_identity_port_stops_the_deploy(renderer, tmp_path):
     assert code != 0
     assert "invalid home_port port 70000" in output
     assert "NOTHING was sent" in output
+
+
+def test_identity_with_single_quotes_inline_comments_and_single_line_lan_endpoints(
+    renderer, tmp_path
+):
+    """Valid TOML with single quotes, inline comments, and single-line lan_endpoints renders cleanly."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
+    identity = (
+        "[home]\n"
+        "endpoint = 'dns-e.realhome.net'  # home exit\n"
+        f"server_public_key = '{REAL_KEY}'  # wireguard key\n"
+        "lan_endpoints = [{ network = '10.99.30.0/24', address = '10.99.30.11', port = 51931 }]  # leak-guard-allow: test fixture\n"
+    )
+    code, output, rendered = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), identity, tmp_path)
+    assert code == 0, output
+    parsed = tomllib.loads(rendered)
+    assert parsed["home"]["endpoint"] == "dns-e.realhome.net"
+    assert parsed["home"]["server_public_key"] == REAL_KEY
+    assert parsed["home"]["lan_endpoints"] == [
+        {
+            "network": "10.99.30.0/24",  # leak-guard-allow: test fixture
+            "address": "10.99.30.11",  # leak-guard-allow: test fixture
+            "port": 51931,
+        }
+    ]
+    # Repo comments must remain intact after substitution.
+    assert "# HOME OVER THE WIRE" in rendered
+
+
+def test_invalid_toml_in_identity_stops_the_deploy(renderer, tmp_path):
+    bad_identity = '[home]\nendpoint = "unterminated\n'
+    code, output, _ = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), bad_identity, tmp_path)
+    assert code != 0
+    assert "not valid TOML" in output
+    assert "NOTHING was sent" in output
+
+
+def test_client_bundle_extracts_home_identity_and_renders(bundle_extractor, renderer, tmp_path):
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
+    bundle_file = tmp_path / "client.json"
+    extracted_file = tmp_path / "extracted.toml"
+    bundle_file.write_text(
+        json.dumps(
+            {
+                "home": {
+                    "endpoint": "vpn.realhome.net",
+                    "server_public_key": REAL_KEY,
+                    "ports": [51820, 51821],
+                }
+            }
+        )
+    )
+    ext = subprocess.run(
+        [sys.executable, str(bundle_extractor), str(bundle_file), str(extracted_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ext.returncode == 0, ext.stdout + ext.stderr
+
+    code, output, rendered = render(
+        renderer, LIVE_CONFIG_IN_REPO.read_text(), extracted_file.read_text(), tmp_path
+    )
+    assert code == 0, output
+    parsed = tomllib.loads(rendered)
+    assert parsed["home"]["endpoint"] == "vpn.realhome.net"
+    assert parsed["home"]["server_public_key"] == REAL_KEY
+    assert "lan_endpoints" not in parsed["home"]
+
+
+def test_client_bundle_refuses_reserved_endpoint_and_missing_fields(
+    bundle_extractor, renderer, tmp_path
+):
+    bad_bundle = tmp_path / "missing.json"
+    out_file = tmp_path / "out.toml"
+    bad_bundle.write_text(json.dumps({"home": {"endpoint": "vpn.realhome.net"}}))
+    ext = subprocess.run(
+        [sys.executable, str(bundle_extractor), str(bad_bundle), str(out_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ext.returncode != 0
+    assert "server_public_key" in (ext.stdout + ext.stderr)
+
+    reserved_bundle = tmp_path / "reserved.json"
+    reserved_toml = tmp_path / "reserved.toml"
+    reserved_bundle.write_text(
+        json.dumps(
+            {"home": {"endpoint": "vpn.example-home.invalid", "server_public_key": REAL_KEY}}
+        )
+    )
+    ext2 = subprocess.run(
+        [sys.executable, str(bundle_extractor), str(reserved_bundle), str(reserved_toml)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ext2.returncode == 0, ext2.stdout + ext2.stderr
+    code, output, _ = render(
+        renderer, LIVE_CONFIG_IN_REPO.read_text(), reserved_toml.read_text(), tmp_path
+    )
+    assert code != 0
+    assert "no real value to preserve" in output
+    assert "NOTHING was sent" in output
+
+
+def test_client_bundle_and_identity_flags_are_mutually_exclusive(tmp_path):
+    res = subprocess.run(
+        [
+            "bash",
+            str(DEPLOY),
+            "198.51.100.10",
+            "--identity",
+            str(tmp_path / "id.toml"),
+            "--client-bundle",
+            str(tmp_path / "client.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 2
+    assert "cannot pass both --identity and --client-bundle" in res.stderr

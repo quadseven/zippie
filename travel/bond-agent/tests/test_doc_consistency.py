@@ -161,6 +161,41 @@ def test_maintainer_scope_notes_and_generic_path_examples():
     assert "Co-operator" not in paths
 
 
+def test_mt3000_readme_matches_pinned_runtime_and_deploy_flags():
+    readme = _read("travel/gl-mt3000/README.md")
+    assert "scripts/install-runtime.sh" in readme
+    assert "BatchMode=yes" in readme
+    assert "/etc/dropbear/authorized_keys" in readme
+    assert "~/identity.toml" in readme
+    assert "--client-bundle" in readme
+    assert "opkg install python3-light" not in readme
+    assert "uv pip install --target" not in readme
+
+
+def test_rebuild_guide_matches_first_boot_and_deploy_behavior():
+    guide = _read("docs/rebuild-from-clean-openwrt.md")
+    assert "TS_AUTHKEY=...          # optional" in guide
+    assert "TS_HOSTNAME=...         # optional" in guide
+    assert "~/identity.toml" in guide
+    assert "--client-bundle" in guide
+    assert "--allow-dirty" in guide
+    wifi_sta_pos = guide.index("uci set network.wwan=interface")
+    laptop_verify_pos = guide.index("curl https://ifconfig.me")
+    assert wifi_sta_pos < laptop_verify_pos, (
+        "Wi-Fi WAN station setup must appear before laptop bonded-traffic verification"
+    )
+
+
+def test_first_boot_release_gate_is_scoped_to_base_phase():
+    script = _read("scripts/openwrt-first-boot.sh")
+    base_pos = script.index("base() {")
+    gate_pos = script.index('case "${release}" in')
+    secrets_pos = script.index("secrets() {")
+    assert base_pos < gate_pos < secrets_pos, (
+        "openwrt-first-boot.sh release gate must live inside base(), not before secrets()"
+    )
+
+
 def _run_all() -> int:
     failed = 0
     for name, fn in sorted(globals().items()):

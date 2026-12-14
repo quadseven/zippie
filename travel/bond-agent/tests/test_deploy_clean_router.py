@@ -7,7 +7,10 @@ the real test; these pin each fix so a refactor cannot quietly take it out.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
@@ -162,14 +165,73 @@ def test_rebuild_doc_documents_stock_openwrt_wifi_sta_setup() -> None:
     assert "apclix0" in body and "apcli0" in body
 
 
-def test_mt3000_readme_lists_required_python_packages() -> None:
+def test_mt3000_readme_uses_pinned_runtime_instead_of_eol_python39() -> None:
     body = MT3000_README.read_text()
-    opkg_blocks = [b for b in _sh_code_blocks(body) if "opkg install" in b]
-    assert opkg_blocks
-    install_block = opkg_blocks[0]
-    assert "python3-openssl" in install_block
-    assert "python3-pynacl" in install_block
+    runtime_blocks = [b for b in _sh_code_blocks(body) if "scripts/install-runtime.sh" in b]
+    assert runtime_blocks
     assert "travel/gl-mt3000/packages.list" in body
+    assert "opkg install python3-light" not in body
+    assert "uv pip install --target" not in body
+
+
+def _write_vendor_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    argv_log = tmp_path / "ssh_argv.log"
+    stdin_capture = tmp_path / "ssh_stdin.json"
+    stub = bin_dir / "ssh"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{argv_log}"\n'
+        'cmd="${@: -1}"\n'
+        'case "$cmd" in\n'
+        '  *DISTRIB_RELEASE*) echo "21.02-SNAPSHOT" ;;\n'
+        '  *DISTRIB_ARCH*) echo "aarch64_cortex-a53" ;;\n'
+        '  *"[ -x /usr/bin/zippie ]"*) exit 0 ;;\n'
+        '  *"zippie import"*) cat > "' + str(stdin_capture) + '" ;;\n'
+        '  *"keys.json"*) echo "  keys for: ethernet, hotspot" ;;\n'
+        "  *) exit 0 ;;\n"
+        "esac\n"
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    return bin_dir, argv_log, stdin_capture
+
+
+def test_first_boot_release_gate_allows_vendor_secrets_but_blocks_vendor_base(
+    tmp_path: Path,
+) -> None:
+    bin_dir, argv_log, stdin_capture = _write_vendor_ssh_stub(tmp_path)
+    env = {k: v for k, v in os.environ.items() if k != "ZIPPIE_EXPECT_RELEASE"}
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+    base_res = subprocess.run(
+        ["bash", str(FIRST_BOOT), "base", "198.51.100.10"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert base_res.returncode != 0
+    assert "release 21.02-SNAPSHOT is not 24.10.x" in (base_res.stdout + base_res.stderr)
+
+    bundle = tmp_path / "client.json"
+    secret_payload = {
+        "home": {"endpoint": "vpn.realhome.net", "server_public_key": "pub-key"},
+        "client": {"paths": [{"name": "ethernet", "private_key": "secret-priv-key-value"}]},
+    }
+    bundle.write_text(json.dumps(secret_payload))
+
+    secrets_res = subprocess.run(
+        ["bash", str(FIRST_BOOT), "secrets", "198.51.100.10", "--client-bundle", str(bundle)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert secrets_res.returncode == 0, secrets_res.stdout + secrets_res.stderr
+    assert "secrets are done" in secrets_res.stdout
+    assert json.loads(stdin_capture.read_text()) == secret_payload
+    assert "secret-priv-key-value" not in argv_log.read_text()
 
 
 def test_mt3000_readme_documents_identity_flag_for_fresh_routers() -> None:

@@ -36,6 +36,11 @@
 #                                                 has no identity values to
 #                                                 preserve; see
 #                                                 docs/rebuild-from-clean-openwrt.md
+#   scripts/deploy-openwrt.sh <host> --client-bundle FILE
+#                                                 extract home.endpoint and
+#                                                 home.server_public_key from
+#                                                 client.json for fresh routers
+#                                                 that do not need lan_endpoints
 #
 # THIS RESTARTS THE BOND on a live travel router. Do not run it against a
 # router someone is currently driving behind.
@@ -70,12 +75,15 @@ PRETEST=1
 # none of its own to preserve: one freshly flashed from stock OpenWrt. Same TOML
 # shape as the live config (server_public_key, endpoint, optional lan_endpoints).
 IDENTITY_FILE=""
+CLIENT_BUNDLE_FILE=""
 
 while [[ $# -gt 0 ]]; do
   arg="$1"; shift
   case "${arg}" in
     --identity) [[ $# -gt 0 ]] || { echo "--identity needs a file" >&2; exit 2; }
                 IDENTITY_FILE="$1"; shift ;;
+    --client-bundle) [[ $# -gt 0 ]] || { echo "--client-bundle needs a file" >&2; exit 2; }
+                     CLIENT_BUNDLE_FILE="$1"; shift ;;
     --dry-run)     DRY_RUN=1 ;;
     --prune)       PRUNE=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
@@ -85,8 +93,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "${IDENTITY_FILE}" && -n "${CLIENT_BUNDLE_FILE}" ]]; then
+  echo "cannot pass both --identity and --client-bundle" >&2
+  exit 2
+fi
+
 if [[ -z "${HOST}" ]]; then
-  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE]" >&2
+  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE | --client-bundle FILE]" >&2
   exit 2
 fi
 
@@ -258,6 +271,34 @@ if [[ -n "${IDENTITY_FILE}" ]]; then
   [[ -f "${IDENTITY_FILE}" ]] || die "--identity ${IDENTITY_FILE}: no such file. NOTHING was sent."
   cp "${IDENTITY_FILE}" "${LIVE_CONFIG}"
   echo "  identity values taken from the --identity file, not from the router"
+elif [[ -n "${CLIENT_BUNDLE_FILE}" ]]; then
+  [[ -f "${CLIENT_BUNDLE_FILE}" ]] || die "--client-bundle ${CLIENT_BUNDLE_FILE}: no such file. NOTHING was sent."
+  python3 - "${CLIENT_BUNDLE_FILE}" "${LIVE_CONFIG}" <<'BUNDLE' \
+    || die "--client-bundle ${CLIENT_BUNDLE_FILE} could not be parsed. NOTHING was sent."
+import json
+import sys
+
+bundle_path, out_path = sys.argv[1], sys.argv[2]
+with open(bundle_path, encoding="utf-8") as fh:
+    raw = json.load(fh)
+home = raw.get("home") if isinstance(raw, dict) else None
+if not isinstance(home, dict):
+    sys.exit("client bundle is missing a 'home' object")
+endpoint = home.get("endpoint")
+server_key = home.get("server_public_key")
+if not isinstance(endpoint, str) or not endpoint.strip():
+    sys.exit("client bundle is missing home.endpoint")
+if not isinstance(server_key, str) or not server_key.strip():
+    sys.exit("client bundle is missing home.server_public_key")
+lines = [
+    "[home]",
+    f"endpoint = {json.dumps(endpoint)}",
+    f"server_public_key = {json.dumps(server_key)}",
+]
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+BUNDLE
+  echo "  identity values taken from the --client-bundle file, not from the router"
 fi
 
 say "rendering the router's own identity into the config"
@@ -265,6 +306,7 @@ say "rendering the router's own identity into the config"
 # that nothing was sent, so the status is captured and judged explicitly.
 set +e
 python3 - "${CONFIG_SRC}" "${LIVE_CONFIG}" "${RENDERED_CONFIG}" <<'RENDER'
+import json
 import re
 import sys
 
@@ -276,6 +318,17 @@ except ModuleNotFoundError:
 repo_path, live_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 repo = open(repo_path).read()
 live = open(live_path).read()
+
+try:
+    live_parsed = tomllib.loads(live) if live.strip() else {}
+except tomllib.TOMLDecodeError as exc:
+    sys.exit(
+        f"identity/live config is not valid TOML: {exc}. "
+        "NOTHING was sent - the router is untouched."
+    )
+
+live_home = live_parsed.get("home") if isinstance(live_parsed.get("home"), dict) else {}
+live_policy = live_parsed.get("policy") if isinstance(live_parsed.get("policy"), dict) else {}
 
 # RESERVED BY RFC, WHICH IS WHY THIS LIST IS NOT ARBITRARY. Every one of these
 # is guaranteed by standard never to be a real, resolvable, routable value, so
@@ -296,6 +349,18 @@ RESERVED = re.compile(
     re.VERBOSE | re.IGNORECASE,
 )
 
+
+def walk(node, path=""):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from walk(value, f"{path}.{key}" if path else key)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from walk(value, f"{path}[{index}]")
+    elif isinstance(node, str):
+        yield path, node
+
+
 # Scalar string fields the repo scrubs, in the order a human would read them.
 # NAMED, because a rename is a thing a reviewer should have to see.
 SCALARS = ("server_public_key", "endpoint")
@@ -311,8 +376,8 @@ for field in SCALARS:
     mine = scalar(repo, field)
     if mine is None or not RESERVED.search(mine):
         continue
-    theirs = scalar(live, field)
-    if theirs is None or RESERVED.search(theirs) or not theirs.strip():
+    theirs = live_home.get(field, live_parsed.get(field))
+    if not isinstance(theirs, str) or RESERVED.search(theirs) or not theirs.strip():
         sys.exit(
             f"the repo scrubs `{field}` and the router has no real value to "
             f"preserve (found {theirs!r}). NOTHING was sent - the router is "
@@ -321,26 +386,56 @@ for field in SCALARS:
         )
     repo, count = re.subn(
         rf'(^[ \t]*{field}[ \t]*=[ \t]*)"[^"]*"[ \t]*$',
-        lambda m: m.group(1) + '"' + theirs + '"',
+        lambda m: m.group(1) + json.dumps(theirs),
         repo, count=1, flags=re.M,
     )
     if count != 1:
         sys.exit(f"could not substitute {field}")
     print(f"  {field}: preserved the router's value")
 
-# `lan_endpoints` is an ARRAY OVER SEVERAL LINES, so it gets its own handling
-# rather than being bent into the scalar case. It is also OPTIONAL, which is
-# what makes removal the right answer when the router has none: the "home over
-# the wire" shortcut simply does not apply, which is exactly the router's
-# behaviour today. Shipping 192.0.2.0/24 instead would leave a matcher that
-# matches nothing while reading, to anybody looking, as configured.
+
+def _format_lan_endpoints(entries):
+    lines = ["lan_endpoints = ["]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            sys.exit(
+                "invalid lan_endpoints entry in identity/live config. "
+                "NOTHING was sent - the router is untouched."
+            )
+        parts = []
+        for k, v in entry.items():
+            if isinstance(v, str):
+                parts.append(f"{k} = {json.dumps(v)}")
+            elif isinstance(v, bool):
+                parts.append(f"{k} = {'true' if v else 'false'}")
+            elif isinstance(v, int):
+                parts.append(f"{k} = {v}")
+            else:
+                sys.exit(
+                    f"unsupported lan_endpoints value for {k!r}. "
+                    "NOTHING was sent - the router is untouched."
+                )
+        lines.append("    { " + ", ".join(parts) + " },")
+    lines.append("]\n")
+    return "\n".join(lines)
+
+
+# `lan_endpoints` is an ARRAY OVER SEVERAL LINES in the repo template, while
+# `--identity` files may write it on one line or with single quotes/comments.
+# It is OPTIONAL, so removal is the right answer when the router has none.
 BLOCK_RE = re.compile(r"^[ \t]*lan_endpoints[ \t]*=[ \t]*\[.*?^[ \t]*\][ \t]*$\n?",
                       re.M | re.S)
 mine_block = BLOCK_RE.search(repo)
 if mine_block and RESERVED.search(mine_block.group(0)):
-    theirs_block = BLOCK_RE.search(live)
-    if theirs_block and not RESERVED.search(theirs_block.group(0)):
-        repo = BLOCK_RE.sub(lambda _m: theirs_block.group(0), repo, count=1)
+    theirs_lan = live_home.get("lan_endpoints", live_parsed.get("lan_endpoints"))
+    has_reserved = (
+        any(RESERVED.search(val) for _, val in walk(theirs_lan))
+        if isinstance(theirs_lan, list)
+        else True
+    )
+    if isinstance(theirs_lan, list) and theirs_lan and not has_reserved:
+        formatted_lan = _format_lan_endpoints(theirs_lan)
+        repo = BLOCK_RE.sub(lambda _m: formatted_lan, repo, count=1)
         print("  lan_endpoints: preserved the router's block")
     else:
         repo = BLOCK_RE.sub("", repo, count=1)
@@ -358,23 +453,29 @@ PORTS_RE = re.compile(
 HOME_PORT_RE = re.compile(r"^[ \t]*home_port[ \t]*=[ \t]*(\d+)[ \t]*(?:#.*)?$", re.M)
 
 
-def _valid_port(port: int, field: str) -> None:
-    if not (1 <= port <= 65535):
+def _valid_port(port, field: str) -> None:
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         sys.exit(
             f"invalid {field} port {port} in identity/live config (must be 1..65535). "
             "NOTHING was sent - the router is untouched."
         )
 
 
-theirs_ports = PORTS_RE.search(live)
+theirs_ports = live_home.get("ports", live_parsed.get("ports"))
 mine_ports = PORTS_RE.search(repo)
-if theirs_ports and mine_ports:
-    for p in re.findall(r"\d+", theirs_ports.group(1)):
-        _valid_port(int(p), "ports")
-    if theirs_ports.group(1) != mine_ports.group(1):
+if theirs_ports is not None and mine_ports:
+    if not isinstance(theirs_ports, list) or not theirs_ports:
+        sys.exit(
+            "invalid ports list in identity/live config. "
+            "NOTHING was sent - the router is untouched."
+        )
+    for p in theirs_ports:
+        _valid_port(p, "ports")
+    formatted_ports = "[" + ", ".join(str(p) for p in theirs_ports) + "]"
+    if formatted_ports != mine_ports.group(1):
         repo, count = re.subn(
             r"(^[ \t]*ports[ \t]*=[ \t]*)\[[^\]]*\][ \t]*$",
-            lambda m: m.group(1) + theirs_ports.group(1),
+            lambda m: m.group(1) + formatted_ports,
             repo,
             count=1,
             flags=re.M,
@@ -383,14 +484,15 @@ if theirs_ports and mine_ports:
             sys.exit("could not substitute ports")
         print("  ports: preserved the router's value")
 
-theirs_home_port = HOME_PORT_RE.search(live)
+theirs_home_port = live_policy.get("home_port", live_parsed.get("home_port"))
 mine_home_port = HOME_PORT_RE.search(repo)
-if theirs_home_port and mine_home_port:
-    _valid_port(int(theirs_home_port.group(1)), "home_port")
-    if theirs_home_port.group(1) != mine_home_port.group(1):
+if theirs_home_port is not None and mine_home_port:
+    _valid_port(theirs_home_port, "home_port")
+    formatted_home_port = str(theirs_home_port)
+    if formatted_home_port != mine_home_port.group(1):
         repo, count = re.subn(
             r"(^[ \t]*home_port[ \t]*=[ \t]*)\d+[ \t]*$",
-            lambda m: m.group(1) + theirs_home_port.group(1),
+            lambda m: m.group(1) + formatted_home_port,
             repo,
             count=1,
             flags=re.M,
@@ -407,16 +509,6 @@ open(out_path, "w").write(repo)
 # failed deploy on a runner rather than a router in a hotel with no uplink.
 with open(out_path, "rb") as handle:
     parsed = tomllib.load(handle)
-
-def walk(node, path=""):
-    if isinstance(node, dict):
-        for key, value in node.items():
-            yield from walk(value, f"{path}.{key}" if path else key)
-    elif isinstance(node, list):
-        for index, value in enumerate(node):
-            yield from walk(value, f"{path}[{index}]")
-    elif isinstance(node, str):
-        yield path, node
 
 offenders = [f"{where} = {what!r}" for where, what in walk(parsed) if RESERVED.search(what)]
 if offenders:

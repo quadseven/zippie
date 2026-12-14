@@ -31,9 +31,11 @@
 #   ZIPPIE_TAGS        comma-separated telemetry tags (secrets).
 #   ZIPPIE_SSH_OPTS    extra ssh options, same meaning as for the deploy.
 #   ZIPPIE_EXPECT_RELEASE
-#                      OpenWrt release prefix this script accepts, default
-#                      24.10. Anything else is refused: the package list and the
-#                      opkg tooling are for that series, and 25.12 moved to apk.
+#                      OpenWrt release prefix `base` accepts, default 24.10.
+#                      Anything else is refused during `base`: the package list
+#                      and opkg tooling are for that series, and 25.12 moved to
+#                      apk. `secrets` does not enforce this gate so it runs on
+#                      both vendor firmware (21.02-SNAPSHOT) and stock 24.10.x.
 #
 # EVERY STEP READS BACK what it wrote, for the same reason the deploy does.
 set -euo pipefail
@@ -161,13 +163,14 @@ release="$(ssh_run ". /etc/openwrt_release; echo \${DISTRIB_RELEASE}")" \
   'first access'). NOTHING has been changed."
 arch="$(ssh_run ". /etc/openwrt_release; echo \${DISTRIB_ARCH}")"
 echo "  OpenWrt ${release} (${arch})"
-case "${release}" in
-  "${EXPECT_RELEASE}".*) : ;;
-  *) die "release ${release} is not ${EXPECT_RELEASE}.x. NOTHING has been changed." ;;
-esac
 
 # ------------------------------------------------------------------------ base
 base() {
+  case "${release}" in
+    "${EXPECT_RELEASE}".*) : ;;
+    *) die "release ${release} is not ${EXPECT_RELEASE}.x. NOTHING has been changed." ;;
+  esac
+
   say "installing packages"
   [[ -f "${PACKAGES_LIST}" ]] || die "missing ${PACKAGES_LIST}"
   # `opkg update` needs an uplink and a working clock. A router with neither
