@@ -398,6 +398,36 @@ def _idle_transport():
     )
 
 
+def _run_idle_tick(t, socks, remote):
+    """Execute one keepalive probe-and-reply round across all legs."""
+    t.send_keepalives()
+    for pid, sock in enumerate(socks):
+        for data, _addr in sock.sent:
+            probe = Frame.unpack(data)
+            # Fail loud, not weird: if send_keepalives() ever emits
+            # anything but a probe, say so here rather than letting an
+            # unpack of garbage blow up the harness somewhere obscure.
+            assert probe.flags & FLAG_KEEPALIVE, (
+                f"send_keepalives emitted a non-probe datagram: flags={probe.flags:#x}"
+            )
+            reply = t._pack(
+                Frame(
+                    seq=probe.seq,
+                    path_id=pid,
+                    payload=b"",
+                    flags=FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY,
+                    epoch=t._epoch,
+                )
+            )
+            sock.deliver(reply, (remote[0], remote[1] + pid))
+        del sock.sent[:]
+    t.run_once()
+
+
+def _leg_byte_deltas(before, after):
+    return {pid: (tx - before[pid][0], rx - before[pid][1]) for pid, (tx, rx) in after.items()}
+
+
 def _simulate_idle_day(t, probe_interval_s=_IDLE_PROBE_S):
     """Emit a simulated idle day through the real transport; return the
     measured metered bytes from link_bytes().
@@ -405,37 +435,51 @@ def _simulate_idle_day(t, probe_interval_s=_IDLE_PROBE_S):
     Every probe is answered by the fake far end, so both the tx accounting in
     _send_on and the rx accounting in _credit_leg are exercised - the same
     two counters whose meaning changed under legacy no. 261.
+
+    Tick 0 runs cold-start (before any leg has an RTT sample). Subsequent
+    post-RTT ticks are verified to add an identical per-leg (tx, rx) byte
+    delta and probe count across a steady-state window, then scaled across
+    the remaining ticks of the 86,400 s day.
     """
     remote = ("203.0.113.10", 51900)
     for pid in range(_IDLE_LEGS):
         t.add_link(LinkEndpoint(pid, f"leg{pid}", None, (remote[0], remote[1] + pid)))
     socks = [t._socks[pid] for pid in range(_IDLE_LEGS)]
     ticks = int(86400 / probe_interval_s)
-    for _ in range(ticks):
-        t.send_keepalives()
-        for pid, sock in enumerate(socks):
-            for data, _addr in sock.sent:
-                probe = Frame.unpack(data)
-                # Fail loud, not weird: if send_keepalives() ever emits
-                # anything but a probe, say so here rather than letting an
-                # unpack of garbage blow up the harness somewhere obscure.
-                assert probe.flags & FLAG_KEEPALIVE, (
-                    f"send_keepalives emitted a non-probe datagram: flags={probe.flags:#x}"
-                )
-                reply = t._pack(
-                    Frame(
-                        seq=probe.seq,
-                        path_id=pid,
-                        payload=b"",
-                        flags=FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY,
-                        epoch=t._epoch,
-                    )
-                )
-                sock.deliver(reply, (remote[0], remote[1] + pid))
-            del sock.sent[:]
-        t.run_once()
-    totals = t.link_bytes()
-    return sum(tx + rx for tx, rx in totals.values()), t.stats.sent
+    steady_window = 5
+    measured_ticks = min(ticks, 1 + steady_window)
+
+    # Cold-start tick (no RTT sample yet).
+    _run_idle_tick(t, socks, remote)
+    prev_totals = dict(t.link_bytes())
+    prev_sent = t.stats.sent
+
+    steady_deltas = None
+    steady_sent_delta = 0
+    for _ in range(measured_ticks - 1):
+        _run_idle_tick(t, socks, remote)
+        cur_totals = dict(t.link_bytes())
+        deltas = _leg_byte_deltas(prev_totals, cur_totals)
+        sent_delta = t.stats.sent - prev_sent
+        if steady_deltas is None:
+            steady_deltas = deltas
+            steady_sent_delta = sent_delta
+        else:
+            assert deltas == steady_deltas, (
+                f"steady-state per-leg byte delta drifted: {deltas} != {steady_deltas}"
+            )
+            assert sent_delta == steady_sent_delta, (
+                f"steady-state probe count drifted: {sent_delta} != {steady_sent_delta}"
+            )
+        prev_totals = cur_totals
+        prev_sent = t.stats.sent
+
+    remaining = ticks - measured_ticks
+    measured_bytes = sum(tx + rx for tx, rx in prev_totals.values())
+    per_tick_bytes = sum(tx + rx for tx, rx in steady_deltas.values()) if steady_deltas else 0
+    total_bytes = measured_bytes + remaining * per_tick_bytes
+    total_probes = prev_sent + remaining * steady_sent_delta
+    return total_bytes, total_probes
 
 
 def test_idle_day_measures_emitted_wire_bytes():

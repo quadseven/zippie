@@ -74,7 +74,7 @@ def _free_ports(n: int) -> list[int]:
     raise RuntimeError(f"could not find {n} distinct free ports")
 
 
-def _poll(predicate, *, timeout_s: float, interval_s: float = 0.05) -> bool:
+def _poll(predicate, *, timeout_s: float, interval_s: float = 0.01) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
@@ -83,13 +83,44 @@ def _poll(predicate, *, timeout_s: float, interval_s: float = 0.05) -> bool:
     return predicate()
 
 
+def _stop_transports(*pairs) -> None:
+    for transport, _thread in pairs:
+        transport.stop()
+    for _transport, thread in pairs:
+        thread.join(timeout=2.0)
+
+
+def _count_phase_b(received: list[bytes]) -> int:
+    return sum(1 for p in received if p.startswith(b"phase-b"))
+
+
+def _missing_payloads(sent: list[bytes], received: list[bytes]) -> list[bytes]:
+    got = set(received)
+    return [p for p in sent if p not in got]
+
+
+def _poll_recovery(
+    client: socket.socket, travel_local: int, home: Transport, *, timeout_s: float
+) -> bool:
+    """Keep light healthy traffic moving so home's selector wakes at eval cadence."""
+    deadline = time.monotonic() + timeout_s
+    seq = 0
+    while time.monotonic() < deadline:
+        if home.stats_dict()["recovery"]["reorder_deadline_ms"] == _BASELINE_DEADLINE_MS:
+            return True
+        client.sendto(_payload(b"recover-%03d" % (seq % 1000)), ("127.0.0.1", travel_local))
+        seq += 1
+        time.sleep(0.01)
+    return home.stats_dict()["recovery"]["reorder_deadline_ms"] == _BASELINE_DEADLINE_MS
+
+
 class _Collector:
     """Stands in for the real wg server home's transport delivers to."""
 
     def __init__(self, port: int) -> None:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", port))
-        self.sock.settimeout(0.2)
+        self.sock.settimeout(0.05)
         self.received: list[bytes] = []
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -145,16 +176,16 @@ def test_adaptive_recovery_delivers_what_a_fixed_deadline_would_abandon():
     # run for the production 1 s-eval / 5 s-sustained defaults. The mechanism
     # under test - the real Reassembler/NackTracker/RetransmitBuffer wired
     # together - is untouched.
-    home._adaptive._eval_interval_s = 0.05
-    # 10 * 50ms = 500ms of continuous health required before ONE step down.
-    # Deliberately longer than phase B's own ~400 ms send window below: the
+    home._adaptive._eval_interval_s = 0.02
+    # 6 * 20ms = 120ms of continuous health required before ONE step down.
+    # Deliberately longer than phase B's own ~80 ms send window below: the
     # point of this test is that the widened deadline STAYS widened for as
     # long as the leg is actually still bad, not that it snaps back the
     # moment delivery starts succeeding. A shorter streak here shrank the
     # deadline back to baseline mid-phase-B (still impaired), which produced
     # real, reproducible drops on phase B's own tail - the exact failure
     # this test exists to guard against.
-    home._adaptive._sustained_healthy_evals = 10
+    home._adaptive._sustained_healthy_evals = 6
     home.add_link(
         LinkEndpoint(
             path_id=0,
@@ -167,8 +198,10 @@ def test_adaptive_recovery_delivers_what_a_fixed_deadline_would_abandon():
     )
     assert 0 in home._links, "home's listening link failed to bind"
 
-    threading.Thread(target=travel.run, daemon=True).start()
-    threading.Thread(target=home.run, daemon=True).start()
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    home_thread = threading.Thread(target=home.run, daemon=True)
+    travel_thread.start()
+    home_thread.start()
     collector = _Collector(collector_port)
 
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -180,7 +213,7 @@ def test_adaptive_recovery_delivers_what_a_fixed_deadline_would_abandon():
         # needs in order to widen at all) - not asserted on.
         for i in range(40):
             client.sendto(_payload(b"warmup-%03d" % i), ("127.0.0.1", travel_local))
-            time.sleep(0.01)
+            time.sleep(0.002)
 
         widened = _poll(
             lambda: home.stats_dict()["recovery"]["reorder_deadline_ms"] > _BASELINE_DEADLINE_MS,
@@ -196,7 +229,7 @@ def test_adaptive_recovery_delivers_what_a_fixed_deadline_would_abandon():
         sent = [_payload(b"phase-b-%03d" % i) for i in range(40)]
         for payload in sent:
             client.sendto(payload, ("127.0.0.1", travel_local))
-            time.sleep(0.01)
+            time.sleep(0.002)
 
         # Counts only PHASE B arrivals, not the total. `collector.received`
         # also carries whatever of phase A's traffic is still trickling in
@@ -204,11 +237,10 @@ def test_adaptive_recovery_delivers_what_a_fixed_deadline_would_abandon():
         # total would satisfy `>= len(sent)` on that leftover alone and stop
         # polling before phase B itself had actually finished arriving.
         _poll(
-            lambda: sum(1 for p in collector.received if p.startswith(b"phase-b")) >= len(sent),
+            lambda: _count_phase_b(collector.received) >= len(sent),
             timeout_s=8.0,
         )
-        got = set(collector.received)
-        missing = [p for p in sent if p not in got]
+        missing = _missing_payloads(sent, collector.received)
         assert len(missing) <= 2, (
             f"adaptive recovery should have delivered nearly all of phase B "
             f"once the deadline widened past the leg's delay; missing "
@@ -226,20 +258,15 @@ def test_adaptive_recovery_delivers_what_a_fixed_deadline_would_abandon():
         # instrument's own seam, not the shipped code) and wait out the
         # (shortened) sustained-healthy streak.
         impairer._legs[0].imp = Impairment()
-        recovered = _poll(
-            lambda: home.stats_dict()["recovery"]["reorder_deadline_ms"] == _BASELINE_DEADLINE_MS,
-            timeout_s=12.0,
-        )
+        recovered = _poll_recovery(client, travel_local, home, timeout_s=12.0)
         assert recovered, (
             f"reorder deadline never relaxed back to baseline after the leg "
             f"recovered: {home.stats_dict()['recovery']}"
         )
     finally:
-        travel.stop()
-        home.stop()
+        _stop_transports((travel, travel_thread), (home, home_thread))
         client.close()
         collector.close()
-        time.sleep(0.1)
 
 
 def test_a_healthy_two_leg_bond_never_widens_the_deadline():
@@ -268,7 +295,7 @@ def test_a_healthy_two_leg_bond_never_widens_the_deadline():
         roam=True,
         wg_peer=("127.0.0.1", collector_port),
     )
-    home._adaptive._eval_interval_s = 0.05
+    home._adaptive._eval_interval_s = 0.025
     home.add_link(
         LinkEndpoint(
             path_id=0,
@@ -281,8 +308,10 @@ def test_a_healthy_two_leg_bond_never_widens_the_deadline():
     )
     assert 0 in home._links, "home's listening link failed to bind"
 
-    threading.Thread(target=travel.run, daemon=True).start()
-    threading.Thread(target=home.run, daemon=True).start()
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    home_thread = threading.Thread(target=home.run, daemon=True)
+    travel_thread.start()
+    home_thread.start()
     collector = _Collector(collector_port)
 
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -290,7 +319,7 @@ def test_a_healthy_two_leg_bond_never_widens_the_deadline():
     try:
         for i in range(60):
             client.sendto(_payload(b"clean-%03d" % i), ("127.0.0.1", travel_local))
-            time.sleep(0.01)
+            time.sleep(0.002)
         _poll(lambda: len(collector.received) >= 60, timeout_s=5.0)
 
         recovery = home.stats_dict()["recovery"]
@@ -298,8 +327,6 @@ def test_a_healthy_two_leg_bond_never_widens_the_deadline():
         assert recovery["increases"] == 0
         assert recovery["decreases"] == 0
     finally:
-        travel.stop()
-        home.stop()
+        _stop_transports((travel, travel_thread), (home, home_thread))
         client.close()
         collector.close()
-        time.sleep(0.1)

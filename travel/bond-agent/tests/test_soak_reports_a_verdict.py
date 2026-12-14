@@ -21,13 +21,29 @@ nothing in between.
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import io
+import json
+
+import pytest
+
+import tools.loopback_throughput as lt
 from tools.loopback_throughput import main
 
 SEED = 90210
 
 
-def test_a_clean_bond_passes_a_lenient_threshold() -> None:
-    rc = main(
+def _run_main_json(argv: list[str]) -> tuple[int, object]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = main(argv)
+    return rc, json.loads(buf.getvalue())
+
+
+@pytest.fixture(scope="module")
+def clean_bond_run() -> tuple[int, dict]:
+    rc, parsed = _run_main_json(
         [
             "--mode",
             "impair",
@@ -48,14 +64,13 @@ def test_a_clean_bond_passes_a_lenient_threshold() -> None:
             "--json",
         ]
     )
-    assert rc == 0, "a clean two-leg bond must clear a 99% bar"
+    assert isinstance(parsed, dict)
+    return rc, parsed
 
 
-def test_a_heavily_lossy_single_leg_fails_a_strict_threshold() -> None:
-    """THE ONE THAT MATTERS. Before --min-delivered-pct existed, this exact
-    run printed its numbers and returned 0 regardless - a script driving it
-    could not tell a bad run from a good one without parsing prose."""
-    rc = main(
+@pytest.fixture(scope="module")
+def lossy_leg_run() -> tuple[int, dict]:
+    rc, parsed = _run_main_json(
         [
             "--mode",
             "impair",
@@ -78,13 +93,62 @@ def test_a_heavily_lossy_single_leg_fails_a_strict_threshold() -> None:
             "--json",
         ]
     )
+    assert isinstance(parsed, dict)
+    return rc, parsed
+
+
+@pytest.fixture(scope="module")
+def pure_delay_run() -> tuple[int, list[dict]]:
+    rc, parsed = _run_main_json(
+        [
+            "--mode",
+            "impair",
+            "--legs",
+            "2",
+            "--payload",
+            "1263",
+            "--no-duplicate",
+            "--impair-legs",
+            "1",
+            "--impair-delay-ms",
+            "400",
+            "--reorder-deadline-ms",
+            "250",
+            "--payloads",
+            "800",
+            "--offered-pps",
+            "300",
+            "--seed",
+            str(SEED),
+            "--json",
+        ]
+    )
+    assert isinstance(parsed, list)
+    return rc, parsed
+
+
+def test_a_clean_bond_passes_a_lenient_threshold(clean_bond_run) -> None:
+    rc, _parsed = clean_bond_run
+    assert rc == 0, "a clean two-leg bond must clear a 99% bar"
+
+
+def test_a_heavily_lossy_single_leg_fails_a_strict_threshold(lossy_leg_run) -> None:
+    """THE ONE THAT MATTERS. Before --min-delivered-pct existed, this exact
+    run printed its numbers and returned 0 regardless - a script driving it
+    could not tell a bad run from a good one without parsing prose."""
+    rc, _parsed = lossy_leg_run
     assert rc == 1, "a single leg losing 40% of its datagrams must fail a 99% bar"
 
 
-def test_omitting_the_threshold_keeps_the_old_always_zero_behaviour() -> None:
+def test_omitting_the_threshold_keeps_the_old_always_zero_behaviour(
+    monkeypatch, lossy_leg_run
+) -> None:
     """A caller that never asks for a verdict must never start receiving a
     nonzero exit from a tool that always returned 0 - the same lossy scenario
     above, with no --min-delivered-pct, must still return 0."""
+    _rc, captured = lossy_leg_run
+    row = captured["rows"][0]
+    monkeypatch.setattr(lt, "run_impaired", lambda *_a, **_kw: copy.deepcopy(row))
     rc = main(
         [
             "--mode",
@@ -108,12 +172,15 @@ def test_omitting_the_threshold_keeps_the_old_always_zero_behaviour() -> None:
     assert rc == 0
 
 
-def test_json_output_is_a_bare_list_without_a_verdict_requested(capsys) -> None:
+def test_json_output_is_a_bare_list_without_a_verdict_requested(
+    capsys, monkeypatch, clean_bond_run
+) -> None:
     """Existing callers of --json get exactly what they always got. The
     wrapped {"rows": ..., "verdict": ...} shape is additive, gated on
     --min-delivered-pct actually being passed."""
-    import json
-
+    _rc, captured = clean_bond_run
+    row = captured["rows"][0]
+    monkeypatch.setattr(lt, "run_impaired", lambda *_a, **_kw: copy.deepcopy(row))
     main(
         [
             "--mode",
@@ -140,42 +207,40 @@ def test_json_output_is_a_bare_list_without_a_verdict_requested(capsys) -> None:
     )
 
 
-def test_json_output_wraps_rows_and_verdict_together_when_requested() -> None:
-    import contextlib
-    import io
-    import json
-
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        exit_code = main(
-            [
-                "--mode",
-                "impair",
-                "--legs",
-                "2",
-                "--payload",
-                "200",
-                "--impair-legs",
-                "",
-                "--payloads",
-                "500",
-                "--offered-pps",
-                "500",
-                "--seed",
-                str(SEED),
-                "--min-delivered-pct",
-                "50.0",
-                "--json",
-            ]
-        )
-    parsed = json.loads(buf.getvalue())
+def test_json_output_wraps_rows_and_verdict_together_when_requested(
+    monkeypatch, clean_bond_run
+) -> None:
+    _rc, captured = clean_bond_run
+    row = captured["rows"][0]
+    monkeypatch.setattr(lt, "run_impaired", lambda *_a, **_kw: copy.deepcopy(row))
+    exit_code, parsed = _run_main_json(
+        [
+            "--mode",
+            "impair",
+            "--legs",
+            "2",
+            "--payload",
+            "200",
+            "--impair-legs",
+            "",
+            "--payloads",
+            "500",
+            "--offered-pps",
+            "500",
+            "--seed",
+            str(SEED),
+            "--min-delivered-pct",
+            "50.0",
+            "--json",
+        ]
+    )
     assert exit_code == 0
     assert set(parsed.keys()) == {"rows", "verdict"}
     assert parsed["verdict"]["passed"] is True
     assert parsed["verdict"]["min_delivered_pct"] == 50.0
 
 
-def test_the_breakdown_separates_loss_from_reorder_deadline_expiry() -> None:
+def test_the_breakdown_separates_loss_from_reorder_deadline_expiry(pure_delay_run) -> None:
     """#81's own case, replayed through the real harness: a bufferbloated
     leg beside a healthy one must show up as reorder-deadline-expired, NOT
     as loss - the incident's own numbers were zero packet loss.
@@ -189,37 +254,8 @@ def test_the_breakdown_separates_loss_from_reorder_deadline_expiry() -> None:
     single-leg version first: reorder_deadline_expired_pct came back 0.0 for
     a reason that had nothing to do with the breakdown code being wrong.
     """
-    import contextlib
-    import io
-    import json
-
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        main(
-            [
-                "--mode",
-                "impair",
-                "--legs",
-                "2",
-                "--payload",
-                "1263",
-                "--no-duplicate",
-                "--impair-legs",
-                "1",
-                "--impair-delay-ms",
-                "400",
-                "--reorder-deadline-ms",
-                "250",
-                "--payloads",
-                "800",
-                "--offered-pps",
-                "300",
-                "--seed",
-                str(SEED),
-                "--json",
-            ]
-        )
-    row = json.loads(buf.getvalue())[0]
+    _rc, rows = pure_delay_run
+    row = rows[0]
     brk = row["delivery_breakdown"]
     assert brk["loss_pct"] < 5.0, (
         f"a pure-delay impairment reported {brk['loss_pct']}% loss - the "
@@ -231,35 +267,33 @@ def test_the_breakdown_separates_loss_from_reorder_deadline_expiry() -> None:
     )
 
 
-def test_worst_leg_withdrawn_is_none_without_the_policy_control() -> None:
+def test_worst_leg_withdrawn_is_none_without_the_policy_control(
+    monkeypatch, clean_bond_run
+) -> None:
     """shed mode pins every leg UP by design (see run_impaired's own
     docstring) - reporting a withdrawn percentage there would be reporting
     the harness's assumption dressed as a measurement, so this must stay
     None rather than a fabricated 0."""
-    import contextlib
-    import io
-    import json
-
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        main(
-            [
-                "--mode",
-                "impair",
-                "--legs",
-                "2",
-                "--payload",
-                "200",
-                "--impair-legs",
-                "",
-                "--payloads",
-                "300",
-                "--offered-pps",
-                "500",
-                "--seed",
-                str(SEED),
-                "--json",
-            ]
-        )
-    row = json.loads(buf.getvalue())[0]
-    assert row["delivery_breakdown"]["worst_leg_withdrawn_pct"] is None
+    _rc, captured = clean_bond_run
+    row = captured["rows"][0]
+    monkeypatch.setattr(lt, "run_impaired", lambda *_a, **_kw: copy.deepcopy(row))
+    _exit_code, rows = _run_main_json(
+        [
+            "--mode",
+            "impair",
+            "--legs",
+            "2",
+            "--payload",
+            "200",
+            "--impair-legs",
+            "",
+            "--payloads",
+            "300",
+            "--offered-pps",
+            "500",
+            "--seed",
+            str(SEED),
+            "--json",
+        ]
+    )
+    assert rows[0]["delivery_breakdown"]["worst_leg_withdrawn_pct"] is None
