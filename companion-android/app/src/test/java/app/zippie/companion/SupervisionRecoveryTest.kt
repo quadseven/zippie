@@ -1,5 +1,7 @@
 package app.zippie.companion
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,8 +24,11 @@ class SupervisionRecoveryTest {
         var code: Int = 200,
         var body: String = """{"lease_s":45}""",
     ) : ConsolePost {
-        var calls = 0
-        var lastToken: String? = null
+        // Written on the announcer's worker thread, read on the test thread.
+        // The regression test reads them on a happens-before edge through its
+        // announce latch; volatile so a read off that edge is still honest.
+        @Volatile var calls = 0
+        @Volatile var lastToken: String? = null
         var lastBody: JSONObject? = null
 
         override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
@@ -131,6 +136,11 @@ class SupervisionRecoveryTest {
     fun `regression test simulates LOCKED_BOOT_COMPLETED with no token then RETRY after unlock and asserts the leg announces without human interaction`() {
         val consolePost = TestConsolePost()
         val announcer = LegAnnouncer(consolePost)
+        // Signalled by the announce callback when the outcome is Announced.
+        // The POST and the callback that records its outcome run on the
+        // announcer's worker thread, the POST FIRST, so the callback - not
+        // the POST count - is the signal that the announcement is done.
+        val announcedSignal = CountDownLatch(1)
 
         // Simulated relay state
         var isListening = false
@@ -174,6 +184,7 @@ class SupervisionRecoveryTest {
                     is LegAnnouncer.Outcome.Unreachable ->
                         "Could not reach the router console to announce: ${outcome.reason}"
                 }
+                if (outcome is LegAnnouncer.Outcome.Announced) announcedSignal.countDown()
             }
         }
 
@@ -229,11 +240,18 @@ class SupervisionRecoveryTest {
         // Relay recovery: delivers token and starts announcing
         tryAnnounce(syncedToken)
 
-        // Wait up to 1 second for announce loop to complete post
-        val deadline = System.currentTimeMillis() + 1000
-        while (System.currentTimeMillis() < deadline && consolePost.calls == 0) {
-            Thread.sleep(20)
-        }
+        // Wait up to 1 second for the announce CALLBACK to land, not merely
+        // the POST. Waiting on the POST count alone once built the report
+        // below in the window before the callback ran, with the post counted
+        // and the token correct, and read the boot-time announce state - a
+        // one-in-many-thousands red on CI (run 49305069207) on bytes that had
+        // passed 27 minutes earlier. Bounded, so a recovery that never
+        // announces still reaches the assertions and fails them.
+        val announced = announcedSignal.await(1, TimeUnit.SECONDS)
+        assertTrue(
+            "the recovery announce did not report Announced within 1s",
+            announced,
+        )
 
         // Assert: the leg announces without human interaction!
         val recoveredReport = getRelayReport()!!
