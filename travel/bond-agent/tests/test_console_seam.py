@@ -441,3 +441,146 @@ def test_an_unknown_withdraw_reason_is_dropped_and_the_leg_still_leaves(fake):
     )
     assert (status, body) == (200, {"leg": "phone", "withdrawn": True})
     assert seam.dynamic.remaining("phone") is None
+
+
+def test_encode_body_uses_level_one_gzip_and_zero_mtime():
+    import gzip
+
+    assert console.GZIP_COMPRESS_LEVEL == 1
+    raw = json.dumps({"legs": [{"name": f"leg-{i}", "x": "a" * 64} for i in range(25)]}).encode(
+        "utf-8"
+    )
+    body, enc = console.encode_body(raw, "gzip")
+    assert enc == "gzip"
+    assert body[:2] == b"\x1f\x8b"
+    assert body[4:8] == b"\x00\x00\x00\x00"
+    assert gzip.decompress(body) == raw
+    assert body == gzip.compress(raw, compresslevel=1, mtime=0)
+
+
+def test_cached_status_http_serves_gzip_and_plain_with_zero_subprocesses(served, monkeypatch):
+    import gzip
+    import subprocess
+
+    agent, base = served
+    doc = {
+        "marker": "tick-cached",
+        "legs": [{"name": f"leg-{i}", "detail": "z" * 64} for i in range(25)],
+    }
+    agent._publish_status(doc)
+
+    subproc_calls = 0
+
+    def _forbid_subproc(*args, **kwargs):
+        nonlocal subproc_calls
+        subproc_calls += 1
+        raise AssertionError("subprocess.run must not be called on cached /api/status hits")
+
+    status_calls = 0
+
+    def _forbid_status_dict():
+        nonlocal status_calls
+        status_calls += 1
+        raise AssertionError("status_dict must not be called on cached /api/status hits")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subproc)
+    monkeypatch.setattr(agent, "status_dict", _forbid_status_dict)
+
+    for _ in range(3):
+        gz_status, gz_headers, gz_body = _raw_get(
+            base, "/api/status", headers={"Accept-Encoding": "gzip"}
+        )
+        assert gz_status == 200
+        assert gz_headers.get("content-encoding") == "gzip"
+        assert gz_headers.get("vary") == "Accept-Encoding"
+        assert json.loads(gzip.decompress(gz_body)) == doc
+
+        plain_status, plain_headers, plain_body = _raw_get(base, "/api/status")
+        assert plain_status == 200
+        assert "content-encoding" not in plain_headers
+        assert plain_headers.get("vary") == "Accept-Encoding"
+        assert json.loads(plain_body) == doc
+
+    assert subproc_calls == 0
+    assert status_calls == 0
+
+
+def test_console_writes_invalidate_cached_status(served, monkeypatch):
+    """PUT /api/legs/* and POST /api/legs/* writes immediately invalidate cached status."""
+    agent, base = served
+    agent.pairing = PairingRequests(host_ok=lambda _h: True)
+    token = agent.console_token()
+    live_seq = [0]
+
+    def _live_status():
+        live_seq[0] += 1
+        return {"source": "live", "seq": live_seq[0]}
+
+    monkeypatch.setattr(agent, "status_dict", _live_status)
+
+    def _seed_and_check_invalidated(action):
+        agent._publish_status({"source": "stale"})
+        assert _call(base, "GET", "/api/status") == (200, {"source": "stale"})
+        action()
+        status, body = _call(base, "GET", "/api/status")
+        assert status == 200
+        assert body["source"] == "live"
+
+    _seed_and_check_invalidated(
+        lambda: assert_status_200(_call(base, "PUT", "/api/legs/att", {"tier": 2}, token=token))
+    )
+    _seed_and_check_invalidated(
+        lambda: assert_status_200(
+            _call(
+                base,
+                "POST",
+                "/api/legs/announce",
+                {"name": "phone", "host": PHONE_HOST, "port": 51999},
+                token=token,
+            )
+        )
+    )
+    _seed_and_check_invalidated(
+        lambda: assert_status_200(
+            _call(base, "POST", "/api/legs/withdraw", {"name": "phone"}, token=token)
+        )
+    )
+
+    pair_code = [""]
+
+    def _do_pair_ask():
+        code, body = _call(
+            base,
+            "POST",
+            "/api/legs/pair",
+            {"name": "phone", "label": "Phone", "link": "ethernet"},
+        )
+        assert code == 200
+        pair_code[0] = body["code"]
+
+    _seed_and_check_invalidated(_do_pair_ask)
+    _seed_and_check_invalidated(
+        lambda: assert_status_200(
+            _call(
+                base,
+                "POST",
+                "/api/legs/pair/approve",
+                {"code": pair_code[0]},
+                token=token,
+            )
+        )
+    )
+    _seed_and_check_invalidated(
+        lambda: assert_status_200(
+            _call(
+                base,
+                "POST",
+                "/api/legs/pair",
+                {"name": "phone", "label": "Phone", "link": "ethernet", "code": pair_code[0]},
+            )
+        )
+    )
+
+
+def assert_status_200(result: tuple[int, Any]) -> None:
+    assert result[0] == 200, result

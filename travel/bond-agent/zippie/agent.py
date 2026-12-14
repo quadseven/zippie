@@ -582,6 +582,10 @@ class BondAgent:
                 extra_tags=_tags,
             )
         self._lock = threading.Lock()
+        self._status_cache_lock = threading.Lock()
+        self._published_status: tuple[float, dict[str, Any], bytes | None, bytes | None] | None = (
+            None
+        )
         self._http: ThreadingHTTPServer | None = None
         self._https: ThreadingHTTPServer | None = None
         # Event-driven withdraw: the kernel announces address deletion
@@ -1962,6 +1966,7 @@ class BondAgent:
         change = self.leg_roster.reconcile_dynamic(self.paths)
         for name in change.released:
             self._drop_transport_path(name)
+        self.invalidate_status_cache()
         return change
 
     def _allocate_transport_pid(self, name: str) -> int:
@@ -2040,6 +2045,7 @@ class BondAgent:
     def apply_leg_overrides(self) -> None:
         """Let legs.json win over zippie.toml. See LegRoster.apply_overrides."""
         self.leg_roster.apply_overrides(self.paths)
+        self.invalidate_status_cache()
 
     def _carrying_best_tail_ms(self) -> float | None:
         """The best (lowest) latency reading among legs that could plausibly
@@ -2328,6 +2334,7 @@ class BondAgent:
                     self._install_default_route(hops)
             except net.NetError as exc:
                 log.error("failed to install multipath routes: %s", exc)
+        self.invalidate_status_cache()
 
     def _gate_flapped_paths(self) -> None:
         """Hold a recovered leg out of the bond until its streak proves it.
@@ -3039,6 +3046,55 @@ class BondAgent:
         """The published status document (#374: built by status_doc)."""
         return status_doc.build(self.status_snapshot())
 
+    def _status_cache_ttl_s(self) -> float:
+        probe_interval_s = self.config.policy.probe_interval_ms / 1000.0
+        return max(2.0, probe_interval_s * 2.0)
+
+    def _publish_status(self, status: dict[str, Any]) -> None:
+        """Store the latest tick status without encoding until an HTTP client polls."""
+        lock = getattr(self, "_status_cache_lock", None)
+        if lock is None:
+            return
+        now = time.monotonic()
+        with lock:
+            self._published_status = (now, status, None, None)
+
+    def invalidate_status_cache(self) -> None:
+        """Drop the cached tick status so the next /api/status poll computes live state."""
+        lock = getattr(self, "_status_cache_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._published_status = None
+
+    def status_response(self, accept_encoding: str | None) -> tuple[bytes, str | None]:
+        """Return (body, content_encoding) for /api/status, reusing the tick cache.
+
+        JSON serialization and level-1 gzip compression happen lazily on the first
+        HTTP hit under `_status_cache_lock`, never holding `self._lock`. Falls back
+        to a live `status_dict()` when no tick has published yet, after invalidation,
+        or once the published entry ages past `max(2.0, probe_interval_s * 2)`.
+        """
+        lock = getattr(self, "_status_cache_lock", None)
+        if lock is not None:
+            want_gzip = bool(accept_encoding and "gzip" in accept_encoding.lower())
+            now = time.monotonic()
+            ttl_s = self._status_cache_ttl_s()
+            with lock:
+                entry = self._published_status
+                if entry is not None and (now - entry[0]) <= ttl_s:
+                    published_ts, status, raw_bytes, gz_bytes = entry
+                    if raw_bytes is None:
+                        raw_bytes = json.dumps(status).encode("utf-8")
+                    if want_gzip and len(raw_bytes) >= console.GZIP_MIN_BYTES:
+                        if gz_bytes is None:
+                            gz_bytes, _ = console.encode_body(raw_bytes, "gzip")
+                        self._published_status = (published_ts, status, raw_bytes, gz_bytes)
+                        return gz_bytes, "gzip"
+                    self._published_status = (published_ts, status, raw_bytes, gz_bytes)
+                    return raw_bytes, None
+        return console.encode_json_body(self.status_dict(), accept_encoding)
+
     def write_status_file(self, status: dict[str, Any] | None = None) -> None:
         _, run = self._state_paths()
         path = run / "status.json"
@@ -3722,6 +3778,7 @@ class BondAgent:
         # cost_class override (or clearing one) must win or hand control back
         # to the derivation immediately, not after the next tick.
         self.apply_auto_cost_class()
+        self.invalidate_status_cache()
         return entry
 
     def series_payload(self, since: int | None) -> dict[str, Any]:
@@ -3871,6 +3928,7 @@ class BondAgent:
                     except Exception:  # noqa: BLE001
                         log.exception("resolver watchdog tick failed")
                 status = self.status_dict()
+                self._publish_status(status)
                 self.write_status_file(status)
                 self.telemetry.emit_status(status)
         finally:

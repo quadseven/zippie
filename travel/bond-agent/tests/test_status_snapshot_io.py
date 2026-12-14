@@ -333,3 +333,146 @@ def test_leg_store_load_invalidates_on_save_external_edit_delete_and_error(tmp_p
         assert store.load() == {}
         assert store.load() == {}
     assert caplog.text.count("legs.json unreadable") == 2
+
+
+def test_status_response_cold_start_falls_back_to_live_status_dict(tmp_path, monkeypatch):
+    """Before loop_once() publishes a tick, status_response() falls back to live status_dict()."""
+    agent = _make_agent(tmp_path)
+    calls = 0
+
+    def _live_status():
+        nonlocal calls
+        calls += 1
+        return {"version": "cold-start", "calls": calls}
+
+    monkeypatch.setattr(agent, "status_dict", _live_status)
+
+    body, enc = agent.status_response(None)
+    assert enc is None
+    assert json.loads(body) == {"version": "cold-start", "calls": 1}
+    assert calls == 1
+
+
+def test_status_response_caches_tick_lazily_without_holding_agent_lock(tmp_path, monkeypatch):
+    """loop_once() publishes unencoded status; first plain/gzip polls encode lazily outside _lock."""
+    import gzip
+
+    from zippie import console
+
+    agent = _make_agent(tmp_path)
+    for method in (
+        "reconcile_dynamic_legs",
+        "apply_leg_overrides",
+        "roll_usage_period",
+        "match_interfaces",
+        "apply_auto_labels",
+        "apply_auto_cost_class",
+        "ensure_tunnels",
+        "probe_paths",
+        "sample_counters",
+        "apply_policy",
+        "_update_bond_shaper_rate",
+        "sync_transport",
+        "_resolve_home_ip",
+        "_sync_bootstrap_probe",
+    ):
+        monkeypatch.setattr(agent, method, lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent._isp_name_resolver, "update", lambda _legs: {})
+    agent.telemetry = SimpleNamespace(emit_status=lambda _doc: None)
+
+    large_doc = {
+        "version": "cached-tick",
+        "legs": [{"name": f"leg-{i}", "detail": "x" * 64} for i in range(25)],
+    }
+    status_calls = 0
+
+    def _counting_status():
+        nonlocal status_calls
+        status_calls += 1
+        return large_doc
+
+    monkeypatch.setattr(agent, "status_dict", _counting_status)
+
+    agent.loop_once()
+    assert status_calls == 1
+    assert agent._published_status is not None
+    assert agent._published_status[2] is None
+    assert agent._published_status[3] is None
+
+    # Hold agent._lock while polling status_response() to prove serialization and
+    # gzip compression never acquire BondAgent._lock.
+    with agent._lock:
+        plain_body, plain_enc = agent.status_response(None)
+        assert plain_enc is None
+        assert json.loads(plain_body) == large_doc
+        assert agent._published_status[2] == plain_body
+        assert agent._published_status[3] is None
+
+        gz_body, gz_enc = agent.status_response("gzip, deflate")
+        assert gz_enc == "gzip"
+        assert json.loads(gzip.decompress(gz_body)) == large_doc
+        assert agent._published_status[3] == gz_body
+
+        # Subsequent polls hit the cached bytes directly with zero status_dict() calls.
+        assert agent.status_response(None) == (plain_body, None)
+        assert agent.status_response("gzip") == (gz_body, "gzip")
+
+    assert status_calls == 1
+    assert gz_body == gzip.compress(plain_body, compresslevel=console.GZIP_COMPRESS_LEVEL, mtime=0)
+
+
+def test_status_response_ttl_expiry_falls_back_to_live_status_dict(tmp_path, monkeypatch):
+    """Once the published tick ages past max(2.0, probe_interval_s * 2), fall back live."""
+    from zippie import agent as agent_mod
+
+    agent = _make_agent(tmp_path)
+    clock = [100.0]
+    monkeypatch.setattr(agent_mod.time, "monotonic", lambda: clock[0])
+
+    live_calls = 0
+
+    def _live_status():
+        nonlocal live_calls
+        live_calls += 1
+        return {"source": "live", "calls": live_calls}
+
+    monkeypatch.setattr(agent, "status_dict", _live_status)
+    agent._publish_status({"source": "cached"})
+
+    ttl_s = max(2.0, (agent.config.policy.probe_interval_ms / 1000.0) * 2.0)
+    clock[0] = 100.0 + ttl_s
+    body, enc = agent.status_response(None)
+    assert enc is None
+    assert json.loads(body) == {"source": "cached"}
+    assert live_calls == 0
+
+    clock[0] = 100.0 + ttl_s + 0.01
+    body_expired, enc_expired = agent.status_response(None)
+    assert enc_expired is None
+    assert json.loads(body_expired) == {"source": "live", "calls": 1}
+    assert live_calls == 1
+
+
+def test_agent_mutations_invalidate_status_cache(tmp_path, monkeypatch):
+    """set_leg_fields, apply_policy, apply_leg_overrides, reconcile_dynamic_legs clear cache."""
+    agent = _make_agent(tmp_path)
+    monkeypatch.setattr(agent, "_resolve_home_ip", lambda: None)
+    monkeypatch.setattr(agent, "_install_default_route", lambda *_a, **_kw: False)
+    monkeypatch.setattr(net, "ensure_firewall", lambda *_a, **_kw: None)
+
+    agent._publish_status({"marker": 1})
+    assert agent._published_status is not None
+    agent.set_leg_fields("cell", {"tier": 2})
+    assert agent._published_status is None
+
+    agent._publish_status({"marker": 2})
+    agent.apply_policy()
+    assert agent._published_status is None
+
+    agent._publish_status({"marker": 3})
+    agent.apply_leg_overrides()
+    assert agent._published_status is None
+
+    agent._publish_status({"marker": 4})
+    agent.reconcile_dynamic_legs()
+    assert agent._published_status is None
