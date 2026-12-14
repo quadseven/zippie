@@ -179,6 +179,12 @@ class RelayService : Service() {
 
     private var connectivity: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var cellularRequest: NetworkRequest? = null
+
+    /** Guards registering and withdrawing the cellular callback, which the
+     *  stall watchdog does on the callback thread and onDestroy does on the
+     *  main thread (zippie#603). */
+    private val cellularRequestLock = Any()
 
     /**
      * The NetworkCallback runs on the MAIN thread unless it is given a handler,
@@ -546,7 +552,24 @@ class RelayService : Service() {
 
         val controller = buildCellularController(handler)
         cellularController = controller
+        cellularRequest = request
 
+        synchronized(cellularRequestLock) {
+            if (!registerCellularCallbackLocked(cm, request, controller, handler)) return
+        }
+        // After the request, so the watchdog's first deadline counts from the
+        // moment the system was asked (zippie#603).
+        controller.watch()
+    }
+
+    /** Registers a fresh callback for [request]. False, with the relay
+     *  stopping, when the system refuses the request outright. */
+    private fun registerCellularCallbackLocked(
+        cm: ConnectivityManager,
+        request: NetworkRequest,
+        controller: CellularBindingController<Network, DatagramSocket>,
+        handler: Handler,
+    ): Boolean {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 controller.onAvailable(network)
@@ -557,11 +580,48 @@ class RelayService : Service() {
             }
         }
         networkCallback = callback
-        try {
+        return try {
             cm.requestNetwork(request, callback, handler)
+            true
         } catch (e: SecurityException) {
+            networkCallback = null
             fail("cannot request cellular: ${e.message}")
             stopSelf()
+            false
+        }
+    }
+
+    /**
+     * The watchdog's remedy (zippie#603): withdraw the cellular request and
+     * make it again. A request the system never answered gets a fresh one,
+     * which is what a force-stop and restart did by hand on the phone where
+     * this was seen. The new callback's onAvailable starts a bind as usual.
+     *
+     * Runs on the callback thread. Under [cellularRequestLock] and only while
+     * [running], so it cannot register a request after onDestroy has
+     * withdrawn the last one and leave the radio held up for a dead service.
+     */
+    private fun reRequestCellular(waitedMs: Long) {
+        synchronized(cellularRequestLock) {
+            if (!running) return
+            val cm = connectivity ?: return
+            val request = cellularRequest ?: return
+            val controller = cellularController ?: return
+            val handler = callbackHandler ?: return
+            networkCallback?.let { old ->
+                try {
+                    cm.unregisterNetworkCallback(old)
+                } catch (e: IllegalArgumentException) {
+                    Log.w(TAG, "stalled cellular callback was not registered", e)
+                }
+            }
+            networkCallback = null
+            BootLog.record(
+                this,
+                "cellular",
+                "STALLED: not bound after ${waitedMs / 1000}s; requesting the cellular network again",
+            )
+            registerCellularCallbackLocked(cm, request, controller, handler)
         }
     }
 
@@ -606,6 +666,16 @@ class RelayService : Service() {
 
                 override fun onCloseError(error: IOException) {
                     Log.w(TAG, "closing cellular socket: ${error.message}")
+                }
+
+                override fun onStalled(waitedMs: Long) {
+                    val message = "cellular not bound after ${waitedMs / 1000}s; " +
+                        "requesting the cellular network again"
+                    lastError = message
+                    errors.incrementAndGet()
+                    Log.w(TAG, message)
+                    reRequestCellular(waitedMs)
+                    publish()
                 }
             },
         )
@@ -1007,14 +1077,16 @@ class RelayService : Service() {
             reason = if (AndroidManagedConfig.optOut(this) != null) LegAnnouncer.WITHDRAW_OFF_BY_CHOICE else null,
         )
         saveLedger()
-        networkCallback?.let { callback ->
-            try {
-                connectivity?.unregisterNetworkCallback(callback)
-            } catch (e: IllegalArgumentException) {
-                Log.w(TAG, "network callback was not registered")
+        synchronized(cellularRequestLock) {
+            networkCallback?.let { callback ->
+                try {
+                    connectivity?.unregisterNetworkCallback(callback)
+                } catch (e: IllegalArgumentException) {
+                    Log.w(TAG, "network callback was not registered")
+                }
             }
+            networkCallback = null
         }
-        networkCallback = null
         cellularController?.stop()
         cellularController = null
         callbackHandler?.removeCallbacksAndMessages(null)

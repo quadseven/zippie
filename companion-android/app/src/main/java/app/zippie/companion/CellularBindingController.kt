@@ -15,6 +15,17 @@ import java.net.InetSocketAddress
  * [stop] on the main thread never blocks waiting for a stalled DNS lookup. A
  * monotonic [generation] counter ensures any stale bind attempt that finishes
  * after a handover, loss, or stop closes its socket without touching state.
+ *
+ * THE STALL WATCHDOG (zippie#603). Every retry above hangs off a callback: a
+ * bind is attempted when the system reports a network, and retried when that
+ * attempt fails. If the system never reports one, nothing runs at all. That
+ * was seen live: a phone on validated LTE, joined to the router's wifi,
+ * announced itself for minutes while dropping every frame as "cellular not
+ * ready", with no bind and no bind failure logged, until the app restarted.
+ * Once [watch] has been called, the controller reports [Listener.onStalled]
+ * whenever it has gone a stall delay without a bound socket, so the owner can
+ * ask the system for the network again. It keeps reporting, at growing
+ * intervals, until a socket binds or [stop] is called.
  */
 internal class CellularBindingController<N : Any, S : Closeable>(
     private val openSocket: () -> S,
@@ -22,6 +33,7 @@ internal class CellularBindingController<N : Any, S : Closeable>(
     private val scheduler: RetryScheduler,
     private val listener: Listener<S>,
     private val backoffDelaysMs: List<Long> = DEFAULT_BACKOFF_DELAYS_MS,
+    private val stallDelaysMs: List<Long> = DEFAULT_STALL_DELAYS_MS,
 ) {
     fun interface Cancellable {
         fun cancel()
@@ -37,6 +49,11 @@ internal class CellularBindingController<N : Any, S : Closeable>(
         fun onLost()
         fun onStopped()
         fun onCloseError(error: IOException)
+
+        /** No socket has bound for [waitedMs]. The owner should ask the system
+         *  for the cellular network again, because the request it made may
+         *  never be answered. Called outside the controller's lock. */
+        fun onStalled(waitedMs: Long)
     }
 
     companion object {
@@ -48,6 +65,16 @@ internal class CellularBindingController<N : Any, S : Closeable>(
             15_000L,
             30_000L,
         )
+
+        /** The first delay is longer than the bind backoff's first five steps
+         *  together, so a bind that is failing and retrying gets those retries
+         *  before the network is requested again. */
+        val DEFAULT_STALL_DELAYS_MS: List<Long> = listOf(
+            45_000L,
+            90_000L,
+            180_000L,
+            300_000L,
+        )
     }
 
     private val lock = Any()
@@ -57,9 +84,26 @@ internal class CellularBindingController<N : Any, S : Closeable>(
     private var retryAttempt = 0
     private var generation = 0L
     private var stopped = false
+    private var watching = false
+    private var watchdog: Cancellable? = null
+    private var stallCount = 0
 
     init {
         require(backoffDelaysMs.isNotEmpty()) { "backoffDelaysMs must not be empty" }
+        require(stallDelaysMs.isNotEmpty()) { "stallDelaysMs must not be empty" }
+    }
+
+    /**
+     * Start the stall watchdog. Called once the owner has asked the system for
+     * the network. Until then no watchdog runs, so a controller used without
+     * one behaves exactly as before.
+     */
+    fun watch() {
+        synchronized(lock) {
+            if (stopped) return
+            watching = true
+            if (activeSocket == null) armWatchdogLocked()
+        }
     }
 
     val currentNetwork: N?
@@ -91,6 +135,7 @@ internal class CellularBindingController<N : Any, S : Closeable>(
             val old = activeSocket
             activeSocket = null
             listener.onLost()
+            if (watching) armWatchdogLocked()
             old
         }
         closeQuietly(previous)
@@ -104,6 +149,7 @@ internal class CellularBindingController<N : Any, S : Closeable>(
             retryAttempt = 0
             generation += 1L
             cancelRetryLocked()
+            cancelWatchdogLocked()
             val old = activeSocket
             activeSocket = null
             listener.onStopped()
@@ -142,6 +188,8 @@ internal class CellularBindingController<N : Any, S : Closeable>(
                 val previous = activeSocket
                 activeSocket = socket
                 retryAttempt = 0
+                cancelWatchdogLocked()
+                stallCount = 0
                 listener.onBound(socket, address)
                 previous
             }
@@ -157,6 +205,7 @@ internal class CellularBindingController<N : Any, S : Closeable>(
             val delayMs = nextBackoffDelayMs()
             retryAttempt += 1
             scheduleRetryLocked(network, attemptGen, delayMs)
+            if (watching) armWatchdogLocked()
             listener.onBindFailed(error, delayMs)
             old
         }
@@ -189,6 +238,34 @@ internal class CellularBindingController<N : Any, S : Closeable>(
 
     private fun nextBackoffDelayMs(): Long =
         backoffDelaysMs[retryAttempt.coerceAtMost(backoffDelaysMs.lastIndex)]
+
+    /** Arms the watchdog unless one is already pending. Re-arming would push
+     *  the deadline out on every failure, and a bind that failed forever would
+     *  then never be reported as stalled. */
+    private fun armWatchdogLocked() {
+        if (watchdog != null) return
+        val delayMs = stallDelaysMs[stallCount.coerceAtMost(stallDelaysMs.lastIndex)]
+        watchdog = scheduler.schedule(delayMs) { onWatchdog(delayMs) }
+    }
+
+    private fun onWatchdog(waitedMs: Long) {
+        val stalled = synchronized(lock) {
+            watchdog = null
+            if (stopped || activeSocket != null) {
+                false
+            } else {
+                stallCount += 1
+                armWatchdogLocked()
+                true
+            }
+        }
+        if (stalled) listener.onStalled(waitedMs)
+    }
+
+    private fun cancelWatchdogLocked() {
+        watchdog?.cancel()
+        watchdog = null
+    }
 
     private fun cancelRetryLocked() {
         pendingRetry?.cancel()
