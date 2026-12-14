@@ -66,6 +66,7 @@ func probeSeq(t *testing.T, tap *wireTap, nth int) uint64 {
 // second is answered promptly, and the leg's RTT is the second probe's round
 // trip - not the interval between them.
 func TestADroppedProbeDoesNotInflateTheNextRTT(t *testing.T) {
+	t.Parallel()
 	tr, tap, _ := tapped(t, Config{Epoch: 7})
 
 	tr.SendKeepalives() // probe 1, lost in flight
@@ -94,6 +95,7 @@ func TestADroppedProbeDoesNotInflateTheNextRTT(t *testing.T) {
 // THE OTHER HALF. A genuinely slow leg must still report its real latency, or
 // the shedding this measurement feeds stops firing on the thing it exists for.
 func TestALateAnswerIsStillTimedFromItsOwnProbe(t *testing.T) {
+	t.Parallel()
 	tr, tap, _ := tapped(t, Config{Epoch: 7})
 
 	tr.SendKeepalives()
@@ -118,6 +120,7 @@ func TestALateAnswerIsStillTimedFromItsOwnProbe(t *testing.T) {
 // A reply naming a probe that was never sent invents a measurement out of
 // nothing. Duplicates and stragglers from a previous session look like this.
 func TestAnUnknownKeepaliveReplyIsIgnored(t *testing.T) {
+	t.Parallel()
 	tr, tap, _ := tapped(t, Config{Epoch: 7})
 
 	// A real probe first: sendFrom needs the transport to have spoken before it
@@ -139,6 +142,7 @@ func TestAnUnknownKeepaliveReplyIsIgnored(t *testing.T) {
 
 // Two probes must not share an identifier, or matching them is meaningless.
 func TestProbesAreDistinguishableFromEachOther(t *testing.T) {
+	t.Parallel()
 	tr, tap, _ := tapped(t, Config{Epoch: 7})
 
 	seen := map[uint64]bool{}
@@ -157,6 +161,7 @@ func TestProbesAreDistinguishableFromEachOther(t *testing.T) {
 // A leg that never answers must not accumulate a timestamp per probe. This
 // runs for months on a phone.
 func TestOutstandingProbesDoNotGrowWithoutBound(t *testing.T) {
+	t.Parallel()
 	tr, tap, _ := tapped(t, Config{Epoch: 7})
 
 	for i := 1; i <= 200; i++ {

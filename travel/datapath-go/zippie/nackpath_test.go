@@ -16,6 +16,7 @@ import "testing"
 // the per-sequence resend cap (#2183) there may be no further attempt.
 
 func TestHealthyPathsIsOrderedAndFiltered(t *testing.T) {
+	t.Parallel()
 	s := NewScheduler()
 	s.AddPath(PathState{PathID: 3, Weight: 1, Healthy: true})
 	s.AddPath(PathState{PathID: 1, Weight: 1, Healthy: false})
@@ -40,12 +41,14 @@ func TestHealthyPathsIsOrderedAndFiltered(t *testing.T) {
 }
 
 func TestPickResendPathPrefersAnotherHealthyLeg(t *testing.T) {
+	t.Parallel()
 	if got, ok := pickResendPath([]uint8{0, 1, 2}, 1); !ok || got == 1 {
 		t.Fatalf("picked %d (ok=%v); must avoid the leg that just lost it", got, ok)
 	}
 }
 
 func TestPickResendPathFallsBackToAvoidOnlyAsLastResort(t *testing.T) {
+	t.Parallel()
 	// The only healthy leg IS the one that dropped it. One more try beats not
 	// answering, but this must be the fallback, never the first choice.
 	got, ok := pickResendPath([]uint8{1}, 1)
@@ -55,6 +58,7 @@ func TestPickResendPathFallsBackToAvoidOnlyAsLastResort(t *testing.T) {
 }
 
 func TestPickResendPathGivesUpWhenNothingIsHealthy(t *testing.T) {
+	t.Parallel()
 	// The old code fell back to `avoid` whenever any link EXISTED, health
 	// irrelevant, so it would answer down a leg the scheduler had marked dead.
 	if got, ok := pickResendPath(nil, 1); ok {
@@ -65,6 +69,7 @@ func TestPickResendPathGivesUpWhenNothingIsHealthy(t *testing.T) {
 // The regression that matters operationally: an unhealthy leg must never be
 // chosen while a healthy one exists.
 func TestResendNeverChoosesAnUnhealthyLeg(t *testing.T) {
+	t.Parallel()
 	s := NewScheduler()
 	s.AddPath(PathState{PathID: 0, Weight: 1, Healthy: false}) // dead cellular leg
 	s.AddPath(PathState{PathID: 1, Weight: 1, Healthy: false}) // also dead

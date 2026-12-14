@@ -72,6 +72,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestLoopbackVerdict(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		works bool
 		ci    string

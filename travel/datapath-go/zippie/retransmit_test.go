@@ -19,6 +19,7 @@ import (
 // fix: 1000 NACKs (17,000 bytes in) produced 1,400,000 bytes out, 82.4x
 // amplification, with no upper bound.
 func TestRefusesToAnswerTheSameSeqForever(t *testing.T) {
+	t.Parallel()
 	b := NewRetransmitBuffer(30*time.Second, 1024)
 	b.Record(7, []byte("x"), 0)
 
@@ -42,6 +43,7 @@ func TestRefusesToAnswerTheSameSeqForever(t *testing.T) {
 // The cap is per sequence, not global: a lossy link legitimately needs resends
 // of many different sequences, and a shared budget would starve recovery.
 func TestResendCapIsPerSequenceNotGlobal(t *testing.T) {
+	t.Parallel()
 	b := NewRetransmitBuffer(30*time.Second, 1024)
 	for seq := uint64(0); seq < 50; seq++ {
 		b.Record(seq, []byte("x"), 0)
@@ -59,6 +61,7 @@ func TestResendCapIsPerSequenceNotGlobal(t *testing.T) {
 // Amplification is bounded now. This is the number that matters for a service
 // listening on an unauthenticated UDP port.
 func TestNackAmplificationIsBounded(t *testing.T) {
+	t.Parallel()
 	b := NewRetransmitBuffer(30*time.Second, 1024)
 	payload := make([]byte, 1400)
 	b.Record(7, payload, 1)
@@ -82,6 +85,7 @@ func TestNackAmplificationIsBounded(t *testing.T) {
 }
 
 func TestNackTrackerForgetBeforeOutOfOrderAndPartial(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1000, 0)
 	n := NewNackTracker(10*time.Millisecond, 100*time.Millisecond)
 	n.now = func() time.Time { return now }
@@ -133,6 +137,7 @@ func TestNackTrackerForgetBeforeOutOfOrderAndPartial(t *testing.T) {
 }
 
 func TestNackTrackerHeapClearedOnEmptyResetAndReanchor(t *testing.T) {
+	t.Parallel()
 	n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
 
 	// Resolving every pending gap leaves stale entries in seqHeap until
@@ -166,6 +171,7 @@ func TestNackTrackerHeapClearedOnEmptyResetAndReanchor(t *testing.T) {
 }
 
 func TestNackTrackerForgetBeforeScaling(t *testing.T) {
+	t.Parallel()
 	measureNonExpiring := func(depth int) time.Duration {
 		const iters = 50000
 		const base = uint64(1_000_000)
@@ -224,6 +230,7 @@ func TestNackTrackerForgetBeforeScaling(t *testing.T) {
 }
 
 func TestNackTrackerNextDeadline(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1000, 0)
 	n := NewNackTracker(60*time.Millisecond, 150*time.Millisecond)
 	n.now = func() time.Time { return now }
@@ -414,6 +421,7 @@ func assertRetxNoDeadline(t *testing.T, b *RetransmitBuffer) {
 }
 
 func TestRetransmitBufferRingEvictionAndReuse(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1000, 0)
 	b := NewRetransmitBuffer(2*time.Second, 4)
 	b.now = func() time.Time { return now }
