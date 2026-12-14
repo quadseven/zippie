@@ -38,6 +38,7 @@ func sourcePort(t *testing.T, tr *Transport, id uint8) int {
 }
 
 func TestTheCapIsPartOfTheWireContract(t *testing.T) {
+	t.Parallel()
 	var s LinkSpec
 	raw := `{"path_id":2,"name":"att","remote":"192.0.2.1:51820","weight":10,"healthy":true,"max_kbps":500}`
 	if err := json.Unmarshal([]byte(raw), &s); err != nil {
@@ -50,6 +51,7 @@ func TestTheCapIsPartOfTheWireContract(t *testing.T) {
 }
 
 func TestASyncedCapReachesTheLink(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	if _, err := tr.SyncLinks([]LinkSpec{cappedSpec(t, 0, "att", 64)}); err != nil {
 		t.Fatalf("sync: %v", err)
@@ -67,6 +69,7 @@ func TestASyncedCapReachesTheLink(t *testing.T) {
 // same reasons a weight change must not - see
 // TestWeightAndHealthAreAppliedWithoutRedialling.
 func TestChangingTheCapIsAppliedWithoutRedialling(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	spec := cappedSpec(t, 0, "att", 0)
 	if _, err := tr.SyncLinks([]LinkSpec{spec}); err != nil {
@@ -103,6 +106,7 @@ func TestChangingTheCapIsAppliedWithoutRedialling(t *testing.T) {
 // hand the link a whole second of burst every second - which on a 64 kbit/s
 // leg is double the cap, silently.
 func TestAnUnchangedCapKeepsItsBucket(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	set := []LinkSpec{cappedSpec(t, 0, "att", 64)}
 	if _, err := tr.SyncLinks(set); err != nil {
@@ -123,6 +127,7 @@ func TestAnUnchangedCapKeepsItsBucket(t *testing.T) {
 }
 
 func TestSyncRejectsANegativeCap(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	_, err := tr.SyncLinks([]LinkSpec{
 		specFor(t, 0, "ethernet", 100),

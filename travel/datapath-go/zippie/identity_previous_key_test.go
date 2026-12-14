@@ -9,6 +9,7 @@ import (
 // During a rotation an end that still holds the retired key must accept
 // frames signed with it, and must never sign with it (#389).
 func TestUnpackAsAcceptsPreviousKeyOnly(t *testing.T) {
+	t.Parallel()
 	oldKey := bytes.Repeat([]byte{1}, 32)
 	newKey := bytes.Repeat([]byte{2}, 32)
 	f := Frame{Seq: 5, PathID: 1, Epoch: 9, Payload: []byte("x")}
@@ -40,6 +41,7 @@ func TestUnpackAsAcceptsPreviousKeyOnly(t *testing.T) {
 }
 
 func TestWithPreviousKeyClearRejectsRetiredKey(t *testing.T) {
+	t.Parallel()
 	oldKey := bytes.Repeat([]byte{1}, 32)
 	newKey := bytes.Repeat([]byte{2}, 32)
 	f := Frame{Seq: 5, PathID: 1, Epoch: 9, Payload: []byte("rotate")}

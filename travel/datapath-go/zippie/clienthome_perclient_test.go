@@ -26,6 +26,7 @@ func homeOnClock(t *testing.T, ids ...*Identity) (*ClientHome, *capture, func(ti
 }
 
 func TestTwoClientsDeliveredCountersBothClimb(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	b := sealedID(t, 2, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 	h, _ := homeWith(t, a, b)
@@ -54,6 +55,7 @@ func TestTwoClientsDeliveredCountersBothClimb(t *testing.T) {
 // and the phone's real data frame with the same number is then dropped as a
 // duplicate.
 func TestAClientsNackNeverEntersItsInboundStream(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	h, cap := homeWith(t, a)
 	from := addr(t, "203.0.113.1:1")
@@ -72,6 +74,7 @@ func TestAClientsNackNeverEntersItsInboundStream(t *testing.T) {
 // reply numbered 0. A NACK from A must be answered with A's packet, sealed
 // for A, sent to A.
 func TestANackIsAnsweredFromThatClientsOwnRing(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	b := sealedID(t, 2, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 	h, _ := homeWith(t, a, b)
@@ -117,6 +120,7 @@ func TestANackIsAnsweredFromThatClientsOwnRing(t *testing.T) {
 // NO CROSS-CLIENT NACKS, the asking half. A gap in A's stream is asked of A
 // alone, while B, with the same sequence numbers and no gap, is asked nothing.
 func TestHomeNacksAGapOnlyToTheClientThatHasIt(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	b := sealedID(t, 2, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 	h, _, advance := homeOnClock(t, a, b)
@@ -155,6 +159,7 @@ func TestHomeNacksAGapOnlyToTheClientThatHasIt(t *testing.T) {
 // Without a tick, a lost packet stalls a client's stream until 2048 frames
 // have piled up behind it. Releasing it must not release anyone else.
 func TestTickReleasesAStalledStreamPastTheDeadline(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	h, cap, advance := homeOnClock(t, a)
 
@@ -176,6 +181,7 @@ func TestTickReleasesAStalledStreamPastTheDeadline(t *testing.T) {
 // asking a new run of a phone for sequences from its old run asks for packets
 // that no longer exist. The other client's gap is still asked for.
 func TestARestartClearsOnlyThatClientsPendingNacks(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	b := sealedID(t, 2, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 	h, _, advance := homeOnClock(t, a, b)
@@ -204,6 +210,7 @@ func TestARestartClearsOnlyThatClientsPendingNacks(t *testing.T) {
 // Dropped, counted ONCE, and not mixed in: a stranger must not get a slot in
 // the per-client table, and the refusal must not be counted twice.
 func TestAnUnknownClientIsCountedOnceAndGetsNoState(t *testing.T) {
+	t.Parallel()
 	known := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, known)
 
@@ -227,6 +234,7 @@ func TestAnUnknownClientIsCountedOnceAndGetsNoState(t *testing.T) {
 // A NACK is only answered for a client that is still registered. Revocation
 // bites on the next frame; it must not leave a reflector behind.
 func TestARevokedClientsNackIsNotAnswered(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	h, _ := homeWith(t, a)
 	h.Accept(Frame{Seq: 0, Epoch: 11, Payload: []byte("x")}.PackAs(a), addr(t, "203.0.113.1:1"))
@@ -246,6 +254,7 @@ func TestARevokedClientsNackIsNotAnswered(t *testing.T) {
 // run. A rule that refuses epochs home has seen retired does exactly that
 // after a home restart, when the replayed epoch is one home never saw.
 func TestAReplayedFrameFromAnOldRunCannotLockAClientOut(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	h, cap := homeWith(t, a)
 	here := addr(t, "203.0.113.1:1")
@@ -271,6 +280,7 @@ func TestAReplayedFrameFromAnOldRunCannotLockAClientOut(t *testing.T) {
 // is dropped with no side effect: it cannot reset the stream, move the return
 // path, or draw a NACK answer to wherever it claims to come from.
 func TestAControlFrameFromAnotherRunHasNoEffect(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	h, _ := homeWith(t, a)
 	here := addr(t, "203.0.113.1:1")

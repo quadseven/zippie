@@ -69,6 +69,7 @@ func mustTXT(t *testing.T, id *Identity, endpoint string, issued time.Time) map[
 }
 
 func TestAPeerWhoseProofVerifiesIsReturnedVerified(t *testing.T) {
+	t.Parallel()
 	r, one, _ := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 	for _, endpoint := range []string{testEndpoint, testEndpointV6} {
@@ -85,6 +86,7 @@ func TestAPeerWhoseProofVerifiesIsReturnedVerified(t *testing.T) {
 // A genuine proof from one paired device must not verify under another
 // device's advertised id.
 func TestAProofUnderAnotherClaimedIDIsWrongID(t *testing.T) {
+	t.Parallel()
 	r, _, two := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 	txt := mustTXT(t, two, testEndpoint, now)
@@ -94,6 +96,7 @@ func TestAProofUnderAnotherClaimedIDIsWrongID(t *testing.T) {
 }
 
 func TestATamperedOrForeignProofIsBadSignature(t *testing.T) {
+	t.Parallel()
 	r, one, _ := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 
@@ -129,6 +132,7 @@ func TestATamperedOrForeignProofIsBadSignature(t *testing.T) {
 }
 
 func TestAMissingFieldIsMissingField(t *testing.T) {
+	t.Parallel()
 	r, one, _ := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 	good := mustTXT(t, one, testEndpoint, now)
@@ -149,6 +153,7 @@ func TestAMissingFieldIsMissingField(t *testing.T) {
 }
 
 func TestAnUnrosteredClientIsUnknown(t *testing.T) {
+	t.Parallel()
 	r, _, _ := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 	three, _ := pairedDevice(t, 3, 0x30)
@@ -163,6 +168,7 @@ func TestAnUnrosteredClientIsUnknown(t *testing.T) {
 // A TXT record is broadcast to the whole LAN and can be replayed by anyone
 // on it, so a proof expires.
 func TestAnOldOrFutureProofIsStale(t *testing.T) {
+	t.Parallel()
 	r, one, _ := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 	for name, issued := range map[string]time.Time{
@@ -182,6 +188,7 @@ func TestAnOldOrFutureProofIsStale(t *testing.T) {
 // Every malformed value is a refusal, never a panic. The truncation loop
 // covers every prefix of a real proof, including those that cut the header.
 func TestMalformedTXTValuesAreRefusedWithoutPanicking(t *testing.T) {
+	t.Parallel()
 	r, one, _ := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 	good := mustTXT(t, one, testEndpoint, now)
@@ -225,6 +232,7 @@ func TestMalformedTXTValuesAreRefusedWithoutPanicking(t *testing.T) {
 }
 
 func TestPeerTXTRefusesWhatVerifyPeerWouldRefuse(t *testing.T) {
+	t.Parallel()
 	_, one, _ := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 	if _, err := PeerTXT(nil, testEndpoint, now); !errors.Is(err, ErrNoIdentity) {
@@ -245,6 +253,7 @@ func TestPeerTXTRefusesWhatVerifyPeerWouldRefuse(t *testing.T) {
 // A discovery proof is never datapath traffic, even to a registry that holds
 // the key it was made with.
 func TestTheDatapathRefusesADiscoveryProof(t *testing.T) {
+	t.Parallel()
 	r, one, _ := testRoster(t)
 	now := time.Unix(1_800_000_000, 0)
 	raw, _ := hex.DecodeString(mustTXT(t, one, testEndpoint, now)[TXTProof])
