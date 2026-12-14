@@ -130,8 +130,11 @@ swift test
 ### 5. Configure Contributor mode on the phone
 
 Once installed, follow [docs/phone-setup.md](../docs/phone-setup.md) to bind
-`dashboard_host` on the travel router, read `<state_dir>/console_token`, paste
-the token into the **Diagnostics** tab, and start the relay from the **Relay**
+`dashboard_host` on the travel router, read `<state_dir>/console_token`
+(`/etc/zippie/state/console_token` on GL-MT3000 or
+`/var/lib/zippie/console_token` on default Linux), tap the **Diagnostics**
+stethoscope button on the **Status** tab to store the token, and configure
+**Router console**, home host, and ports and start the relay from the **Relay**
 tab.
 
 ## Operator TestFlight releases

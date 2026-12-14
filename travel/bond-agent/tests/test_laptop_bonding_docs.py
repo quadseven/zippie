@@ -94,3 +94,30 @@ def test_unifi_utr_readme_is_marked_retired():
     text = _read(REPO / "travel" / "unifi-utr" / "README.md")
     assert "Retired" in text
     assert "laptop-bonding-guide.md" in text
+
+
+def test_laptop_guide_covers_packet_mode_bare_host_and_radio_country():
+    text = _read(REPO / "docs" / "laptop-bonding-guide.md")
+    assert "--transport-port 51831" in text
+    assert "zippie-home-transport" in text
+    assert "--profile gl-mt3000" in text
+    assert "home_port = 51820" in text
+    r0 = text.index("wireless.radio0.country")
+    r1 = text.index("wireless.radio1.country")
+    commit = text.index("uci commit wireless")
+    assert r0 < commit and r1 < commit
+
+
+def test_rebuild_doc_sets_radio_country_before_commit():
+    text = _read(REPO / "docs" / "rebuild-from-clean-openwrt.md")
+    r0 = text.index("wireless.radio0.country")
+    r1 = text.index("wireless.radio1.country")
+    commit = text.index("uci commit wireless")
+    assert r0 < commit and r1 < commit
+
+
+def test_rpi_readme_imports_and_starts_before_verification():
+    text = _read(REPO / "travel" / "rpi" / "README.md")
+    import_pos = text.index("## Import client + start")
+    verify_pos = text.index("curl https://ifconfig.me")
+    assert import_pos < verify_pos

@@ -24,8 +24,10 @@ External users build and sideload the debug APK from source.
 
 ### Prerequisites
 
-- **JDK 17** (AGP 8.5 rejects newer JDKs such as JDK 26).
-- **Android SDK** with platform 34 and build-tools 34, plus `adb`.
+- **JDK 17** (or JDK 21; AGP 8.11.1 and Gradle 8.13 via the checked-in `./gradlew`
+  wrapper).
+- **Android SDK** with platform 36 (`compileSdk = 36`, `targetSdk = 36`) and
+  build-tools 36, plus `adb`.
 - **Android NDK `26.3.11579264`** installed under `$ANDROID_HOME/ndk/26.3.11579264`.
 - **Go** matching `travel/datapath-go/mobile/go.mod` (`scripts/bind-datapath-aar.sh`
   installs the pinned `gomobile` / `gobind` tools automatically).
@@ -39,14 +41,15 @@ create `companion-android/local.properties` (gitignored):
 sdk.dir=/path/to/your/Android/Sdk
 ```
 
-### 2. Set your router LAN IP in `network_security_config.xml`
+### 2. Verify your router LAN IP in `network_security_config.xml`
 
-Cleartext HTTP is permitted only to the literal router LAN IP compiled into
-`companion-android/app/src/main/res/xml/network_security_config.xml` (plus
-`localhost` / `127.0.0.1` for `adb` forwarding). Before building, replace the
-`<domain>` entry in `app/src/main/res/xml/network_security_config.xml` with
-your travel router's `<router-lan-ip>`; otherwise Android refuses console
-requests with `Cleartext HTTP traffic not permitted`.
+Cleartext HTTP is permitted only to the literal router LAN IPs compiled into
+`companion-android/app/src/main/res/xml/network_security_config.xml` (standard
+travel router LAN addresses plus `localhost` / `127.0.0.1` for `adb`
+forwarding; global cleartext remains disabled). If your travel router uses a
+different `<router-lan-ip>`, add a `<domain>` entry in
+`app/src/main/res/xml/network_security_config.xml` before building; otherwise
+Android refuses console requests with `Cleartext HTTP traffic not permitted`.
 
 ### 3. Bind the Go datapath library
 
@@ -72,9 +75,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 On the phone, grant the notification permission when asked (so the foreground
-relay notification stays visible), confirm the router console address matches
-your `<router-lan-ip>:8787`, and follow
-[docs/phone-setup.md](../docs/phone-setup.md) to configure
+relay notification stays visible), open the **Relay** tab, enter **Home host**,
+**Home port**, and **Router console (host:port)** (`<router-lan-ip>:8787`), and
+follow [docs/phone-setup.md](../docs/phone-setup.md) to configure
 `<state_dir>/console_token`.
 
 ## What it does
@@ -226,12 +229,13 @@ For the full router LAN `dashboard_host` bind and phone onboarding sequence,
 see [docs/phone-setup.md](../docs/phone-setup.md).
 
 Announce is authenticated - unauthenticated is a 401, and a public (non-RFC1918)
-host is a 400. The token is the router's own
-`/var/lib/zippie/console_token`, which it generates on first use. Paste it into
-the field at the bottom of "This phone"; it is masked, never read back onto the
-screen, and never logged. Saving an empty field clears it. Without a token the
-phone still relays and simply does not announce, which the screen says in as
-many words.
+host is a 400. The token is the router's `<state_dir>/console_token`
+(`/etc/zippie/state/console_token` on GL-MT3000, `/var/lib/zippie/console_token`
+on default Linux), which the agent creates on dashboard startup with `0600`
+permissions. On the **Relay** tab, paste it into **Console write token** under
+"This phone"; it is masked, never read back onto the screen, and never logged.
+Saving an empty field clears it. Without a token the phone still relays and
+simply does not announce, which the screen says in as many words.
 
 ## Data budget
 
@@ -251,10 +255,11 @@ The sections below document operator-managed release signing, CI artifacts, and
 fleet deployment to operator handsets. External self-builders only need the
 source build steps at the top of this file.
 
-### Operator runner build notes (2026-08-05)
+### Operator runner build notes
 
-Originally verified on the operator's self-hosted macOS runner (JDK 17 Temurin,
-SDK platform 34, build-tools 34, Gradle 8.9 via the checked-in wrapper):
+Current builds target Android SDK 36 (`compileSdk = 36`, `targetSdk = 36`) with
+AGP 8.11.1 and Gradle 8.13 via the checked-in wrapper (originally brought up on
+the operator's self-hosted macOS runner on 2026-08-05):
 
 ```
 JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home \

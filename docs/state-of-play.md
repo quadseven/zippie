@@ -1,5 +1,10 @@
 # Zippie: state of play
 
+> **Scope note (maintainer reference deployment):** The live status and dated
+> estate/telemetry entries below (including historical Datadog measurements)
+> record observations from the maintainer's own travel kit and cluster, not
+> prerequisites for self-hosting Zippie.
+
 ## Current status (2026-12-13)
 
 - **Live router (`GL-MT3000`)**: runs `datapath = "packet"` (`pbz0` single

@@ -18,13 +18,11 @@
     <base-config cleartextTrafficPermitted="false" />
 
     <domain-config cleartextTrafficPermitted="true">
-        <!-- the travel router's LAN address. NO LONGER a default anywhere: #157 emptied
-             RelayConfiguration.consoleLanHost to "", so this literal is now the
-             ONLY place the address is pinned - and it is a compiled resource no
-             managed-configuration key can reach. Push a console at any other
-             address through MDM and the app stores it, displays it, and then
-             cannot talk to it. That is #156, and it is why this file matters. -->
+        <!-- Standard travel router LAN addresses (default Zippie LAN, GL-MT3000,
+             and stock OpenWrt). Cleartext stays disabled globally above. -->
         <domain includeSubdomains="false">10.20.0.1</domain>
+        <domain includeSubdomains="false">192.168.8.1</domain> <!-- leak-guard-allow: standard GL-MT3000 default LAN IP -->
+        <domain includeSubdomains="false">192.168.1.1</domain> <!-- leak-guard-allow: standard OpenWrt default LAN IP -->
         <!-- For an adb-forwarded console during bring-up on a desk. -->
         <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>

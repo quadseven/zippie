@@ -8,6 +8,7 @@ import (
 )
 
 func TestEmptyEncodingsDoNotSendOrEnterFEC(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	remote := mustSink(t)
 	if err := tr.AddLink(LinkEndpoint{PathID: 1, Remote: remote, Weight: 1, MaxKbps: 100}); err != nil {
@@ -34,6 +35,7 @@ func TestEmptyEncodingsDoNotSendOrEnterFEC(t *testing.T) {
 }
 
 func TestMixedEncodingsUseTheSequenceOfTheValidFrame(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	peer := freeUDP(t)
 	defer peer.Close()

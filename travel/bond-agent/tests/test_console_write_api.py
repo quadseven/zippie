@@ -54,6 +54,44 @@ def test_the_token_file_is_not_world_readable(tmp_path):
     assert mode == 0o600, f"token file mode is {oct(mode)}"
 
 
+def test_start_dashboard_creates_console_token_eagerly_with_0600_mode(tmp_path):
+    """Starting the dashboard on a clean state_dir writes console_token with
+    0600 permissions before any HTTP write request arrives."""
+    agent = BondAgent(
+        parse_config(
+            {
+                "agent": {
+                    "private_key": "cGtleQ==",
+                    "state_dir": str(tmp_path),
+                    "run_dir": str(tmp_path / "run"),
+                    "dashboard_host": "127.0.0.1",
+                    "dashboard_port": 0,
+                },
+                "home": {
+                    "endpoint": "home.example:51900",
+                    "server_public_key": "c2VydmVy",
+                    "address_cidr": "10.66.0.10/24",  # leak-guard-allow: test WG tunnel CIDR
+                    "ports": [51900],
+                },
+                "policy": {"datapath": "packet", "transport_port": 51830, "mode": "aggregate"},
+                "paths": [{"name": "att", "interface": "eth0", "monthly_cap_gb": 5.0, "tier": 1}],
+            }
+        )
+    )
+    token_path = tmp_path / "console_token"
+    assert not token_path.exists()
+    agent.start_dashboard()
+    try:
+        assert token_path.is_file(), "start_dashboard must create console_token eagerly"
+        mode = token_path.stat().st_mode & 0o777
+        assert mode == 0o600, f"token file mode is {oct(mode)}"
+        token = token_path.read_text(encoding="utf-8").strip()
+        assert len(token) > 20
+        assert agent.console_token() == token
+    finally:
+        agent.stop_dashboard()
+
+
 def test_an_edit_persists_and_takes_effect_immediately(tmp_path):
     a = _agent(tmp_path)
     a.set_leg_fields("att", {"monthly_cap_gb": 15.0})

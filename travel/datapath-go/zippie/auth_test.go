@@ -28,6 +28,7 @@ func testIdentity(t *testing.T, peerID uint32) *Identity {
 }
 
 func TestAuthLevelsParseAndRefuseTypos(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]AuthLevel{
 		"": AuthOff, "off": AuthOff, "OFF": AuthOff, " observe ": AuthObserve,
 		"sign": AuthSign, "require": AuthRequire,
@@ -50,6 +51,7 @@ func TestAuthLevelsParseAndRefuseTypos(t *testing.T) {
 }
 
 func TestTheLadderRungsDoWhatTheyClaim(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		level                       AuthLevel
 		signs, verifies, acceptsOld bool
@@ -72,6 +74,7 @@ func TestTheLadderRungsDoWhatTheyClaim(t *testing.T) {
 // identical bytes out of the encoder and identical behaviour out of the
 // decoder, including for a credential that happens to be lying around.
 func TestAuthOffIsByteIdenticalToTheOldCodec(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 1)
 	frames := []Frame{
 		{Seq: 0, Epoch: 1},
@@ -116,6 +119,7 @@ func TestAuthOffIsByteIdenticalToTheOldCodec(t *testing.T) {
 }
 
 func TestAnUntamperedFrameVerifiesAndATamperedOneDoesNot(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 7)
 	f := Frame{Seq: 1234, Epoch: 99, PathID: 2, Payload: []byte("wireguard ciphertext")}
 
@@ -165,6 +169,7 @@ func TestAnUntamperedFrameVerifiesAndATamperedOneDoesNot(t *testing.T) {
 // the precise reason observe and sign are TRANSITIONAL rungs and require is
 // the destination - and the reason a rollout must not be parked halfway.
 func TestOnlyTheTopRungClosesTheDowngrade(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 7)
 	signed := Frame{Seq: 1, Epoch: 1, Payload: []byte("real traffic")}.PackAuth(id, AuthSign)
 	downgraded := append([]byte(nil), signed...)
@@ -183,6 +188,7 @@ func TestOnlyTheTopRungClosesTheDowngrade(t *testing.T) {
 }
 
 func TestAFrameSignedWithTheWrongKeyIsRefused(t *testing.T) {
+	t.Parallel()
 	real := testIdentity(t, 7)
 	forger, err := NewBondIdentity(7, []byte("a-different-fixture-secret-32byt"))
 	if err != nil {
@@ -209,6 +215,7 @@ func TestAFrameSignedWithTheWrongKeyIsRefused(t *testing.T) {
 // THE MIXED-VERSION RUNG. A legacy v2 frame reaching a MAC-aware receiver in
 // accept-both mode must still work, or the rollout needs a flag day.
 func TestALegacyFrameStillWorksAtTheAcceptBothRungs(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 1)
 	legacy := Frame{Seq: 3, Epoch: 5, PathID: 1, Payload: []byte("from an old peer")}.Pack()
 
@@ -236,6 +243,7 @@ func TestALegacyFrameStillWorksAtTheAcceptBothRungs(t *testing.T) {
 // Filing malformed input under the security counter would bury a real forgery
 // attempt in the noise of the open internet.
 func TestMalformedInputIsNotReportedAsAForgery(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 1)
 	for name, raw := range map[string][]byte{
 		"empty":     {},
@@ -253,6 +261,7 @@ func TestMalformedInputIsNotReportedAsAForgery(t *testing.T) {
 }
 
 func TestTheKeyIsDerivedAndDomainSeparated(t *testing.T) {
+	t.Parallel()
 	key, err := DeriveBondKey(testSecret)
 	if err != nil {
 		t.Fatalf("DeriveBondKey: %v", err)
@@ -282,6 +291,7 @@ func TestTheKeyIsDerivedAndDomainSeparated(t *testing.T) {
 }
 
 func TestTheKeyIDNamesAKeyWithoutRevealingIt(t *testing.T) {
+	t.Parallel()
 	a := testIdentity(t, 1)
 	b, _ := NewBondIdentity(1, []byte("a-different-fixture-secret-32byt"))
 
@@ -309,6 +319,7 @@ func TestTheKeyIDNamesAKeyWithoutRevealingIt(t *testing.T) {
 }
 
 func TestTheSecretFileIsReadCarefully(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// The realistic way this file is written is `wg genpsk > file`, which
@@ -353,6 +364,7 @@ func TestTheSecretFileIsReadCarefully(t *testing.T) {
 }
 
 func TestABondIdentityRefusesPeerIDZero(t *testing.T) {
+	t.Parallel()
 	// Zero cannot be told apart from a field nobody filled in, and the
 	// receiver compares it - so a zero at one end only is a silent mismatch.
 	if _, err := NewBondIdentity(0, testSecret); err == nil {
@@ -365,6 +377,7 @@ func TestABondIdentityRefusesPeerIDZero(t *testing.T) {
 // encrypt something encrypted - and would silently fail to interoperate with
 // an end that did not.
 func TestTheBondCredentialDoesNotSeal(t *testing.T) {
+	t.Parallel()
 	if testIdentity(t, 1).Seals() {
 		t.Fatal("the bond identity seals; it must authenticate only")
 	}

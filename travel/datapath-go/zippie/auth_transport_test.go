@@ -101,6 +101,11 @@ func tapped(t *testing.T, cfg Config) (*Transport, *wireTap, *net.UDPConn) {
 		t.Fatalf("AddLink: %v", err)
 	}
 	go tr.Run()
+	// Two sends to the 1-buffered wake channel cannot both complete until
+	// ticker() (spawned after tr.wg.Add(2)) drains the first, preventing a
+	// WaitGroup Add/Wait race if a short test reaches t.Cleanup(tr.Close) first.
+	tr.wake <- struct{}{}
+	tr.wake <- struct{}{}
 
 	app := freeUDP(t)
 	t.Cleanup(func() { app.Close() })
@@ -111,6 +116,7 @@ func tapped(t *testing.T, cfg Config) (*Transport, *wireTap, *net.UDPConn) {
 // credential nobody uses; a rung with no key is a policy nothing can enforce.
 // Both look like the feature is on.
 func TestNewRefusesAHalfConfiguredAuthSetup(t *testing.T) {
+	t.Parallel()
 	bind := func() *net.UDPAddr { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} }
 
 	if tr, err := New(Config{LocalBind: bind(), Identity: testIdentity(t, 1), Auth: AuthOff}); err == nil {
@@ -135,6 +141,7 @@ func TestNewRefusesAHalfConfiguredAuthSetup(t *testing.T) {
 // Every datagram a default transport emits must be a 17-byte v2 header the
 // Python home can parse, exactly as before this change existed.
 func TestWithTheMACOffEveryDatagramIsStillV2(t *testing.T) {
+	t.Parallel()
 	tr, tap, app := tapped(t, Config{Epoch: 7}) // no Identity, no Auth: production today
 
 	payload := []byte("wireguard ciphertext")
@@ -175,6 +182,7 @@ func TestWithTheMACOffEveryDatagramIsStillV2(t *testing.T) {
 // the MAC once the rung signs. Before this change, four of those five went out
 // as v2.
 func TestEveryFrameASigningTransportEmitsCarriesTheMAC(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 1)
 	tr, tap, app := tapped(t, Config{
 		Epoch: 7, Identity: id, Auth: AuthSign,
@@ -259,6 +267,7 @@ func TestEveryFrameASigningTransportEmitsCarriesTheMAC(t *testing.T) {
 
 // The rollout is watched through the counters, so the counters have to move.
 func TestTheAuthCountersSeparateVerifiedFromLegacyAndForged(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 1)
 	tr, tap, app := tapped(t, Config{Epoch: 7, Identity: id, Auth: AuthObserve})
 
@@ -300,6 +309,7 @@ func TestTheAuthCountersSeparateVerifiedFromLegacyAndForged(t *testing.T) {
 // must keep carrying traffic to a MAC-aware receiver in accept-both mode.
 // This is the property the whole rollout rests on.
 func TestALegacyPeerStillDeliversToAnObservingReceiver(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 1)
 	// The receiver: rung observe, so it verifies v3 and still takes v2.
 	tr, tap, app := tapped(t, Config{Epoch: 7, Identity: id, Auth: AuthObserve})
@@ -324,6 +334,7 @@ func TestALegacyPeerStillDeliversToAnObservingReceiver(t *testing.T) {
 // And the top rung is the one that stops. Stated as a test so that nobody
 // discovers it on a motorway: skipping a rung is what breaks the bond.
 func TestTheRequireRungRefusesALegacyPeer(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 1)
 	tr, tap, app := tapped(t, Config{Epoch: 7, Identity: id, Auth: AuthRequire})
 
@@ -335,7 +346,7 @@ func TestTheRequireRungRefusesALegacyPeer(t *testing.T) {
 	sendFrom(t, tap, Frame{Seq: 0, PathID: 1, Epoch: 99, Payload: []byte("old peer traffic")}.Pack())
 	waitFor(t, "the rejection", func() bool { return tr.Stats.MACRejected.Load() >= 1 })
 
-	if n := readMaybe(app, 300*time.Millisecond); n != nil {
+	if n := readMaybe(app, 50*time.Millisecond); n != nil {
 		t.Fatalf("a require-rung receiver delivered %q from an unauthenticated peer", n)
 	}
 }
@@ -344,6 +355,7 @@ func TestTheRequireRungRefusesALegacyPeer(t *testing.T) {
 // can no longer move the reply target, so the tunnel cannot be hijacked and
 // the reflector is closed.
 func TestAForgedFrameCannotMoveTheReplyTargetAtTheRequireRung(t *testing.T) {
+	t.Parallel()
 	id := testIdentity(t, 1)
 	// Roam on: this is the HOME end, the one that follows whoever spoke last.
 	tr, tap, app := tapped(t, Config{Epoch: 7, Identity: id, Auth: AuthRequire, Roam: true})

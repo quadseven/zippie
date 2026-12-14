@@ -70,6 +70,35 @@ def test_architecture_docs_reconcile_route_and_packet_modes():
     assert "One TCP stream still rides one path within" not in arch
 
 
+def test_android_readme_matches_gradle_sdk_agp_and_wrapper_versions():
+    app_gradle = _read("companion-android/app/build.gradle.kts")
+    root_gradle = _read("companion-android/build.gradle.kts")
+    wrapper = _read("companion-android/gradle/wrapper/gradle-wrapper.properties")
+    readme = _read("companion-android/README.md")
+
+    compile_sdk = _extract_group(r"compileSdk\s*=\s*(\d+)", app_gradle, "compileSdk")
+    target_sdk = _extract_group(r"targetSdk\s*=\s*(\d+)", app_gradle, "targetSdk")
+    agp_version = _extract_group(
+        r'id\("com\.android\.application"\)\s+version\s+"([^"]+)"',
+        root_gradle,
+        "AGP version",
+    )
+    gradle_version = _extract_group(
+        r"gradle-([0-9.]+)-bin\.zip",
+        wrapper,
+        "Gradle wrapper version",
+    )
+
+    assert f"compileSdk = {compile_sdk}" in readme
+    assert f"targetSdk = {target_sdk}" in readme
+    assert f"AGP {agp_version}" in readme
+    assert f"Gradle {gradle_version}" in readme
+    assert "platform 34" not in readme
+    assert "AGP 8.5" not in readme
+    assert "Gradle 8.9" not in readme
+    assert "/etc/zippie/state/console_token" in readme
+
+
 def test_retired_android_and_context_banners_stay_removed():
     android_readme = _read("companion-android/README.md")
     context = _read("CONTEXT.md")
@@ -94,6 +123,77 @@ def test_state_of_play_has_current_summary_and_historical_labels():
     assert current_pos != -1, "missing ## Current status section"
     assert hist_pos != -1, "missing ## Historical snapshot: section"
     assert current_pos < hist_pos, "current status must precede historical snapshots"
+
+
+def test_readme_links_context_before_how_it_works():
+    text = _read("README.md")
+    context_pos = text.find("[CONTEXT.md](CONTEXT.md)")
+    how_pos = text.find("## How it works")
+    assert context_pos != -1, "README.md must link CONTEXT.md"
+    assert how_pos != -1, "README.md missing ## How it works"
+    assert context_pos < how_pos, "CONTEXT.md link must appear before ## How it works"
+
+
+def test_context_distinguishes_home_transport_and_fleet_hub():
+    text = _read("CONTEXT.md")
+    assert "**home transport** (`zippie-home`)" in text
+    assert "**fleet hub** (`zippie-hub`)" in text
+    assert "**home hub**" not in text
+
+
+def test_router_scripts_omit_retired_telemetry_and_ssm():
+    deploy = _read("scripts/deploy-openwrt.sh")
+    wrapper = _read("travel/gl-mt3000/zippie.wrapper")
+    assert ":8787/" in deploy
+    assert "custom.zippie." not in deploy
+    assert "aws ssm get-parameter" not in wrapper
+    assert "DD_API_KEY" not in wrapper
+
+
+def test_maintainer_scope_notes_and_generic_path_examples():
+    tailnet = _read("docs/tailnet-home.md")
+    oke = _read("deploy/oke/README.md")
+    state = _read("docs/state-of-play.md")
+    paths = _read("docs/path-selection.md")
+    assert "maintainer" in tailnet.lower() and "self-hosted" in tailnet.lower()
+    assert "maintainer" in oke.lower() and "prerequisite" in oke.lower()
+    assert "maintainer" in state.lower() and "reference deployment" in state.lower()
+    assert "Co-operator" not in paths
+
+
+def test_mt3000_readme_matches_pinned_runtime_and_deploy_flags():
+    readme = _read("travel/gl-mt3000/README.md")
+    assert "scripts/install-runtime.sh" in readme
+    assert "BatchMode=yes" in readme
+    assert "/etc/dropbear/authorized_keys" in readme
+    assert "~/identity.toml" in readme
+    assert "--client-bundle" in readme
+    assert "opkg install python3-light" not in readme
+    assert "uv pip install --target" not in readme
+
+
+def test_rebuild_guide_matches_first_boot_and_deploy_behavior():
+    guide = _read("docs/rebuild-from-clean-openwrt.md")
+    assert "TS_AUTHKEY=...          # optional" in guide
+    assert "TS_HOSTNAME=...         # optional" in guide
+    assert "~/identity.toml" in guide
+    assert "--client-bundle" in guide
+    assert "--allow-dirty" in guide
+    wifi_sta_pos = guide.index("uci set network.wwan=interface")
+    laptop_verify_pos = guide.index("curl https://ifconfig.me")
+    assert wifi_sta_pos < laptop_verify_pos, (
+        "Wi-Fi WAN station setup must appear before laptop bonded-traffic verification"
+    )
+
+
+def test_first_boot_release_gate_is_scoped_to_base_phase():
+    script = _read("scripts/openwrt-first-boot.sh")
+    base_pos = script.index("base() {")
+    gate_pos = script.index('case "${release}" in')
+    secrets_pos = script.index("secrets() {")
+    assert base_pos < gate_pos < secrets_pos, (
+        "openwrt-first-boot.sh release gate must live inside base(), not before secrets()"
+    )
 
 
 def _run_all() -> int:

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -41,6 +42,108 @@ func drainWire(t *testing.T, c *net.UDPConn, quiet time.Duration) [][]byte {
 		}
 		out = append(out, append([]byte(nil), buf[:n]...))
 	}
+}
+
+// drainWireCount collects up to want datagrams, returning as soon as want
+// arrive (or once the socket has been quiet for wait). When extraQuiet > 0 and
+// want datagrams arrived, it waits extraQuiet for any unexpected extra frames.
+func drainWireCount(t *testing.T, c *net.UDPConn, want int, wait, extraQuiet time.Duration) [][]byte {
+	t.Helper()
+	out := make([][]byte, 0, want)
+	buf := make([]byte, 65535)
+	for len(out) < want {
+		_ = c.SetReadDeadline(time.Now().Add(wait))
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			return out
+		}
+		out = append(out, append([]byte(nil), buf[:n]...))
+	}
+	if extraQuiet <= 0 {
+		return out
+	}
+	for {
+		_ = c.SetReadDeadline(time.Now().Add(extraQuiet))
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			return out
+		}
+		out = append(out, append([]byte(nil), buf[:n]...))
+	}
+}
+
+type tapDatagram struct {
+	leg  int
+	data []byte
+}
+
+func readTapLoop(leg int, c *net.UDPConn, ch chan<- tapDatagram, stop <-chan struct{}, wg *sync.WaitGroup) {
+	defer wg.Done()
+	buf := make([]byte, 65535)
+	for {
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		pkt := append([]byte(nil), buf[:n]...)
+		select {
+		case ch <- tapDatagram{leg: leg, data: pkt}:
+		case <-stop:
+			return
+		}
+	}
+}
+
+// drainTapsConcurrent drains all leg taps concurrently until wantTotal frames
+// arrive across all legs (plus extraQuiet to confirm no unexpected extra frames)
+// or wait elapses without a frame.
+func drainTapsConcurrent(t *testing.T, taps []*net.UDPConn, wantTotal int, wait, extraQuiet time.Duration) [][][]byte {
+	t.Helper()
+	ch := make(chan tapDatagram, 64)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, c := range taps {
+		wg.Add(1)
+		go readTapLoop(i, c, ch, stop, &wg)
+	}
+
+	out := make([][][]byte, len(taps))
+	total := 0
+	timeout := wait
+	if total >= wantTotal {
+		timeout = extraQuiet
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for timeout > 0 {
+		select {
+		case d := <-ch:
+			out[d.leg] = append(out[d.leg], d.data)
+			total++
+			if total >= wantTotal {
+				timeout = extraQuiet
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			if timeout > 0 {
+				timer.Reset(timeout)
+			}
+		case <-timer.C:
+			timeout = 0
+		}
+	}
+
+	close(stop)
+	for _, c := range taps {
+		_ = c.SetReadDeadline(time.Unix(1, 0))
+	}
+	wg.Wait()
+	return out
 }
 
 // sendThrough builds a travel-shaped transport with the given FEC setting,
@@ -89,11 +192,11 @@ func sendThrough(t *testing.T, fec FECConfig, weights []int, payloads [][]byte) 
 		time.Sleep(time.Millisecond)
 	}
 
-	out := make([][][]byte, len(taps))
-	for i, c := range taps {
-		out[i] = drainWire(t, c, 300*time.Millisecond)
+	wantTotal := len(payloads)
+	if fec.GroupSize > 0 {
+		wantTotal += len(payloads) / fec.GroupSize
 	}
-	return out
+	return drainTapsConcurrent(t, taps, wantTotal, 300*time.Millisecond, 50*time.Millisecond)
 }
 
 func splitParity(t *testing.T, wire [][]byte) (data [][]byte, parity [][]byte) {
@@ -126,6 +229,7 @@ func samplePayloads(n int) [][]byte {
 // bytes on the wire as it did before FEC existed - not merely "no parity", the
 // same datagrams, byte for byte.
 func TestFECOffEmitsIdenticalWireBytes(t *testing.T) {
+	t.Parallel()
 	payloads := samplePayloads(8)
 
 	first := sendThrough(t, FECConfig{}, []int{100}, payloads)[0]
@@ -170,6 +274,7 @@ func TestFECOffEmitsIdenticalWireBytes(t *testing.T) {
 // weighted so heavily that it carries the whole group, which leaves leg 1 idle
 // and therefore the right place for the parity.
 func TestFECSendsParityOnALegThatDidNotCarryTheGroup(t *testing.T) {
+	t.Parallel()
 	wire := sendThrough(t, FECConfig{GroupSize: 4}, []int{1000, 1}, samplePayloads(4))
 
 	data0, parity0 := splitParity(t, wire[0])
@@ -285,6 +390,7 @@ func nacksSent(tr *Transport) uint64 {
 // payload is delivered in its own sequence position rather than appended, and
 // the NACK that reactive recovery would have sent never goes out.
 func TestFECRecoversALostFrameEndToEndWithoutSendingANack(t *testing.T) {
+	t.Parallel()
 	payloads := [][]byte{
 		bytes.Repeat([]byte{0xd1}, 200),
 		bytes.Repeat([]byte{0xd2}, 40),
@@ -302,7 +408,7 @@ func TestFECRecoversALostFrameEndToEndWithoutSendingANack(t *testing.T) {
 	}
 	sendFrame(t, in, Frame{Seq: par.BaseSeq, PathID: 1, Flags: FlagParity, Payload: par.Payload})
 
-	got := drainWire(t, wg, 400*time.Millisecond)
+	got := drainWireCount(t, wg, len(payloads), 400*time.Millisecond, 50*time.Millisecond)
 	if len(got) != len(payloads) {
 		t.Fatalf("wg received %d payloads, want %d (the lost frame was not repaired)",
 			len(got), len(payloads))
@@ -335,6 +441,7 @@ func TestFECRecoversALostFrameEndToEndWithoutSendingANack(t *testing.T) {
 // handling the easy case (a loss in the middle, where the parity arrives after
 // everything else and the stream is already blocked).
 func TestFECRepairsEveryIsolatedLossAcrossManyGroups(t *testing.T) {
+	t.Parallel()
 	const groups, k = 30, 8
 
 	in, wg, tr := receiverWith(t, FECConfig{GroupSize: k})
@@ -362,7 +469,6 @@ func TestFECRepairsEveryIsolatedLossAcrossManyGroups(t *testing.T) {
 				Epoch: testPeerEpoch, Payload: p}.Pack()); err != nil {
 				t.Fatalf("send: %v", err)
 			}
-			time.Sleep(300 * time.Microsecond)
 		}
 		if _, err := in.Write(Frame{Seq: par.BaseSeq, PathID: 0, Flags: FlagParity,
 			Epoch: testPeerEpoch, Payload: par.Payload}.Pack()); err != nil {
@@ -371,7 +477,7 @@ func TestFECRepairsEveryIsolatedLossAcrossManyGroups(t *testing.T) {
 		time.Sleep(300 * time.Microsecond)
 	}
 
-	got := drainWire(t, wg, 500*time.Millisecond)
+	got := drainWireCount(t, wg, len(sent), 500*time.Millisecond, 50*time.Millisecond)
 	if len(got) != len(sent) {
 		t.Fatalf("wg received %d payloads, want all %d", len(got), len(sent))
 	}
@@ -406,6 +512,7 @@ func TestFECRepairsEveryIsolatedLossAcrossManyGroups(t *testing.T) {
 // all" would also pass if the tracker were simply broken. The gap at seq 1 must
 // still be asked for.
 func TestARepairedSequenceIsNeverNacked(t *testing.T) {
+	t.Parallel()
 	early := [][]byte{
 		bytes.Repeat([]byte{0xf0}, 100), // seq 0, delivered
 		bytes.Repeat([]byte{0xf1}, 100), // seq 1, LOST and never repaired
@@ -431,14 +538,18 @@ func TestARepairedSequenceIsNeverNacked(t *testing.T) {
 		if i == 1 {
 			continue
 		}
-		sendFrame(t, in, Frame{Seq: 4 + uint64(i), PathID: 0, Payload: p})
+		if _, err := in.Write(Frame{Seq: 4 + uint64(i), PathID: 0, Epoch: testPeerEpoch, Payload: p}.Pack()); err != nil {
+			t.Fatalf("send: %v", err)
+		}
 	}
-	sendFrame(t, in, Frame{Seq: par.BaseSeq, PathID: 0, Flags: FlagParity, Payload: par.Payload})
+	if _, err := in.Write(Frame{Seq: par.BaseSeq, PathID: 0, Flags: FlagParity, Epoch: testPeerEpoch, Payload: par.Payload}.Pack()); err != nil {
+		t.Fatalf("send parity: %v", err)
+	}
 
 	// Everything except seq 1, in order, once the reorder deadline gives up on
 	// the gap that was never repaired.
 	want := [][]byte{early[0], early[2], early[3], group[0], group[1], group[2], group[3]}
-	got := drainWire(t, wg, 400*time.Millisecond)
+	got := drainWireCount(t, wg, len(want), 400*time.Millisecond, 50*time.Millisecond)
 	if len(got) != len(want) {
 		t.Fatalf("wg received %d payloads, want %d", len(got), len(want))
 	}
@@ -449,7 +560,7 @@ func TestARepairedSequenceIsNeverNacked(t *testing.T) {
 	}
 
 	var asked []uint64
-	for _, raw := range drainWire(t, in, 300*time.Millisecond) {
+	for _, raw := range drainWireCount(t, in, 1, 300*time.Millisecond, 50*time.Millisecond) {
 		f, err := Unpack(raw)
 		if err != nil {
 			t.Fatalf("unparseable datagram came back: %v", err)
@@ -478,6 +589,7 @@ func TestARepairedSequenceIsNeverNacked(t *testing.T) {
 // sequence, so a receiver that treated it as data would deliver it in the hole
 // rather than dropping it as a duplicate.
 func TestParityFrameIsNeverDeliveredAsPayloadWhenFECIsOff(t *testing.T) {
+	t.Parallel()
 	payloads := [][]byte{
 		bytes.Repeat([]byte{0xe1}, 300), // lost
 		bytes.Repeat([]byte{0xe2}, 64),
@@ -495,7 +607,7 @@ func TestParityFrameIsNeverDeliveredAsPayloadWhenFECIsOff(t *testing.T) {
 	}
 	sendFrame(t, in, Frame{Seq: par.BaseSeq, PathID: 0, Flags: FlagParity, Payload: par.Payload})
 
-	got := drainWire(t, wg, 400*time.Millisecond)
+	got := drainWireCount(t, wg, 3, 400*time.Millisecond, 50*time.Millisecond)
 	if len(got) != 3 {
 		t.Fatalf("wg received %d payloads, want the 3 that arrived", len(got))
 	}
@@ -568,6 +680,7 @@ func newDualLinkFECReceiver(t *testing.T, groupSize int) (*net.UDPConn, *net.UDP
 // FECDecoder.scratch under rxMu, one goroutine's OnParity overwrites scratch
 // while the other goroutine's deliver writes it to the local socket.
 func TestConcurrentFECRecoveryNoDataRace(t *testing.T) {
+	t.Parallel()
 	leg0, leg1, wgConn, tr := newDualLinkFECReceiver(t, 2)
 	const groups = 40
 
@@ -575,7 +688,7 @@ func TestConcurrentFECRecoveryNoDataRace(t *testing.T) {
 	// in-order fast path when recovered by parity.
 	anchor := bytes.Repeat([]byte{0xaa}, 64)
 	sendFrame(t, leg0, Frame{Seq: 0, PathID: 0, Epoch: 77, Payload: anchor})
-	gotAnchor := drainWire(t, wgConn, 100*time.Millisecond)
+	gotAnchor := drainWireCount(t, wgConn, 1, 200*time.Millisecond, 0)
 	if len(gotAnchor) != 1 || !bytes.Equal(gotAnchor[0], anchor) {
 		t.Fatalf("anchor delivery failed: got %d frames", len(gotAnchor))
 	}
@@ -613,7 +726,7 @@ func TestConcurrentFECRecoveryNoDataRace(t *testing.T) {
 	<-done
 	<-done
 
-	delivered := drainWire(t, wgConn, 250*time.Millisecond)
+	delivered := drainWireCount(t, wgConn, groups*2, 250*time.Millisecond, 0)
 	if len(delivered) == 0 {
 		t.Fatal("expected FEC-recovered payloads to be delivered")
 	}
@@ -660,6 +773,7 @@ func assertDeliveredPayloads(t *testing.T, got, want [][]byte) {
 }
 
 func TestFECEpochTakeoverAfterOutageRepairsNewStream(t *testing.T) {
+	t.Parallel()
 	const (
 		epoch1 uint32 = 1001
 		epoch2 uint32 = 2002
@@ -675,7 +789,7 @@ func TestFECEpochTakeoverAfterOutageRepairsNewStream(t *testing.T) {
 	for i, p := range epoch1Payloads {
 		sendFrameEpoch(t, in, epoch1, Frame{Seq: uint64(i), PathID: 0, Payload: p})
 	}
-	got1 := drainWire(t, wg, 200*time.Millisecond)
+	got1 := drainWireCount(t, wg, len(epoch1Payloads), 200*time.Millisecond, 0)
 	assertDeliveredPayloads(t, got1, [][]byte{
 		bytes.Repeat([]byte{0x11}, 120),
 		bytes.Repeat([]byte{0x22}, 120),
@@ -699,7 +813,7 @@ func TestFECEpochTakeoverAfterOutageRepairsNewStream(t *testing.T) {
 	}
 	sendFrameEpoch(t, in, epoch2, Frame{Seq: par2.BaseSeq, PathID: 0, Flags: FlagParity, Payload: par2.Payload})
 
-	got2 := drainWire(t, wg, 300*time.Millisecond)
+	got2 := drainWireCount(t, wg, len(epoch2Payloads), 300*time.Millisecond, 50*time.Millisecond)
 	assertDeliveredPayloads(t, got2, [][]byte{
 		bytes.Repeat([]byte{0xaa}, 120),
 		bytes.Repeat([]byte{0xbb}, 120),
@@ -720,6 +834,7 @@ func TestFECEpochTakeoverAfterOutageRepairsNewStream(t *testing.T) {
 }
 
 func TestFECParityFrameDoesNotTriggerEpochTakeover(t *testing.T) {
+	t.Parallel()
 	const (
 		epoch1 uint32 = 1001
 		epoch2 uint32 = 2002
@@ -727,7 +842,7 @@ func TestFECParityFrameDoesNotTriggerEpochTakeover(t *testing.T) {
 	in, wg, tr := receiverWith(t, FECConfig{GroupSize: 4})
 
 	sendFrameEpoch(t, in, epoch1, Frame{Seq: 0, PathID: 0, Payload: bytes.Repeat([]byte{0x11}, 64)})
-	got1 := drainWire(t, wg, 150*time.Millisecond)
+	got1 := drainWireCount(t, wg, 1, 150*time.Millisecond, 0)
 	assertDeliveredPayloads(t, got1, [][]byte{bytes.Repeat([]byte{0x11}, 64)})
 
 	backdateLastGoodFrame(tr, epochTakeoverIdle+time.Second)
@@ -740,7 +855,10 @@ func TestFECParityFrameDoesNotTriggerEpochTakeover(t *testing.T) {
 	}, []uint8{0})
 	sendFrameEpoch(t, in, epoch2, Frame{Seq: par2.BaseSeq, PathID: 0, Flags: FlagParity, Payload: par2.Payload})
 
-	if got2 := drainWire(t, wg, 150*time.Millisecond); len(got2) != 0 {
+	waitFor(t, "rejected parity frame", func() bool {
+		return tr.Stats.Unauthenticated.Load() >= 1
+	})
+	if got2 := drainWire(t, wg, 50*time.Millisecond); len(got2) != 0 {
 		t.Fatalf("wg received %d payloads from rejected parity frame, want 0", len(got2))
 	}
 	if unauth := tr.Stats.Unauthenticated.Load(); unauth != 1 {
