@@ -40,6 +40,9 @@ PYTHON_SHA256="$(lock_value PYTHON_SHA256)"
 LOCK_ID="$(grep -E '^(PYTHON_|WHEEL=|PRUNE=)' "${LOCK}" | sha256_stdin | cut -c1-16)"
 
 say "runtime on ${HOST}"
+ssh_run true || die "cannot connect to root@${HOST} with SSH key auth (BatchMode=yes).
+  Install your SSH public key in /etc/dropbear/authorized_keys on ${HOST} first
+  (see travel/gl-mt3000/README.md), or pass an explicit key via ZIPPIE_SSH_OPTS=\"-i <key>\"."
 have_id="$(ssh_run 'cat /opt/python/.lock-id 2>/dev/null' || true)"
 have_link="$(ssh_run 'readlink /usr/bin/python3 2>/dev/null' || true)"
 if [[ "${have_id}" == "${LOCK_ID}" && "${have_link}" == "/opt/python/bin/python3" ]]; then
@@ -94,7 +97,7 @@ need_kb="$(du -sk "${WORK}/python" | cut -f1)"
 # Staged under /opt, root-only and on the same filesystem as the live runtime, so the
 # swap is a rename and no path in a world-writable directory is ever executed.
 # COPYFILE_DISABLE stops macOS tar adding ._ metadata entries beside python/.
-COPYFILE_DISABLE=1 tar czf - -C "${WORK}" python | ssh_run 'set -e; rm -rf /opt/python.new /opt/zippie-runtime.stage; mkdir -m 700 /opt/zippie-runtime.stage; tar xzf - -C /opt/zippie-runtime.stage; mv /opt/zippie-runtime.stage/python /opt/python.new; rm -rf /opt/zippie-runtime.stage' \
+COPYFILE_DISABLE=1 tar czf - -C "${WORK}" python | ssh_run 'set -e; rm -rf /opt/python.new /opt/zippie-runtime.stage; mkdir -p /opt; mkdir -m 700 /opt/zippie-runtime.stage; tar xzf - -C /opt/zippie-runtime.stage; mv /opt/zippie-runtime.stage/python /opt/python.new; rm -rf /opt/zippie-runtime.stage' \
   || { ssh_run 'rm -rf /opt/python.new /opt/zippie-runtime.stage' || true; die "could not copy the runtime to ${HOST}. Nothing has been changed."; }
 CHECK='import sys, ssl, logging, urllib.request, email, codecs, json, hashlib, hmac, secrets, sqlite3, ctypes
 codecs.lookup("idna")
