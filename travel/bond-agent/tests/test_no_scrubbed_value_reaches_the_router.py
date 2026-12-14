@@ -261,3 +261,57 @@ def test_the_live_config_is_read_before_anything_is_sent(deploy_text=None):
     arm = text.index('say "arming the rollback"')
     copy = text.index('say "copying package"')
     assert fetch < arm < copy
+
+
+def test_ports_and_home_port_are_substituted_when_present_in_identity(renderer, tmp_path):
+    """Bare-host exits default to 51820-51823; --identity can override the repo's 51900 defaults."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
+    identity = (
+        '[home]\nendpoint = "dns-e.realhome.net"\n'
+        f'server_public_key = "{REAL_KEY}"\n'
+        "ports = [51820, 51821, 51822, 51823]\n"
+        "\n[policy]\nhome_port = 51820\n"
+    )
+    code, output, rendered = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), identity, tmp_path)
+    assert code == 0, output
+    parsed = tomllib.loads(rendered)
+    assert parsed["home"]["ports"] == [51820, 51821, 51822, 51823]
+    assert parsed["policy"]["home_port"] == 51820
+
+
+def test_ports_and_home_port_defaults_are_byte_identical_when_absent_or_matching(
+    renderer, tmp_path
+):
+    """Live GL-MT3000 auto-deploy must stay byte-identical when ports/home_port are omitted or unchanged."""
+    repo_text = LIVE_CONFIG_IN_REPO.read_text()
+    live_omitted = f'[home]\nendpoint = "dns-e.realhome.net"\nserver_public_key = "{REAL_KEY}"\n'
+    live_matching = (
+        f"{live_omitted}ports = [51900, 51901, 51902, 51903]\n\n[policy]\nhome_port = 51902\n"
+    )
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    code_a, out_a, rendered_a = render(renderer, repo_text, live_omitted, dir_a)
+    code_b, out_b, rendered_b = render(renderer, repo_text, live_matching, dir_b)
+    assert code_a == 0, out_a
+    assert code_b == 0, out_b
+    assert rendered_a == rendered_b
+    assert "ports = [51900, 51901, 51902, 51903]\n" in rendered_a
+    assert "home_port = 51902\n" in rendered_a
+
+
+def test_invalid_identity_port_stops_the_deploy(renderer, tmp_path):
+    identity = (
+        '[home]\nendpoint = "dns-e.realhome.net"\n'
+        f'server_public_key = "{REAL_KEY}"\n'
+        "\n[policy]\nhome_port = 70000\n"
+    )
+    code, output, _ = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), identity, tmp_path)
+    assert code != 0
+    assert "invalid home_port port 70000" in output
+    assert "NOTHING was sent" in output
