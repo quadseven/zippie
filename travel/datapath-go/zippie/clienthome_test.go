@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 )
 
@@ -330,6 +331,150 @@ func TestClientHomeRoamUpdatesPortAndZone(t *testing.T) {
 	}
 	if to.String() != "[2001:db8::1%eth1]:4200" {
 		t.Errorf("reply target after zone roam = %s, want [2001:db8::1%%eth1]:4200", to)
+	}
+}
+
+func TestClientHomeAcceptAddrPortIPv4AndUnmap(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	v4 := netip.MustParseAddrPort("203.0.113.5:4100")
+	h.AcceptAddrPort(Frame{Seq: 0, Epoch: 7, Payload: []byte("a")}.PackAs(id), v4)
+
+	_, to1, err := h.Reply(1, []byte("r1"))
+	if err != nil {
+		t.Fatalf("Reply after IPv4 AcceptAddrPort: %v", err)
+	}
+	if to1.String() != "203.0.113.5:4100" {
+		t.Fatalf("reply target = %s, want 203.0.113.5:4100", to1)
+	}
+
+	// Same peer reported as IPv4-mapped IPv6 on a dual-stack socket must unmap
+	// and reuse the existing *net.UDPAddr without allocating a new one.
+	mappedSame := netip.MustParseAddrPort("[::ffff:203.0.113.5]:4100")
+	h.AcceptAddrPort(Frame{Seq: 1, Epoch: 7, Payload: []byte("b")}.PackAs(id), mappedSame)
+	_, to2, err := h.Reply(1, []byte("r2"))
+	if err != nil {
+		t.Fatalf("Reply after mapped same peer: %v", err)
+	}
+	if to2 != to1 {
+		t.Errorf("mapped IPv4-in-IPv6 replaced stored *net.UDPAddr pointer")
+	}
+
+	// Roaming via an IPv4-mapped IPv6 address must store the unmapped IPv4 address.
+	mappedRoam := netip.MustParseAddrPort("[::ffff:198.51.100.7]:4200")
+	h.AcceptAddrPort(Frame{Seq: 2, Epoch: 7, Payload: []byte("c")}.PackAs(id), mappedRoam)
+	_, to3, err := h.Reply(1, []byte("r3"))
+	if err != nil {
+		t.Fatalf("Reply after mapped roam: %v", err)
+	}
+	if to3.String() != "198.51.100.7:4200" {
+		t.Errorf("reply target after mapped roam = %s, want 198.51.100.7:4200", to3)
+	}
+}
+
+func TestClientHomeAcceptAddrPortIPv6ZoneRoam(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	h.AcceptAddrPort(Frame{Seq: 0, Epoch: 7, Payload: []byte("a")}.PackAs(id),
+		netip.MustParseAddrPort("[2001:db8::1%eth0]:4100"))
+	_, to, err := h.Reply(1, []byte("r0"))
+	if err != nil {
+		t.Fatalf("Reply initial IPv6+zone: %v", err)
+	}
+	if to.String() != "[2001:db8::1%eth0]:4100" {
+		t.Fatalf("reply target = %s, want [2001:db8::1%%eth0]:4100", to)
+	}
+
+	// Port-only roam preserves zone.
+	h.AcceptAddrPort(Frame{Seq: 1, Epoch: 7, Payload: []byte("b")}.PackAs(id),
+		netip.MustParseAddrPort("[2001:db8::1%eth0]:4200"))
+	_, to, err = h.Reply(1, []byte("r1"))
+	if err != nil {
+		t.Fatalf("Reply after port roam: %v", err)
+	}
+	if to.String() != "[2001:db8::1%eth0]:4200" {
+		t.Errorf("reply target after port roam = %s, want [2001:db8::1%%eth0]:4200", to)
+	}
+
+	// Zone-only roam updates zone.
+	h.AcceptAddrPort(Frame{Seq: 2, Epoch: 7, Payload: []byte("c")}.PackAs(id),
+		netip.MustParseAddrPort("[2001:db8::1%eth1]:4200"))
+	_, to, err = h.Reply(1, []byte("r2"))
+	if err != nil {
+		t.Fatalf("Reply after zone roam: %v", err)
+	}
+	if to.String() != "[2001:db8::1%eth1]:4200" {
+		t.Errorf("reply target after zone roam = %s, want [2001:db8::1%%eth1]:4200", to)
+	}
+}
+
+func TestClientHomeAcceptAddrPortInvalidAndUnauthenticated(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	// Unauthenticated / malformed frames must not record a return path.
+	h.AcceptAddrPort([]byte("not-a-valid-frame"), netip.MustParseAddrPort("203.0.113.9:9999"))
+	if h.Stats().Refused != 1 {
+		t.Errorf("Refused = %d, want 1", h.Stats().Refused)
+	}
+	if _, _, err := h.Reply(1, []byte("r0")); !errors.Is(err, ErrNoReturnPath) {
+		t.Fatalf("Reply after refused frame = %v, want ErrNoReturnPath", err)
+	}
+
+	// Zero netip.AddrPort{} leaves return path unset, matching Accept(..., nil).
+	h.AcceptAddrPort(Frame{Seq: 0, Epoch: 7, Payload: []byte("a")}.PackAs(id), netip.AddrPort{})
+	if _, _, err := h.Reply(1, []byte("r1")); !errors.Is(err, ErrNoReturnPath) {
+		t.Fatalf("Reply after invalid AddrPort = %v, want ErrNoReturnPath", err)
+	}
+
+	// Once set, invalid AddrPort values must not clear the known return path.
+	h.AcceptAddrPort(Frame{Seq: 1, Epoch: 7, Payload: []byte("b")}.PackAs(id),
+		netip.MustParseAddrPort("203.0.113.5:4100"))
+	h.AcceptAddrPort(Frame{Seq: 2, Epoch: 7, Payload: []byte("c")}.PackAs(id), netip.AddrPort{})
+	h.AcceptAddrPort(Frame{Seq: 3, Epoch: 7, Payload: []byte("d")}.PackAs(id),
+		netip.AddrPortFrom(netip.Addr{}, 4100))
+
+	_, to, err := h.Reply(1, []byte("r2"))
+	if err != nil {
+		t.Fatalf("Reply after invalid AddrPort: %v", err)
+	}
+	if to.String() != "203.0.113.5:4100" {
+		t.Errorf("reply target = %s, want 203.0.113.5:4100", to)
+	}
+}
+
+func TestNoteSourceAddrPortZeroAllocsAndSyncWithNoteSource(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	v4 := netip.MustParseAddrPort("203.0.113.5:4100")
+	mapped := netip.MustParseAddrPort("[::ffff:203.0.113.5]:4100")
+
+	// Prime the client's return path.
+	h.home.noteSourceAddrPort(1, v4)
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		h.home.noteSourceAddrPort(1, v4)
+	}); allocs != 0 {
+		t.Errorf("steady-state IPv4 noteSourceAddrPort allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		h.home.noteSourceAddrPort(1, mapped)
+	}); allocs != 0 {
+		t.Errorf("steady-state IPv4-mapped noteSourceAddrPort allocs = %v, want 0", allocs)
+	}
+
+	// Clearing via NoteSource(1, "") must also clear replyAddrPort so re-seeing
+	// the same address re-establishes replyAddr.
+	h.home.NoteSource(1, "")
+	if got := h.home.ReplyTarget(1); got != "" {
+		t.Fatalf("ReplyTarget after clear = %q, want empty", got)
+	}
+	h.home.noteSourceAddrPort(1, v4)
+	if got := h.home.ReplyTarget(1); got != "203.0.113.5:4100" {
+		t.Errorf("ReplyTarget after re-learn = %q, want 203.0.113.5:4100", got)
 	}
 }
 

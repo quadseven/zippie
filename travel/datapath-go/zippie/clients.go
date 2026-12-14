@@ -3,6 +3,7 @@ package zippie
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -141,9 +142,11 @@ type clientState struct {
 	// replyAddr is where this client was last heard from. Per client, because
 	// home hears each peer across whichever ISP delivered last and a single
 	// shared target would send every reply to whoever spoke most recently.
-	// Treated as immutable once stored; noteSourceAddr clones on first sight or roam.
-	replyAddr *net.UDPAddr
-	lastSeen  time.Time
+	// Treated as immutable once stored; noteSourceAddr / noteSourceAddrPort
+	// update replyAddr and replyAddrPort together on first sight or roam.
+	replyAddr     *net.UDPAddr
+	replyAddrPort netip.AddrPort
+	lastSeen      time.Time
 }
 
 // newClientState sizes one client's state the way Transport sizes the travel
@@ -468,12 +471,33 @@ func (h *MultiClientHome) noteSourceAddr(clientID uint32, addr *net.UDPAddr) {
 	cs := h.stateLocked(clientID)
 	if addr == nil {
 		cs.replyAddr = nil
+		cs.replyAddrPort = netip.AddrPort{}
 		return
 	}
 	if sameUDPAddr(cs.replyAddr, addr) {
 		return
 	}
 	cs.replyAddr = cloneUDPAddr(addr)
+	cs.replyAddrPort = udpAddrToAddrPort(cs.replyAddr)
+}
+
+// noteSourceAddrPort records where a client was last heard from using a value
+// netip.AddrPort, allocating a *net.UDPAddr only on first contact or roam.
+func (h *MultiClientHome) noteSourceAddrPort(clientID uint32, addr netip.AddrPort) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cs := h.stateLocked(clientID)
+	norm := normalizeAddrPort(addr)
+	if !norm.IsValid() {
+		cs.replyAddr = nil
+		cs.replyAddrPort = netip.AddrPort{}
+		return
+	}
+	if cs.replyAddr != nil && cs.replyAddrPort == norm {
+		return
+	}
+	cs.replyAddrPort = norm
+	cs.replyAddr = net.UDPAddrFromAddrPort(norm)
 }
 
 // NoteSource records where a client was last heard from, so replies follow it

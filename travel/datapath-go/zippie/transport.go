@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -96,12 +97,39 @@ type link struct {
 	// Reply target, mutated by roaming. Atomic so readLink and sendOn do not
 	// contend on linkMu.
 	remote atomic.Pointer[net.UDPAddr]
+	// lastRemote mirrors remote in value form for readLink so steady-state
+	// packets from an unchanged peer avoid *net.UDPAddr allocations. Owned
+	// exclusively by readLink after AddLink initializes it.
+	lastRemote netip.AddrPort
 	// limiter is nil for an uncapped link, which is most of them. A nil
 	// *RateLimiter allows everything, so the send path needs no branch.
 	limiter atomic.Pointer[RateLimiter]
 	// lastRXNano tracks the last linkRX update timestamp (UnixNano) so
 	// creditLink can avoid taking linkMu.Lock on every steady-state packet.
 	lastRXNano atomic.Int64
+}
+
+func normalizeAddrPort(ap netip.AddrPort) netip.AddrPort {
+	if !ap.IsValid() {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+}
+
+func udpAddrToAddrPort(a *net.UDPAddr) netip.AddrPort {
+	if a == nil || a.Port < 0 || a.Port > 65535 {
+		return netip.AddrPort{}
+	}
+	return normalizeAddrPort(a.AddrPort())
+}
+
+func (l *link) maybeRoam(addr netip.AddrPort) {
+	norm := normalizeAddrPort(addr)
+	if !norm.IsValid() || norm == l.lastRemote {
+		return
+	}
+	l.lastRemote = norm
+	l.remote.Store(net.UDPAddrFromAddrPort(norm))
 }
 
 // Config carries the knobs that differ between the travel and home roles.
@@ -330,7 +358,7 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 		log.Printf("link %s: cannot open socket (%v); skipping", ep.Name, err)
 		return err
 	}
-	l := &link{ep: ep, conn: conn}
+	l := &link{ep: ep, conn: conn, lastRemote: udpAddrToAddrPort(ep.Remote)}
 	l.remote.Store(ep.Remote)
 	l.limiter.Store(NewRateLimiter(ep.MaxKbps))
 
@@ -422,8 +450,9 @@ func (t *Transport) readLocal() {
 	wire := make([]byte, 0, 65535)
 	var ids []uint8
 	var frames [][]byte
+	lastPeer := udpAddrToAddrPort(t.cfg.WGPeer)
 	for {
-		n, addr, err := t.local.ReadFromUDP(buf)
+		n, rawAddr, err := t.local.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			select {
 			case <-t.stop:
@@ -435,7 +464,10 @@ func (t *Transport) readLocal() {
 		start := time.Now()
 		// Remember where WireGuard is talking from, so decapsulated packets
 		// can be handed back to it.
-		t.wgPeer.Store(addr)
+		if addr := normalizeAddrPort(rawAddr); addr.IsValid() && addr != lastPeer {
+			lastPeer = addr
+			t.wgPeer.Store(net.UDPAddrFromAddrPort(addr))
+		}
 
 		t.linkMu.Lock()
 		mode := t.classifier.ModeFor(n, t.scheduler.HealthyCount())
@@ -565,9 +597,9 @@ func (t *Transport) acceptEpochLocked(f Frame) bool {
 // creditLink records a valid received frame on link l (updating linkRX and
 // marking the path healthy) if l is still registered. Returns false if l was
 // removed or replaced in the meantime.
-func (t *Transport) creditLink(l *link, addr *net.UDPAddr, kaReplySeq uint64, isKAReply bool) bool {
-	if t.cfg.Roam && addr != nil {
-		l.remote.Store(addr)
+func (t *Transport) creditLink(l *link, addr netip.AddrPort, kaReplySeq uint64, isKAReply bool) bool {
+	if t.cfg.Roam {
+		l.maybeRoam(addr)
 	}
 	now := time.Now()
 	nowNano := now.UnixNano()
@@ -636,7 +668,7 @@ func (t *Transport) readLink(l *link) {
 	var fecBuf []byte
 	out := make([][]byte, 0, 8)
 	for {
-		n, addr, err := l.conn.ReadFromUDP(buf)
+		n, addr, err := l.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			select {
 			case <-t.stop:
