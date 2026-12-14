@@ -70,6 +70,22 @@ def test_install_script_verifies_and_stages_before_swapping() -> None:
     )
 
 
+def test_the_router_check_imports_every_remaining_compiled_module() -> None:
+    # A prune that removes a library a kept module links must fail the install
+    # on the router, before the swap, not the first time something imports it.
+    text = INSTALL.read_text()
+    assert '"lib-dynload"' in text
+    assert "importlib.import_module(m)" in text
+    assert "assert mods and not bad" in text
+
+
+def test_terminal_ui_modules_go_with_the_library_they_link() -> None:
+    prunes = _entries("PRUNE")
+    if "lib/libncursesw.so.6" in prunes:
+        assert any("readline" in p for p in prunes)
+        assert any("_curses" in p for p in prunes)
+
+
 def test_deploy_skips_feed_python_under_the_pinned_runtime() -> None:
     text = DEPLOY.read_text()
     assert "PINNED_RUNTIME" in text

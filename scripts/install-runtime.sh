@@ -101,7 +101,17 @@ codecs.lookup("idna")
 import nacl.secret, nacl.utils
 assert nacl.secret.SecretBox(nacl.utils.random(32)).encrypt(b"x")
 assert urllib.request.urlopen("https://downloads.openwrt.org/", timeout=15).status == 200
-print(sys.version.split()[0], ssl.OPENSSL_VERSION)'
+import importlib, pathlib
+dynload = pathlib.Path(sys.prefix, "lib", "python%d.%d" % sys.version_info[:2], "lib-dynload")
+mods = sorted({so.name.split(".")[0] for so in dynload.glob("*.so")})
+bad = []
+for m in mods:
+    try:
+        importlib.import_module(m)
+    except ImportError as e:
+        bad.append("%s: %s" % (m, e))
+assert mods and not bad, bad
+print(sys.version.split()[0], ssl.OPENSSL_VERSION, "and %d compiled modules import" % len(mods))'
 staged="$(printf '%s\n' "${CHECK}" | ssh_run '/opt/python.new/bin/python3 -')" \
   || { ssh_run 'rm -rf /opt/python.new' || true; die "the staged runtime failed its import or HTTPS check on ${HOST}. Nothing has been changed."; }
 echo "  staged runtime passes: ${staged}"

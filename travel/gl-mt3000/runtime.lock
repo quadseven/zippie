@@ -16,10 +16,14 @@ WHEEL=68be3a09455743ff9505491220b64440ced8973fe930f270c8e07ccfa25b1f9e https://f
 WHEEL=a2d7755bef5a12ed488f4ef1f1b69ee9191d7396083b755a5d2295f6edb4768b https://files.pythonhosted.org/packages/eb/ff/7b3429ff53aafe931ed8a5fc69f481bbef7ba6de87ddcbb63d08f483f613/cffi-2.1.1-cp313-cp313-musllinux_1_2_aarch64.whl
 WHEEL=a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl
 
-# Paths removed from the install, relative to its top directory (shell globs allowed). Together they cut
-# it from 78 MB to about 32 MB on a router with about 130 MB of flash free: GUI
+# Paths removed from the install, relative to its top directory (shell globs allowed): GUI
 # toolkit, editor, docs, headers, pip, the embedding library (the interpreter
-# binary is self-contained) and curses.
+# binary is self-contained), and the terminal-UI modules curses and readline with
+# the ncursesw library they link (readline had been loading the firmware's own
+# libncursesw 6.2 instead, a dependency on the vendor image). Nothing left links ncursesw: install-runtime.sh
+# imports every remaining compiled module on the router before the swap, so a
+# prune that removes a library something still needs fails the install. The
+# script prints the pruned size as `size:`; the archive unpacks to 78 MB.
 PRUNE=lib/python3.13/idlelib
 PRUNE=lib/python3.13/tkinter
 PRUNE=lib/python3.13/turtledemo
@@ -45,6 +49,7 @@ PRUNE=lib/itcl4.3.9
 PRUNE=lib/thread3.0.7
 PRUNE=lib/pkgconfig
 PRUNE=lib/libncursesw.so.6
+PRUNE=lib/python3.13/lib-dynload/readline.*.so
 PRUNE=lib/libpython3.13.so
 PRUNE=lib/libpython3.13.so.1.0
 PRUNE=lib/libpython3.so
