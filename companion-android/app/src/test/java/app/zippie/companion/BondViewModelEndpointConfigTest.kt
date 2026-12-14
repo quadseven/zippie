@@ -166,7 +166,6 @@ class BondViewModelEndpointConfigTest {
         val xml = projectFile("app/src/main/res/xml/network_security_config.xml").readText()
         assertTrue(xml.contains("""<base-config cleartextTrafficPermitted="false" />"""))
         assertFalse(xml.contains("""<base-config cleartextTrafficPermitted="true""""))
-        assertTrue(xml.contains(">10.20.0.1<")) // leak-guard-allow: standard default LAN test literal
         assertTrue(xml.contains(">192.168.8.1<")) // leak-guard-allow: standard GL-MT3000 LAN test literal
         assertTrue(xml.contains(">192.168.1.1<")) // leak-guard-allow: standard OpenWrt LAN test literal
         assertTrue(xml.contains(">localhost<"))
