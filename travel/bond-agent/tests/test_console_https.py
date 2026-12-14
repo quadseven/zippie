@@ -186,73 +186,6 @@ def test_bearer_protection_is_identical_on_both_listeners(served):
     assert _announce(https, token=agent.console_token(), context=context) == 200
 
 
-def _openssl(*args):
-    subprocess.run(["openssl", *args], check=True, capture_output=True)
-
-
-def _test_ca(directory):
-    directory.mkdir()
-    _openssl(
-        "req",
-        "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-nodes",
-        "-keyout",
-        directory / "ca.key",
-        "-out",
-        directory / "ca.crt",
-        "-days",
-        "1",
-        "-subj",
-        "/CN=Test phone CA",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-    )
-    (directory / "client.cnf").write_text("extendedKeyUsage=clientAuth\n", encoding="ascii")
-    return directory / "ca.crt"
-
-
-def _client(ca, name):
-    directory = ca.parent
-    key, csr, cert = (directory / f"{name}.{ext}" for ext in ("key", "csr", "crt"))
-    _openssl(
-        "req",
-        "-new",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-nodes",
-        "-keyout",
-        key,
-        "-out",
-        csr,
-        "-subj",
-        f"/CN={name}",
-    )
-    _openssl(
-        "x509",
-        "-req",
-        "-in",
-        csr,
-        "-CA",
-        ca,
-        "-CAkey",
-        directory / "ca.key",
-        "-CAcreateserial",
-        "-out",
-        cert,
-        "-days",
-        "1",
-        "-extfile",
-        directory / "client.cnf",
-    )
-    return cert, key
-
-
 def _client_context(client=None):
     # Same server leaf as the existing listener tests. The router verifies clients.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -288,13 +221,14 @@ def _device_agent(tmp_path, ca, records):
     )
 
 
-def test_console_authorizes_only_active_home_certificates(tmp_path):
-    ca = _test_ca(tmp_path / "home")
-    active = _client(ca, "active")
-    revoked = _client(ca, "revoked")
-    unknown = _client(ca, "unknown")
+def test_console_authorizes_only_active_home_certificates(tmp_path, openssl_p256_factory):
+    home_dir = tmp_path / "home"
+    ca = openssl_p256_factory.copy_ca(home_dir, "home")
+    active = openssl_p256_factory.copy_client(home_dir, "active", ca_name="home")
+    revoked = openssl_p256_factory.copy_client(home_dir, "revoked", ca_name="home")
+    unknown = openssl_p256_factory.copy_client(home_dir, "unknown", ca_name="home")
     records = tmp_path / "authorized-devices.json"
-    foreign = _client(_test_ca(tmp_path / "foreign"), "foreign")
+    foreign = openssl_p256_factory.copy_client(tmp_path / "foreign", "foreign", ca_name="foreign")
     _publish_records(
         records,
         _record(active, "phone-a"),
@@ -331,10 +265,13 @@ def test_console_authorizes_only_active_home_certificates(tmp_path):
         agent.stop_dashboard()
 
 
-def test_device_write_attribution_survives_restarts_and_revocation(tmp_path, caplog):
-    ca = _test_ca(tmp_path / "home")
-    first = _client(ca, "first")
-    second = _client(ca, "second")
+def test_device_write_attribution_survives_restarts_and_revocation(
+    tmp_path, caplog, openssl_p256_factory
+):
+    home_dir = tmp_path / "home"
+    ca = openssl_p256_factory.copy_ca(home_dir, "home")
+    first = openssl_p256_factory.copy_client(home_dir, "active", ca_name="home")
+    second = openssl_p256_factory.copy_client(home_dir, "revoked", ca_name="home")
     records = tmp_path / "authorized-devices.json"
     first_record = _record(first, "phone-a")
     second_record = _record(second, "phone-b", migration_status="not_migrated")
@@ -397,9 +334,12 @@ def test_device_write_attribution_survives_restarts_and_revocation(tmp_path, cap
         restarted.stop_dashboard()
 
 
-def test_console_fails_closed_when_device_records_are_ambiguous_or_missing(tmp_path):
-    ca = _test_ca(tmp_path / "home")
-    client = _client(ca, "client")
+def test_console_fails_closed_when_device_records_are_ambiguous_or_missing(
+    tmp_path, openssl_p256_factory
+):
+    home_dir = tmp_path / "home"
+    ca = openssl_p256_factory.copy_ca(home_dir, "home")
+    client = openssl_p256_factory.copy_client(home_dir, "active", ca_name="home")
     records = tmp_path / "authorized-devices.json"
     active = _record(client, "phone-a")
     agent = _device_agent(tmp_path, ca, records)

@@ -136,7 +136,7 @@ class _Spy:
 
 
 @pytest.fixture
-def spy(monkeypatch):
+def spy(monkeypatch, mock_unreadable_default_routes):
     recorder = _Spy()
     monkeypatch.setattr(
         net,
@@ -248,11 +248,12 @@ def test_standdown_never_substitutes_a_specific_interface(tmp_path, spy):
     higher metric (net.ZIPPIE_ROUTE_METRIC) and take over unassisted. There is
     deliberately no code path that picks a WAN.
 
-    This does not construct a route on the bond's own interface (`net.run` is
-    unmocked here, so foreign_default_route_exists reads the sandbox's
-    missing `ip` binary as "unknown, assume a fallback exists" and never
-    reaches the interface check at all) - for the case where it genuinely
-    does, and the agent holds instead, see
+    This does not construct a route on the bond's own interface (`net.run`
+    returns exit code 1 via `mock_unreadable_default_routes`, so
+    foreign_default_route_exists treats the route table as unreadable —
+    "unknown, assume a fallback exists" — and never reaches the interface
+    check at all) - for the case where it genuinely does, and the agent holds
+    instead, see
     test_standdown_holds_when_the_only_fallback_is_a_bond_legs_own_interface."""
     agent = _agent(tmp_path)
     now = _clocked(agent)
@@ -1086,6 +1087,7 @@ class _FakePacketTransport:
 def test_the_112_harness_reproduces_the_incident_through_the_real_control_pass(
     tmp_path,
     monkeypatch,
+    mock_unreadable_default_routes,
 ):
     """VERIFY WITH THE HARNESS, NOT REASONING (#124's own bar).
 

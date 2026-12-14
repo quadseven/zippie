@@ -33,6 +33,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# Retained for tests/test_musterwrt_check_in_interval.py, which imports these directly.
 def _key(path: Path) -> Path:
     subprocess.run(
         ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(path)],
@@ -97,17 +98,17 @@ class _Muster:
         self.server.shutdown()
 
 
-def test_a_renewal_replaces_the_certificate_and_keeps_the_key(tmp_path):
+def test_a_renewal_replaces_the_certificate_and_keeps_the_key(tmp_path, openssl_p256_factory):
     """THE POINT. A new certificate for the SAME key, installed, with nobody
     present - and the private key untouched, because the private key is the only
     thing on this router that cannot be re-obtained."""
-    key = _key(tmp_path / "device.key")
+    key, crt = openssl_p256_factory.copy_self_signed_pair(tmp_path)
     before_key = key.read_bytes()
-    crt = tmp_path / "device.crt"
-    crt.write_text(_certificate(key))
     old = crt.read_text()
 
-    fresh = _certificate(key)  # same key, different certificate
+    fresh = openssl_p256_factory.self_signed_pem(
+        variant="renewed"
+    )  # same key, different certificate
     with _Muster(
         {
             "certificate_pem": fresh,
@@ -123,7 +124,9 @@ def test_a_renewal_replaces_the_certificate_and_keeps_the_key(tmp_path):
     assert key.read_bytes() == before_key, "renewal touched the private key"
 
 
-def test_a_certificate_for_a_different_key_is_refused_and_not_installed(tmp_path):
+def test_a_certificate_for_a_different_key_is_refused_and_not_installed(
+    tmp_path, openssl_p256_factory
+):
     """THE TEST THIS FILE EXISTS FOR.
 
     A certificate that does not match the private key on this box leaves a router
@@ -131,12 +134,10 @@ def test_a_certificate_for_a_different_key_is_refused_and_not_installed(tmp_path
     because renewing needs the proof it just discarded. muster would have to be
     badly wrong to send one, and the cost of not checking is a drive.
     """
-    key = _key(tmp_path / "device.key")
-    crt = tmp_path / "device.crt"
-    crt.write_text(_certificate(key))
+    key, crt = openssl_p256_factory.copy_self_signed_pair(tmp_path)
     mine = crt.read_text()
 
-    stranger = _certificate(_key(tmp_path / "stranger.key"))
+    stranger = openssl_p256_factory.self_signed_pem(key_name="stranger")
     with (
         _Muster({"certificate_pem": stranger}) as muster,
         pytest.raises(musterwrt.Refused, match="DIFFERENT key"),
@@ -146,10 +147,8 @@ def test_a_certificate_for_a_different_key_is_refused_and_not_installed(tmp_path
     assert crt.read_text() == mine, "a stranger's certificate was installed"
 
 
-def test_an_answer_with_no_certificate_changes_nothing(tmp_path):
-    key = _key(tmp_path / "device.key")
-    crt = tmp_path / "device.crt"
-    crt.write_text(_certificate(key))
+def test_an_answer_with_no_certificate_changes_nothing(tmp_path, openssl_p256_factory):
+    key, crt = openssl_p256_factory.copy_self_signed_pair(tmp_path)
     mine = crt.read_text()
 
     with _Muster({"revision": "r1"}) as muster, pytest.raises(musterwrt.Refused):
@@ -158,14 +157,12 @@ def test_an_answer_with_no_certificate_changes_nothing(tmp_path):
     assert crt.read_text() == mine
 
 
-def test_garbage_where_a_certificate_should_be_changes_nothing(tmp_path):
+def test_garbage_where_a_certificate_should_be_changes_nothing(tmp_path, openssl_p256_factory):
     """The shape a truncated response or a proxy error page arrives in. It has to
     be refused by the SAME path that refuses a wrong key, because "openssl could
     not read it" and "openssl read it and it is somebody else's" are one outcome
     here: do not install it."""
-    key = _key(tmp_path / "device.key")
-    crt = tmp_path / "device.crt"
-    crt.write_text(_certificate(key))
+    key, crt = openssl_p256_factory.copy_self_signed_pair(tmp_path)
     mine = crt.read_text()
 
     with (
@@ -179,7 +176,7 @@ def test_garbage_where_a_certificate_should_be_changes_nothing(tmp_path):
     assert crt.read_text() == mine
 
 
-def test_too_early_is_quiet_and_is_not_an_outage(tmp_path):
+def test_too_early_is_quiet_and_is_not_an_outage(tmp_path, openssl_p256_factory):
     """muster owns the schedule, so the router simply asks and is told no.
 
     `NotYet` subclasses `Unreachable` on purpose: every caller that already
@@ -187,9 +184,7 @@ def test_too_early_is_quiet_and_is_not_an_outage(tmp_path):
     response to "ask again tomorrow". A router that treated this as a fault
     would page somebody once an hour for thirty days.
     """
-    key = _key(tmp_path / "device.key")
-    crt = tmp_path / "device.crt"
-    crt.write_text(_certificate(key))
+    key, crt = openssl_p256_factory.copy_self_signed_pair(tmp_path)
 
     with (
         _Muster(
@@ -202,7 +197,7 @@ def test_too_early_is_quiet_and_is_not_an_outage(tmp_path):
     assert issubclass(musterwrt.NotYet, musterwrt.Unreachable)
 
 
-def test_a_revoked_device_is_told_so_loudly_and_keeps_its_key(tmp_path):
+def test_a_revoked_device_is_told_so_loudly_and_keeps_its_key(tmp_path, openssl_p256_factory):
     """A 403 means an administrator deliberately cut this router off.
 
     Before `Revoked` existed that came back as `Unreachable` and was logged at
@@ -211,9 +206,7 @@ def test_a_revoked_device_is_told_so_loudly_and_keeps_its_key(tmp_path):
     nothing: a router that wiped its own key on a 403 would island itself the
     moment an administrator revoked the wrong key_id.
     """
-    key = _key(tmp_path / "device.key")
-    crt = tmp_path / "device.crt"
-    crt.write_text(_certificate(key))
+    key, crt = openssl_p256_factory.copy_self_signed_pair(tmp_path)
     mine = crt.read_text()
 
     with (
@@ -226,7 +219,7 @@ def test_a_revoked_device_is_told_so_loudly_and_keeps_its_key(tmp_path):
     assert issubclass(musterwrt.Revoked, musterwrt.Refused)
 
 
-def test_the_csr_carries_the_key_this_router_already_has(tmp_path):
+def test_the_csr_carries_the_key_this_router_already_has(tmp_path, openssl_p256_factory):
     """RENEWAL, NOT ROTATION, checked from this end too.
 
     muster refuses a swapped key with a 403, but by then a router that generated
@@ -235,11 +228,11 @@ def test_the_csr_carries_the_key_this_router_already_has(tmp_path):
     generates nothing; `-newkey` would generate one. The difference is four
     characters and a dead router, so it is pinned.
     """
-    key = _key(tmp_path / "device.key")
-    crt = tmp_path / "device.crt"
-    crt.write_text(_certificate(key))
+    key, crt = openssl_p256_factory.copy_self_signed_pair(tmp_path)
 
-    with _Muster({"certificate_pem": _certificate(key)}) as muster:
+    with _Muster(
+        {"certificate_pem": openssl_p256_factory.self_signed_pem(variant="renewed")}
+    ) as muster:
         musterwrt.renew(muster.url, key, crt)
         sent = next(body for path, body in muster.seen if path.endswith("/renew"))
 
