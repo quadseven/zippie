@@ -74,6 +74,7 @@ func TestEachRunGetsItsOwnEpoch(t *testing.T) {
 }
 
 func TestHomeAlsoGetsItsOwnEpoch(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultHomeConfig()
 	cfg.Listen = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
 	cfg.Local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
@@ -88,6 +89,7 @@ func TestHomeAlsoGetsItsOwnEpoch(t *testing.T) {
 }
 
 func TestHomeProbesOnlyAfterLearningPeer(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultHomeConfig()
 	cfg.Listen = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
 	cfg.Local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
@@ -157,6 +159,7 @@ func TestAnExplicitEpochIsHonoured(t *testing.T) {
 // field, read out of config.py rather than chosen fresh: a cutover that quietly
 // changes the reorder deadline changes the thing being compared.
 func TestTravelDefaultsMatchThePythonAgent(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultTravelConfig()
 	if cfg.Local.Port != 51830 {
 		t.Errorf("local port = %d, want 51830 (policy.transport_port)", cfg.Local.Port)

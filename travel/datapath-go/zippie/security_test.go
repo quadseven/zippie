@@ -13,6 +13,7 @@ import (
 // mark to whatever the sender chose, and the missing-sequence scan then walked
 // to it. One datagram with seq 2^40 pinned a core for years.
 func TestImplausibleSequenceCannotSetTheGapHighWaterMark(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	push(r, 0, "a")
 	push(r, 1, "b")
@@ -30,6 +31,7 @@ func TestImplausibleSequenceCannotSetTheGapHighWaterMark(t *testing.T) {
 // Defence in depth: even if a huge high-water mark were somehow set, the scan
 // must return in bounded time rather than walking to it.
 func TestMissingScanIsBoundedEvenWithAbsurdHighWater(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	push(r, 0, "a")
 	r.gapHighWater, r.haveHighWater = 1<<50, true // bypass Push's guard on purpose
@@ -48,6 +50,7 @@ func TestMissingScanIsBoundedEvenWithAbsurdHighWater(t *testing.T) {
 }
 
 func TestForwardJumpWithinTheCapIsStillAccepted(t *testing.T) {
+	t.Parallel()
 	// Real loss on a cellular leg can skip a lot of sequences. The cap must be
 	// generous enough that ordinary badness is not mistaken for an attack.
 	r := NewReassembler(150 * time.Millisecond)
@@ -62,6 +65,7 @@ func TestForwardJumpWithinTheCapIsStillAccepted(t *testing.T) {
 }
 
 func TestEpochGateConstants(t *testing.T) {
+	t.Parallel()
 	// These two numbers are the whole security posture of an unauthenticated
 	// UDP datapath, so changing either should be deliberate.
 	if MaxForwardJump != 65536 {
@@ -77,6 +81,7 @@ func TestEpochGateConstants(t *testing.T) {
 // bound then scans 65536 phantom sequences every call - a NACK storm that
 // unit tests missed entirely because none let nextSeq overtake high-water.
 func TestCaughtUpStreamScansNothing(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	for i := uint64(0); i < 9; i++ {
 		r.Push(Frame{Seq: i, Payload: []byte("x"), Epoch: 1}, nil)
@@ -109,6 +114,7 @@ func TestCaughtUpStreamScansNothing(t *testing.T) {
 // a number the attacker chose - exactly what the comment in Push says must not
 // happen.
 func TestBogusStreamOriginDoesNotWedgeTheStream(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 
 	// One unauthenticated datagram, arriving as the first frame of a stream.
@@ -144,6 +150,7 @@ func TestBogusStreamOriginDoesNotWedgeTheStream(t *testing.T) {
 // Separate from the wedge test above so that one stays free of new symbols.
 // This one is allowed to depend on the fix's API.
 func TestReanchorIsCountedForOperators(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	r.Push(Frame{Seq: 1 << 40, Payload: []byte("evil"), Epoch: 9}, nil)
 	for i := uint64(0); i < 200; i++ {
@@ -160,6 +167,7 @@ func TestReanchorIsCountedForOperators(t *testing.T) {
 // zero. A fresh reassembler must accept that as the origin, not reject it -
 // rejecting would wedge every honest restart, which is worse than the attack.
 func TestHomeRestartAcceptsAFarAlongPeerAsTheOrigin(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 
 	var delivered [][]byte
@@ -179,6 +187,7 @@ func TestHomeRestartAcceptsAFarAlongPeerAsTheOrigin(t *testing.T) {
 // must keep being dropped quietly. They are close below the anchor, so they must
 // never accumulate into a re-anchor and drag a healthy stream backwards.
 func TestOrdinaryLateFramesNeverReanchor(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	for i := uint64(0); i < 100; i++ {
 		r.Push(Frame{Seq: 1000 + i, Payload: []byte("x"), Epoch: 1}, nil)
@@ -201,6 +210,7 @@ func TestOrdinaryLateFramesNeverReanchor(t *testing.T) {
 // GapDepth is exported and feeds a Datadog gauge. It must never report a number
 // an attacker picked, whatever order frames arrive in.
 func TestGapDepthIsNeverAttackerSized(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	r.Push(Frame{Seq: 1 << 40, Payload: []byte("evil"), Epoch: 9}, nil)
 	if d := r.GapDepth(); d > MaxForwardJump {
@@ -214,6 +224,7 @@ func TestGapDepthIsNeverAttackerSized(t *testing.T) {
 // manufactures phantom missing sequences. Found by fuzzing (FuzzReassemblerPush
 // seed 2^64-1,0,2^64-2), not by review.
 func TestOriginBeyondPlausibleIsRejectedOutright(t *testing.T) {
+	t.Parallel()
 	for _, origin := range []uint64{1 << 62, ^uint64(0), MaxPlausibleOrigin + 1} {
 		r := NewReassembler(150 * time.Millisecond)
 		r.Push(Frame{Seq: origin, Payload: []byte("evil"), Epoch: 9}, nil)
@@ -235,6 +246,7 @@ func TestOriginBeyondPlausibleIsRejectedOutright(t *testing.T) {
 
 // nextSeq must never wrap. This is the invariant behind MaxPlausibleOrigin.
 func TestSequenceCounterCannotWrap(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	r.Push(Frame{Seq: ^uint64(0), Payload: []byte("evil"), Epoch: 1}, nil)
 	if r.nextSeq == 0 && r.haveStream {
@@ -248,6 +260,7 @@ func TestSequenceCounterCannotWrap(t *testing.T) {
 // A frame rejected as implausible must not be written into the dedupe ring,
 // or junk sequences could evict real entries and let replays through.
 func TestRejectedFramesDoNotEvictTheDedupeRing(t *testing.T) {
+	t.Parallel()
 	r := NewReassembler(time.Second)
 	var out [][]byte
 	out = r.Push(Frame{Seq: 0, Payload: []byte("a")}, out)

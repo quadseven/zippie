@@ -158,6 +158,7 @@ func runPacedLoopback(t *testing.T, src, sink *net.UDPConn, travel, home *Transp
 }
 
 func TestLoopbackDatapathCarriesEndToEnd(t *testing.T) {
+	t.Parallel()
 	// All distinct payloads must survive framing, scheduling, reassembly and
 	// local delivery. Saturation is measured by BenchmarkEndToEnd separately.
 	src, sink, travel, home, cleanup := loopbackPair(t, 1263)
@@ -180,6 +181,7 @@ func BenchmarkEndToEnd(b *testing.B) {
 }
 
 func TestPacedLoopbackSurvivesSlowTravelReader(t *testing.T) {
+	t.Parallel()
 	src, sink, travel, home, cleanup := loopbackPair(t, 1263)
 	defer cleanup()
 	// Small, but larger than one framed 1263-byte payload. Linux doubles the
