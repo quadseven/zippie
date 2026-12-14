@@ -50,7 +50,18 @@ func measureRateLimitedLink(kbps int) (int, error) {
 	}); err != nil {
 		return 0, fmt.Errorf("AddLink: %w", err)
 	}
-	go tr.Run()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		tr.Run()
+	}()
+	// Ensure ticker() (spawned after tr.wg.Add(2)) is running before Close can fire.
+	tr.wake <- struct{}{}
+	tr.wake <- struct{}{}
+	defer func() {
+		tr.Close()
+		<-runDone
+	}()
 
 	app, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

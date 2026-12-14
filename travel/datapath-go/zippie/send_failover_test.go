@@ -282,7 +282,7 @@ func TestLoopbackMidStreamLinkFailureHasZeroAbandonedGaps(t *testing.T) {
 			t.Fatalf("write %d: %v", i, err)
 		}
 		if i == 0 {
-			// Wait for seq 0 to anchor the receiver before spraying seq 1 on the other leg.
+			// Wait for seq 0 to arrive before continuing the stream.
 			_ = wgSink.SetReadDeadline(time.Now().Add(reorderDeadline))
 			n, _, err := wgSink.ReadFromUDP(buf)
 			if err != nil {
