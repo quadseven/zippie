@@ -126,7 +126,7 @@ def test_maintainer_scope_notes_and_generic_path_examples():
     oke = _read("deploy/oke/README.md")
     state = _read("docs/state-of-play.md")
     paths = _read("docs/path-selection.md")
-    assert "optional maintainer" in tailnet.lower()
+    assert "maintainer" in tailnet.lower() and "self-hosted" in tailnet.lower()
     assert "maintainer" in oke.lower() and "prerequisite" in oke.lower()
     assert "maintainer" in state.lower() and "reference deployment" in state.lower()
     assert "Co-operator" not in paths

@@ -1404,10 +1404,10 @@ fi
 say "deployed and verified"
 echo "  ${HOST} is running ${LOCAL_FP} (${COMMIT})"
 echo
-echo "Confirm the live agent via the local console (:8787/) or /api/status"
+echo "Confirm the live agent via the local console (:8787/) or GET /api/status"
 echo "(over an SSH tunnel: ssh -N -L 8787:127.0.0.1:8787 ${HOST}):"
-echo "  - carrying legs, path tiers, and usage are reporting as expected"
-echo "  - build fingerprint matches ${LOCAL_FP} and matches_deploy is true"
+echo "  - legs_carrying >= 1, and paths[] reports expected in_bond, tier, and usage_gb"
+echo "  - build.fingerprint == ${LOCAL_FP} and build.matches_deploy == true"
 echo
 echo "Deploy stamp on the router: ${STAMP}"
 echo "matches_deploy is absent when no stamp exists yet, and false when the"
