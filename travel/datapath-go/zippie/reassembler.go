@@ -1,8 +1,53 @@
 package zippie
 
 import (
+	"sync"
 	"time"
 )
+
+const (
+	// oooBufDefaultCap is the initial capacity of pooled out-of-order payload
+	// buffers (covers standard 1500-byte MTU frames with headroom).
+	oooBufDefaultCap = 2048
+	// oooBufMaxCap bounds the largest buffer returned to oooBufPool so a single
+	// jumbo datagram cannot pin oversized backing arrays in the pool.
+	oooBufMaxCap = 4096
+)
+
+var oooBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, oooBufDefaultCap)
+		return &b
+	},
+}
+
+func acquireOOOBuf(src []byte) ([]byte, *[]byte) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	if len(src) > oooBufMaxCap {
+		cp := make([]byte, len(src))
+		copy(cp, src)
+		return cp, nil
+	}
+	bp := oooBufPool.Get().(*[]byte)
+	*bp = append((*bp)[:0], src...)
+	return *bp, bp
+}
+
+// releasePayloads returns pooled out-of-order payload buffers to oooBufPool
+// after delivery completes outside all receive locks, and clears slice slots.
+func releasePayloads(owned []*[]byte) {
+	for i, bp := range owned {
+		if bp != nil {
+			if cap(*bp) <= oooBufMaxCap {
+				*bp = (*bp)[:0]
+				oooBufPool.Put(bp)
+			}
+			owned[i] = nil
+		}
+	}
+}
 
 // ReassemblerStats mirrors the Python counters so both implementations feed
 // the same Datadog series and a mixed fleet stays comparable.
@@ -49,6 +94,7 @@ type ReassemblerStats struct {
 
 type buffered struct {
 	payload []byte
+	bp      *[]byte
 	arrived time.Time
 }
 
@@ -148,12 +194,22 @@ func (r *Reassembler) clearBufIndexes() {
 	r.seqHeap = r.seqHeap[:0]
 }
 
+func (r *Reassembler) releaseAllBuffered() {
+	for _, b := range r.buf {
+		if b.bp != nil && cap(*b.bp) <= oooBufMaxCap {
+			*b.bp = (*b.bp)[:0]
+			oooBufPool.Put(b.bp)
+		}
+	}
+}
+
 // ResetStream forgets everything so the next frame starts a new stream. Called
 // when the peer's epoch changes, i.e. the sender restarted: its sequence
 // numbers restart at zero and would otherwise all look already-handled, which
 // wedges the stream permanently.
 func (r *Reassembler) ResetStream() {
-	r.buf = make(map[uint64]buffered, 256)
+	r.releaseAllBuffered()
+	clear(r.buf)
 	r.clearBufIndexes()
 	r.seen = make(map[uint64]struct{}, 8192)
 	r.seenRing = r.seenRing[:0]
@@ -175,7 +231,8 @@ func (r *Reassembler) ResetStream() {
 // from having been delivered once - nothing here can, because the frames carry
 // no authentication. That is what the keyed MAC in #2172 is for.
 func (r *Reassembler) reanchorTo(seq uint64) {
-	r.buf = make(map[uint64]buffered, 256)
+	r.releaseAllBuffered()
+	clear(r.buf)
 	r.clearBufIndexes()
 	r.nextSeq = seq
 	r.gapHighWater, r.gapScannedTo, r.haveHighWater = seq, seq, true
@@ -192,6 +249,10 @@ func (r *Reassembler) reanchorTo(seq uint64) {
 // Out-of-order payloads are copied into r.buf so they remain valid across buffer
 // reuse.
 func (r *Reassembler) Push(f Frame, out [][]byte) [][]byte {
+	return r.pushWithOwned(f, out, nil)
+}
+
+func (r *Reassembler) pushWithOwned(f Frame, out [][]byte, owned *[]*[]byte) [][]byte {
 	if f.IsKeepalive() {
 		return out
 	}
@@ -267,30 +328,29 @@ func (r *Reassembler) Push(f Frame, out [][]byte) [][]byte {
 		r.Stats.Delivered++
 		r.Stats.DeliveredBytes += uint64(len(f.Payload))
 		if len(r.buf) > 0 {
-			out = r.drain(out)
+			out = r.drainWithOwned(out, owned)
 		}
 		return out
 	}
 
 	// Out-of-order payloads must be copied because f.Payload aliases the
 	// caller's read buffer, which is reused for the next datagram.
-	cp := make([]byte, len(f.Payload))
-	copy(cp, f.Payload)
+	cp, bp := acquireOOOBuf(f.Payload)
 
 	arrived := r.now()
-	r.buf[f.Seq] = buffered{payload: cp, arrived: arrived}
+	r.buf[f.Seq] = buffered{payload: cp, bp: bp, arrived: arrived}
 	r.arrivalQueue = append(r.arrivalQueue, arrivalEntry{seq: f.Seq, arrived: arrived})
 	r.seqHeap = heapPushUint64(r.seqHeap, f.Seq)
 	r.maybeCompactIndexes()
 
 	if len(r.buf) > r.maxBuffered {
 		r.forceSkip()
-		return r.drain(out)
+		return r.drainWithOwned(out, owned)
 	}
 	return out
 }
 
-func (r *Reassembler) drain(out [][]byte) [][]byte {
+func (r *Reassembler) drainWithOwned(out [][]byte, owned *[]*[]byte) [][]byte {
 	for {
 		b, ok := r.buf[r.nextSeq]
 		if !ok {
@@ -301,6 +361,9 @@ func (r *Reassembler) drain(out [][]byte) [][]byte {
 		}
 		delete(r.buf, r.nextSeq)
 		out = append(out, b.payload)
+		if owned != nil && b.bp != nil {
+			*owned = append(*owned, b.bp)
+		}
 		r.nextSeq++
 		r.Stats.Delivered++
 		r.Stats.DeliveredBytes += uint64(len(b.payload))
@@ -433,6 +496,10 @@ func (r *Reassembler) maxExpiredSeq(now time.Time) (uint64, bool) {
 // Without it a lost packet stalls the stream forever whenever no further
 // packet arrives to trigger Push.
 func (r *Reassembler) Tick(out [][]byte) [][]byte {
+	return r.tickWithOwned(out, nil)
+}
+
+func (r *Reassembler) tickWithOwned(out [][]byte, owned *[]*[]byte) [][]byte {
 	if !r.haveStream || len(r.buf) == 0 {
 		return out
 	}
@@ -454,7 +521,7 @@ func (r *Reassembler) Tick(out [][]byte) [][]byte {
 			r.Stats.LostEstimate += s - r.nextSeq
 			r.nextSeq = s
 		}
-		out = r.drain(out)
+		out = r.drainWithOwned(out, owned)
 	}
 	return out
 }

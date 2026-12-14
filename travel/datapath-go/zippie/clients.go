@@ -335,6 +335,10 @@ func (h *MultiClientHome) Accept(raw []byte, out [][]byte) [][]byte {
 // (see acceptControl), which must then have no other effect: no roaming, no
 // NACK answer.
 func (h *MultiClientHome) receive(f Frame, out [][]byte) ([][]byte, bool) {
+	return h.receiveOwned(f, out, nil)
+}
+
+func (h *MultiClientHome) receiveOwned(f Frame, out [][]byte, owned *[]*[]byte) ([][]byte, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cs := h.stateLocked(f.ClientID)
@@ -344,7 +348,7 @@ func (h *MultiClientHome) receive(f Frame, out [][]byte) ([][]byte, bool) {
 	cs.adoptEpoch(f.Epoch)
 	cs.lastSeen = h.now()
 	var needWake bool
-	out, needWake = pushAndTrackWithWake(cs.reassembler, cs.nacks, f, out)
+	out, needWake = pushAndTrackWithWakeOwned(cs.reassembler, cs.nacks, f, out, owned)
 	if needWake {
 		h.signalWake()
 	}
@@ -394,6 +398,7 @@ func (h *MultiClientHome) nextReply(clientID uint32, packet []byte) (uint64, *ne
 type clientTick struct {
 	clientID uint32
 	released [][]byte
+	owned    []*[]byte
 	due      []uint64
 	target   *net.UDPAddr
 }
@@ -405,14 +410,15 @@ func (h *MultiClientHome) tick() []clientTick {
 	defer h.mu.Unlock()
 	var ticks []clientTick
 	for id, cs := range h.clients {
-		released := cs.reassembler.Tick(nil)
+		var owned []*[]byte
+		released := cs.reassembler.tickWithOwned(nil, &owned)
 		// A gap the deadline just gave up on is not worth a NACK any more.
 		cs.nacks.ForgetBefore(cs.reassembler.nextSeq)
 		due := cs.nacks.Due(nil)
 		cs.ring.Sweep()
 		if len(released) > 0 || len(due) > 0 {
 			ticks = append(ticks, clientTick{clientID: id, released: released,
-				due: due, target: cs.replyAddr})
+				owned: owned, due: due, target: cs.replyAddr})
 		}
 	}
 	return ticks

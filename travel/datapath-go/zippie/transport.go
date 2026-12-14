@@ -667,6 +667,7 @@ func (t *Transport) readLink(l *link) {
 	plain := make([]byte, 0, 65535)
 	var fecBuf []byte
 	out := make([][]byte, 0, 8)
+	owned := make([]*[]byte, 0, 8)
 	for {
 		n, addr, err := l.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -807,7 +808,8 @@ func (t *Transport) readLink(l *link) {
 				// attribute progress to the wrong one, exactly the mistake
 				// FLAG_RETRANSMIT exists to avoid (#108).
 				t.nacks.Resolve(seq, 0, false)
-				out = t.reassembler.Push(Frame{Seq: seq, Epoch: f.Epoch, Payload: fecBuf}, out[:0])
+				owned = owned[:0]
+				out = t.reassembler.pushWithOwned(Frame{Seq: seq, Epoch: f.Epoch, Payload: fecBuf}, out[:0], &owned)
 				if missing := t.reassembler.MissingSince(nil); len(missing) > 0 {
 					t.nacks.NoteGap(missing)
 				}
@@ -819,10 +821,14 @@ func (t *Transport) readLink(l *link) {
 				t.signalWake()
 			}
 			if !t.creditLink(l, addr, 0, false) {
+				releasePayloads(owned)
+				owned = owned[:0]
 				continue
 			}
 			if ok {
 				t.deliver(t.wgPeer.Load(), out)
+				releasePayloads(owned)
+				owned = owned[:0]
 			}
 
 		default:
@@ -843,15 +849,20 @@ func (t *Transport) readLink(l *link) {
 			// arrived on (#108, FlagRetransmit), and a re-anchor inside Push
 			// moves the NACK tracker into the new sequence space with it.
 			var needWake bool
-			out, needWake = pushAndTrackWithWake(t.reassembler, t.nacks, f, out[:0])
+			owned = owned[:0]
+			out, needWake = pushAndTrackWithWakeOwned(t.reassembler, t.nacks, f, out[:0], &owned)
 			t.rxMu.Unlock()
 			if needWake {
 				t.signalWake()
 			}
 			if !t.creditLink(l, addr, 0, false) {
+				releasePayloads(owned)
+				owned = owned[:0]
 				continue
 			}
 			t.deliver(t.wgPeer.Load(), out)
+			releasePayloads(owned)
+			owned = owned[:0]
 		}
 		t.noteLoop(start)
 	}
@@ -1156,13 +1167,13 @@ func stopTimer(tm *time.Timer, armed *bool) {
 // tickOnce advances the reassembler past expired gaps, drops abandoned
 // sequences from the NACK tracker, and collects any NACKs that are now due.
 func (t *Transport) tickOnce(out [][]byte, due []uint64) ([][]byte, []uint64) {
-	out, due, _, _ = t.tickOnceDeadline(out, due)
+	out, due, _, _ = t.tickOnceDeadline(out, due, nil)
 	return out, due
 }
 
-func (t *Transport) tickOnceDeadline(out [][]byte, due []uint64) ([][]byte, []uint64, time.Time, bool) {
+func (t *Transport) tickOnceDeadline(out [][]byte, due []uint64, owned *[]*[]byte) ([][]byte, []uint64, time.Time, bool) {
 	t.rxMu.Lock()
-	out = t.reassembler.Tick(out[:0])
+	out = t.reassembler.tickWithOwned(out[:0], owned)
 	// A gap the deadline just gave up on is not worth a NACK any more.
 	t.nacks.ForgetBefore(t.reassembler.nextSeq)
 	due = t.nacks.Due(due[:0])
@@ -1190,6 +1201,7 @@ func (t *Transport) ticker() {
 
 	var due []uint64
 	out := make([][]byte, 0, 8)
+	owned := make([]*[]byte, 0, 8)
 	for {
 		var timerC <-chan time.Time
 		if armed {
@@ -1205,12 +1217,15 @@ func (t *Transport) ticker() {
 
 		var deadline time.Time
 		var hasDeadline bool
-		out, due, deadline, hasDeadline = t.tickOnceDeadline(out, due)
+		owned = owned[:0]
+		out, due, deadline, hasDeadline = t.tickOnceDeadline(out, due, &owned)
 
 		for _, seq := range due {
 			t.sendNack(seq)
 		}
 		t.deliver(t.wgPeer.Load(), out)
+		releasePayloads(owned)
+		owned = owned[:0]
 
 		stopTimer(tm, &armed)
 		if hasDeadline {
