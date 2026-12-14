@@ -44,6 +44,7 @@ func encodeGroup(t *testing.T, base uint64, payloads [][]byte, paths []uint8) FE
 }
 
 func TestFECParityFlagDoesNotCollideWithExistingFlags(t *testing.T) {
+	t.Parallel()
 	// The flags byte is shared with the Python implementation. A parity frame
 	// that reused a bit Python already means something by would be read there as
 	// a keepalive or a NACK, and answered - so the collision would not be a
@@ -78,6 +79,7 @@ func TestFECParityFlagDoesNotCollideWithExistingFlags(t *testing.T) {
 // K data frames produce exactly ONE parity frame, never a second one, and
 // nothing at all until the group is complete.
 func TestFECEmitsExactlyOneParityFramePerGroup(t *testing.T) {
+	t.Parallel()
 	const k = 4
 	e := NewFECEncoder(k)
 	parities := 0
@@ -97,6 +99,7 @@ func TestFECEmitsExactlyOneParityFramePerGroup(t *testing.T) {
 }
 
 func TestFECRecoversASingleLostFrameByteExact(t *testing.T) {
+	t.Parallel()
 	payloads := [][]byte{
 		bytes.Repeat([]byte{0x11}, 40),
 		bytes.Repeat([]byte{0x22}, 40),
@@ -133,6 +136,7 @@ func TestFECRecoversASingleLostFrameByteExact(t *testing.T) {
 // padding is what destroys the missing member's length. Recovering 40 bytes of
 // correct payload followed by 1360 zeroes is a corrupt packet, not a repair.
 func TestFECRecoversVariableLengthPayloadsWithTheRightLength(t *testing.T) {
+	t.Parallel()
 	payloads := [][]byte{
 		bytes.Repeat([]byte{0xa1}, 1),
 		bytes.Repeat([]byte{0xa2}, 1263),
@@ -168,6 +172,7 @@ func TestFECRecoversVariableLengthPayloadsWithTheRightLength(t *testing.T) {
 // up is worse than handing up nothing: the NACK path still repairs both, but
 // nothing downstream can tell that what was delivered is fiction.
 func TestFECDoesNotReconstructWhenTwoFramesAreMissing(t *testing.T) {
+	t.Parallel()
 	payloads := [][]byte{
 		bytes.Repeat([]byte{0x11}, 64),
 		bytes.Repeat([]byte{0x22}, 64),
@@ -195,6 +200,7 @@ func TestFECDoesNotReconstructWhenTwoFramesAreMissing(t *testing.T) {
 // The parity payload arrives off a public UDP port, so every field in it is
 // attacker-chosen. None of these may reconstruct anything, and none may panic.
 func TestFECRefusesAParityFrameThatDoesNotParse(t *testing.T) {
+	t.Parallel()
 	good := encodeGroup(t, 0, [][]byte{[]byte("aaaa"), []byte("bb")}, []uint8{0})
 
 	mutate := func(fn func(p []byte)) []byte {
@@ -234,6 +240,7 @@ func TestFECRefusesAParityFrameThatDoesNotParse(t *testing.T) {
 // a sequence the scheduler never handed out - has to start a fresh group, or
 // the receiver repairs the wrong sequence and delivers it in the wrong place.
 func TestFECEncoderResetsOnASequenceDiscontinuity(t *testing.T) {
+	t.Parallel()
 	e := NewFECEncoder(3)
 	e.Add(10, []byte("a"), []uint8{0})
 	e.Add(11, []byte("b"), []uint8{0})
@@ -263,6 +270,7 @@ func TestFECEncoderResetsOnASequenceDiscontinuity(t *testing.T) {
 // loss is bursty and per-leg, so the leg that carried the group is the leg most
 // likely to lose the parity too.
 func TestPickParityPathPrefersALegThatCarriedNoneOfTheGroup(t *testing.T) {
+	t.Parallel()
 	if got, ok := pickParityPath([]uint8{0, 1}, []uint8{0, 0, 0, 0}); !ok || got != 1 {
 		t.Fatalf("parity went to leg %d (ok=%v); leg 1 carried none of the group", got, ok)
 	}
@@ -283,6 +291,7 @@ func TestPickParityPathPrefersALegThatCarriedNoneOfTheGroup(t *testing.T) {
 // OFF BY DEFAULT IS THE SAFETY PROPERTY, not a preference. The production home
 // end is Python and has never heard of FlagParity.
 func TestFECIsDisabledByDefault(t *testing.T) {
+	t.Parallel()
 	if (FECConfig{}).Enabled() {
 		t.Fatal("the zero FECConfig enables FEC; it must be opt-in")
 	}
@@ -328,6 +337,7 @@ func assertFECSlotCleared(t *testing.T, s fecSlot, wantCap int) {
 }
 
 func TestFECDecoderResetStreamClearsStalePayloads(t *testing.T) {
+	t.Parallel()
 	// ResetStream on a fresh decoder must be a safe no-op.
 	d := NewFECDecoder()
 	d.ResetStream()
