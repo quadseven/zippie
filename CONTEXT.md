@@ -76,8 +76,14 @@ and is now heavily guarded - see below.
 **datapath** - the per-packet machinery. `packet mode` sends each frame over a
 chosen leg; `route mode` uses kernel routes.
 
-**home hub** - the server side of the transport, in Kubernetes. It answers
-keepalives and reassembles the stream.
+**home transport** (`zippie-home`) - the server side of the datapath at home
+(systemd host or Kubernetes pod). It terminates the bonded UDP transport,
+answers keepalives and NACKs, reassembles the stream, and hands frames to
+WireGuard.
+
+**fleet hub** (`zippie-hub`) - the optional control-plane service running at
+home that polls routers every few seconds to surface status even when the bond
+itself is down. Distinct from `home transport`.
 
 ## The verbs that matter
 
@@ -149,8 +155,8 @@ which in practice means the router's own files and counters.
     travel/gl-mt3000/           router scripts: watchdog, guards, test harness
     companion-android/          the relay app
     companion/                  the iOS relay (app, kit, tunnel)
-    hub/                        home-side services
-    deploy/oke/                 home hub manifests
+    hub/                        fleet hub (zippie-hub) control-plane service
+    deploy/oke/                 maintainer Kubernetes manifests (zippie-home, zippie-hub, zippie-clienthome)
     docs/coldboot-testing.md    how to test recovery without stranding a device
 
 ## The one sentence
