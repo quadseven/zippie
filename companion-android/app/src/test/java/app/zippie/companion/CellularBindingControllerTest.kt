@@ -101,6 +101,12 @@ private class RecordingListener : CellularBindingController.Listener<FakeSocket>
     override fun onCloseError(error: IOException) {
         this.closeErrorCount += 1
     }
+
+    val stalledAfterMs = mutableListOf<Long>()
+
+    override fun onStalled(waitedMs: Long) {
+        this.stalledAfterMs.add(waitedMs)
+    }
 }
 
 private class ControllerHarness(
@@ -360,5 +366,97 @@ class CellularBindingControllerTest {
         assertEquals(1, harness.listener.stoppedCount)
         assertEquals(1, harness.createdSockets.size)
         assertFalse(harness.listener.cellularReady)
+    }
+
+    // ---- stall watchdog (zippie#603) ------------------------------------
+
+    private val stall = CellularBindingController.DEFAULT_STALL_DELAYS_MS
+
+    /** Runs the pending task scheduled with [delayMs], so a test can fire the
+     *  watchdog without first draining bind retries scheduled beside it. */
+    private fun FakeRetryScheduler.runPending(delayMs: Long) {
+        val task = tasks.first { it.delayMs == delayMs && !it.cancelled && !it.executed }
+        task.executed = true
+        task.action()
+    }
+
+    @Test
+    fun aRequestTheSystemNeverAnswersIsReportedAsStalledAndKeepsBeingReported() {
+        val harness = ControllerHarness()
+
+        harness.controller.watch()
+        assertEquals(listOf(stall[0]), harness.scheduler.scheduledDelays)
+
+        harness.scheduler.runPending(stall[0])
+        harness.scheduler.runPending(stall[1])
+
+        assertEquals(listOf(stall[0], stall[1]), harness.listener.stalledAfterMs)
+        assertEquals(listOf(stall[0], stall[1], stall[2]), harness.scheduler.scheduledDelays)
+        assertEquals(0, harness.createdSockets.size)
+    }
+
+    @Test
+    fun withoutWatchNoWatchdogIsEverScheduled() {
+        val harness = ControllerHarness()
+        val netA = FakeNetwork("cell-A")
+
+        harness.controller.onAvailable(netA)
+        harness.controller.onLost(netA)
+
+        assertEquals(0, harness.scheduler.activeTaskCount())
+        assertTrue(harness.listener.stalledAfterMs.isEmpty())
+    }
+
+    @Test
+    fun aBindCancelsTheWatchdog() {
+        val harness = ControllerHarness()
+
+        harness.controller.watch()
+        harness.controller.onAvailable(FakeNetwork("cell-A"))
+
+        assertTrue(harness.listener.cellularReady)
+        assertEquals(0, harness.scheduler.activeTaskCount())
+        assertTrue(harness.listener.stalledAfterMs.isEmpty())
+    }
+
+    @Test
+    fun losingTheNetworkAfterABindArmsTheWatchdogAgainFromTheFirstDelay() {
+        val harness = ControllerHarness()
+        val netA = FakeNetwork("cell-A")
+
+        harness.controller.watch()
+        harness.scheduler.runPending(stall[0])
+        harness.controller.onAvailable(netA)
+        harness.controller.onLost(netA)
+        harness.scheduler.runPending(stall[0])
+
+        assertEquals(listOf(stall[0], stall[0]), harness.listener.stalledAfterMs)
+    }
+
+    @Test
+    fun aBindThatFailsForeverIsStillReportedOnTheOriginalDeadline() {
+        val harness = ControllerHarness { _, _ -> throw UnknownHostException("home.example.com") }
+
+        harness.controller.watch()
+        harness.controller.onAvailable(FakeNetwork("cell-A"))
+        // Each failure must not push the stall deadline out.
+        repeat(4) { harness.scheduler.runPending(harness.scheduler.tasks.last { !it.executed && it.delayMs < stall[0] }.delayMs) }
+
+        assertEquals(1, harness.scheduler.tasks.count { it.delayMs == stall[0] })
+        harness.scheduler.runPending(stall[0])
+        assertEquals(listOf(stall[0]), harness.listener.stalledAfterMs)
+    }
+
+    @Test
+    fun stopCancelsThePendingWatchdog() {
+        val harness = ControllerHarness()
+
+        harness.controller.watch()
+        val watchdog = harness.scheduler.tasks.single()
+        harness.controller.stop()
+        watchdog.action()
+
+        assertTrue(watchdog.cancelled)
+        assertTrue(harness.listener.stalledAfterMs.isEmpty())
     }
 }

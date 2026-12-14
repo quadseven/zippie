@@ -39,7 +39,9 @@ class CellularHandoverWiringTest {
 
     @Test
     fun requestCellularDelegatesOnAvailableAndOnLostWithNetworkToController() {
-        val requestBody = codeOnly(body(source(), "private fun requestCellular("))
+        // The callback is built in one place for the first request and for the
+        // stall watchdog's re-request (zippie#603).
+        val requestBody = codeOnly(body(source(), "private fun registerCellularCallbackLocked("))
 
         assertTrue(
             "requestCellular must pass network from onAvailable to cellular controller",
@@ -49,6 +51,46 @@ class CellularHandoverWiringTest {
             "requestCellular must pass network from onLost to cellular controller so stale " +
                 "networks cannot close the active socket during handover",
             requestBody.contains("controller.onLost(network)"),
+        )
+    }
+
+    @Test
+    fun theStallWatchdogStartsAfterTheFirstRequest() {
+        val requestBody = codeOnly(body(source(), "private fun requestCellular("))
+        val registerIdx = requestBody.indexOf("registerCellularCallbackLocked(")
+        val watchIdx = requestBody.indexOf("controller.watch()")
+
+        assertTrue("requestCellular must register the cellular callback", registerIdx >= 0)
+        assertTrue(
+            "requestCellular must start the stall watchdog after the request (zippie#603)",
+            watchIdx > registerIdx,
+        )
+    }
+
+    @Test
+    fun aStallWithdrawsTheRequestAndMakesItAgain() {
+        val src = codeOnly(source())
+        val stalled = src.substring(src.indexOf("override fun onStalled("))
+        assertTrue(
+            "onStalled must re-request the cellular network (zippie#603)",
+            stalled.substringBefore("\n                }").contains("reRequestCellular(waitedMs)"),
+        )
+
+        val reRequest = codeOnly(body(source(), "private fun reRequestCellular("))
+        val runningIdx = reRequest.indexOf("if (!running) return")
+        val unregisterIdx = reRequest.indexOf("unregisterNetworkCallback(old)")
+        val registerIdx = reRequest.indexOf("registerCellularCallbackLocked(")
+        assertTrue("reRequestCellular must hold cellularRequestLock", reRequest.contains("synchronized(cellularRequestLock)"))
+        assertTrue("reRequestCellular must do nothing once the service stops", runningIdx >= 0)
+        assertTrue(
+            "reRequestCellular must withdraw the old request before making a new one",
+            runningIdx < unregisterIdx && unregisterIdx < registerIdx,
+        )
+
+        val destroyBody = codeOnly(body(source(), "override fun onDestroy("))
+        assertTrue(
+            "onDestroy must withdraw the request under the same lock as the re-request",
+            destroyBody.contains("synchronized(cellularRequestLock)"),
         )
     }
 
