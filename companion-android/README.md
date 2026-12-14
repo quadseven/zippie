@@ -329,11 +329,27 @@ by a human, and backed up before it signs anything.
      -dname "CN=Zippie Companion, O=zippie, C=US"
    ```
 
-   `-keysize 2048`, not 4096, for two reasons: it is what Google's own upload
-   key guidance says, and a base64 4096-bit PKCS12 is about 5900 characters,
-   over the 4096-character ceiling on a standard-tier SSM parameter. Measured:
+   That is the command the 2026-08-11 ceremony ran, kept as the record. The
+   key it made is RSA-2048, read back from the v2 signing certificate of a
+   release build (the `EC:AA:F6:95...` certificate above), and **it stays**:
+   an app is identified by its signing key, so replacing it would leave every
+   installed copy unable to update. Do not regenerate it to match the line
+   below.
+
+   `-keysize 2048`, not 4096, was chosen because it is Google's own upload key
+   guidance and a base64 4096-bit PKCS12 is about 5900 characters, over the
+   4096-character ceiling on a standard-tier SSM parameter. Measured then:
    2048 gives 2748 bytes raw, 3664 base64. `-validity 10000` is ~27 years; a
    certificate that expires while the app is installed is a dead upgrade path.
+
+   **If a new key is ever minted from scratch** (a new app id, or a deliberate
+   start-over that accepts reinstalling every phone), use EC P-256 instead:
+   `-keyalg EC -groupname secp256r1` in place of `-keyalg RSA -keysize 2048`.
+   RSA below 3072 bits is under the org's key-size bar, a base64 RSA-3072
+   PKCS12 is 4480 characters (over the ceiling), and a P-256 one is 1504,
+   measured with keytool 27. apksigner signs v2/v3 with an ECDSA key at this
+   app's minSdk (29). The CI throwaway key (`ci/with-throwaway-keystore.sh`)
+   already uses it, so every pull request exercises EC signing.
 
 2. **Back it up before it signs anything.** The password goes in 1Password, the
    `.jks` goes somewhere that survives this laptop. This is the step that cannot
