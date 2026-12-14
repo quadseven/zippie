@@ -30,13 +30,29 @@ CONF=$(ls /var/etc/dnsmasq.conf.cfg* 2>/dev/null | head -1)
 fail=""
 
 # 1. Does DHCP name a resolver?
+#
+#    AN ABSENT OPTION IS NOT AN ABSENT RESOLVER. With no `dhcp-option=lan,6,...`
+#    line dnsmasq hands out its OWN address as the resolver, which is the stock
+#    config on the vendor firmware. Reading only the explicit line called a
+#    working LAN broken, and the guard reverted the config twice to "fix" it
+#    (#602). So the implicit default is the LAN address, and it is probed below
+#    exactly like an explicit one: a dead resolver still fails.
+#
+#    Two configs really do advertise nothing: an explicit empty option 6, and
+#    `port=0`, where dnsmasq serves no DNS and so names none of its own.
+RESOLVER=""
 if [ -z "$CONF" ]; then
     fail="${fail}no-dnsmasq-config "
-elif ! grep -q "^dhcp-option=lan,6," "$CONF"; then
+elif grep -qE "^dhcp-option=lan,6,?$" "$CONF"; then
     fail="${fail}dhcp-advertises-no-dns "
+elif grep -q "^dhcp-option=lan,6," "$CONF"; then
+    RESOLVER=$(sed -n 's/^dhcp-option=lan,6,//p' "$CONF" | head -1 | cut -d, -f1)
+elif grep -qE "^port=0$" "$CONF"; then
+    fail="${fail}dhcp-advertises-no-dns "
+else
+    RESOLVER=$(uci -q get network.lan.ipaddr 2>/dev/null | cut -d/ -f1)
+    [ -n "$RESOLVER" ] || fail="${fail}dhcp-advertises-no-dns "
 fi
-
-RESOLVER=$(sed -n 's/^dhcp-option=lan,6,//p' "$CONF" 2>/dev/null | cut -d, -f1)
 
 # 2. Does it answer? Two names, because one NXDOMAIN-ing upstream is not an
 #    outage but a resolver that answers nothing is.
@@ -46,8 +62,6 @@ if [ -n "$RESOLVER" ]; then
         nslookup "$n" "$RESOLVER" >/dev/null 2>&1 && ok=$((ok + 1))
     done
     [ "$ok" -eq 0 ] && fail="${fail}resolver-${RESOLVER}-answers-nothing "
-else
-    [ -n "$CONF" ] && fail="${fail}no-resolver-configured "
 fi
 
 # 3. The check a phone actually makes, resolved through the LAN's resolver.
