@@ -272,7 +272,9 @@ actual=$(
                 }
                 END {
                     for (f in counts) {
-                        print f "\t" p "\t" counts[f]
+                        if (f != "") {
+                            print f "\t" p "\t" counts[f]
+                        }
                     }
                 }
             '

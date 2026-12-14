@@ -96,6 +96,15 @@ def test_part_one_counts_two_occurrences_on_one_line(tmp_path: Path) -> None:
     assert f"{target}\t{PINNED_IP}\t2" in result.stdout
 
 
+def test_part_one_zero_matches_emits_no_empty_filename_row(tmp_path: Path) -> None:
+    """When a Part 1 pattern has zero matches, awk END emits no blank-file row."""
+    target = "companion/ZippieCompanionApp/Settings.swift"
+    script = _make_repo(tmp_path, overrides={target: PINNED_IP})
+    result = _run_script(script)
+    assert result.returncode == 1
+    assert f"\t{PINNED_HOST}\t" not in result.stdout.split("--- actual ---", 1)[1]
+
+
 @pytest.mark.parametrize(
     ("label", "addr"),
     [
