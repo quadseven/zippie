@@ -149,6 +149,12 @@ def test_full_round_trip_through_the_home_entrypoint():
         home_thread.join(timeout=2.0)
         client.close()
         server.close()
+        assert not travel_thread.is_alive(), (
+            f"transport thread {travel_thread.name} still alive after stop"
+        )
+        assert not home_thread.is_alive(), (
+            f"transport thread {home_thread.name} still alive after stop"
+        )
 
 
 def test_home_routes_replies_by_the_arriving_frame_path_id():
@@ -514,6 +520,9 @@ def test_a_restarted_home_gets_through_to_a_travel_end_on_the_old_epoch(monkeypa
         travel_thread.join(timeout=2.0)
         server.close()
         client.close()
+        assert not travel_thread.is_alive(), (
+            f"transport thread {travel_thread.name} still alive after stop"
+        )
 
 
 def _start_home(home_listen, wg_server_port):
@@ -534,6 +543,7 @@ def _stop_home(home, thread):
     home.stop()
     thread.join(timeout=2.0)
     home.close()
+    assert not thread.is_alive(), f"transport thread {thread.name} still alive after stop"
 
 
 def test_travel_hears_a_restarted_home_on_keepalives_alone():
@@ -584,6 +594,9 @@ def test_travel_hears_a_restarted_home_on_keepalives_alone():
         _stop_home(home, home_thread)
         travel.stop()
         travel_thread.join(timeout=2.0)
+        assert not travel_thread.is_alive(), (
+            f"transport thread {travel_thread.name} still alive after stop"
+        )
 
 
 def test_only_a_reply_to_an_outstanding_probe_claims_a_restart():

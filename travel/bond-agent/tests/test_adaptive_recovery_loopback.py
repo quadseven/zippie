@@ -88,6 +88,7 @@ def _stop_transports(*pairs) -> None:
         transport.stop()
     for _transport, thread in pairs:
         thread.join(timeout=2.0)
+        assert not thread.is_alive(), f"transport thread {thread.name} still alive after stop"
 
 
 def _count_phase_b(received: list[bytes]) -> int:
