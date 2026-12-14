@@ -44,9 +44,9 @@ func TestIdleTransportZeroWakeups(t *testing.T) {
 	}
 	t.Cleanup(tr.Close)
 
-	// Flush finalizers and scavengable heap pages (including New's setup) once
-	// up front so the Go runtime's background scavenger stays parked across both
-	// the baseline and with-transport windows.
+	// New only allocates structs and binds the socket without starting goroutines.
+	// Flush GC and scavengable pages once before taking the baseline so both the
+	// baseline and with-transport windows run without background scavenger noise.
 	runtime.GC()
 	debug.FreeOSMemory()
 	baseline := measureIdleSwitches(t, window)
@@ -54,7 +54,8 @@ func TestIdleTransportZeroWakeups(t *testing.T) {
 	go tr.Run()
 
 	// Take the minimum of up to 2 windows if the first sees transient runtime
-	// noise, while an active 50 Hz ticker adds ~140 switches on every 500ms window.
+	// noise, while an active 50 Hz ticker adds ~25 switches per 500ms window
+	// (runtime noise may increase it).
 	var withTransport, added int64
 	for attempt := 0; attempt < 2; attempt++ {
 		withTransport = measureIdleSwitches(t, window)

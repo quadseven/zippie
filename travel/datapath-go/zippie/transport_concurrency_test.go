@@ -324,6 +324,9 @@ func TestTransportConcurrentSendReceiveControlRace(t *testing.T) {
 
 	const minSoak = 100 * time.Millisecond
 	soakStart := time.Now()
+	// Wait for at least one payload each way and one NACK as a liveness gate
+	// matching the post-soak nonzero assertions (evidence that bidirectional
+	// data and NACK recovery paths ran during the soak; no numeric spec threshold).
 	waitFor(t, "bidirectional traffic and NACKs", func() bool {
 		return time.Since(soakStart) >= minSoak &&
 			homeGot.Load() > 0 &&

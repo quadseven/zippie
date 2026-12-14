@@ -18,10 +18,15 @@ func measureRateLimitedLink(kbps int) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("peer: %w", err)
 	}
-	defer peer.Close()
+	peerDone := make(chan struct{})
+	defer func() {
+		peer.Close()
+		<-peerDone
+	}()
 
 	received := make(chan int, 4096)
 	go func() {
+		defer close(peerDone)
 		buf := make([]byte, 2048)
 		for {
 			n, _, err := peer.ReadFromUDP(buf)
