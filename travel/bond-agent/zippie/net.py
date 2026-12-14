@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Optional
 
 # Safe, not circular: models imports nothing from this package.
 from zippie.models import LanEndpoint
@@ -325,9 +325,78 @@ def unpin_host_route(host_ip: str) -> None:
     run(["ip", "route", "del", f"{host_ip}/32"], check=False)
 
 
-def list_links() -> list[LinkInfo]:
+_iwinfo_tls = threading.local()
+_list_links_tls = threading.local()
+
+_UNASSOCIATED_AP = "00:00:00:00:00:00"  # leak-guard-allow: unassociated AP sentinel MAC
+
+
+def _read_iwinfo_info(ifname: str, timeout: float = 20) -> str | None:
+    if not which("iwinfo"):
+        return None
+    proc = run(["iwinfo", ifname, "info"], check=False, timeout=timeout)
+    if proc.returncode != 0:
+        return None
+    text = proc.stdout or ""
+    return text if text.strip() else None
+
+
+def iwinfo_info(ifname: str, timeout: float = 20) -> str | None:
+    """Run `iwinfo <ifname> info`, reusing an active per-tick snapshot when present."""
+    cache = getattr(_iwinfo_tls, "cache", None)
+    if cache is not None:
+        if ifname not in cache:
+            cache[ifname] = _read_iwinfo_info(ifname, timeout=timeout)
+        return cache[ifname]
+    return _read_iwinfo_info(ifname, timeout=timeout)
+
+
+@contextlib.contextmanager
+def iwinfo_snapshot():
+    """Share `iwinfo <ifname> info` output per interface across one control tick."""
+    prev_cache = getattr(_iwinfo_tls, "cache", None)
+    _iwinfo_tls.cache = {}
+    try:
+        yield
+    finally:
+        _iwinfo_tls.cache = prev_cache
+
+
+@contextlib.contextmanager
+def list_links_ssid_policy(include_ssid: bool):
+    """Control whether `list_links()` probes wireless SSIDs within this scope."""
+    prev = getattr(_list_links_tls, "include_ssid", None)
+    _list_links_tls.include_ssid = include_ssid
+    try:
+        yield
+    finally:
+        _list_links_tls.include_ssid = prev
+
+
+def parse_iwinfo_essid(text: str, access_point: str | None = None) -> str | None:
+    """Parse an `iwinfo <iface> info` ESSID line using quoted-ESSID + AP cross-check semantics."""
+    m = re.search(r'ESSID:\s*"(.*)"\s*$', text, re.MULTILINE)
+    if not m:
+        return None
+    ssid = m.group(1)
+    if not ssid:
+        return None
+    if access_point is None:
+        ap_m = re.search(r"Access Point:\s*([0-9A-Fa-f:]{17})", text)
+        access_point = ap_m.group(1) if ap_m else None
+    if ssid == "unknown" and access_point == _UNASSOCIATED_AP:
+        return None
+    return ssid
+
+
+def list_links(*, include_ssid: Optional[bool] = None) -> list[LinkInfo]:
     if dry_run() and not which("ip"):
         return []
+    if include_ssid is None:
+        scoped = getattr(_list_links_tls, "include_ssid", None)
+        probe_ssid = True if scoped is None else bool(scoped)
+    else:
+        probe_ssid = include_ssid
     proc = run(["ip", "-j", "addr"], check=True)
     raw = json.loads(proc.stdout or "[]")
     links: list[LinkInfo] = []
@@ -344,9 +413,7 @@ def list_links() -> list[LinkInfo]:
         wireless = os.path.isdir(f"/sys/class/net/{ifname}/wireless") or os.path.exists(
             f"/sys/class/net/{ifname}/phy80211"
         )
-        ssid = None
-        if wireless:
-            ssid = wifi_ssid(ifname)
+        ssid = wifi_ssid(ifname) if (wireless and probe_ssid) else None
         links.append(
             LinkInfo(
                 ifname=ifname,
@@ -359,50 +426,54 @@ def list_links() -> list[LinkInfo]:
     return links
 
 
-def _ssid_via_iwinfo(ifname: str) -> str | None:
+def _ssid_via_iwinfo(ifname: str) -> tuple[bool, str | None]:
     """OpenWrt / GL.iNet. Tried FIRST because on the GL-MT3000 none of the
     others exist at all - without this every path reports ssid=None and
     SSID-matched paths never bind (verified live 2026-07-27)."""
-    if not which("iwinfo"):
-        return None
-    proc = run(["iwinfo", ifname, "info"], check=False)
-    m = re.search(r'ESSID:\s*"(.*?)"', proc.stdout or "")
-    # iwinfo prints ESSID: unknown for a station that is not associated.
-    if m and m.group(1) and m.group(1) != "unknown":
-        return m.group(1)
-    return None
+    text = iwinfo_info(ifname)
+    if text is None:
+        return (False, None)
+    return (True, parse_iwinfo_essid(text))
 
 
-def _ssid_via_iwgetid(ifname: str) -> str | None:
+def _ssid_via_iwgetid(ifname: str) -> tuple[bool, str | None]:
     if not which("iwgetid"):
-        return None
-    return (run(["iwgetid", "-r", ifname], check=False).stdout or "").strip() or None
+        return (False, None)
+    proc = run(["iwgetid", "-r", ifname], check=False)
+    if proc.returncode != 0:
+        return (False, None)
+    ssid = (proc.stdout or "").strip() or None
+    return (bool(ssid), ssid)
 
 
-def _ssid_via_iw(ifname: str) -> str | None:
+def _ssid_via_iw(ifname: str) -> tuple[bool, str | None]:
     if not which("iw"):
-        return None
+        return (False, None)
     proc = run(["iw", "dev", ifname, "link"], check=False)
+    if proc.returncode != 0:
+        return (False, None)
     m = re.search(r"SSID:\s*(.+)", proc.stdout or "")
-    return m.group(1).strip() if m else None
+    return (True, m.group(1).strip() if m else None)
 
 
-def _ssid_via_nmcli(ifname: str) -> str | None:
+def _ssid_via_nmcli(ifname: str) -> tuple[bool, str | None]:
     if not which("nmcli"):
-        return None
+        return (False, None)
     proc = run(["nmcli", "-t", "-f", "DEVICE,ACTIVE,SSID", "dev", "wifi"], check=False)
+    if proc.returncode != 0:
+        return (False, None)
     for line in (proc.stdout or "").splitlines():
         parts = line.split(":")
         if len(parts) >= 3 and parts[0] == ifname and parts[1] == "yes":
-            return parts[2] or None
-    return None
+            return (True, parts[2] or None)
+    return (True, None)
 
 
 def wifi_ssid(ifname: str) -> str | None:
-    """First tool that both EXISTS and reports an association wins."""
+    """First authoritative wireless backend wins without falling through on unassociated radios."""
     for probe in (_ssid_via_iwinfo, _ssid_via_iwgetid, _ssid_via_iw, _ssid_via_nmcli):
-        ssid = probe(ifname)
-        if ssid:
+        handled, ssid = probe(ifname)
+        if handled:
             return ssid
     return None
 

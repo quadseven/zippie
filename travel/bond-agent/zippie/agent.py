@@ -738,7 +738,7 @@ class BondAgent:
 
     def match_interfaces(self) -> None:
         """Bind each leg to an uplink. See LegRoster.match."""
-        self.leg_roster.match(self.paths)
+        self.leg_roster.match(self.paths, station_cache=getattr(self, "_tick_station_cache", None))
 
     def apply_auto_labels(self) -> None:
         """Repeater legs label themselves from the live SSID (#153)."""
@@ -3780,7 +3780,7 @@ class BondAgent:
     def loop_once(self) -> None:
         self._tick_station_cache = {}
         try:
-            with net.default_route_snapshot():
+            with net.default_route_snapshot(), net.iwinfo_snapshot():
                 try:
                     wifi.auto_join_configured(self.config.paths, self.wifi_secrets)
                 except Exception as exc:  # noqa: BLE001

@@ -278,11 +278,8 @@ def station_info(iface: str) -> StationInfo | None:
     field empty - "not a radio" and "a radio with nothing to report" must not
     look the same to a caller deciding whether to auto-label it.
     """
-    if not net.which("iwinfo"):
-        return None
-    proc = net.run(["iwinfo", iface, "info"], check=False, timeout=20)
-    text = proc.stdout or ""
-    if not text.strip():
+    text = net.iwinfo_info(iface, timeout=20)
+    if not text:
         return None
     mode_m = re.search(r"Mode:\s*(\S+)", text)
     ap_m = re.search(r"Access Point:\s*([0-9A-Fa-f:]{17})", text)
@@ -296,18 +293,4 @@ def station_info(iface: str) -> StationInfo | None:
 
 
 def _parse_essid(text: str, access_point: str | None) -> str | None:
-    m = re.search(r'ESSID:\s*"(.*)"\s*$', text, re.MULTILINE)
-    if not m:
-        # No quoted ESSID at all - the unassociated shape (`ESSID: unknown`,
-        # unquoted) falls straight through here. This is the ordinary path,
-        # not a special case for the word "unknown": it applies exactly the
-        # same to a truly blank/missing ESSID line.
-        return None
-    ssid = m.group(1)
-    if ssid == "unknown" and access_point == _UNASSOCIATED_AP:
-        # The one case quoting cannot resolve alone: a QUOTED "unknown" beside
-        # an all-zero Access Point is the unassociated sentinel wearing
-        # quotes, not an AP genuinely named "unknown" (which would carry a
-        # real Access Point MAC). See station_info's docstring.
-        return None
-    return ssid
+    return net.parse_iwinfo_essid(text, access_point)
