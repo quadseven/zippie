@@ -44,7 +44,7 @@ standard input, never as a command-line argument.
 |---|---|---|
 | SSH public key(s) allowed to log in as root | `openwrt-first-boot.sh base --authorized-key` | The operator's deploy identity and the CI deploy identity: the public halves of the keys the agents and the deploy workflow use. Public keys, not secrets. |
 | `TS_AUTHKEY` and `TS_HOSTNAME` | `openwrt-first-boot.sh base` | A single-use, pre-authorised tailnet key minted by a tailnet admin for this rebuild, and the device name the tailnet's access rules already expect. A stale device of the same name must be removed from the tailnet first, or the tailnet appends a suffix to the new name and the rules stop matching. |
-| `--identity FILE` (`endpoint`, `server_public_key`, optional `lan_endpoints`) | `deploy-openwrt.sh` | The home server's operator. The repository ships these scrubbed on purpose (see the comment above the renderer in the script). On a router that already has them the deploy preserves them; a freshly flashed router has none, so they come from this file. Same TOML shape as `travel/gl-mt3000/zippie.toml`. |
+| `--identity FILE` (`endpoint`, `server_public_key`, optional `lan_endpoints`, `ports`, `home_port`) | `deploy-openwrt.sh` | The home server's operator. The repository ships these scrubbed on purpose (see the comment above the renderer in the script). On a router that already has them the deploy preserves them; a freshly flashed router has none, so they come from this file. Same TOML shape as `travel/gl-mt3000/zippie.toml`. |
 | Client bundle (`client.json`) | `openwrt-first-boot.sh secrets --client-bundle` | `zippie-home add-client` on the home server. It carries one WireGuard private key per leg, so it is a secret. |
 | Wi-Fi passphrases (JSON map of SSID to passphrase) | `openwrt-first-boot.sh secrets --wifi-secrets` | The operator's password manager. |
 | `NEXTDNS_PROFILE` | `openwrt-first-boot.sh base` | The resolver account's profile id. Optional: unset leaves the package default. |
@@ -158,7 +158,9 @@ Before connecting a laptop wirelessly, enable the LAN AP on the router with
 OpenWrt `uci` commands (or plug the laptop into the router's LAN Ethernet port):
 
 ```sh
+# Replace country code ('US'), SSID, and passphrase with your own values:
 ssh root@<router> "
+uci set wireless.radio0.country='US'
 uci set wireless.radio0.disabled='0'
 uci set wireless.default_radio0.disabled='0'
 uci set wireless.default_radio0.network='lan'
@@ -167,6 +169,7 @@ uci set wireless.default_radio0.ssid='Zippie-2G'
 uci set wireless.default_radio0.encryption='psk2'
 uci set wireless.default_radio0.key='change-this-passphrase'
 
+uci set wireless.radio1.country='US'
 uci set wireless.radio1.disabled='0'
 uci set wireless.default_radio1.disabled='0'
 uci set wireless.default_radio1.network='lan'

@@ -347,6 +347,58 @@ if mine_block and RESERVED.search(mine_block.group(0)):
         print("  lan_endpoints: removed (the router has none, and the repo's is "
               "documentation space)")
 
+# Optional port overrides from the live router or --identity FILE. Bare-host
+# exits default to 51820-51823 whereas travel/gl-mt3000/zippie.toml defaults to
+# 51900-51903 / 51902. When absent or unchanged, the repo lines stay untouched
+# so the live router render is byte-identical.
+PORTS_RE = re.compile(
+    r"^[ \t]*ports[ \t]*=[ \t]*(\[[ \t]*\d+(?:[ \t]*,[ \t]*\d+)*[ \t]*\])[ \t]*(?:#.*)?$",
+    re.M,
+)
+HOME_PORT_RE = re.compile(r"^[ \t]*home_port[ \t]*=[ \t]*(\d+)[ \t]*(?:#.*)?$", re.M)
+
+
+def _valid_port(port: int, field: str) -> None:
+    if not (1 <= port <= 65535):
+        sys.exit(
+            f"invalid {field} port {port} in identity/live config (must be 1..65535). "
+            "NOTHING was sent - the router is untouched."
+        )
+
+
+theirs_ports = PORTS_RE.search(live)
+mine_ports = PORTS_RE.search(repo)
+if theirs_ports and mine_ports:
+    for p in re.findall(r"\d+", theirs_ports.group(1)):
+        _valid_port(int(p), "ports")
+    if theirs_ports.group(1) != mine_ports.group(1):
+        repo, count = re.subn(
+            r"(^[ \t]*ports[ \t]*=[ \t]*)\[[^\]]*\][ \t]*$",
+            lambda m: m.group(1) + theirs_ports.group(1),
+            repo,
+            count=1,
+            flags=re.M,
+        )
+        if count != 1:
+            sys.exit("could not substitute ports")
+        print("  ports: preserved the router's value")
+
+theirs_home_port = HOME_PORT_RE.search(live)
+mine_home_port = HOME_PORT_RE.search(repo)
+if theirs_home_port and mine_home_port:
+    _valid_port(int(theirs_home_port.group(1)), "home_port")
+    if theirs_home_port.group(1) != mine_home_port.group(1):
+        repo, count = re.subn(
+            r"(^[ \t]*home_port[ \t]*=[ \t]*)\d+[ \t]*$",
+            lambda m: m.group(1) + theirs_home_port.group(1),
+            repo,
+            count=1,
+            flags=re.M,
+        )
+        if count != 1:
+            sys.exit("could not substitute home_port")
+        print("  home_port: preserved the router's value")
+
 open(out_path, "w").write(repo)
 
 # THE LAST WORD, AND IT KNOWS NO FIELD NAMES. Everything above is a list a

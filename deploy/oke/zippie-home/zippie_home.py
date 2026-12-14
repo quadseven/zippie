@@ -26,6 +26,10 @@ from typing import Any
 DEFAULT_STATE = Path("/var/lib/zippie-home")
 DEFAULT_WG_DIR = Path("/etc/wireguard")
 DEFAULT_PATH_NAMES = ("starlink", "tmobile", "verizon", "spare")
+CLIENT_PROFILES: dict[str, tuple[str, ...]] = {
+    "gl-mt3000": ("ethernet", "hotspot", "hotspot-2ghz"),
+}
+TRANSPORT_ENV_FILENAME = "transport.env"
 
 
 def run(
@@ -343,6 +347,32 @@ def _write_redirect_script(
     return path
 
 
+def _sync_transport_env(
+    sd: Path, *, transport_port: int | None, wg_server_port: int
+) -> Path | None:
+    """Write or remove the systemd EnvironmentFile for zippie-home-transport.
+
+    zippie-home-transport.service uses ConditionPathExists on this file so
+    route-mode hosts (where transport_port is unset) skip the daemon cleanly.
+    """
+    env_path = sd / TRANSPORT_ENV_FILENAME
+    if not transport_port:
+        env_path.unlink(missing_ok=True)
+        return None
+    body = (
+        f"ZIPPIE_TRANSPORT_PORT={transport_port}\n"
+        f"ZIPPIE_WG_SERVER_PORT={wg_server_port}\n"
+    )
+    sd.mkdir(parents=True, exist_ok=True)
+    tmp = env_path.with_name(env_path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.chmod(tmp, 0o600)
+    os.replace(str(tmp), str(env_path))
+    return env_path
+
+
 # Everything the interface stanza is rendered from. Absent or empty means the
 # conf CANNOT be rendered, and a half-rendered conf is not a degraded tunnel,
 # it is no tunnel: `wan_iface` is in here because guessing it at `up` time
@@ -565,6 +595,14 @@ AllowedIPs = {allowed}
         )
 
 
+def _resolve_client_paths(paths_arg: str | None, profile: str | None) -> list[str]:
+    if profile:
+        return list(CLIENT_PROFILES[profile])
+    if paths_arg:
+        return [p.strip() for p in paths_arg.split(",") if p.strip()]
+    return list(DEFAULT_PATH_NAMES[:3])
+
+
 def cmd_add_client(args: argparse.Namespace) -> int:
     ensure_root()
     meta_path, meta = _load_meta()
@@ -572,7 +610,7 @@ def cmd_add_client(args: argparse.Namespace) -> int:
     if name in meta.get("clients", {}) and not args.force:
         sys.exit(f"client {name} exists (use --force)")
 
-    path_names = [p.strip() for p in args.paths.split(",") if p.strip()]
+    path_names = _resolve_client_paths(args.paths, args.profile)
     ports = list(meta["ports"])
     prefix = _network_prefix(meta["network"])
     octet = int(meta.get("next_host_octet", 2))
@@ -860,6 +898,9 @@ def _default_match(name: str) -> dict[str, Any]:
         "starlink": {"type": "ssid", "ssid": "STARLINK"},
         "tmobile": {"type": "ssid", "ssid": "PHONE-TMO"},
         "verizon": {"type": "ssid", "ssid": "PHONE-VZ"},
+        "ethernet": {"type": "interface", "interface": "eth0"},
+        "hotspot": {"type": "interface", "interface": "apclix0"},
+        "hotspot-2ghz": {"type": "interface", "interface": "apcli0"},
         "spare": {"type": "any"},
     }
     return mapping.get(name, {"type": "any"})
@@ -920,6 +961,7 @@ def cmd_up(_args: argparse.Namespace) -> int:
     # every provisioned client is to drive it from the ConfigMap. meta stays
     # the fallback for bare-host installs, where init is how you configure.
     tport = os.environ.get("ZIPPIE_TRANSPORT_PORT") or meta.get("transport_port")
+    tport_int = int(tport) if tport else None
     tpublic_raw = os.environ.get("ZIPPIE_TRANSPORT_PUBLIC_PORTS")
     tpublic = (
         [p.strip() for p in tpublic_raw.split(",") if p.strip()]
@@ -929,14 +971,15 @@ def cmd_up(_args: argparse.Namespace) -> int:
     mapping = _redirect_mapping(
         ports,
         wg_port=ports[0],
-        transport_port=int(tport) if tport else None,
+        transport_port=tport_int,
         transport_public_ports=[int(p) for p in tpublic] if tpublic else None,
     )
     redirect = _write_redirect_script(
         state_dir(),
         mapping,
-        wan_scope=meta.get("wan_iface") if tport else None,
+        wan_scope=meta.get("wan_iface") if tport_int else None,
     )
+    _sync_transport_env(state_dir(), transport_port=tport_int, wg_server_port=ports[0])
     print(f"redirects: {mapping}")
     run(["bash", str(redirect)], check=False)
     if already_up:
@@ -1012,10 +1055,17 @@ def build_parser() -> argparse.ArgumentParser:
         "add-client", help="provision a travel client bundle (one WG peer per path)"
     )
     add.add_argument("name")
-    add.add_argument(
+    path_group = add.add_mutually_exclusive_group()
+    path_group.add_argument(
         "--paths",
-        default=",".join(DEFAULT_PATH_NAMES[:3]),
+        default=None,
         help="comma-separated path names (default: starlink,tmobile,verizon)",
+    )
+    path_group.add_argument(
+        "--profile",
+        choices=sorted(CLIENT_PROFILES),
+        default=None,
+        help="device path preset (e.g. gl-mt3000 -> ethernet,hotspot,hotspot-2ghz)",
     )
     add.add_argument("--force", action="store_true")
     add.set_defaults(func=cmd_add_client)
