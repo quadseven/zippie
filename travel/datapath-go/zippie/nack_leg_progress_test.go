@@ -566,8 +566,10 @@ func TestClientStatePushClearsTrackerOnReanchor(t *testing.T) {
 	if cs.nacks.Pending() != 0 {
 		t.Fatalf("Pending = %d after re-anchor, want 0", cs.nacks.Pending())
 	}
-	// Sequences highStart+11..highStart+19 (9 OOO frames) were buffered behind
-	// missing highStart+10 and must be collected into owned on re-anchor.
+	// Hand-worked trace: the loop above pushes highStart..highStart+19 while
+	// skipping highStart+10, so highStart..highStart+9 deliver in order and
+	// the 9 sequences highStart+11..highStart+19 (19 - 11 + 1 = 9) are
+	// buffered out-of-order and returned in owned on re-anchor.
 	if reanchorOwned != 9 {
 		t.Fatalf("reanchor collected %d owned buffers, want 9", reanchorOwned)
 	}
