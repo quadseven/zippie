@@ -260,6 +260,7 @@ class MainActivity : ComponentActivity() {
                                         onStartRelay = ::startContributing,
                                         onStopRelay = ::stopContributing,
                                         onStartClient = ::startClientMode,
+                                        onSaveEndpoints = model::saveEndpointSettings,
                                         onSaveToken = model::saveAnnounceToken,
                                         onRequestExemption = ::requestBatteryExemption,
                                         onContributeChanged = ::setContribute,

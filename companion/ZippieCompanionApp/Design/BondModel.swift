@@ -178,9 +178,12 @@ final class BondModel: ObservableObject {
         }
     }
 
-    func refresh() async {
+    func refresh(forceBond: Bool = false) async {
         now = Date()
         report = RelayStatusStore.read(from: defaults)
+        if forceBond {
+            lastBondFetch = .distantPast
+        }
         await refreshBondIfDue()
         rebuild()
     }
