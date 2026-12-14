@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -74,9 +75,15 @@ def _package_dir() -> Path:
 def _package_stat_key(root: Path) -> tuple[tuple[str, int, int], ...]:
     """Sorted `(name, st_mtime_ns, st_size)` signature for every `*.py` in `root`."""
     entries: list[tuple[str, int, int]] = []
-    for path in sorted(root.glob("*.py"), key=lambda p: p.name):
-        st = path.stat()
-        entries.append((path.name, st.st_mtime_ns, st.st_size))
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                if entry.name.endswith(".py"):
+                    st = entry.stat()
+                    entries.append((entry.name, st.st_mtime_ns, st.st_size))
+    except FileNotFoundError:
+        return ()
+    entries.sort(key=lambda item: item[0])
     return tuple(entries)
 
 
