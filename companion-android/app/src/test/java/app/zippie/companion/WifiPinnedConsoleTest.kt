@@ -1,5 +1,8 @@
 package app.zippie.companion
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,6 +18,7 @@ import java.net.Socket
 import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
@@ -45,12 +49,22 @@ class WifiPinnedConsoleTest {
         private val body: String = """{"legs":[]}""",
         private val present: Boolean = true,
         private val beforeResponse: () -> Unit = {},
+        private val onDisconnect: () -> Unit = {},
     ) : WifiRoute {
         val opened = mutableListOf<String>()
 
         override fun open(url: String): HttpURLConnection? {
             opened += url
-            return if (present) FakeConnection(url, body, beforeResponse = beforeResponse) else null
+            return if (present) {
+                FakeConnection(
+                    url,
+                    body,
+                    beforeResponse = beforeResponse,
+                    onDisconnect = onDisconnect,
+                )
+            } else {
+                null
+            }
         }
     }
 
@@ -59,10 +73,13 @@ class WifiPinnedConsoleTest {
         private val body: String,
         private val code: Int = 200,
         private val beforeResponse: () -> Unit = {},
+        private val onDisconnect: () -> Unit = {},
     ) : HttpURLConnection(URL(url)) {
         val written = ByteArrayOutputStream()
         override fun connect() {}
-        override fun disconnect() {}
+        override fun disconnect() {
+            onDisconnect()
+        }
         override fun usingProxy() = false
         override fun getResponseCode(): Int {
             beforeResponse()
@@ -331,6 +348,62 @@ class WifiPinnedConsoleTest {
         } finally {
             server.close()
             worker.join(1_000)
+        }
+    }
+
+    @Test
+    fun `disconnect failure during probe cancellation is surfaced without stalling or crashing`() = runBlocking {
+        val timeoutMs = 4_000
+        val inFlight = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val failureLogged = CountDownLatch(1)
+        val captured = AtomicReference<Pair<String, Throwable>?>(null)
+        val previousHandler = BondStatusClient.onBackgroundFailure
+        BondStatusClient.onBackgroundFailure = { message, error ->
+            captured.set(message to error)
+            failureLogged.countDown()
+        }
+        try {
+            val wifi = FakeWifi(
+                beforeResponse = {
+                    inFlight.countDown()
+                    release.await(5_000, TimeUnit.MILLISECONDS)
+                },
+                onDisconnect = {
+                    release.countDown()
+                    throw SecurityException("disconnect denied")
+                },
+            )
+            val fetchJob = launch(Dispatchers.Default) {
+                BondStatusClient.fetch(
+                    url = "http://192.0.2.1:8787/api/status",
+                    timeoutMs = timeoutMs,
+                    wifi = wifi,
+                )
+            }
+            assertTrue("fetch did not reach getResponseCode", inFlight.await(1_000, TimeUnit.MILLISECONDS))
+
+            val startNs = System.nanoTime()
+            fetchJob.cancelAndJoin()
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
+
+            val maxElapsedMs = timeoutMs.toLong() / 2
+            assertTrue("expected fetchJob to be cancelled", fetchJob.isCancelled)
+            assertTrue(
+                "cancellation waited ${elapsedMs}ms (expected < ${maxElapsedMs}ms)",
+                elapsedMs < maxElapsedMs,
+            )
+            assertTrue(
+                "expected disconnect failure to be surfaced via onBackgroundFailure",
+                failureLogged.await(1_000, TimeUnit.MILLISECONDS),
+            )
+            val (message, error) = captured.get()!!
+            assertTrue("expected disconnect context in message, got: $message", message.contains("disconnect"))
+            assertTrue("expected SecurityException, got: $error", error is SecurityException)
+            assertEquals("disconnect denied", error.message)
+        } finally {
+            release.countDown()
+            BondStatusClient.onBackgroundFailure = previousHandler
         }
     }
 }

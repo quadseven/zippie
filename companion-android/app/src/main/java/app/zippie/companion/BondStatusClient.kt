@@ -1,5 +1,6 @@
 package app.zippie.companion
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -60,9 +61,26 @@ data class ConsoleCandidate(val url: String, val isLocal: Boolean)
 
 object BondStatusClient {
 
+    private const val TAG = "BondStatusClient"
+
+    @Volatile
+    internal var onBackgroundFailure: (String, Throwable) -> Unit = ::logWarning
+
     private val ioScope = CoroutineScope(
-        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            if (throwable is CancellationException) throw throwable
+            onBackgroundFailure("background probe coroutine failed", throwable)
+        }
     )
+
+    private fun logWarning(message: String, error: Throwable) {
+        try {
+            Log.w(TAG, message, error)
+        } catch (_: RuntimeException) {
+            // android.util.Log is stubbed in plain JVM unit tests.
+            System.err.println("$TAG: $message: $error")
+        }
+    }
 
     /**
      * @param wifi non-null for a LOCAL candidate, and null for a remote one.
@@ -144,7 +162,10 @@ object BondStatusClient {
 
     private fun disconnectAsync(connection: HttpURLConnection) {
         ioScope.launch {
-            runCatching { connection.disconnect() }
+            runCatching { connection.disconnect() }.onFailure { error ->
+                if (error is CancellationException) throw error
+                onBackgroundFailure("disconnect failed after probe cancellation", error)
+            }
         }
     }
 
