@@ -504,8 +504,9 @@ fi
 # which is safe but names the wrong problem. This script installs the packages
 # near its end, so a clean router needs scripts/openwrt-first-boot.sh first.
 ssh_run "command -v python3 >/dev/null" \
-  || die "python3 is not installed on ${HOST}. A freshly flashed router needs
-  scripts/openwrt-first-boot.sh base <host> first (docs/rebuild-from-clean-openwrt.md).
+  || die "python3 is not installed on ${HOST}. A freshly flashed stock router needs
+  scripts/openwrt-first-boot.sh base <host> first (docs/rebuild-from-clean-openwrt.md);
+  the vendor firmware has no usable Python and needs scripts/install-runtime.sh <host>.
   NOTHING has been changed."
 
 ROLLBACK_MIN="${ZIPPIE_ROLLBACK_MINUTES:-10}"
@@ -1015,7 +1016,15 @@ say "provisioning the router"
 # Packages. Idempotent by check-then-install: `opkg install` on an
 # already-present package is noisy and returns non-zero on some builds, which
 # would abort a deploy that had nothing wrong with it.
+# A router with the pinned runtime (scripts/install-runtime.sh, #599) gets its
+# Python from /opt/python, not the feed. Installing the feed's python3-* there
+# would put a second interpreter over /usr/bin/python3, so those are skipped.
+PINNED_RUNTIME="$(ssh_run '[ -x /opt/python/bin/python3 ] && [ "$(readlink /usr/bin/python3)" = /opt/python/bin/python3 ] && echo yes' 2>/dev/null || true)"
 for pkg in ${REQUIRED_PKGS}; do
+  if [[ "${PINNED_RUNTIME}" == yes && "${pkg}" == python3-* ]]; then
+    echo "  ${pkg}: skipped, the pinned runtime in /opt/python provides Python"
+    continue
+  fi
   if ssh_run "opkg list-installed 2>/dev/null | grep -q '^${pkg} '"; then
     echo "  ${pkg}: present"
   else

@@ -1,0 +1,57 @@
+# The router's pinned Python runtime (#599). scripts/install-runtime.sh reads this
+# file, verifies every hash, and installs the result under /opt/python with
+# /usr/bin/python3 pointing at it. Bump a line here and re-run the script; never
+# change the runtime on the router by hand.
+#
+# The interpreter is a standalone CPython build for aarch64 musl. It is dynamically
+# linked against musl, so it loads compiled wheels; measured working on the
+# router's musl 1.1.24 (ssl, sqlite3, ctypes, decimal, PyNaCl, HTTPS against the
+# router's CA bundle).
+PYTHON_VERSION=3.13.18
+PYTHON_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-aarch64-unknown-linux-musl-install_only_stripped.tar.gz
+PYTHON_SHA256=c021bdecfda9657e4ef77d02c5df32fcf638293a62fc9a470875c9872e6854dd
+
+# Wheels unpacked into site-packages: "WHEEL=<sha256> <url>". The agent needs PyNaCl.
+WHEEL=68be3a09455743ff9505491220b64440ced8973fe930f270c8e07ccfa25b1f9e https://files.pythonhosted.org/packages/85/42/fe60b5f4473e12c72f977548e4028156f4d340b884c635ec6b063fe7e9a5/pynacl-1.6.2-cp38-abi3-musllinux_1_2_aarch64.whl
+WHEEL=a2d7755bef5a12ed488f4ef1f1b69ee9191d7396083b755a5d2295f6edb4768b https://files.pythonhosted.org/packages/eb/ff/7b3429ff53aafe931ed8a5fc69f481bbef7ba6de87ddcbb63d08f483f613/cffi-2.1.1-cp313-cp313-musllinux_1_2_aarch64.whl
+WHEEL=a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl
+
+# Paths removed from the install, relative to its top directory (shell globs allowed): GUI
+# toolkit, editor, docs, headers, pip, the embedding library (the interpreter
+# binary is self-contained), and the terminal-UI modules curses and readline with
+# the ncursesw library they link (readline had been loading the firmware's own
+# libncursesw 6.2 instead, a dependency on the vendor image). Nothing left links ncursesw: install-runtime.sh
+# imports every remaining compiled module on the router before the swap, so a
+# prune that removes a library something still needs fails the install. The
+# script prints the pruned size as `size:`; the archive unpacks to 78 MB.
+PRUNE=lib/python3.13/idlelib
+PRUNE=lib/python3.13/tkinter
+PRUNE=lib/python3.13/turtledemo
+PRUNE=lib/python3.13/ensurepip
+PRUNE=lib/python3.13/pydoc_data
+PRUNE=lib/python3.13/curses
+PRUNE=lib/python3.13/config-3.13-aarch64-linux-musl
+PRUNE=lib/python3.13/site-packages/pip
+PRUNE=lib/python3.13/site-packages/pip-*.dist-info
+PRUNE=bin/idle3*
+PRUNE=bin/pip*
+PRUNE=bin/pydoc*
+PRUNE=bin/python3*-config
+PRUNE=lib/python3.13/lib-dynload/_tkinter.cpython-313-aarch64-linux-musl.so
+PRUNE=lib/python3.13/lib-dynload/_curses.cpython-313-aarch64-linux-musl.so
+PRUNE=lib/python3.13/lib-dynload/_curses_panel.cpython-313-aarch64-linux-musl.so
+PRUNE=lib/libtcl9.0.so
+PRUNE=lib/libtcl9tk9.0.so
+PRUNE=lib/tcl9
+PRUNE=lib/tcl9.0
+PRUNE=lib/tk9.0
+PRUNE=lib/itcl4.3.9
+PRUNE=lib/thread3.0.7
+PRUNE=lib/pkgconfig
+PRUNE=lib/libncursesw.so.6
+PRUNE=lib/python3.13/lib-dynload/readline.*.so
+PRUNE=lib/libpython3.13.so
+PRUNE=lib/libpython3.13.so.1.0
+PRUNE=lib/libpython3.so
+PRUNE=include
+PRUNE=share
