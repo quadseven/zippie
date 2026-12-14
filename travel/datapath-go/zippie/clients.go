@@ -214,8 +214,10 @@ func (cs *clientState) acceptControl(epoch uint32, now time.Time) bool {
 
 // push feeds one data frame into the client's stream, appending what became
 // deliverable to out, and notes any gap it opened. Same path as Transport.
-func (cs *clientState) push(f Frame, out [][]byte) [][]byte {
-	return pushAndTrack(cs.reassembler, cs.nacks, f, out)
+// Any pooled out-of-order buffers drained or discarded on re-anchor are
+// appended to owned so the caller can release them outside locks.
+func (cs *clientState) push(f Frame, out [][]byte, owned *[]*[]byte) [][]byte {
+	return pushAndTrackOwned(cs.reassembler, cs.nacks, f, out, owned)
 }
 
 func (cs *clientState) stats() ClientStats {

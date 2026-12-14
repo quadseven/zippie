@@ -787,6 +787,34 @@ func TestClientHomeAcceptAndTickReleasePooledBuffers(t *testing.T) {
 	}
 }
 
+func TestClientStatePushOwnedBuffers(t *testing.T) {
+	now := time.Unix(600, 0)
+	cs := newClientState(150*time.Millisecond, func() time.Time { return now })
+	var out [][]byte
+	var owned []*[]byte
+
+	out = cs.push(Frame{Seq: 0, PathID: 1, Payload: []byte("p0"), Epoch: 1}, out[:0], &owned)
+	assertPayloads(t, out, "p0")
+	if len(owned) != 0 {
+		t.Fatalf("in-order cs.push recorded %d owned buffers, want 0", len(owned))
+	}
+
+	out = cs.push(Frame{Seq: 2, PathID: 1, Payload: []byte("p2"), Epoch: 1}, out[:0], &owned)
+	if len(out) != 0 || len(owned) != 0 {
+		t.Fatalf("out-of-order cs.push delivered %d payloads / %d owned, want 0 / 0", len(out), len(owned))
+	}
+
+	out = cs.push(Frame{Seq: 1, PathID: 1, Payload: []byte("p1"), Epoch: 1}, out[:0], &owned)
+	assertPayloads(t, out, "p1", "p2")
+	if len(owned) != 1 || owned[0] == nil {
+		t.Fatalf("gap-closing cs.push recorded %d owned buffers, want 1", len(owned))
+	}
+	releasePayloads(owned)
+	if owned[0] != nil {
+		t.Fatal("releasePayloads must clear owned slot after cs.push drain")
+	}
+}
+
 func BenchmarkPushOutOfOrder(b *testing.B) {
 	r := NewReassembler(150 * time.Millisecond)
 	payload := make([]byte, 1263)
