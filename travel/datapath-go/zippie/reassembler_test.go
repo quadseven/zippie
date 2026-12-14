@@ -454,7 +454,6 @@ func TestPushInOrderFastPathInvariants(t *testing.T) {
 }
 
 func TestPushInOrderZeroAllocs(t *testing.T) {
-	t.Parallel()
 	r := NewReassembler(150 * time.Millisecond)
 	payload := make([]byte, 1263)
 	out := make([][]byte, 0, 4)

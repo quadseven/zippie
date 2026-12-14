@@ -3,7 +3,6 @@ package zippie
 import (
 	"fmt"
 	"net"
-	"sync"
 	"testing"
 	"time"
 )
@@ -97,27 +96,13 @@ func TestACappedLinkActuallySendsLess(t *testing.T) {
 	// Two identical transports differing ONLY in the cap, measured against the
 	// same offered load. An absolute byte count would be a guess about
 	// scheduling; the comparison is the evidence.
-	var (
-		capped, uncapped int
-		capErr, uncapErr error
-		wg               sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		capped, capErr = measureRateLimitedLink(64) // 64 kbit/s = 8 KB/s
-	}()
-	go func() {
-		defer wg.Done()
-		uncapped, uncapErr = measureRateLimitedLink(0) // no limit
-	}()
-	wg.Wait()
-
-	if capErr != nil {
-		t.Fatalf("capped run: %v", capErr)
+	capped, err := measureRateLimitedLink(64) // 64 kbit/s = 8 KB/s
+	if err != nil {
+		t.Fatalf("capped run: %v", err)
 	}
-	if uncapErr != nil {
-		t.Fatalf("uncapped run: %v", uncapErr)
+	uncapped, err := measureRateLimitedLink(0) // no limit
+	if err != nil {
+		t.Fatalf("uncapped run: %v", err)
 	}
 	if uncapped == 0 {
 		t.Fatal("the uncapped link sent nothing; the test measured nothing")

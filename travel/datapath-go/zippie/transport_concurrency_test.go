@@ -327,7 +327,7 @@ func TestTransportConcurrentSendReceiveControlRace(t *testing.T) {
 	// Wait for at least one payload each way and one NACK as a liveness gate
 	// matching the post-soak nonzero assertions (evidence that bidirectional
 	// data and NACK recovery paths ran during the soak; no numeric spec threshold).
-	waitFor(t, "bidirectional traffic and NACKs", func() bool {
+	waitForWithin(t, 5*time.Second, "bidirectional traffic and NACKs", func() bool {
 		return time.Since(soakStart) >= minSoak &&
 			homeGot.Load() > 0 &&
 			travelGot.Load() > 0 &&
@@ -359,6 +359,18 @@ func TestTransportConcurrentSendReceiveControlRace(t *testing.T) {
 	if home.Stats.NacksReceived.Load() == 0 {
 		t.Fatal("home received 0 NACKs during concurrent stress run")
 	}
+}
+
+func waitForWithin(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", timeout, what)
 }
 
 // TestTransportSlowWriteDoesNotStallReceive verifies that a delayed WriteToUDP
