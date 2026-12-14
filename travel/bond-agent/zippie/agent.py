@@ -3760,6 +3760,9 @@ class BondAgent:
         probe.sync(any_leg_carrying=self._any_leg_carrying())
 
     def start_dashboard(self) -> None:
+        # Ensure <state_dir>/console_token exists with 0600 permissions before
+        # any HTTP write request arrives so SSH setup can read it immediately.
+        self.console_token()
         # The console reaches the agent only through console.ConsoleSeam, which
         # this class satisfies as it stands (#374).
         _install_dashboard_listeners(

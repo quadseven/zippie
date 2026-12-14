@@ -25,9 +25,17 @@ def test_phone_setup_guide_covers_end_to_end_contributor_flow():
         "127.0.0.1",
         "bind `0.0.0.0`",
         "<state_dir>/console_token",
+        "/etc/zippie/state/console_token",
         "/var/lib/zippie/console_token",
+        "companion/README.md",
+        "companion-android/README.md",
+        "stethoscope",
+        "BondScreen.swift",
         "DiagnosticsScreen.swift",
         "Store token",
+        "Router console",
+        "Relay",
+        "Endpoint settings",
         "This phone",
         "/api/status",
         "architecture.md#router-console-device-authorization",
@@ -35,6 +43,16 @@ def test_phone_setup_guide_covers_end_to_end_contributor_flow():
         "PairingClient.swift",
     )
     assert _missing(text, required) == []
+    assert "**Diagnostics** tab" not in text
+    assert "iOS TestFlight" not in text
+
+
+def test_ios_readme_points_to_diagnostics_stethoscope_not_missing_tab():
+    text = _read("companion/README.md")
+    assert "**Diagnostics** tab" not in text
+    assert "stethoscope" in text
+    assert "**Status** tab" in text
+    assert "Router console" in text
 
 
 def test_example_config_explains_lan_bind_and_warns_against_all_interfaces():

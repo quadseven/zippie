@@ -70,6 +70,35 @@ def test_architecture_docs_reconcile_route_and_packet_modes():
     assert "One TCP stream still rides one path within" not in arch
 
 
+def test_android_readme_matches_gradle_sdk_agp_and_wrapper_versions():
+    app_gradle = _read("companion-android/app/build.gradle.kts")
+    root_gradle = _read("companion-android/build.gradle.kts")
+    wrapper = _read("companion-android/gradle/wrapper/gradle-wrapper.properties")
+    readme = _read("companion-android/README.md")
+
+    compile_sdk = _extract_group(r"compileSdk\s*=\s*(\d+)", app_gradle, "compileSdk")
+    target_sdk = _extract_group(r"targetSdk\s*=\s*(\d+)", app_gradle, "targetSdk")
+    agp_version = _extract_group(
+        r'id\("com\.android\.application"\)\s+version\s+"([^"]+)"',
+        root_gradle,
+        "AGP version",
+    )
+    gradle_version = _extract_group(
+        r"gradle-([0-9.]+)-bin\.zip",
+        wrapper,
+        "Gradle wrapper version",
+    )
+
+    assert f"compileSdk = {compile_sdk}" in readme
+    assert f"targetSdk = {target_sdk}" in readme
+    assert f"AGP {agp_version}" in readme
+    assert f"Gradle {gradle_version}" in readme
+    assert "platform 34" not in readme
+    assert "AGP 8.5" not in readme
+    assert "Gradle 8.9" not in readme
+    assert "/etc/zippie/state/console_token" in readme
+
+
 def test_retired_android_and_context_banners_stay_removed():
     android_readme = _read("companion-android/README.md")
     context = _read("CONTEXT.md")
