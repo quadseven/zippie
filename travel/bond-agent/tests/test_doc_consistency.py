@@ -96,6 +96,42 @@ def test_state_of_play_has_current_summary_and_historical_labels():
     assert current_pos < hist_pos, "current status must precede historical snapshots"
 
 
+def test_readme_links_context_before_how_it_works():
+    text = _read("README.md")
+    context_pos = text.find("[CONTEXT.md](CONTEXT.md)")
+    how_pos = text.find("## How it works")
+    assert context_pos != -1, "README.md must link CONTEXT.md"
+    assert how_pos != -1, "README.md missing ## How it works"
+    assert context_pos < how_pos, "CONTEXT.md link must appear before ## How it works"
+
+
+def test_context_distinguishes_home_transport_and_fleet_hub():
+    text = _read("CONTEXT.md")
+    assert "**home transport** (`zippie-home`)" in text
+    assert "**fleet hub** (`zippie-hub`)" in text
+    assert "**home hub**" not in text
+
+
+def test_router_scripts_omit_retired_telemetry_and_ssm():
+    deploy = _read("scripts/deploy-openwrt.sh")
+    wrapper = _read("travel/gl-mt3000/zippie.wrapper")
+    assert ":8787/" in deploy
+    assert "custom.zippie." not in deploy
+    assert "aws ssm get-parameter" not in wrapper
+    assert "DD_API_KEY" not in wrapper
+
+
+def test_maintainer_scope_notes_and_generic_path_examples():
+    tailnet = _read("docs/tailnet-home.md")
+    oke = _read("deploy/oke/README.md")
+    state = _read("docs/state-of-play.md")
+    paths = _read("docs/path-selection.md")
+    assert "optional maintainer" in tailnet.lower()
+    assert "maintainer" in oke.lower() and "prerequisite" in oke.lower()
+    assert "maintainer" in state.lower() and "reference deployment" in state.lower()
+    assert "Co-operator" not in paths
+
+
 def _run_all() -> int:
     failed = 0
     for name, fn in sorted(globals().items()):
