@@ -100,6 +100,11 @@ def _missing_payloads(sent: list[bytes], received: list[bytes]) -> list[bytes]:
     return [p for p in sent if p not in got]
 
 
+def _recovery_at_baseline(home: Transport) -> bool:
+    rec = home.stats_dict().get("recovery")
+    return isinstance(rec, dict) and rec.get("reorder_deadline_ms") == _BASELINE_DEADLINE_MS
+
+
 def _poll_recovery(
     client: socket.socket, travel_local: int, home: Transport, *, timeout_s: float
 ) -> bool:
@@ -107,12 +112,12 @@ def _poll_recovery(
     deadline = time.monotonic() + timeout_s
     seq = 0
     while time.monotonic() < deadline:
-        if home.stats_dict()["recovery"]["reorder_deadline_ms"] == _BASELINE_DEADLINE_MS:
+        if _recovery_at_baseline(home):
             return True
         client.sendto(_payload(b"recover-%03d" % (seq % 1000)), ("127.0.0.1", travel_local))
         seq += 1
         time.sleep(0.01)
-    return home.stats_dict()["recovery"]["reorder_deadline_ms"] == _BASELINE_DEADLINE_MS
+    return _recovery_at_baseline(home)
 
 
 class _Collector:
@@ -262,7 +267,7 @@ def test_adaptive_recovery_delivers_what_a_fixed_deadline_would_abandon():
         recovered = _poll_recovery(client, travel_local, home, timeout_s=12.0)
         assert recovered, (
             f"reorder deadline never relaxed back to baseline after the leg "
-            f"recovered: {home.stats_dict()['recovery']}"
+            f"recovered: {home.stats_dict().get('recovery')}"
         )
     finally:
         _stop_transports((travel, travel_thread), (home, home_thread))

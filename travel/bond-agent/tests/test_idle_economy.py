@@ -449,18 +449,19 @@ def _simulate_idle_day(t, probe_interval_s=_IDLE_PROBE_S):
     steady_window = 5
     measured_ticks = min(ticks, 1 + steady_window)
 
-    # Cold-start tick (no RTT sample yet).
+    # Cold-start tick (tick 0, no RTT sample yet).
     _run_idle_tick(t, socks, remote)
-    prev_totals = dict(t.link_bytes())
-    prev_sent = t.stats.sent
+    cumulative_totals = dict(t.link_bytes())
+    cumulative_sent = t.stats.sent
 
+    # Ticks 1..steady_window: verify post-RTT per-tick deltas are constant.
     steady_deltas = None
     steady_sent_delta = 0
     for _ in range(measured_ticks - 1):
         _run_idle_tick(t, socks, remote)
         cur_totals = dict(t.link_bytes())
-        deltas = _leg_byte_deltas(prev_totals, cur_totals)
-        sent_delta = t.stats.sent - prev_sent
+        deltas = _leg_byte_deltas(cumulative_totals, cur_totals)
+        sent_delta = t.stats.sent - cumulative_sent
         if steady_deltas is None:
             steady_deltas = deltas
             steady_sent_delta = sent_delta
@@ -471,14 +472,16 @@ def _simulate_idle_day(t, probe_interval_s=_IDLE_PROBE_S):
             assert sent_delta == steady_sent_delta, (
                 f"steady-state probe count drifted: {sent_delta} != {steady_sent_delta}"
             )
-        prev_totals = cur_totals
-        prev_sent = t.stats.sent
+        cumulative_totals = cur_totals
+        cumulative_sent = t.stats.sent
 
-    remaining = ticks - measured_ticks
-    measured_bytes = sum(tx + rx for tx, rx in prev_totals.values())
+    # cumulative_totals and cumulative_sent already include all `measured_ticks`
+    # executed ticks (1 cold-start tick + `measured_ticks - 1` steady ticks).
+    remaining_steady_ticks = ticks - measured_ticks
+    measured_bytes = sum(tx + rx for tx, rx in cumulative_totals.values())
     per_tick_bytes = sum(tx + rx for tx, rx in steady_deltas.values()) if steady_deltas else 0
-    total_bytes = measured_bytes + remaining * per_tick_bytes
-    total_probes = prev_sent + remaining * steady_sent_delta
+    total_bytes = measured_bytes + remaining_steady_ticks * per_tick_bytes
+    total_probes = cumulative_sent + remaining_steady_ticks * steady_sent_delta
     return total_bytes, total_probes
 
 

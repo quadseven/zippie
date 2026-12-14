@@ -342,25 +342,27 @@ def run_upstream(
         stop = threading.Event()
         result = {}
         threads, _counts, byte_counts, first, last = _count_legs(h, stop, result)
-        if pace_pps > 0:
-            offered, offered_s = _paced_upstream(
-                h.wg,
-                ("127.0.0.1", h.local_port),
-                payload_len,
-                int(pace_pps * seconds),
-                pace_pps,
-                ack_every,
-                burst=1,
-            )
-            result["offered"] = offered
-            result["offered_s"] = offered_s
-        else:
-            _upstream(h, payload_len, seconds, ack_every, result)
-        time.sleep(0.05)
-        h.stop()
-        stop.set()
-        for t in threads:
-            t.join(timeout=2)
+        try:
+            if pace_pps > 0:
+                offered, offered_s = _paced_upstream(
+                    h.wg,
+                    ("127.0.0.1", h.local_port),
+                    payload_len,
+                    int(pace_pps * seconds),
+                    pace_pps,
+                    ack_every,
+                    burst=1,
+                )
+                result["offered"] = offered
+                result["offered_s"] = offered_s
+            else:
+                _upstream(h, payload_len, seconds, ack_every, result)
+            time.sleep(0.05)
+        finally:
+            h.stop()
+            stop.set()
+            for t in threads:
+                t.join(timeout=2)
         stats = h.stats()
 
         carried = stats["transport"]["sent"]
