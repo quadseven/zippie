@@ -33,6 +33,45 @@ def _free_port() -> int:
     return p
 
 
+def _stop_transports(*pairs) -> None:
+    for transport, _thread in pairs:
+        transport.stop()
+    for _transport, thread in pairs:
+        thread.join(timeout=2.0)
+        assert not thread.is_alive(), f"transport thread {thread.name} still alive after stop"
+
+
+def _run_travel_session(home_listen: int, server: socket.socket, payload: bytes, count: int = 12):
+    """One travel agent lifetime: fresh transport, fresh sequence counter."""
+    local = _free_port()
+    travel = Transport(("127.0.0.1", local), reorder_deadline_ms=50)
+    travel.add_link(
+        LinkEndpoint(
+            path_id=0, name="leg", device=None, remote=("127.0.0.1", home_listen), weight=100
+        )
+    )
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    travel_thread.start()
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.bind(("127.0.0.1", 0))
+    got = []
+    try:
+        for _ in range(count):
+            client.sendto(payload, ("127.0.0.1", local))
+            time.sleep(0.004)
+        server.settimeout(0.05)
+        deadline = time.monotonic() + 1.0
+        while len(got) < count and time.monotonic() < deadline:
+            try:
+                got.append(server.recvfrom(65535)[0])
+            except socket.timeout:
+                continue
+    finally:
+        client.close()
+        _stop_transports((travel, travel_thread))
+    return got
+
+
 def test_payload_survives_the_full_loopback():
     travel_local = _free_port()  # where the fake wg client points
     home_listen = _free_port()  # where travel's link sprays to
@@ -101,11 +140,9 @@ def test_payload_survives_the_full_loopback():
         data, _ = client.recvfrom(65535)
         assert data == b"ECHO:hello-bond"
     finally:
-        travel.stop()
-        home.stop()
+        _stop_transports((travel, t1), (home, t2))
         client.close()
         server.close()
-        time.sleep(0.1)
 
 
 def test_home_link_roams_to_the_real_source():
@@ -133,8 +170,10 @@ def test_home_link_roams_to_the_real_source():
         )
     )
 
-    threading.Thread(target=travel.run, daemon=True).start()
-    threading.Thread(target=home.run, daemon=True).start()
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    home_thread = threading.Thread(target=home.run, daemon=True)
+    travel_thread.start()
+    home_thread.start()
 
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     client.bind(("127.0.0.1", 0))
@@ -144,13 +183,11 @@ def test_home_link_roams_to_the_real_source():
         while time.monotonic() < deadline:
             if home._links[0].remote != ("127.0.0.1", 1):
                 break
-            time.sleep(0.05)
+            time.sleep(0.01)
         assert home._links[0].remote[1] != 1
     finally:
-        travel.stop()
-        home.stop()
+        _stop_transports((travel, travel_thread), (home, home_thread))
         client.close()
-        time.sleep(0.1)
 
 
 def test_two_legs_sharing_one_home_port_each_get_their_own_answer():
@@ -192,15 +229,17 @@ def test_two_legs_sharing_one_home_port_each_get_their_own_answer():
         )
     )
 
-    threading.Thread(target=travel.run, daemon=True).start()
-    threading.Thread(target=home.run, daemon=True).start()
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    home_thread = threading.Thread(target=home.run, daemon=True)
+    travel_thread.start()
+    home_thread.start()
     try:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             travel.send_keepalives()
             if all(travel.link_rtt_ms(p) is not None for p in (0, 1)):
                 break
-            time.sleep(0.05)
+            time.sleep(0.01)
 
         assert travel.link_rtt_ms(0) is not None, "leg0 was never answered"
         assert travel.link_rtt_ms(1) is not None, "leg1 was never answered"
@@ -208,9 +247,7 @@ def test_two_legs_sharing_one_home_port_each_get_their_own_answer():
             age = travel.link_rx_age_s(pid)
             assert age is not None and age < 2.0, f"leg{pid} looks stale"
     finally:
-        travel.stop()
-        home.stop()
-        time.sleep(0.1)
+        _stop_transports((travel, travel_thread), (home, home_thread))
 
 
 def test_a_leg_pointed_at_nothing_goes_silent():
@@ -223,7 +260,8 @@ def test_a_leg_pointed_at_nothing_goes_silent():
             path_id=0, name="dead", device=None, remote=("127.0.0.1", _free_port()), weight=100
         )
     )
-    threading.Thread(target=travel.run, daemon=True).start()
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    travel_thread.start()
     try:
         start = time.monotonic()
         for _ in range(5):
@@ -235,8 +273,7 @@ def test_a_leg_pointed_at_nothing_goes_silent():
             "the receive clock advanced with no frame received"
         )
     finally:
-        travel.stop()
-        time.sleep(0.1)
+        _stop_transports((travel, travel_thread))
 
 
 def test_a_restarted_travel_agent_still_gets_through():
@@ -270,7 +307,7 @@ def test_a_restarted_travel_agent_still_gets_through():
         reorder_deadline_ms=50,
         roam=True,
         wg_peer=("127.0.0.1", wg_server_port),
-        epoch_takeover_idle_s=0.2,
+        epoch_takeover_idle_s=0.05,
     )
     home.add_link(
         LinkEndpoint(
@@ -282,47 +319,23 @@ def test_a_restarted_travel_agent_still_gets_through():
             listen=("127.0.0.1", home_listen),
         )
     )
-    threading.Thread(target=home.run, daemon=True).start()
+    home_thread = threading.Thread(target=home.run, daemon=True)
+    home_thread.start()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", wg_server_port))
 
-    def session(payload):
-        """One travel agent lifetime: fresh transport, fresh sequence counter."""
-        local = _free_port()
-        travel = Transport(("127.0.0.1", local), reorder_deadline_ms=50)
-        travel.add_link(
-            LinkEndpoint(
-                path_id=0, name="leg", device=None, remote=("127.0.0.1", home_listen), weight=100
-            )
-        )
-        threading.Thread(target=travel.run, daemon=True).start()
-        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        client.bind(("127.0.0.1", 0))
-        for _ in range(12):
-            client.sendto(payload, ("127.0.0.1", local))
-            time.sleep(0.02)
-        time.sleep(0.4)
-        got = []
-        server.settimeout(0.4)
-        try:
-            while True:
-                got.append(server.recvfrom(65535)[0])
-        except socket.timeout:
-            pass
-        client.close()
-        travel.stop()
-        return got
-
     try:
-        first = session(b"session-one")
+        first = _run_travel_session(home_listen, server, b"session-one")
         assert first, "baseline session never reached the wg server"
-        second = session(b"session-two")
+        # Quiet gap strictly past epoch_takeover_idle_s (0.05s) so the home
+        # transport accepts the restarted travel agent's new epoch.
+        time.sleep(0.08)
+        second = _run_travel_session(home_listen, server, b"session-two")
         assert second, (
             "a restarted travel agent was discarded forever - the home "
             "reassembler is still wedged on the previous session"
         )
     finally:
-        home.stop()
+        _stop_transports((home, home_thread))
         server.close()
-        time.sleep(0.1)

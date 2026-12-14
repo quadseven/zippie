@@ -131,7 +131,7 @@ class _CountingSelector:
         return self._inner.close()
 
 
-def _transport_process(local_port, leg_ports, seconds, duplicate, fanout, out_q):
+def _transport_process(local_port, leg_ports, seconds, duplicate, fanout, out_q, stop_ev=None):
     """The child: one travel-role Transport and nothing else."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from zippie.transport import LinkEndpoint, Transport
@@ -154,6 +154,8 @@ def _transport_process(local_port, leg_ports, seconds, duplicate, fanout, out_q)
                 weight=100,
             )
         )
+    transport.run_once(0.0)
+    sel.calls = 0
     out_q.put({"ready": True})
     deadline = time.monotonic() + seconds
     # CPU, NOT WALL CLOCK, AND ONLY WHILE TRAFFIC WAS MOVING.
@@ -172,7 +174,7 @@ def _transport_process(local_port, leg_ports, seconds, duplicate, fanout, out_q)
     cpu_start = None
     cpu_end = 0.0
     seen = 0
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (stop_ev is not None and stop_ev.is_set()):
         transport.run_once()
         moved = transport.stats.sent + transport.stats.received
         if moved != seen:
@@ -222,20 +224,26 @@ class Harness:
         self.wg.bind(("127.0.0.1", 0))
 
         self.q = multiprocessing.Queue()
+        self.stop_ev = multiprocessing.Event()
         self.proc = multiprocessing.Process(
             target=_transport_process,
-            args=(self.local_port, leg_ports, seconds, duplicate, fanout, self.q),
+            args=(self.local_port, leg_ports, seconds, duplicate, fanout, self.q, self.stop_ev),
         )
         self.proc.start()
         self.q.get(timeout=30)
-        # The child binds its sockets before it answers, but give the loop a
-        # beat to reach select() so the first datagram is not raced.
-        time.sleep(0.3)
+        # The child binds its sockets and enters select() once before it
+        # answers; a brief beat lets it re-enter the main loop before traffic.
+        time.sleep(0.02)
+
+    def stop(self):
+        self.stop_ev.set()
 
     def close(self):
+        self.stop_ev.set()
+        self.proc.join(timeout=2)
         if self.proc.is_alive():
             self.proc.terminate()
-        self.proc.join(timeout=5)
+            self.proc.join(timeout=5)
         for s in self.leg_socks:
             s.close()
         self.wg.close()
@@ -276,7 +284,7 @@ def _count_legs(h: Harness, stop: threading.Event, result: dict):
 
     def one(i):
         s = h.leg_socks[i]
-        s.settimeout(0.3)
+        s.settimeout(0.05)
         while not stop.is_set():
             try:
                 raw, addr = s.recvfrom(65535)
@@ -334,24 +342,27 @@ def run_upstream(
         stop = threading.Event()
         result = {}
         threads, _counts, byte_counts, first, last = _count_legs(h, stop, result)
-        if pace_pps > 0:
-            offered, offered_s = _paced_upstream(
-                h.wg,
-                ("127.0.0.1", h.local_port),
-                payload_len,
-                int(pace_pps * seconds),
-                pace_pps,
-                ack_every,
-                burst=1,
-            )
-            result["offered"] = offered
-            result["offered_s"] = offered_s
-        else:
-            _upstream(h, payload_len, seconds, ack_every, result)
-        time.sleep(0.5)
-        stop.set()
-        for t in threads:
-            t.join(timeout=2)
+        try:
+            if pace_pps > 0:
+                offered, offered_s = _paced_upstream(
+                    h.wg,
+                    ("127.0.0.1", h.local_port),
+                    payload_len,
+                    int(pace_pps * seconds),
+                    pace_pps,
+                    ack_every,
+                    burst=1,
+                )
+                result["offered"] = offered
+                result["offered_s"] = offered_s
+            else:
+                _upstream(h, payload_len, seconds, ack_every, result)
+            time.sleep(0.05)
+        finally:
+            h.stop()
+            stop.set()
+            for t in threads:
+                t.join(timeout=2)
         stats = h.stats()
 
         carried = stats["transport"]["sent"]
@@ -460,7 +471,7 @@ class _Sink:
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self):
-        self.sock.settimeout(0.3)
+        self.sock.settimeout(0.05)
         while not self._stop.is_set():
             try:
                 raw, _ = self.sock.recvfrom(65535)
@@ -549,7 +560,8 @@ def run_downstream(
         spray.flush(force=True)
         offered_s = time.monotonic() - t0
 
-        time.sleep(0.5)  # let the last frames drain through
+        time.sleep(0.2)  # let the last frames drain through
+        h.stop()
         sink.stop()
         stats = h.stats()
 
@@ -650,7 +662,7 @@ class _ImpairingFactory:
         return self.impairer.wrap(path_id, self._inner(None, None))
 
 
-def _home_process(listen_ports, wg_sink, seconds, reorder_ms, out_q):
+def _home_process(listen_ports, wg_sink, seconds, reorder_ms, out_q, stop_ev=None):
     """The far end: a real home-role Transport, so gaps are noticed and NACKed.
 
     ONE LISTENING LINK PER TRAVEL LEG, which is NOT the production topology -
@@ -698,9 +710,11 @@ def _home_process(listen_ports, wg_sink, seconds, reorder_ms, out_q):
                 listen=("127.0.0.1", port),
             )
         )
+    home.run_once(0.0)
+    sel.calls = 0
     out_q.put({"ready": True})
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (stop_ev is not None and stop_ev.is_set()):
         home.run_once(0.005)
     stats = home.stats_dict()
     stats["select_calls"] = sel.calls
@@ -708,7 +722,7 @@ def _home_process(listen_ports, wg_sink, seconds, reorder_ms, out_q):
     out_q.put(stats)
 
 
-def _impaired_travel_process(local_port, leg_ports, seconds, cfg, out_q):
+def _impaired_travel_process(local_port, leg_ports, seconds, cfg, out_q, stop_ev=None):
     """The transport under test, with its legs impaired and a real control
     loop running over it once per probe interval.
 
@@ -774,13 +788,15 @@ def _impaired_travel_process(local_port, leg_ports, seconds, cfg, out_q):
             f"{list(range(len(leg_ports)))}: a link failed to open"
         )
 
+    transport.run_once(0.0)
+    sel.calls = 0
     out_q.put({"ready": True})
     deadline = time.monotonic() + seconds
     next_pass = time.monotonic()
     start = next_pass
     previous_wide = False
     adaptive_changes = []
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (stop_ev is not None and stop_ev.is_set()):
         transport.run_once(IMPAIR_LOOP_TIMEOUT_S)
         wide = transport.scheduler._duplicate_wide
         if wide != previous_wide:
@@ -846,29 +862,48 @@ class _ImpairedHarness:
         # is a wrong number, and the cost of being early is a second of wall
         # clock.
         self.home_q = multiprocessing.Queue()
+        self.home_stop = multiprocessing.Event()
         self.home = multiprocessing.Process(
             target=_home_process,
-            args=(self.leg_ports, sink_addr, seconds + 2.0, cfg["reorder_ms"], self.home_q),
+            args=(
+                self.leg_ports,
+                sink_addr,
+                seconds + 2.0,
+                cfg["reorder_ms"],
+                self.home_q,
+                self.home_stop,
+            ),
         )
         self.home.start()
         self.home_q.get(timeout=30)
 
         self.travel_q = multiprocessing.Queue()
+        self.travel_stop = multiprocessing.Event()
         self.travel = multiprocessing.Process(
             target=_impaired_travel_process,
-            args=(self.travel_local, self.leg_ports, seconds, cfg, self.travel_q),
+            args=(
+                self.travel_local,
+                self.leg_ports,
+                seconds,
+                cfg,
+                self.travel_q,
+                self.travel_stop,
+            ),
         )
         self.travel.start()
         self.travel_q.get(timeout=30)
-        # Both ends bind before they answer, but give each loop a beat to reach
-        # select() so the first datagram is not raced.
-        time.sleep(0.3)
+        # Both ends bind and enter select() once before answering; a brief beat
+        # lets each loop settle before the first datagram arrives.
+        time.sleep(0.02)
 
     def close(self):
+        self.travel_stop.set()
+        self.home_stop.set()
         for proc in (self.travel, self.home):
+            proc.join(timeout=2)
             if proc.is_alive():
                 proc.terminate()
-            proc.join(timeout=5)
+                proc.join(timeout=5)
         self.sink.close()
         self.wg.close()
 
@@ -1002,7 +1037,7 @@ def run_impaired(
     # reporting the harness's own cut-off as datapath loss - the one failure
     # mode a measuring instrument must not have.
     if drain_s is None:
-        drain_s = 2.0 + delay_ms / 1000.0
+        drain_s = max(0.35, (delay_ms + reorder_ms) / 1000.0 + 0.15)
     cfg = {
         "seed": seed,
         "impair_legs": list(impair_legs),
@@ -1015,7 +1050,7 @@ def run_impaired(
         "control": control,
         "adaptive_duplicate_loss_pct": adaptive_duplicate_loss_pct,
     }
-    h = _ImpairedHarness(legs, cfg, duration + drain_s)
+    h = _ImpairedHarness(legs, cfg, duration + drain_s + 5.0)
     try:
         sink = _Sink(h.sink)
         sink.start()
@@ -1030,8 +1065,10 @@ def run_impaired(
         # Long enough for the deepest delayed frame to land, be missed, be
         # NACKed and be answered. Anything still in flight past this is counted
         # as lost, which is the honest reading.
-        time.sleep(drain_s - 0.3)
+        time.sleep(max(0.0, drain_s))
+        h.travel_stop.set()
         travel = h.travel_q.get(timeout=30)
+        h.home_stop.set()
         home = h.home_q.get(timeout=30)
         sink.stop()
     finally:
