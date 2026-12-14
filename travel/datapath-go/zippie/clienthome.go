@@ -3,6 +3,7 @@ package zippie
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -132,7 +133,27 @@ func (c *ClientHome) Accept(raw []byte, from *net.UDPAddr) []Datagram {
 		return nil
 	}
 	c.noteReturnPath(f.ClientID, from)
+	return c.finishAccept(f, id, out)
+}
 
+// AcceptAddrPort is the allocation-free counterpart to Accept for callers
+// reading with ReadFromUDPAddrPort. An invalid netip.AddrPort is treated like
+// a nil *net.UDPAddr and never clears a known return path.
+func (c *ClientHome) AcceptAddrPort(raw []byte, from netip.AddrPort) []Datagram {
+	f, id, err := c.registry.Verify(raw)
+	if err != nil {
+		c.bump(&c.stats.Refused)
+		return nil
+	}
+	out, current := c.home.receive(f, nil)
+	if !current {
+		return nil
+	}
+	c.noteReturnPathAddrPort(f.ClientID, from)
+	return c.finishAccept(f, id, out)
+}
+
+func (c *ClientHome) finishAccept(f Frame, id *Identity, out [][]byte) []Datagram {
 	c.mu.Lock()
 	c.stats.Accepted++
 	c.stats.Delivered += uint64(len(out))
@@ -183,6 +204,13 @@ func (c *ClientHome) noteReturnPath(clientID uint32, from *net.UDPAddr) {
 		return
 	}
 	c.home.noteSourceAddr(clientID, from)
+}
+
+func (c *ClientHome) noteReturnPathAddrPort(clientID uint32, from netip.AddrPort) {
+	if !from.IsValid() {
+		return
+	}
+	c.home.noteSourceAddrPort(clientID, from)
 }
 
 // Reply frames a packet destined for a client, returning the bytes to send and
