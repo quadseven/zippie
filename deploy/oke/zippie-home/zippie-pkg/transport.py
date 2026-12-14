@@ -304,6 +304,9 @@ class AdaptiveRecovery:
         self._healthy_streak = 0
         self.stats = AdaptiveRecoveryStats(reorder_deadline_ms=baseline_deadline_ms)
 
+    def eval_due(self, now: float) -> bool:
+        return self._last_eval is None or (now - self._last_eval) >= self._eval_interval_s
+
     def maybe_adapt(
         self,
         *,
@@ -311,6 +314,7 @@ class AdaptiveRecovery:
         abandoned_total: int,
         worst_rtt_ms: float | None,
         peer_skew_ms: float | None = None,
+        now: float | None = None,
     ) -> bool:
         """Call as often as you like; internally rate-limited to
         `eval_interval_s`. Returns True if the deadline moved, which is the
@@ -321,7 +325,7 @@ class AdaptiveRecovery:
         objects Transport already owns); deltas are tracked here so the
         caller does not have to.
         """
-        now = self._clock()
+        now = self._clock() if now is None else now
         skew_floor_ms = self.baseline_ms
         if peer_skew_ms is not None:
             # Leave the same 40% of the reorder window for a NACK round trip.
@@ -335,7 +339,7 @@ class AdaptiveRecovery:
                 self.stats.reorder_deadline_ms = target
                 self._healthy_streak = 0
                 return True
-        if self._last_eval is not None and (now - self._last_eval) < self._eval_interval_s:
+        if not self.eval_due(now):
             return False
         first_eval = self._last_eval is None
         self._last_eval = now
@@ -809,6 +813,7 @@ class Transport:
         self._started_at = self._clock()
         self._link_rtt: dict[int, float] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
+        self._peer_rtt_dirty = False
         # path_id -> {probe_id: sent_at}. Per PROBE, not per leg: a reply has
         # to be matched to the probe that caused it, or a DROPPED probe is
         # indistinguishable from a SLOW one and the leg reports one full probe
@@ -1225,7 +1230,7 @@ class Transport:
             self._last_client_payload_at = self._clock()
         with self._adaptive_lock:
             mode = self.classifier.mode_for(
-                len(payload), paths_available=len(self.scheduler.healthy_paths), overhead=overhead
+                len(payload), paths_available=self.scheduler.healthy_path_count, overhead=overhead
             )
             targets = self.scheduler.select(mode)
             if not targets:
@@ -1518,6 +1523,7 @@ class Transport:
             self.reassembler.reset_stream()
             self._reset_gap_tracking()
             self._peer_rtt.clear()
+            self._peer_rtt_dirty = False
             keep_probe = (path_id, frame.seq) if answered and path_id is not None else None
             self._reset_probe_state_for_epoch(keep_probe)
         self._peer_epoch = frame.epoch
@@ -1632,6 +1638,7 @@ class Transport:
             if len(frame.payload) == 2:
                 rtt_ms = struct.unpack("!H", frame.payload)[0]
                 self._peer_rtt[frame.path_id] = (rtt_ms, self._clock())
+                self._peer_rtt_dirty = True
                 if self._home_downstream:
                     # Travel measured this path's round trip. Give slow paths
                     # a smaller share while retaining a positive recovery
@@ -1865,7 +1872,7 @@ class Transport:
             healthy_paths = self._healthy_path_ids()
             for seq in due:
                 self._send_nack(seq, healthy_paths)
-        self._maybe_adapt_recovery()
+        self._maybe_adapt_recovery(now)
 
     def _adaptive_loss_pct(self, path_id: int, now: float) -> float | None:
         """Use enough recent probe outcomes from the current link episode.
@@ -1886,7 +1893,7 @@ class Transport:
                 return None
             return 100.0 * sum(recent) / len(recent)
 
-    def _worst_known_rtt_ms(self) -> float | None:
+    def _worst_known_rtt_ms(self, now: float | None = None) -> float | None:
         """Max RTT among legs `_heard_recently` still trusts (#62).
 
         Reuses the SAME recency rule #4's healthy flag does rather than a new
@@ -1895,26 +1902,36 @@ class Transport:
         before dying pin a stale, possibly-bad RTT in the adaptive decision
         forever - the deadline would never relax back toward baseline.
         """
+        if not self._link_rtt:
+            return None
+        now = self._clock() if now is None else now
         worst = None
+        link_rx = self._link_rx
         for path_id, rtt in self._link_rtt.items():
-            if not self._heard_recently(path_id):
+            last = link_rx.get(path_id)
+            if last is None or (now - last) >= PEER_SILENT_S:
                 continue
             if worst is None or rtt > worst:
                 worst = rtt
         return worst
 
-    def _maybe_adapt_recovery(self) -> None:
-        peer_rtts = [
-            rtt for rtt, seen in self._peer_rtt.values() if self._clock() - seen < PEER_SILENT_S
-        ]
+    def _maybe_adapt_recovery(self, now: float | None = None) -> None:
+        now = self._clock() if now is None else now
+        eval_due = self._adaptive.eval_due(now)
+        if not self._peer_rtt_dirty and not eval_due:
+            return
+        self._peer_rtt_dirty = False
+        peer_rtts = [rtt for rtt, seen in self._peer_rtt.values() if now - seen < PEER_SILENT_S]
         peer_skew_ms = max(peer_rtts) - min(peer_rtts) if len(peer_rtts) >= 2 else None
+        worst_rtt_ms = self._worst_known_rtt_ms(now) if eval_due else None
         changed = self._adaptive.maybe_adapt(
             capped_total=self.nacks.stats.capped,
             abandoned_total=(
                 self.reassembler.stats.too_late_dropped + self.reassembler.stats.gaps_abandoned
             ),
-            worst_rtt_ms=self._worst_known_rtt_ms(),
+            worst_rtt_ms=worst_rtt_ms,
             peer_skew_ms=peer_skew_ms,
+            now=now,
         )
         if not changed:
             return

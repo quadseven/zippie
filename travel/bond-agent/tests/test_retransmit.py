@@ -76,6 +76,50 @@ class TestRetransmitBuffer:
             b.record(seq, b"x" * 1400, path_id=0)
         assert len(b) <= 32
 
+    def test_record_reads_clock_once_per_packet(self):
+        calls = 0
+        clock = _Clock()
+
+        def counting_clock() -> float:
+            nonlocal calls
+            calls += 1
+            return clock()
+
+        b = RetransmitBuffer(RetransmitConfig(hold_ms=400, max_packets=64), _clock=counting_clock)
+        for seq in range(10):
+            clock.advance(0.005)
+            b.record(seq, b"pkt", path_id=0)
+        assert calls == 10
+
+    def test_overwriting_head_seq_refreshes_oldest_timestamp(self):
+        clock = _Clock()
+        b = RetransmitBuffer(RetransmitConfig(hold_ms=200, max_packets=64), _clock=clock)
+        b.record(1, b"old", path_id=0)
+        clock.advance(0.15)
+        b.record(2, b"second", path_id=1)
+        clock.advance(0.03)  # t = 500.18
+        b.record(1, b"new", path_id=0)
+        clock.advance(0.07)  # t = 500.25: past original t=500.0+0.20, within refreshed 500.18+0.20
+        b.record(3, b"third", path_id=0)
+        assert b.stats.expired == 0
+        assert b.on_nack(1) == (b"new", 0)
+        clock.advance(0.20)  # t = 500.45: past 500.18+0.20
+        assert b.on_nack(1) is None
+        assert b.stats.expired >= 1
+
+    def test_set_hold_ms_updates_eviction_threshold(self):
+        clock = _Clock()
+        b = RetransmitBuffer(RetransmitConfig(hold_ms=400, max_packets=64), _clock=clock)
+        b.record(1, b"a", path_id=0)
+        clock.advance(0.25)
+        b.record(2, b"b", path_id=0)
+        assert b.stats.expired == 0
+        b.set_hold_ms(100)
+        clock.advance(0.01)
+        b.record(3, b"c", path_id=0)
+        assert b.on_nack(1) is None
+        assert b.stats.expired == 1
+
 
 class TestNackTracker:
     def test_does_not_ask_immediately(self):
