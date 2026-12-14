@@ -30,7 +30,11 @@ func acquireOOOBuf(src []byte) ([]byte, *[]byte) {
 		copy(cp, src)
 		return cp, nil
 	}
-	bp := oooBufPool.Get().(*[]byte)
+	bp, ok := oooBufPool.Get().(*[]byte)
+	if !ok || bp == nil {
+		b := make([]byte, 0, oooBufDefaultCap)
+		bp = &b
+	}
 	*bp = append((*bp)[:0], src...)
 	return *bp, bp
 }
@@ -194,9 +198,14 @@ func (r *Reassembler) clearBufIndexes() {
 	r.seqHeap = r.seqHeap[:0]
 }
 
-func (r *Reassembler) releaseAllBuffered() {
+func (r *Reassembler) releaseAllBuffered(owned *[]*[]byte) {
 	for _, b := range r.buf {
-		if b.bp != nil && cap(*b.bp) <= oooBufMaxCap {
+		if b.bp == nil {
+			continue
+		}
+		if owned != nil {
+			*owned = append(*owned, b.bp)
+		} else if cap(*b.bp) <= oooBufMaxCap {
 			*b.bp = (*b.bp)[:0]
 			oooBufPool.Put(b.bp)
 		}
@@ -208,7 +217,11 @@ func (r *Reassembler) releaseAllBuffered() {
 // numbers restart at zero and would otherwise all look already-handled, which
 // wedges the stream permanently.
 func (r *Reassembler) ResetStream() {
-	r.releaseAllBuffered()
+	r.resetStreamWithOwned(nil)
+}
+
+func (r *Reassembler) resetStreamWithOwned(owned *[]*[]byte) {
+	r.releaseAllBuffered(owned)
 	clear(r.buf)
 	r.clearBufIndexes()
 	r.seen = make(map[uint64]struct{}, 8192)
@@ -230,8 +243,8 @@ func (r *Reassembler) ResetStream() {
 // This recovers the WEDGE. It does not stop the injected frame that caused it
 // from having been delivered once - nothing here can, because the frames carry
 // no authentication. That is what the keyed MAC in #2172 is for.
-func (r *Reassembler) reanchorTo(seq uint64) {
-	r.releaseAllBuffered()
+func (r *Reassembler) reanchorTo(seq uint64, owned *[]*[]byte) {
+	r.releaseAllBuffered(owned)
 	clear(r.buf)
 	r.clearBufIndexes()
 	r.nextSeq = seq
@@ -297,7 +310,7 @@ func (r *Reassembler) pushWithOwned(f Frame, out [][]byte, owned *[]*[]byte) [][
 			if r.misanchoredStreak < maxMisanchoredStreak {
 				return out
 			}
-			r.reanchorTo(f.Seq)
+			r.reanchorTo(f.Seq, owned)
 		} else {
 			return out
 		}
@@ -363,6 +376,7 @@ func (r *Reassembler) drainWithOwned(out [][]byte, owned *[]*[]byte) [][]byte {
 		out = append(out, b.payload)
 		if owned != nil && b.bp != nil {
 			*owned = append(*owned, b.bp)
+			b.bp = nil
 		}
 		r.nextSeq++
 		r.Stats.Delivered++

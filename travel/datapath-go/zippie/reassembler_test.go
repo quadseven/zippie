@@ -561,14 +561,17 @@ func TestOutOfOrderBufferPoolReuse(t *testing.T) {
 	if len(out) != 0 || len(owned) != 0 {
 		t.Fatalf("out-of-order push delivered %d payloads / %d owned, want 0 / 0", len(out), len(owned))
 	}
-	if b := r.buf[2]; b.bp == nil || cap(*b.bp) < oooBufDefaultCap {
-		t.Fatalf("buffered seq 2 bp = %v, want pooled buffer with cap >= 2048", b.bp)
+	if b, ok := r.buf[2]; !ok || b.bp == nil || cap(*b.bp) < oooBufDefaultCap {
+		t.Fatalf("buffered seq 2 ok=%v bp=%v, want pooled buffer with cap >= 2048", ok, b.bp)
 	}
 
 	// Gap-closing in-order frame aliases input and tracks only the drained OOO buffer.
 	inBuf := []byte("p1-data")
 	out = r.pushWithOwned(Frame{Seq: 1, Payload: inBuf, Epoch: 1}, out[:0], &owned)
 	assertPayloads(t, out, "p1-data", "p2-data")
+	if len(out) != 2 || len(out[0]) == 0 {
+		t.Fatalf("gap-closing drain returned len(out)=%d, want 2 non-empty payloads", len(out))
+	}
 	if &out[0][0] != &inBuf[0] {
 		t.Fatal("in-order gap-closing payload must alias f.Payload")
 	}
@@ -610,8 +613,11 @@ func TestPushOutOfOrderZeroAllocs(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("steady-state out-of-order pushWithOwned allocated %.2f allocs/op, want 0", allocs)
 	}
-	if len(out) != 2 || len(out[0]) != 1263 || len(out[1]) != 1263 {
-		t.Fatalf("last drain returned len=%d (%d, %d), want len=2 (1263, 1263)", len(out), len(out[0]), len(out[1]))
+	if len(out) != 2 {
+		t.Fatalf("last drain returned len=%d, want 2", len(out))
+	}
+	if len(out[0]) != 1263 || len(out[1]) != 1263 {
+		t.Fatalf("last drain returned (%d, %d), want (1263, 1263)", len(out[0]), len(out[1]))
 	}
 }
 
@@ -627,13 +633,16 @@ func TestOutOfOrderOversizedPayloadSkipsPool(t *testing.T) {
 	if len(out) != 0 {
 		t.Fatalf("seq 2 delivered %d payloads, want 0", len(out))
 	}
-	if r.buf[2].bp != nil {
-		t.Fatal("oversized payload (> 4096 bytes) must not store a pooled buffer pointer")
+	if b, ok := r.buf[2]; !ok || b.bp != nil {
+		t.Fatalf("oversized seq 2 ok=%v bp=%v, want buffered with nil bp", ok, b.bp)
 	}
 
 	out = r.pushWithOwned(Frame{Seq: 1, Payload: []byte("gap"), Epoch: 1}, out[:0], &owned)
-	if len(out) != 2 || !bytes.Equal(out[1], big) {
-		t.Fatalf("delivered oversized payload mismatch: len(out)=%d len(out[1])=%d", len(out), len(out[1]))
+	if len(out) != 2 {
+		t.Fatalf("delivered %d payloads, want 2", len(out))
+	}
+	if !bytes.Equal(out[1], big) {
+		t.Fatalf("delivered oversized payload mismatch: len(out[1])=%d, want %d", len(out[1]), len(big))
 	}
 	if len(owned) != 0 {
 		t.Fatalf("oversized payload recorded %d owned buffers, want 0", len(owned))
@@ -659,8 +668,8 @@ func TestOutOfOrderZeroLengthPayload(t *testing.T) {
 
 	r.pushWithOwned(Frame{Seq: 0, Payload: []byte("anchor"), Epoch: 1}, out[:0], &owned)
 	r.pushWithOwned(Frame{Seq: 2, Payload: []byte{}, Epoch: 1}, out[:0], &owned)
-	if r.buf[2].bp != nil {
-		t.Fatal("zero-length out-of-order payload must store bp: nil")
+	if b, ok := r.buf[2]; !ok || b.bp != nil {
+		t.Fatalf("zero-length seq 2 ok=%v bp=%v, want buffered with nil bp", ok, b.bp)
 	}
 
 	out = r.pushWithOwned(Frame{Seq: 1, Payload: []byte("gap"), Epoch: 1}, out[:0], &owned)
@@ -672,41 +681,65 @@ func TestOutOfOrderZeroLengthPayload(t *testing.T) {
 	}
 }
 
-func TestResetStreamAndReanchorReturnPooledBuffers(t *testing.T) {
+func TestResetStreamReturnsPooledBuffers(t *testing.T) {
 	r := NewReassembler(150 * time.Millisecond)
-	push(r, 0, "anchor")
-	push(r, 2, "ooo-a")
-	push(r, 3, "ooo-b")
-	if r.buf[2].bp == nil || r.buf[3].bp == nil {
-		t.Fatal("expected pooled buffers in r.buf before ResetStream")
+	var out [][]byte
+	var owned []*[]byte
+
+	out = r.pushWithOwned(Frame{Seq: 0, Payload: []byte("anchor"), Epoch: 1}, out[:0], &owned)
+	out = r.pushWithOwned(Frame{Seq: 2, Payload: []byte("ooo-a"), Epoch: 1}, out[:0], &owned)
+	out = r.pushWithOwned(Frame{Seq: 3, Payload: []byte("ooo-b"), Epoch: 1}, out[:0], &owned)
+	if b, ok := r.buf[2]; !ok || b.bp == nil {
+		t.Fatalf("expected pooled buffer at seq 2 before reset: ok=%v bp=%v", ok, b.bp)
 	}
-	bp2 := r.buf[2].bp
+	if b, ok := r.buf[3]; !ok || b.bp == nil {
+		t.Fatalf("expected pooled buffer at seq 3 before reset: ok=%v bp=%v", ok, b.bp)
+	}
+	r.resetStreamWithOwned(&owned)
+	if r.Buffered() != 0 || len(owned) != 2 {
+		t.Fatalf("after resetStreamWithOwned: buffered=%d owned=%d, want 0, 2", r.Buffered(), len(owned))
+	}
+	releasePayloads(owned)
+	if owned[0] != nil || owned[1] != nil {
+		t.Fatal("releasePayloads must clear owned slots after resetStreamWithOwned")
+	}
+
+	// Exported ResetStream (owned == nil) also clears buffered entries safely.
+	push(r, 0, "anchor2")
+	push(r, 2, "ooo-c")
+	if b, ok := r.buf[2]; !ok || b.bp == nil {
+		t.Fatalf("expected pooled buffer before ResetStream: ok=%v bp=%v", ok, b.bp)
+	}
 	r.ResetStream()
 	if r.Buffered() != 0 {
 		t.Fatalf("Buffered() after ResetStream = %d, want 0", r.Buffered())
 	}
-	if len(*bp2) != 0 {
-		t.Fatalf("ResetStream did not reset returned buffer length: got %d, want 0", len(*bp2))
-	}
+}
+
+func TestReanchorReturnsPooledBuffers(t *testing.T) {
+	r := NewReassembler(150 * time.Millisecond)
+	var out [][]byte
+	var owned []*[]byte
 
 	// Anchor high, buffer an out-of-order packet, then trigger reanchorTo via 32 low frames.
-	push(r, 100000, "high")
-	push(r, 100002, "high-ooo")
-	bpHigh := r.buf[100002].bp
-	if bpHigh == nil {
-		t.Fatal("expected pooled buffer before reanchorTo")
+	out = r.pushWithOwned(Frame{Seq: 100000, Payload: []byte("high"), Epoch: 1}, out[:0], &owned)
+	out = r.pushWithOwned(Frame{Seq: 100002, Payload: []byte("high-ooo"), Epoch: 1}, out[:0], &owned)
+	bHigh, okHigh := r.buf[100002]
+	if !okHigh || bHigh.bp == nil {
+		t.Fatalf("expected pooled buffer before reanchorTo: ok=%v bp=%v", okHigh, bHigh.bp)
 	}
 	for seq := uint64(0); seq < maxMisanchoredStreak; seq++ {
-		push(r, seq, "low")
+		out = r.pushWithOwned(Frame{Seq: seq, Payload: []byte("low"), Epoch: 1}, out[:0], &owned)
 	}
-	if r.Stats.Reanchors != 1 {
-		t.Fatalf("Reanchors = %d, want 1", r.Stats.Reanchors)
+	if r.Stats.Reanchors != 1 || r.Buffered() != 0 {
+		t.Fatalf("after reanchorTo: reanchors=%d buffered=%d, want 1, 0", r.Stats.Reanchors, r.Buffered())
 	}
-	if r.Buffered() != 0 {
-		t.Fatalf("Buffered() after reanchorTo = %d, want 0", r.Buffered())
+	if len(owned) != 1 || owned[0] != bHigh.bp {
+		t.Fatalf("reanchorTo collected %d owned buffers, want 1 matching buffered bp", len(owned))
 	}
-	if len(*bpHigh) != 0 {
-		t.Fatalf("reanchorTo did not reset returned buffer length: got %d, want 0", len(*bpHigh))
+	releasePayloads(owned)
+	if owned[0] != nil {
+		t.Fatal("releasePayloads must clear owned slot after reanchorTo")
 	}
 }
 

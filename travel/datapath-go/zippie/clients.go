@@ -181,7 +181,7 @@ func newClientState(reorder time.Duration, now func() time.Time) *clientState {
 // restart nothing is known retired, so one replayed frame from an older run
 // retires the live epoch and every genuine frame after it is refused. Telling
 // a replay from a restart needs freshness on the wire, not a rule here.
-func (cs *clientState) adoptEpoch(epoch uint32) {
+func (cs *clientState) adoptEpoch(epoch uint32, owned *[]*[]byte) {
 	if !cs.haveEpoch {
 		cs.epoch, cs.haveEpoch = epoch, true
 		return
@@ -189,7 +189,7 @@ func (cs *clientState) adoptEpoch(epoch uint32) {
 	if epoch == cs.epoch {
 		return
 	}
-	cs.reassembler.ResetStream()
+	cs.reassembler.resetStreamWithOwned(owned)
 	cs.nacks.ResetStream()
 	cs.epoch = epoch
 	cs.resets++
@@ -345,7 +345,7 @@ func (h *MultiClientHome) receiveOwned(f Frame, out [][]byte, owned *[]*[]byte) 
 	if !isStreamData(f) {
 		return out, cs.acceptControl(f.Epoch, h.now())
 	}
-	cs.adoptEpoch(f.Epoch)
+	cs.adoptEpoch(f.Epoch, owned)
 	cs.lastSeen = h.now()
 	var needWake bool
 	out, needWake = pushAndTrackWithWakeOwned(cs.reassembler, cs.nacks, f, out, owned)
