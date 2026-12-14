@@ -609,9 +609,13 @@ func (n *NackTracker) Pending() int { return len(n.pending) }
 // one path, so a re-anchor inside Push always reaches ForgetBefore, which reads
 // the lower nextSeq as a rewind and drops the old space's gaps and leg marks.
 func pushAndTrack(r *Reassembler, n *NackTracker, f Frame, out [][]byte) [][]byte {
+	return pushAndTrackOwned(r, n, f, out, nil)
+}
+
+func pushAndTrackOwned(r *Reassembler, n *NackTracker, f Frame, out [][]byte, owned *[]*[]byte) [][]byte {
 	// A resend proves nothing about the leg it arrived on; see Resolve.
 	n.Resolve(f.Seq, f.PathID, !f.IsRetransmit())
-	out = r.Push(f, out)
+	out = r.pushWithOwned(f, out, owned)
 	if missing := r.MissingSince(nil); len(missing) > 0 {
 		n.NoteGap(missing)
 	}
@@ -623,6 +627,10 @@ func pushAndTrack(r *Reassembler, n *NackTracker, f Frame, out [][]byte) [][]byt
 // deadline timer should be woken (a gap opened, a pending NACK was added, or a
 // leg's forward-progress mark advanced while gaps remain pending).
 func pushAndTrackWithWake(r *Reassembler, n *NackTracker, f Frame, out [][]byte) ([][]byte, bool) {
+	return pushAndTrackWithWakeOwned(r, n, f, out, nil)
+}
+
+func pushAndTrackWithWakeOwned(r *Reassembler, n *NackTracker, f Frame, out [][]byte, owned *[]*[]byte) ([][]byte, bool) {
 	prevBuffered := r.Buffered()
 	prevPending := n.Pending()
 	var prevLegSeq uint64
@@ -630,7 +638,7 @@ func pushAndTrackWithWake(r *Reassembler, n *NackTracker, f Frame, out [][]byte)
 	if !f.IsRetransmit() {
 		prevLegSeq, hadLegSeq = n.legSeq[f.PathID]
 	}
-	out = pushAndTrack(r, n, f, out)
+	out = pushAndTrackOwned(r, n, f, out, owned)
 	curBuffered := r.Buffered()
 	curPending := n.Pending()
 	legAdvanced := !f.IsRetransmit() && (!hadLegSeq || n.legSeq[f.PathID] > prevLegSeq)

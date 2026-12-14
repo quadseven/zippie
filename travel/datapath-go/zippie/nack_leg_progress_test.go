@@ -541,22 +541,36 @@ func TestClientStatePushClearsTrackerOnReanchor(t *testing.T) {
 	cs := newClientState(150*time.Millisecond, func() time.Time { return now })
 
 	const highStart = 100000
+	var owned []*[]byte
 	for seq := uint64(highStart); seq < highStart+20; seq++ {
 		if seq == highStart+10 {
 			continue
 		}
-		cs.push(Frame{Seq: seq, PathID: fastLeg, Payload: []byte("x")}, nil)
+		owned = owned[:0]
+		cs.push(Frame{Seq: seq, PathID: fastLeg, Payload: []byte("x")}, nil, &owned)
+		releasePayloads(owned)
 	}
 	if cs.nacks.Pending() != 1 {
 		t.Fatalf("precondition: Pending = %d, want 1", cs.nacks.Pending())
 	}
+	reanchorOwned := 0
 	for i := uint64(0); i < maxMisanchoredStreak; i++ {
-		cs.push(Frame{Seq: 10 + i, PathID: fastLeg, Payload: []byte("x")}, nil)
+		owned = owned[:0]
+		cs.push(Frame{Seq: 10 + i, PathID: fastLeg, Payload: []byte("x")}, nil, &owned)
+		reanchorOwned += len(owned)
+		releasePayloads(owned)
 	}
 	if cs.reassembler.Stats.Reanchors != 1 {
 		t.Fatalf("Reanchors = %d, want 1", cs.reassembler.Stats.Reanchors)
 	}
 	if cs.nacks.Pending() != 0 {
 		t.Fatalf("Pending = %d after re-anchor, want 0", cs.nacks.Pending())
+	}
+	// Hand-worked trace: the loop above pushes highStart..highStart+19 while
+	// skipping highStart+10, so highStart..highStart+9 deliver in order and
+	// the 9 sequences highStart+11..highStart+19 (19 - 11 + 1 = 9) are
+	// buffered out-of-order and returned in owned on re-anchor.
+	if reanchorOwned != 9 {
+		t.Fatalf("reanchor collected %d owned buffers, want 9", reanchorOwned)
 	}
 }

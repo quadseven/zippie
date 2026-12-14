@@ -181,7 +181,7 @@ func newClientState(reorder time.Duration, now func() time.Time) *clientState {
 // restart nothing is known retired, so one replayed frame from an older run
 // retires the live epoch and every genuine frame after it is refused. Telling
 // a replay from a restart needs freshness on the wire, not a rule here.
-func (cs *clientState) adoptEpoch(epoch uint32) {
+func (cs *clientState) adoptEpoch(epoch uint32, owned *[]*[]byte) {
 	if !cs.haveEpoch {
 		cs.epoch, cs.haveEpoch = epoch, true
 		return
@@ -189,7 +189,7 @@ func (cs *clientState) adoptEpoch(epoch uint32) {
 	if epoch == cs.epoch {
 		return
 	}
-	cs.reassembler.ResetStream()
+	cs.reassembler.resetStreamWithOwned(owned)
 	cs.nacks.ResetStream()
 	cs.epoch = epoch
 	cs.resets++
@@ -212,10 +212,15 @@ func (cs *clientState) acceptControl(epoch uint32, now time.Time) bool {
 	return true
 }
 
-// push feeds one data frame into the client's stream, appending what became
-// deliverable to out, and notes any gap it opened. Same path as Transport.
-func (cs *clientState) push(f Frame, out [][]byte) [][]byte {
-	return pushAndTrack(cs.reassembler, cs.nacks, f, out)
+// push synchronously feeds one data frame into the client's stream, appending
+// what became deliverable to out, and notes any gap it opened. Same path as
+// Transport. The caller must hold synchronization (e.g. MultiClientHome.mu or
+// single-goroutine ownership) across push, and any pooled out-of-order buffers
+// drained or discarded on re-anchor are appended to owned; the caller must
+// call releasePayloads(owned) only after releasing any lock and finishing with
+// out.
+func (cs *clientState) push(f Frame, out [][]byte, owned *[]*[]byte) [][]byte {
+	return pushAndTrackOwned(cs.reassembler, cs.nacks, f, out, owned)
 }
 
 func (cs *clientState) stats() ClientStats {
@@ -335,16 +340,20 @@ func (h *MultiClientHome) Accept(raw []byte, out [][]byte) [][]byte {
 // (see acceptControl), which must then have no other effect: no roaming, no
 // NACK answer.
 func (h *MultiClientHome) receive(f Frame, out [][]byte) ([][]byte, bool) {
+	return h.receiveOwned(f, out, nil)
+}
+
+func (h *MultiClientHome) receiveOwned(f Frame, out [][]byte, owned *[]*[]byte) ([][]byte, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cs := h.stateLocked(f.ClientID)
 	if !isStreamData(f) {
 		return out, cs.acceptControl(f.Epoch, h.now())
 	}
-	cs.adoptEpoch(f.Epoch)
+	cs.adoptEpoch(f.Epoch, owned)
 	cs.lastSeen = h.now()
 	var needWake bool
-	out, needWake = pushAndTrackWithWake(cs.reassembler, cs.nacks, f, out)
+	out, needWake = pushAndTrackWithWakeOwned(cs.reassembler, cs.nacks, f, out, owned)
 	if needWake {
 		h.signalWake()
 	}
@@ -394,6 +403,7 @@ func (h *MultiClientHome) nextReply(clientID uint32, packet []byte) (uint64, *ne
 type clientTick struct {
 	clientID uint32
 	released [][]byte
+	owned    []*[]byte
 	due      []uint64
 	target   *net.UDPAddr
 }
@@ -405,14 +415,15 @@ func (h *MultiClientHome) tick() []clientTick {
 	defer h.mu.Unlock()
 	var ticks []clientTick
 	for id, cs := range h.clients {
-		released := cs.reassembler.Tick(nil)
+		var owned []*[]byte
+		released := cs.reassembler.tickWithOwned(nil, &owned)
 		// A gap the deadline just gave up on is not worth a NACK any more.
 		cs.nacks.ForgetBefore(cs.reassembler.nextSeq)
 		due := cs.nacks.Due(nil)
 		cs.ring.Sweep()
 		if len(released) > 0 || len(due) > 0 {
 			ticks = append(ticks, clientTick{clientID: id, released: released,
-				due: due, target: cs.replyAddr})
+				owned: owned, due: due, target: cs.replyAddr})
 		}
 	}
 	return ticks
