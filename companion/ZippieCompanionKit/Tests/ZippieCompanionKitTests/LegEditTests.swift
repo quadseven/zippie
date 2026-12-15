@@ -1,3 +1,4 @@
+import Security
 import XCTest
 @testable import ZippieCompanionKit
 
@@ -449,5 +450,305 @@ extension LegEditTests {
             JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(json["label"] as? String, "Repeated WiFi",
                        "the rename did not reach the wire as `label`")
+    }
+}
+
+// MARK: - ConsoleWriteToken cache
+
+extension LegEditTests {
+
+    private final class StubTokenBackend: ConsoleWriteTokenBackend, @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedData: Data?
+        private var readStatusOverride: OSStatus?
+        private var saveStatusOverride: OSStatus?
+        private var removeStatusOverride: OSStatus?
+        private var onReadHook: (@Sendable () -> Void)?
+
+        private var _readCount = 0
+        private var _saveCount = 0
+        private var _removeCount = 0
+
+        var readCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _readCount
+        }
+
+        var saveCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _saveCount
+        }
+
+        var removeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _removeCount
+        }
+
+        init(initialToken: String? = nil) {
+            self.storedData = initialToken?.data(using: .utf8)
+        }
+
+        func setStoredToken(_ token: String?) {
+            lock.lock()
+            defer { lock.unlock() }
+            storedData = token?.data(using: .utf8)
+        }
+
+        func setReadStatusOverride(_ status: OSStatus?) {
+            lock.lock()
+            defer { lock.unlock() }
+            readStatusOverride = status
+        }
+
+        func setSaveStatusOverride(_ status: OSStatus?) {
+            lock.lock()
+            defer { lock.unlock() }
+            saveStatusOverride = status
+        }
+
+        func setRemoveStatusOverride(_ status: OSStatus?) {
+            lock.lock()
+            defer { lock.unlock() }
+            removeStatusOverride = status
+        }
+
+        func setOnReadHook(_ hook: (@Sendable () -> Void)?) {
+            lock.lock()
+            defer { lock.unlock() }
+            onReadHook = hook
+        }
+
+        func read(service: String, account: String) -> (status: OSStatus, data: Data?) {
+            let hook: (@Sendable () -> Void)?
+            let result: (OSStatus, Data?)
+            lock.lock()
+            _readCount += 1
+            hook = onReadHook
+            if let override = readStatusOverride {
+                result = (override, nil)
+            } else if let data = storedData {
+                result = (errSecSuccess, data)
+            } else {
+                result = (errSecItemNotFound, nil)
+            }
+            lock.unlock()
+            hook?()
+            return result
+        }
+
+        func save(data: Data, service: String, account: String) -> OSStatus {
+            lock.lock()
+            defer { lock.unlock() }
+            _saveCount += 1
+            if let override = saveStatusOverride {
+                return override
+            }
+            storedData = data
+            return errSecSuccess
+        }
+
+        func remove(service: String, account: String) -> OSStatus {
+            lock.lock()
+            defer { lock.unlock() }
+            _removeCount += 1
+            if let override = removeStatusOverride {
+                return override
+            }
+            let status: OSStatus = storedData == nil ? errSecItemNotFound : errSecSuccess
+            storedData = nil
+            return status
+        }
+    }
+
+    private func makeIsolatedToken(
+        backend: StubTokenBackend,
+        function: StaticString = #function
+    ) -> ConsoleWriteToken {
+        ConsoleWriteToken(
+            service: "test.console-write-token.\(function).\(UUID().uuidString)",
+            backend: backend
+        )
+    }
+
+    func testConsoleWriteTokenCachesPresentTokenAfterFirstRead() {
+        let backend = StubTokenBackend(initialToken: "  Bearer tok-present-1\n")
+        let token = makeIsolatedToken(backend: backend)
+
+        XCTAssertEqual(token.read(), "tok-present-1")
+        XCTAssertEqual(token.read(), "tok-present-1")
+        XCTAssertEqual(backend.readCount, 1)
+    }
+
+    func testConsoleWriteTokenCachesAbsentTokenAfterItemNotFound() {
+        let backend = StubTokenBackend(initialToken: nil)
+        let token = makeIsolatedToken(backend: backend)
+
+        XCTAssertNil(token.read())
+        XCTAssertNil(token.read())
+        XCTAssertEqual(backend.readCount, 1)
+    }
+
+    func testConsoleWriteTokenSaveUpdatesCacheWithoutExtraRead() {
+        let backend = StubTokenBackend(initialToken: "old-token")
+        let token = makeIsolatedToken(backend: backend)
+
+        XCTAssertEqual(token.read(), "old-token")
+        XCTAssertEqual(backend.readCount, 1)
+
+        XCTAssertTrue(token.save("  Bearer new-token\n"))
+        XCTAssertEqual(backend.saveCount, 1)
+        XCTAssertEqual(token.read(), "new-token")
+        XCTAssertEqual(backend.readCount, 1)
+    }
+
+    func testConsoleWriteTokenFailedSaveDoesNotPoisonCache() {
+        let backend = StubTokenBackend(initialToken: "good-token")
+        let token = makeIsolatedToken(backend: backend)
+
+        XCTAssertEqual(token.read(), "good-token")
+        XCTAssertEqual(backend.readCount, 1)
+
+        backend.setSaveStatusOverride(errSecAuthFailed)
+        XCTAssertFalse(token.save("bad-write-token"))
+        XCTAssertEqual(backend.saveCount, 1)
+        XCTAssertEqual(token.read(), "good-token")
+        XCTAssertEqual(backend.readCount, 1)
+
+        XCTAssertFalse(token.save("   \n\t "))
+        XCTAssertEqual(token.read(), "good-token")
+        XCTAssertEqual(backend.readCount, 1)
+    }
+
+    func testConsoleWriteTokenRemoveCachesNilOnSuccessAndItemNotFound() {
+        let backend = StubTokenBackend(initialToken: "to-remove")
+        let token = makeIsolatedToken(backend: backend)
+
+        XCTAssertEqual(token.read(), "to-remove")
+        XCTAssertTrue(token.remove())
+        XCTAssertNil(token.read())
+        XCTAssertEqual(backend.readCount, 1)
+
+        // Removing an already-absent token returns errSecItemNotFound -> true, cached nil.
+        XCTAssertTrue(token.remove())
+        XCTAssertNil(token.read())
+        XCTAssertEqual(backend.readCount, 1)
+    }
+
+    func testConsoleWriteTokenFailedRemoveMarksCacheUnloaded() {
+        let backend = StubTokenBackend(initialToken: "still-there")
+        let token = makeIsolatedToken(backend: backend)
+
+        XCTAssertEqual(token.read(), "still-there")
+        XCTAssertEqual(backend.readCount, 1)
+
+        backend.setRemoveStatusOverride(errSecInteractionNotAllowed)
+        XCTAssertFalse(token.remove())
+
+        XCTAssertEqual(token.read(), "still-there")
+        XCTAssertEqual(backend.readCount, 2)
+    }
+
+    func testConsoleWriteTokenRetriesAfterTransientReadError() {
+        let backend = StubTokenBackend(initialToken: "after-unlock")
+        let token = makeIsolatedToken(backend: backend)
+
+        backend.setReadStatusOverride(errSecInteractionNotAllowed)
+        XCTAssertNil(token.read())
+        XCTAssertEqual(backend.readCount, 1)
+
+        backend.setReadStatusOverride(nil)
+        XCTAssertEqual(token.read(), "after-unlock")
+        XCTAssertEqual(backend.readCount, 2)
+
+        // Subsequent reads hit the cache now that the transient error cleared.
+        XCTAssertEqual(token.read(), "after-unlock")
+        XCTAssertEqual(backend.readCount, 2)
+    }
+
+    func testConsoleWriteTokenInvalidateCacheForcesFreshRead() {
+        let backend = StubTokenBackend(initialToken: "v1")
+        let token = makeIsolatedToken(backend: backend)
+
+        XCTAssertEqual(token.read(), "v1")
+        XCTAssertEqual(backend.readCount, 1)
+
+        backend.setStoredToken("v2")
+        token.invalidateCache()
+        XCTAssertEqual(token.read(), "v2")
+        XCTAssertEqual(backend.readCount, 2)
+
+        backend.setStoredToken("v3")
+        ConsoleWriteToken.invalidateCache()
+        XCTAssertEqual(token.read(), "v3")
+        XCTAssertEqual(backend.readCount, 3)
+    }
+
+    func testConsoleWriteTokenStaleReadDoesNotOverwriteConcurrentSave() {
+        let backend = StubTokenBackend(initialToken: "stale-token")
+        let token = makeIsolatedToken(backend: backend)
+        let readEntered = DispatchSemaphore(value: 0)
+        let allowReadFinish = DispatchSemaphore(value: 0)
+        let readDone = DispatchSemaphore(value: 0)
+
+        backend.setOnReadHook {
+            readEntered.signal()
+            _ = allowReadFinish.wait(timeout: .now() + 5)
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = token.read()
+            readDone.signal()
+        }
+
+        XCTAssertEqual(readEntered.wait(timeout: .now() + 5), .success)
+        backend.setOnReadHook(nil)
+        XCTAssertTrue(token.save("fresh-token"))
+        allowReadFinish.signal()
+        XCTAssertEqual(readDone.wait(timeout: .now() + 5), .success)
+
+        // Generation counter must prevent the stale read from clobbering "fresh-token".
+        XCTAssertEqual(token.read(), "fresh-token")
+        XCTAssertEqual(backend.readCount, 1)
+    }
+
+    func testConsoleWriteTokenConcurrentReadsAndMutationsAreThreadSafe() {
+        let backend = StubTokenBackend(initialToken: "seed")
+        let token = makeIsolatedToken(backend: backend)
+
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            switch index % 4 {
+            case 0:
+                _ = token.read()
+            case 1:
+                _ = token.save("tok-\(index)")
+            case 2:
+                token.invalidateCache()
+            default:
+                _ = token.remove()
+            }
+        }
+
+        XCTAssertTrue(token.save("final-token"))
+        XCTAssertEqual(token.read(), "final-token")
+    }
+
+    func testOneMinutePollingReadsDropFrom180BackendCallsTo1() {
+        // 1 Hz polling for 60 s with up to 3 verdict reads/tick = 180 reads/min.
+        let uncachedBackend = StubTokenBackend(initialToken: "poll-token")
+        for _ in 0..<180 {
+            let result = uncachedBackend.read(service: "uncached", account: "console-write-token")
+            XCTAssertEqual(result.status, errSecSuccess)
+        }
+        XCTAssertEqual(uncachedBackend.readCount, 180)
+
+        let cachedBackend = StubTokenBackend(initialToken: "poll-token")
+        let token = makeIsolatedToken(backend: cachedBackend)
+        for _ in 0..<180 {
+            XCTAssertEqual(token.read(), "poll-token")
+        }
+        XCTAssertEqual(cachedBackend.readCount, 1)
     }
 }

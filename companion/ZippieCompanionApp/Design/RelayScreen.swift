@@ -102,8 +102,9 @@ struct RelayScreen: View {
     // MARK: - state, first
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: Space.snug) {
-            Text(verdict.headline)
+        let currentVerdict = verdict
+        return VStack(alignment: .leading, spacing: Space.snug) {
+            Text(currentVerdict.headline)
                 .font(Kind.display())
                 .tracking(-0.8)
                 .foregroundStyle(Ink.primary)
@@ -111,7 +112,7 @@ struct RelayScreen: View {
             // Named when known, so "the router" is never left to be read as
             // the wifi router this phone is joined to (#44 operator
             // follow-up, 2026-08-08). See Settings.routerDisplayName.
-            Text(verdict.detail(router: Settings.routerDisplayName))
+            Text(currentVerdict.detail(router: Settings.routerDisplayName))
                 .font(Kind.body())
                 .foregroundStyle(Ink.secondary)
                 .fixedSize(horizontal: false, vertical: true)

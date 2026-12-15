@@ -92,6 +92,7 @@ final class BondModel: ObservableObject {
             return
         case .resume:
             localAddressCache.invalidate()
+            ConsoleWriteToken.shared.invalidateCache()
             startPolling()
             startPeerDiscovery()
             startPathMonitor()
