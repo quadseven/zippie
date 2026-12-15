@@ -13,6 +13,7 @@ limit made small, so they finish in a few seconds.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import socket
 import ssl
@@ -65,18 +66,41 @@ def _agent(tmp_path, *, tls: bool = False) -> BondAgent:
     )
 
 
-@pytest.fixture
-def console_port(tmp_path, monkeypatch):
+@contextmanager
+def _running_console(tmp_path, monkeypatch, *, request_timeout_s: float):
     # raising=False so that, without the fix, these tests fail on behaviour
     # (the connection stays open) rather than on a missing attribute.
-    monkeypatch.setattr(console_module, "_REQUEST_TIMEOUT_S", 0.5, raising=False)
+    monkeypatch.setattr(console_module, "_REQUEST_TIMEOUT_S", request_timeout_s, raising=False)
     monkeypatch.setattr(console_module, "_MAX_CONNECTIONS", 4, raising=False)
     agent = _agent(tmp_path)
     agent.start_dashboard()
     try:
-        yield agent._http.server_address[1]
+        yield agent
     finally:
         agent.stop_dashboard()
+
+
+@pytest.fixture
+def console_port(tmp_path, monkeypatch):
+    with _running_console(tmp_path, monkeypatch, request_timeout_s=0.05) as agent:
+        yield agent._http.server_address[1]
+
+
+@pytest.fixture
+def bounded_console(tmp_path, monkeypatch):
+    with _running_console(tmp_path, monkeypatch, request_timeout_s=2.0) as agent:
+        yield agent
+
+
+def _wait_until_slots_full(agent: BondAgent, *, timeout_s: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while agent._http._slots._value > 0:
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"console slots did not fill within {timeout_s}s "
+                f"(remaining={agent._http._slots._value})"
+            )
+        time.sleep(0.005)
 
 
 def _connect(port: int) -> socket.socket:
@@ -128,15 +152,16 @@ def test_a_client_that_stops_mid_request_is_disconnected(console_port):
         conn.close()
 
 
-def test_connections_past_the_limit_are_refused_and_threads_stay_bounded(console_port):
+def test_connections_past_the_limit_are_refused_and_threads_stay_bounded(bounded_console):
+    port = bounded_console._http.server_address[1]
     threads_before = threading.active_count()
-    held = [_connect(console_port) for _ in range(4)]
+    held = [_connect(port) for _ in range(4)]
     extra = []
     try:
-        # Give the accept loop time to hand the four held connections to
+        # Wait until the accept loop has handed all four held connections to
         # their threads before the extra ones arrive.
-        time.sleep(0.2)
-        extra = [_connect(console_port) for _ in range(6)]
+        _wait_until_slots_full(bounded_console)
+        extra = [_connect(port) for _ in range(6)]
         for conn in extra:
             assert _closed_by_server(conn, within_s=0.3), (
                 "a connection past the limit was kept open"
@@ -148,30 +173,32 @@ def test_connections_past_the_limit_are_refused_and_threads_stay_bounded(console
         for conn in held + extra:
             conn.close()
 
-    # Once the held connections time out, the console answers again.
+    # Once the held connections close, the console answers again.
     deadline = time.monotonic() + 5
     while True:
         try:
-            assert _status(console_port) == 200
+            assert _status(port) == 200
             break
         except OSError:
             if time.monotonic() > deadline:
                 raise
-            time.sleep(0.1)
+            time.sleep(0.01)
 
 
-def test_ordinary_requests_still_work_under_the_limit(console_port):
+def test_ordinary_requests_still_work_under_the_limit(bounded_console):
+    port = bounded_console._http.server_address[1]
     for _ in range(10):
-        assert _status(console_port) == 200
+        assert _status(port) == 200
 
 
-def test_refusals_are_logged_once_with_a_count(console_port, caplog):
-    held = [_connect(console_port) for _ in range(4)]
+def test_refusals_are_logged_once_with_a_count(bounded_console, caplog):
+    port = bounded_console._http.server_address[1]
+    held = [_connect(port) for _ in range(4)]
     extra = []
     try:
-        time.sleep(0.2)
+        _wait_until_slots_full(bounded_console)
         with caplog.at_level("WARNING", logger="zippie.console"):
-            extra = [_connect(console_port) for _ in range(5)]
+            extra = [_connect(port) for _ in range(5)]
             for conn in extra:
                 assert _closed_by_server(conn, within_s=0.3)
         warnings = [r for r in caplog.records if "its limit" in r.getMessage()]
@@ -209,6 +236,6 @@ def test_failed_tls_handshakes_give_their_connection_slot_back(tmp_path, monkeyp
             except (OSError, AssertionError):
                 if time.monotonic() > deadline:
                     raise
-                time.sleep(0.1)
+                time.sleep(0.01)
     finally:
         agent.stop_dashboard()
