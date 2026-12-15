@@ -357,14 +357,44 @@ def _realistic_series_payload(num_points: int = 180) -> dict:
     }
 
 
-def test_series_cache_coalescing_and_gzip_benchmark(hub_with_static, monkeypatch):
-    """Repeatable before/after benchmark for concurrent /api/series reads."""
+def _run_concurrent_gets(
+    at: str,
+    path: str,
+    concurrency: int,
+    headers: dict[str, str] | None = None,
+) -> tuple[list[tuple[int, dict[str, str], bytes]], float]:
+    """Issue `concurrency` parallel GET requests and return `(results, elapsed_s)`."""
     from concurrent.futures import ThreadPoolExecutor
 
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futs = [pool.submit(_get, at, path, headers) for _ in range(concurrency)]
+        results = [f.result() for f in futs]
+    return results, time.monotonic() - started
+
+
+def _assert_all_200(
+    results: list[tuple[int, dict[str, str], bytes]], expected_len: int
+) -> None:
+    codes = [r[0] for r in results]
+    assert codes == [200] * expected_len
+
+
+def _assert_gzip_series_responses(
+    results: list[tuple[int, dict[str, str], bytes]], expected_count: int
+) -> None:
+    for _code, headers, body in results:
+        assert headers.get("content-encoding") == "gzip"
+        assert headers.get("vary") == "Accept-Encoding"
+        assert json.loads(gzip.decompress(body))["count"] == expected_count
+
+
+def test_series_cache_coalescing_and_gzip_benchmark(hub_with_static, monkeypatch):
+    """Repeatable before/after benchmark for concurrent /api/series reads."""
     monkeypatch.setenv("ZIPPIE_HUB_TOKEN", "bench-token")
     payload = _realistic_series_payload(180)
-    uncompressed_bytes = len(json.dumps(payload).encode())
-    compressed_bytes = len(gzip.compress(json.dumps(payload).encode(), mtime=0))
+    raw = json.dumps(payload).encode()
+    compressed_bytes = len(gzip.compress(raw, mtime=0))
     delay_s = 0.12
     concurrency = 6
 
@@ -379,50 +409,30 @@ def test_series_cache_coalescing_and_gzip_benchmark(hub_with_static, monkeypatch
 
         # Baseline (uncached live reads via ?live=1 with token): N callers = N WAN hits.
         auth = {"Authorization": "Bearer bench-token"}
-        t_base = time.monotonic()
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            base_futs = [
-                pool.submit(_get, at, "/api/series?live=1", auth)
-                for _ in range(concurrency)
-            ]
-            base_results = [f.result() for f in base_futs]
-        base_elapsed = time.monotonic() - t_base
-        base_hits = len(router.accept_encodings)
-        assert [r[0] for r in base_results] == [200] * concurrency
-        assert base_hits == concurrency
+        base_results, base_elapsed = _run_concurrent_gets(
+            at, "/api/series?live=1", concurrency, auth
+        )
+        _assert_all_200(base_results, concurrency)
+        assert len(router.accept_encodings) == concurrency
 
         # Post-fix: N concurrent unauthenticated cache-miss callers coalesce to 1 hit,
         # and N subsequent warm-cache callers trigger 0 additional upstream hits.
         router.accept_encodings.clear()
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            cold_futs = [
-                pool.submit(_get, at, "/api/series") for _ in range(concurrency)
-            ]
-            cold_results = [f.result() for f in cold_futs]
-        assert [r[0] for r in cold_results] == [200] * concurrency
-        assert len(router.accept_encodings) == 1
+        cold_results, _ = _run_concurrent_gets(at, "/api/series", concurrency)
+        _assert_all_200(cold_results, concurrency)
         assert router.accept_encodings == ["gzip"]
 
-        t_warm = time.monotonic()
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            warm_futs = [
-                pool.submit(_get, at, "/api/series", {"Accept-Encoding": "gzip"})
-                for _ in range(concurrency)
-            ]
-            warm_results = [f.result() for f in warm_futs]
-        warm_elapsed = time.monotonic() - t_warm
-
-        assert [r[0] for r in warm_results] == [200] * concurrency
+        warm_results, warm_elapsed = _run_concurrent_gets(
+            at, "/api/series", concurrency, {"Accept-Encoding": "gzip"}
+        )
+        _assert_all_200(warm_results, concurrency)
         assert len(router.accept_encodings) == 1
         assert warm_elapsed < delay_s / 2, (
             f"warm cache took {warm_elapsed:.3f}s vs baseline {base_elapsed:.3f}s"
         )
         assert compressed_bytes < 64_000
-        assert compressed_bytes * 4 < uncompressed_bytes
-        for _code, headers, body in warm_results:
-            assert headers.get("content-encoding") == "gzip"
-            assert headers.get("vary") == "Accept-Encoding"
-            assert json.loads(gzip.decompress(body))["count"] == 180
+        assert compressed_bytes * 4 < len(raw)
+        _assert_gzip_series_responses(warm_results, expected_count=180)
     finally:
         router.shutdown()
         router.server_close()

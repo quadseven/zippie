@@ -581,7 +581,12 @@ def test_live_proxy_reports_invalid_router_configuration(
         attempts.append(request.full_url)
         raise hub.urllib.error.URLError("no router available in this test")
 
+    def no_http_get(url, timeout):
+        attempts.append(url)
+        raise OSError("no router available in this test")
+
     monkeypatch.setattr(hub.urllib.request, "urlopen", no_router)
+    monkeypatch.setattr(hub, "_http_get_router", no_http_get)
     hostport, _ = hub_at([{"name": "travel-router", "status_url": status_url}])
 
     status, headers, body = _get(hostport, path)

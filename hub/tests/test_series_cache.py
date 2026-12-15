@@ -370,3 +370,58 @@ def test_router_failure_after_ttl_evicts_stale_cache_and_returns_502(
         payload = json.loads(body)
         assert payload == {"error": "router not answering"}
         assert "points" not in payload
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://router/api/series",
+        "gopher://router/api/series",
+        "",
+        "/api/series",
+        "http:///api/series",
+    ],
+)
+def test_http_get_router_rejects_non_http_schemes_without_connecting(
+    monkeypatch, bad_url
+):
+    connected: list[tuple] = []
+
+    def forbid_conn(*args, **kwargs):
+        connected.append((args, kwargs))
+        raise AssertionError("connection should not be attempted for invalid URL")
+
+    monkeypatch.setattr(hub.http.client, "HTTPConnection", forbid_conn)
+    monkeypatch.setattr(hub.http.client, "HTTPSConnection", forbid_conn)
+
+    with pytest.raises(ValueError):
+        hub._http_get_router(bad_url, timeout=1.0)
+    assert connected == []
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://router/api/series",
+        "custom://router/api/series",
+        "",
+    ],
+)
+def test_series_cache_rejects_non_http_scheme_with_502(monkeypatch, bad_url):
+    connected: list[tuple] = []
+
+    def forbid_conn(*args, **kwargs):
+        connected.append((args, kwargs))
+        raise AssertionError("connection should not be attempted for invalid URL")
+
+    monkeypatch.setattr(hub.http.client, "HTTPConnection", forbid_conn)
+    monkeypatch.setattr(hub.http.client, "HTTPSConnection", forbid_conn)
+
+    cache = hub.SeriesCache()
+    status, snapshot, err_body = cache.get_or_fetch("r1", bad_url)
+    assert status == 502
+    assert snapshot is None
+    assert json.loads(err_body) == {"error": "router not answering"}
+    assert connected == []

@@ -39,6 +39,7 @@ from __future__ import annotations
 import errno
 import gzip
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -498,20 +499,45 @@ def _merge_series_increment(
     )
 
 
+def _http_get_router(url: str, timeout: float) -> tuple[bytes, str]:
+    """Perform a validated HTTP(S) GET to a router, always requesting gzip."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported router URL scheme: {parsed.scheme!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("router URL missing hostname")
+    port = parsed.port
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    conn_cls = (
+        http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    )
+    conn = conn_cls(host, port=port, timeout=timeout)
+    try:
+        conn.request("GET", target, headers={"Accept-Encoding": "gzip"})
+        resp = conn.getresponse()
+        body = resp.read()
+        encoding = resp.getheader("Content-Encoding") or ""
+        if not 200 <= resp.status < 300:
+            raise http.client.HTTPException(f"HTTP {resp.status}")
+        return body, encoding
+    finally:
+        conn.close()
+
+
 def _fetch_router_series(url: str) -> dict[str, Any]:
     """Fetch /api/series from one router, always requesting gzip over the WAN."""
-    # `url` is derived from config-validated status_url (http/https only).
-    req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip"})  # noqa: S310
-    with urllib.request.urlopen(req, timeout=SERIES_FETCH_TIMEOUT_S) as resp:  # noqa: S310
-        encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
-        if encoding == "gzip":
-            try:
-                with gzip.GzipFile(fileobj=resp) as gz:
-                    doc = json.load(gz)
-            except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-                raise ValueError(f"corrupt gzip series body: {exc}") from exc
-        else:
-            doc = json.load(resp)
+    body, raw_encoding = _http_get_router(url, SERIES_FETCH_TIMEOUT_S)
+    encoding = raw_encoding.strip().lower()
+    if encoding == "gzip":
+        try:
+            body = gzip.decompress(body)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise ValueError(f"corrupt gzip series body: {exc}") from exc
+    doc = json.loads(body)
     if not isinstance(doc, dict):
         raise ValueError(f"series payload was {type(doc).__name__}, not an object")
     return doc
@@ -606,7 +632,7 @@ class SeriesCache:
         snapshot: dict[str, Any] | None = None
         try:
             snapshot = _refresh_series_snapshot(base_url, prior)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (http.client.HTTPException, OSError, ValueError) as exc:
             log.debug("series %s: %s", base_url, exc)
         finally:
             self._finish_flight(router_name, flight, snapshot)
@@ -1276,14 +1302,11 @@ def proxy_to_router(handler: BaseHTTPRequestHandler, primary: dict, path: str) -
     # tailnet compressed even when the client omitted Accept-Encoding. If the
     # client does not advertise gzip, _send_upstream_response decompresses in
     # hub memory before replying.
-    req = urllib.request.Request(target, headers={"Accept-Encoding": "gzip"})  # noqa: S310
     budget = SERIES_FETCH_TIMEOUT_S if path == "/api/series" else 10
     try:
-        with urllib.request.urlopen(req, timeout=budget) as r:  # noqa: S310
-            body = r.read()
-            encoding = r.headers.get("Content-Encoding") or ""
-            return _send_upstream_response(handler, body, encoding)
-    except (urllib.error.URLError, OSError) as exc:
+        body, encoding = _http_get_router(target, budget)
+        return _send_upstream_response(handler, body, encoding)
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         log.debug("proxy %s: %s", target, exc)
         return handler._send(
             502, b'{"error":"router not answering"}', "application/json"
