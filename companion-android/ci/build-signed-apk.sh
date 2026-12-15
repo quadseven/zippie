@@ -157,7 +157,10 @@ DIST_DIR="app/build/dist"
 # to build against. Delete first, then assert what appears.
 rm -rf "$OUT_DIR" "$DIST_DIR"
 
-./gradlew --no-daemon assembleRelease
+# Disable the configuration cache on signed release builds so signing
+# credentials resolved from the environment are never serialized into
+# .gradle/configuration-cache/ on persistent self-hosted runners.
+./gradlew --no-daemon --no-configuration-cache assembleRelease
 
 # ---------------------------------------------------------------------------
 # Verify what came out, rather than trusting that gradle exited 0
@@ -332,7 +335,7 @@ if [ -n "${ZIPPIE_BUILD_BUNDLE:-}" ]; then
     AAB_OUT_DIR="app/build/outputs/bundle/release"
     rm -rf "$AAB_OUT_DIR"
 
-    ./gradlew --no-daemon bundleRelease
+    ./gradlew --no-daemon --no-configuration-cache bundleRelease
 
     [ -d "$AAB_OUT_DIR" ] || fail "gradle exited 0 but $AAB_OUT_DIR does not exist"
 

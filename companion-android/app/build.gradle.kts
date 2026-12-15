@@ -1,4 +1,6 @@
 import java.io.File
+import javax.inject.Inject
+import org.gradle.api.configuration.BuildFeatures
 
 plugins {
     id("com.android.application")
@@ -101,6 +103,28 @@ val zippieKeystoreFile: File? =
         }
         resolved
     }
+
+interface ZippieBuildFeatures {
+    @get:Inject
+    val buildFeatures: BuildFeatures
+}
+
+// Signed builds resolve keystore credentials from the environment during
+// configuration. Refuse to configure a signed build with configuration caching
+// active so credential-bearing build state is never read into or serialized by
+// `.gradle/configuration-cache/` (pass `--no-configuration-cache`; CI's
+// `ci/build-signed-apk.sh` does this automatically).
+if (zippieKeystoreFile != null) {
+    val configurationCacheActive =
+        objects.newInstance(ZippieBuildFeatures::class.java).buildFeatures.configurationCache.active.get()
+    if (configurationCacheActive) {
+        throw GradleException(
+            "signed builds must run with --no-configuration-cache so signing credentials " +
+                "are never serialized into .gradle/configuration-cache/. " +
+                "companion-android/ci/build-signed-apk.sh passes this flag automatically."
+        )
+    }
+}
 
 // Matches companion-android/scripts/bind-datapath-aar.sh: default to ARM ABIs
 // so APKs and bundles only package the native libraries compiled by gomobile.

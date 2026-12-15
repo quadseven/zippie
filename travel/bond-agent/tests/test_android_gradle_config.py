@@ -8,6 +8,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 GRADLE_PROPERTIES = REPO / "companion-android" / "gradle.properties"
 APP_BUILD_GRADLE = REPO / "companion-android" / "app" / "build.gradle.kts"
+BUILD_SIGNED_APK = REPO / "companion-android" / "ci" / "build-signed-apk.sh"
 
 
 def _parse_properties(path: Path) -> dict[str, str]:
@@ -70,3 +71,27 @@ def test_unit_tests_configure_max_parallel_forks() -> None:
         "it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)"
         in text
     )
+
+
+def test_build_signed_apk_disables_configuration_cache() -> None:
+    lines = [
+        line.strip()
+        for line in BUILD_SIGNED_APK.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("./gradlew ")
+    ]
+    assert lines == [
+        "./gradlew --no-daemon --no-configuration-cache assembleRelease",
+        "./gradlew --no-daemon --no-configuration-cache bundleRelease",
+    ]
+
+
+def test_app_build_gradle_rejects_signed_build_with_configuration_cache() -> None:
+    text = APP_BUILD_GRADLE.read_text(encoding="utf-8")
+    guard_idx = text.find("buildFeatures.configurationCache.active.get()")
+    signing_idx = text.find("signingConfigs {")
+    assert guard_idx != -1, "missing BuildFeatures configuration-cache check for signed builds"
+    assert signing_idx != -1, "missing signingConfigs block"
+    assert guard_idx < signing_idx, (
+        "configuration-cache guard must run before signingConfigs reads signing secrets"
+    )
+    assert "signed builds must run with --no-configuration-cache" in text
