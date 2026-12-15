@@ -61,6 +61,14 @@ cd companion-android
 bash scripts/bind-datapath-aar.sh
 ```
 
+By default this binds ARM targets (`android/arm64,android/arm`), matching
+`defaultConfig.ndk.abiFilters` in `app/build.gradle.kts`. To build for another
+ABI—for example, a local `x86_64` emulator—set `ZIPPIE_ANDROID_TARGETS` to a
+comma-separated list from `android`, `android/arm`, `android/arm64`,
+`android/386`, `android/amd64` for both the bind and Gradle commands (for
+example, `ZIPPIE_ANDROID_TARGETS=android/amd64 bash scripts/bind-datapath-aar.sh`
+and `ZIPPIE_ANDROID_TARGETS=android/amd64 ./gradlew assembleDebug`).
+
 ### 4. Build and test the debug APK
 
 ```bash

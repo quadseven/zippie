@@ -102,6 +102,35 @@ val zippieKeystoreFile: File? =
         resolved
     }
 
+// Matches companion-android/scripts/bind-datapath-aar.sh: default to ARM ABIs
+// so APKs and bundles only package the native libraries compiled by gomobile.
+// Override with ZIPPIE_ANDROID_TARGETS (e.g. android/amd64 for x86_64 emulator
+// builds, or android for all four ABIs).
+val zippieAndroidAbiFilters: Set<String> = run {
+    val spec = System.getenv("ZIPPIE_ANDROID_TARGETS") ?: "android/arm64,android/arm"
+    if (spec.isBlank() || spec.any { it.isWhitespace() }) {
+        throw GradleException(
+            "ZIPPIE_ANDROID_TARGETS is '$spec'; allowed: android, android/arm, " +
+                "android/arm64, android/386, android/amd64"
+        )
+    }
+    val abis = linkedSetOf<String>()
+    for (token in spec.split(",")) {
+        when (token) {
+            "android" -> abis.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"))
+            "android/arm64" -> abis.add("arm64-v8a")
+            "android/arm" -> abis.add("armeabi-v7a")
+            "android/386" -> abis.add("x86")
+            "android/amd64" -> abis.add("x86_64")
+            else -> throw GradleException(
+                "ZIPPIE_ANDROID_TARGETS contains invalid token '$token' in '$spec'; " +
+                    "allowed: android, android/arm, android/arm64, android/386, android/amd64"
+            )
+        }
+    }
+    abis
+}
+
 android {
     namespace = "app.zippie.companion"
     compileSdk = 36
@@ -116,6 +145,9 @@ android {
         targetSdk = 36
         versionCode = zippieVersionCode
         versionName = zippieVersionName
+        ndk {
+            abiFilters.addAll(zippieAndroidAbiFilters)
+        }
     }
 
     signingConfigs {
