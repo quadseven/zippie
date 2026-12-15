@@ -55,6 +55,8 @@ final class BondModel: ObservableObject {
     /// packet in the car; a one-second poll would be a self-inflicted load for
     /// data that changes on the order of seconds.
     private var lastBondFetch: Date = .distantPast
+    private var isBondFetchInFlight = false
+    private let seriesFetcher = BondSeriesFetcher()
     private static let bondInterval: TimeInterval = 5
     /// Matches the agent's own ring buffer, so the app holds what the
     /// router holds and no more.
@@ -201,7 +203,10 @@ final class BondModel: ObservableObject {
     /// router is alive somewhere". See the comment on the race below - the
     /// distinction is easy to lose and expensive to get wrong.
     private func refreshBondIfDue() async {
+        guard !isBondFetchInFlight else { return }
         guard now.timeIntervalSince(lastBondFetch) >= Self.bondInterval else { return }
+        isBondFetchInFlight = true
+        defer { isBondFetchInFlight = false }
         lastBondFetch = now
 
         let candidates = Settings.consoleCandidates
@@ -228,21 +233,21 @@ final class BondModel: ObservableObject {
         // The local timeout is short because a router on this LAN answers in
         // milliseconds. If it has not replied by then it is not here, and
         // waiting longer only delays an answer that is already known.
-        async let localHit: BondStatus? = Self.first(
+        async let localHit: StatusProbeResult? = Self.first(
             of: candidates.filter(\.isLocal), timeout: 1.5)
-        async let remoteHit: BondStatus? = Self.first(
+        async let remoteHit: StatusProbeResult? = Self.first(
             of: candidates.filter { !$0.isLocal }, timeout: 3)
 
         if let local = await localHit {
-            publish(local)
+            publish(local.status)
             decision = ModeDecision(proximity: .local)
-            await refreshSeries()
+            await refreshSeries(preferredStatusURL: local.url, candidates: candidates)
             return
         }
         if let remote = await remoteHit {
-            publish(remote)
+            publish(remote.status)
             decision = ModeDecision(proximity: .remote)
-            await refreshSeries()
+            await refreshSeries(preferredStatusURL: remote.url, candidates: candidates)
             return
         }
         // WHY IT FAILED, not just that it did (#154). Off the router's LAN the
@@ -397,28 +402,35 @@ final class BondModel: ObservableObject {
 
     // MARK: - derivation
 
+    private struct StatusProbeResult: Sendable {
+        let status: BondStatus
+        let url: URL
+    }
+
     /// First successful fetch among a set of equivalent addresses, or nil.
     ///
     /// Concurrent because these are alternative routes to the SAME console -
     /// there is nothing to gain by asking them in turn, and the loser is
     /// cancelled as soon as one answers.
-    private static func first(of candidates: [Settings.ConsoleCandidate],
-                              timeout: TimeInterval) async -> BondStatus? {
+    private nonisolated static func first(
+        of candidates: [Settings.ConsoleCandidate],
+        timeout: TimeInterval
+    ) async -> StatusProbeResult? {
         let urls = candidates.compactMap { URL(string: $0.url) }
         guard !urls.isEmpty else { return nil }
-        return await withTaskGroup(of: BondStatus?.self) { group in
+        return await withTaskGroup(of: StatusProbeResult?.self) { group in
             for url in urls {
                 group.addTask {
-                    if case let .success(s) = await BondStatusClient.fetch(
+                    if case let .success(status) = await BondStatusClient.fetch(
                         url: url, timeout: timeout) {
-                        return s
+                        return StatusProbeResult(status: status, url: url)
                     }
                     return nil
                 }
             }
-            for await r in group where r != nil {
+            for await result in group where result != nil {
                 group.cancelAll()
-                return r
+                return result
             }
             return nil
         }
@@ -439,35 +451,38 @@ final class BondModel: ObservableObject {
     ///
     /// The buffer is capped and trimmed locally: an unbounded append would grow
     /// without limit on a screen someone leaves open.
-    private func refreshSeries() async {
-        for candidate in Settings.consoleCandidates {
-            guard let statusURL = URL(string: candidate.url),
-                  let url = BondSeriesClient.seriesURL(forStatusURL: statusURL) else { continue }
-            // Nil on the first fetch of a session, which is the one full
-            // window we pay for.
-            let cursor = series.compactMap(\.t).max()
-            if case let .success(s) = await BondSeriesClient.fetch(
-                url: url, since: cursor, timeout: 6) {
-                let fresh = s.points ?? []
-                // An empty incremental response means nothing new, NOT that the
-                // history vanished - replacing on empty would blank the chart
-                // every time the poll outran the agent's 1.4s cadence.
-                let points = cursor == nil ? fresh
-                                           : Array((series + fresh).suffix(Self.seriesCap))
-                series = points
-                // Union across the window, so a leg that dropped out mid-window
-                // keeps its colour and its place rather than the stack
-                // reshuffling under a glance.
-                var seen: [String] = seriesOrder
-                for p in points {
-                    for name in Array((p.paths ?? [:]).keys).sorted() where !seen.contains(name) {
-                        seen.append(name)
-                    }
-                }
-                seriesOrder = seen
-                return
+    private func refreshSeries(
+        preferredStatusURL: URL,
+        candidates: [Settings.ConsoleCandidate]
+    ) async {
+        // Nil on the first fetch of a session, which is the one full
+        // window we pay for.
+        let cursor = series.compactMap(\.t).max()
+        let candidateURLs = candidates.compactMap { URL(string: $0.url) }
+        guard let answer = await seriesFetcher.fetch(
+            preferredStatusURL: preferredStatusURL,
+            candidateStatusURLs: candidateURLs,
+            since: cursor,
+            timeout: 6
+        ) else { return }
+
+        let fresh = answer.series.points ?? []
+        // An empty incremental response means nothing new, NOT that the
+        // history vanished - replacing on empty would blank the chart
+        // every time the poll outran the agent's 1.4s cadence.
+        let points = cursor == nil ? fresh
+                                   : Array((series + fresh).suffix(Self.seriesCap))
+        series = points
+        // Union across the window, so a leg that dropped out mid-window
+        // keeps its colour and its place rather than the stack
+        // reshuffling under a glance.
+        var seen: [String] = seriesOrder
+        for p in points {
+            for name in Array((p.paths ?? [:]).keys).sorted() where !seen.contains(name) {
+                seen.append(name)
             }
         }
+        seriesOrder = seen
     }
 
     private func rebuild() {
