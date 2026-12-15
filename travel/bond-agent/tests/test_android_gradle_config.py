@@ -80,9 +80,9 @@ def test_build_signed_apk_disables_configuration_cache() -> None:
         if line.strip().startswith("./gradlew ")
     ]
     assert lines == [
-        "./gradlew --no-daemon --no-configuration-cache assembleRelease",
-        "./gradlew --no-daemon --no-configuration-cache bundleRelease",
+        './gradlew --no-daemon --no-configuration-cache "${GRADLE_TASKS[@]}"',
     ]
+    assert all("--no-configuration-cache" in line for line in lines)
 
 
 def test_app_build_gradle_rejects_signed_build_with_configuration_cache() -> None:
