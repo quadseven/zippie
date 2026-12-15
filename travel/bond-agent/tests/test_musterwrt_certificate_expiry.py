@@ -31,44 +31,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def certificate(days: int) -> str:
-    """A self-signed P-256 certificate valid for `days` from now.
-
-    THE SHAPE THE ROUTER ACTUALLY HOLDS. muster signs P-256 and `expires_in_days`
-    shells to the same `openssl x509` the router has, so a fixture minted any
-    other way would be testing a parser against input it will never see.
-    """
-    key = subprocess.run(
-        ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"],
-        check=True,
-        capture_output=True,
-    ).stdout
-    return subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-new",
-            "-x509",
-            "-key",
-            "/dev/stdin",
-            "-subj",
-            "/CN=travel-router",
-            "-days",
-            str(days),
-        ],
-        input=key,
-        check=True,
-        capture_output=True,
-    ).stdout.decode()
-
-
-def test_a_ninety_day_certificate_reads_as_ninety_days():
+def test_a_ninety_day_certificate_reads_as_ninety_days(openssl_p256_factory):
     # Floor rounding costs at most a day, and the seconds spent minting the
     # certificate can cost the other one.
-    assert musterwrt.expires_in_days(certificate(90)) in (89, 90)
+    assert musterwrt.expires_in_days(openssl_p256_factory.self_signed_pem(days=90)) in (89, 90)
 
 
-def test_the_verdict_walks_ok_then_attention_then_urgent():
+def test_the_verdict_walks_ok_then_attention_then_urgent(openssl_p256_factory):
     """The whole ladder, on ONE certificate, by moving the clock instead of it.
 
     A test that minted a short-lived certificate per rung would prove three
@@ -76,7 +45,7 @@ def test_the_verdict_walks_ok_then_attention_then_urgent():
     ordered and that no gap between them reports `ok` on a dying certificate -
     which is the only failure of this function that matters.
     """
-    pem = certificate(90)
+    pem = openssl_p256_factory.self_signed_pem(days=90)
     ends = (
         subprocess.run(
             ["openssl", "x509", "-noout", "-enddate"],
@@ -99,7 +68,7 @@ def test_the_verdict_walks_ok_then_attention_then_urgent():
     assert musterwrt.enrollment_verdict(pem, expiry - 1 * day)[0] == "urgent"
 
 
-def test_an_expired_certificate_is_urgent_and_says_the_bond_is_unaffected():
+def test_an_expired_certificate_is_urgent_and_says_the_bond_is_unaffected(openssl_p256_factory):
     """The message is the test.
 
     A router whose certificate lapsed has lost its refreshes and NOTHING else -
@@ -108,7 +77,7 @@ def test_an_expired_certificate_is_urgent_and_says_the_bond_is_unaffected():
     was never down, and this router has form for costing a person a physical
     trip.
     """
-    pem = certificate(90)
+    pem = openssl_p256_factory.self_signed_pem(days=90)
     long_after = time.time() + 200 * 86400
     severity, message = musterwrt.enrollment_verdict(pem, long_after)
     assert severity == "urgent"

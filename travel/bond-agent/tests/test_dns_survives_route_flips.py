@@ -81,7 +81,7 @@ class _Spy:
 
 
 @pytest.fixture
-def spy(monkeypatch):
+def spy(monkeypatch, mock_unreadable_default_routes):
     """Record route installs and every command the agent would run."""
     recorder = _Spy()
     monkeypatch.setattr(
