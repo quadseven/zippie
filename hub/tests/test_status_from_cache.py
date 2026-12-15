@@ -360,7 +360,8 @@ def test_a_sample_the_poller_stopped_refreshing_expires(router, hub_at, monkeypa
     monkeypatch.setattr(hub, "status_max_age_s", lambda count: 0.05)
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
-    time.sleep(0.12)
+    with reg._lock:
+        reg._router_state["travel-router"]["at"] -= 0.12
 
     status, headers, body = _get(hostport, "/api/status")
 

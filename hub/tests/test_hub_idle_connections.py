@@ -24,10 +24,11 @@ import pytest
 import hub
 
 
-@pytest.fixture
-def hub_port(monkeypatch):
+def _start_hub(
+    monkeypatch, request_timeout_s: float
+) -> tuple[hub._HubHTTPServer, hub.Registry]:
     # raising=False so tests fail on behaviour if attributes were ever absent.
-    monkeypatch.setattr(hub, "_REQUEST_TIMEOUT_S", 0.5, raising=False)
+    monkeypatch.setattr(hub, "_REQUEST_TIMEOUT_S", request_timeout_s, raising=False)
     monkeypatch.setattr(hub, "_MAX_CONNECTIONS", 4, raising=False)
     reg = hub.Registry([])
     srv = hub._HubHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, []))
@@ -36,11 +37,38 @@ def hub_port(monkeypatch):
         kwargs={"poll_interval": 0.01},
         daemon=True,
     ).start()
+    return srv, reg
+
+
+@pytest.fixture
+def hub_port(monkeypatch):
+    srv, reg = _start_hub(monkeypatch, request_timeout_s=0.08)
     try:
         yield srv.server_address[1], reg
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.fixture
+def hub_limit_server(monkeypatch):
+    srv, _reg = _start_hub(monkeypatch, request_timeout_s=2.0)
+    try:
+        yield srv.server_address[1], srv
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _wait_for_slots_full(srv: hub._HubHTTPServer, timeout_s: float = 2.0) -> None:
+    """Wait until all server connection slots are held."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(0.005)
+        if not srv._slots.acquire(blocking=False):
+            return
+        srv._slots.release()
+    pytest.fail("timed out waiting for server connection slots to fill")
 
 
 def _connect(port: int) -> socket.socket:
@@ -114,14 +142,14 @@ def test_partial_report_body_is_disconnected_without_registering(hub_port, monke
     assert reg.snapshot() == []
 
 
-def test_connections_past_limit_are_refused_and_threads_stay_bounded(hub_port):
-    port, _ = hub_port
+def test_connections_past_limit_are_refused_and_threads_stay_bounded(hub_limit_server):
+    port, srv = hub_limit_server
     threads_before = threading.active_count()
     held = [_connect(port) for _ in range(4)]
     extra = []
     try:
         # Let the accept loop hand the four held connections to their threads.
-        time.sleep(0.2)
+        _wait_for_slots_full(srv)
         extra = [_connect(port) for _ in range(6)]
         for conn in extra:
             assert _closed_by_server(conn, within_s=0.3), (
@@ -144,15 +172,15 @@ def test_connections_past_limit_are_refused_and_threads_stay_bounded(hub_port):
         except OSError:
             if time.monotonic() > deadline:
                 raise
-            time.sleep(0.1)
+            time.sleep(0.01)
 
 
-def test_refusals_are_logged_once_with_rate_limit(hub_port, caplog):
-    port, _ = hub_port
+def test_refusals_are_logged_once_with_rate_limit(hub_limit_server, caplog):
+    port, srv = hub_limit_server
     held = [_connect(port) for _ in range(4)]
     extra = []
     try:
-        time.sleep(0.2)
+        _wait_for_slots_full(srv)
         with caplog.at_level("WARNING", logger="zippie.hub"):
             extra = [_connect(port) for _ in range(5)]
             for conn in extra:
@@ -197,7 +225,7 @@ def test_ordinary_requests_and_livez_work_under_limit(hub_port):
 
 def test_slow_upstream_proxy_not_cut_short_by_client_timeout(monkeypatch):
     """Handler.timeout bounds client socket ops, not upstream router polls."""
-    monkeypatch.setattr(hub, "_REQUEST_TIMEOUT_S", 0.3, raising=False)
+    monkeypatch.setattr(hub, "_REQUEST_TIMEOUT_S", 0.06, raising=False)
     monkeypatch.setattr(hub, "_MAX_CONNECTIONS", 4, raising=False)
     monkeypatch.setattr(hub, "LIVE_MIN_INTERVAL_S", 0.0)
 
@@ -206,7 +234,7 @@ def test_slow_upstream_proxy_not_cut_short_by_client_timeout(monkeypatch):
             pass
 
         def do_GET(self):  # noqa: N802
-            time.sleep(0.5)
+            time.sleep(0.15)
             payload = b'{"series":[1,2,3]}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

@@ -245,13 +245,22 @@ def test_config_error_does_not_freeze_at_startup_forever():
     t = threading.Thread(
         target=hub.poll_routers, args=(reg, routers, stop), daemon=True
     )
-    with unittest.mock.patch.object(hub, "POLL_INTERVAL_S", 0.03):
+    with unittest.mock.patch.object(hub, "POLL_INTERVAL_S", 0.005):
         t.start()
         try:
-            time.sleep(0.1)
-            _status, at1, _r, _c = reg.router_sample("broken")
-            time.sleep(0.1)
-            _status, at2, _r, _c = reg.router_sample("broken")
+            deadline = time.monotonic() + 5.0
+            at1 = None
+            while time.monotonic() < deadline:
+                _status, at1, _r, _c = reg.router_sample("broken")
+                if at1 is not None:
+                    break
+                time.sleep(0.002)
+            at2 = at1
+            while time.monotonic() < deadline:
+                _status, at2, _r, _c = reg.router_sample("broken")
+                if at2 is not None and at1 is not None and at2 > at1:
+                    break
+                time.sleep(0.002)
         finally:
             stop.set()
             t.join(timeout=2)
