@@ -5,8 +5,11 @@ Proves the control plane works without real WANs, WireGuard, or root.
 
 from __future__ import annotations
 
+import argparse
+import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -86,21 +89,34 @@ class FakeWorld:
         self.path_health[name] = (rtt, loss)
 
 
-@pytest.fixture()
-def provisioned(tmp_path: Path):
+def _copy_tree_preserving_modes(
+    src: Path,
+    dst: Path,
+    *,
+    dir_mode: int | None = None,
+    secret_files: tuple[str, ...] = (),
+) -> None:
+    shutil.copytree(src, dst, copy_function=shutil.copy2)
+    if dir_mode is not None:
+        os.chmod(dst, dir_mode)
+    for rel in secret_files:
+        target = dst / rel
+        if target.exists():
+            os.chmod(target, 0o600)
+
+
+@pytest.fixture(scope="module")
+def _provisioned_template(tmp_path_factory: pytest.TempPathFactory):
     # Never inherit dry-run from a prior test — import must write files.
     os.environ.pop("ZIPPIE_DRY_RUN", None)
 
-    home_state = tmp_path / "home-state"
-    home_wg = tmp_path / "home-wg"
-    client_dir = tmp_path / "client"
-    run_dir = tmp_path / "run"
-    state_dir = tmp_path / "state"
+    root = tmp_path_factory.mktemp("smoke-provisioned-template")
+    home_state = root / "home-state"
+    home_wg = root / "home-wg"
+    client_dir = root / "client"
     home_state.mkdir()
     home_wg.mkdir()
     client_dir.mkdir()
-    run_dir.mkdir()
-    state_dir.mkdir()
 
     env = os.environ.copy()
     env["ZIPPIE_ALLOW_NONROOT"] = "1"
@@ -137,7 +153,6 @@ def provisioned(tmp_path: Path):
 
     # Import without dry-run
     from zippie.cli import cmd_import
-    import argparse
 
     cmd_import(
         argparse.Namespace(
@@ -150,6 +165,45 @@ def provisioned(tmp_path: Path):
     assert (client_dir / "zippie.toml").is_file()
     assert (client_dir / "keys.json").is_file()
 
+    return {
+        "bundle": bundle,
+        "home_state": home_state,
+        "home_wg": home_wg,
+        "client_dir": client_dir,
+    }
+
+
+@pytest.fixture()
+def provisioned(tmp_path: Path, _provisioned_template: dict):
+    # Never inherit dry-run from a prior test.
+    os.environ.pop("ZIPPIE_DRY_RUN", None)
+
+    home_state = tmp_path / "home-state"
+    home_wg = tmp_path / "home-wg"
+    client_dir = tmp_path / "client"
+    run_dir = tmp_path / "run"
+    state_dir = tmp_path / "state"
+
+    _copy_tree_preserving_modes(
+        _provisioned_template["home_state"],
+        home_state,
+        dir_mode=0o700,
+        secret_files=("server.json", "clients/smoke-pi.client.json"),
+    )
+    _copy_tree_preserving_modes(
+        _provisioned_template["home_wg"],
+        home_wg,
+        secret_files=("pb-home0.conf",),
+    )
+    _copy_tree_preserving_modes(
+        _provisioned_template["client_dir"],
+        client_dir,
+        dir_mode=0o700,
+        secret_files=("keys.json", "client.json"),
+    )
+    run_dir.mkdir()
+    state_dir.mkdir()
+
     cfg = load_config(client_dir / "zippie.toml")
     cfg.dashboard_host = "127.0.0.1"
     cfg.dashboard_port = 0  # ephemeral
@@ -157,7 +211,7 @@ def provisioned(tmp_path: Path):
     cfg.run_dir = str(run_dir)
 
     return {
-        "bundle": bundle,
+        "bundle": copy.deepcopy(_provisioned_template["bundle"]),
         "client_dir": client_dir,
         "cfg": cfg,
         "home_wg": home_wg,
