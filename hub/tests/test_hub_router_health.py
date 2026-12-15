@@ -157,7 +157,7 @@ def wait_until(predicate, timeout: float = 10.0) -> bool:
     while time.monotonic() < deadline:
         if predicate():
             return True
-        time.sleep(0.02)
+        time.sleep(0.005)
     return predicate()
 
 
@@ -244,12 +244,12 @@ def run_poller(monkeypatch):
     stops: list[threading.Event] = []
     threads: list[threading.Thread] = []
 
-    def run(routers, lines, *, expect_readings, timeout=15.0):
+    def run(routers, lines, *, expect_readings, timeout=15.0, poll_timeout_s=0.1):
         # The real interval is 5 s and the real poll timeout 4 s. Both are read
         # from the module at call time, so shortening them here exercises the
         # same code on a clock a test can wait on.
-        monkeypatch.setattr(hub, "POLL_INTERVAL_S", 0.05)
-        monkeypatch.setattr(hub, "ROUTER_POLL_TIMEOUT_S", 0.5)
+        monkeypatch.setattr(hub, "POLL_INTERVAL_S", 0.01)
+        monkeypatch.setattr(hub, "ROUTER_POLL_TIMEOUT_S", poll_timeout_s)
         reg = hub.Registry(routers)
         stop = threading.Event()
         stops.append(stop)
@@ -293,7 +293,12 @@ def test_a_gone_router_reports_the_down_value_rather_than_going_absent(
     deploy and a correctly parked router all produce, and the outage would be
     invisible again.
     """
-    run_poller([router("travel-router", gone_router)], log_lines, expect_readings=1)
+    run_poller(
+        [router("travel-router", gone_router)],
+        log_lines,
+        expect_readings=1,
+        poll_timeout_s=0.05,
+    )
 
     reading = latest(log_lines, "travel-router")
     assert reading is not None, "the router is gone and so is the reading"
@@ -477,7 +482,7 @@ def test_a_refusal_is_evidence_the_box_is_there(parked_router):
 
 
 def test_a_timeout_is_not_evidence_of_anything(gone_router, monkeypatch):
-    monkeypatch.setattr(hub, "ROUTER_POLL_TIMEOUT_S", 0.4)
+    monkeypatch.setattr(hub, "ROUTER_POLL_TIMEOUT_S", 0.05)
     status, reachable = hub.fetch_router_status("travel-router", gone_router)
     assert status is None
     assert reachable is False

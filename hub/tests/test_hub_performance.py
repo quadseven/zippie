@@ -157,6 +157,8 @@ class _SlowGzipRouterHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         srv = self.server
         srv.accept_encodings.append(self.headers.get("Accept-Encoding"))
+        if srv.barrier is not None:
+            srv.barrier.wait()
         if srv.delay_s:
             time.sleep(srv.delay_s)
         if srv.corrupt_gzip:
@@ -180,12 +182,18 @@ class _SlowGzipRouterHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _start_router(payload: dict, delay_s: float = 0.0, corrupt_gzip: bool = False):
+def _start_router(
+    payload: dict,
+    delay_s: float = 0.0,
+    corrupt_gzip: bool = False,
+    barrier: threading.Barrier | None = None,
+):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowGzipRouterHandler)
     srv.daemon_threads = True
     srv.payload = payload
     srv.delay_s = delay_s
     srv.corrupt_gzip = corrupt_gzip
+    srv.barrier = barrier
     srv.accept_encodings = []
     threading.Thread(
         target=srv.serve_forever,
@@ -221,8 +229,10 @@ def test_fetch_router_status_handles_corrupt_gzip_as_reachable_failure():
 
 
 def test_poll_routers_polls_multiple_routers_concurrently(monkeypatch):
-    delay_s = 0.25
-    servers = [_start_router({"router": f"r{i}"}, delay_s=delay_s) for i in range(3)]
+    # All three handlers must reach the barrier simultaneously; serial polling
+    # blocks on the first router until the barrier times out.
+    barrier = threading.Barrier(3, timeout=5.0)
+    servers = [_start_router({"router": f"r{i}"}, barrier=barrier) for i in range(3)]
     try:
         routers = [
             {
@@ -235,7 +245,6 @@ def test_poll_routers_polls_multiple_routers_concurrently(monkeypatch):
         monkeypatch.setattr(hub, "POLL_INTERVAL_S", 10.0)
         reg = hub.Registry(routers)
         stop = threading.Event()
-        t0 = time.monotonic()
         poller = threading.Thread(
             target=hub.poll_routers, args=(reg, routers, stop), daemon=True
         )
@@ -245,17 +254,16 @@ def test_poll_routers_polls_multiple_routers_concurrently(monkeypatch):
             while time.monotonic() < deadline:
                 if all(reg.router_sample(f"r{i}")[0] is not None for i in range(3)):
                     break
-                time.sleep(0.01)
-            elapsed = time.monotonic() - t0
+                time.sleep(0.005)
         finally:
             stop.set()
+            barrier.abort()
             poller.join(timeout=5.0)
 
         for i in range(3):
             assert reg.router_sample(f"r{i}")[0] == {"router": f"r{i}"}
-        # Serial polling of 3 x 0.25s routers takes >= 0.75s; concurrent takes ~0.25s.
-        assert elapsed < delay_s * 2.2, f"polled serially in {elapsed:.2f}s"
     finally:
+        barrier.abort()
         for srv in servers:
             srv.shutdown()
             srv.server_close()

@@ -8,8 +8,6 @@ before it reaches the router.
 
 from __future__ import annotations
 
-import time
-
 import pytest
 from test_status_from_cache import _get, hub_at, router  # noqa: F401
 
@@ -52,13 +50,13 @@ def test_a_wrong_token_is_limited_like_no_token(router, hub_at):  # noqa: F811
     assert _get(hostport, "/api/series?live=1", bad)[0] == 429
 
 
-def test_the_slot_reopens_after_the_window(router, hub_at, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(hub, "LIVE_MIN_INTERVAL_S", 0.2)
-    hostport, _ = hub_at([router.config])
+def test_the_slot_reopens_after_the_window(router, hub_at):  # noqa: F811
+    hostport, reg = hub_at([router.config])
 
     assert _get(hostport, "/api/series?live=1")[0] == 200
     assert _get(hostport, "/api/series?live=1")[0] == 429
-    time.sleep(0.3)
+    with reg._lock:
+        reg._live_at -= hub.LIVE_MIN_INTERVAL_S + 1.0
     assert _get(hostport, "/api/series?live=1")[0] == 200
 
 
