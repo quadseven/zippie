@@ -94,15 +94,16 @@ def _copy_tree_preserving_modes(
     dst: Path,
     *,
     dir_mode: int | None = None,
-    secret_files: tuple[str, ...] = (),
+    file_mode: int = 0o600,
 ) -> None:
     shutil.copytree(src, dst, copy_function=shutil.copy2)
     if dir_mode is not None:
         os.chmod(dst, dir_mode)
-    for rel in secret_files:
-        target = dst / rel
-        if target.exists():
-            os.chmod(target, 0o600)
+    for path in dst.rglob("*"):
+        if path.is_dir() and dir_mode is not None:
+            os.chmod(path, dir_mode)
+        elif path.is_file():
+            os.chmod(path, file_mode)
 
 
 @pytest.fixture(scope="module")
@@ -188,18 +189,15 @@ def provisioned(tmp_path: Path, _provisioned_template: dict):
         _provisioned_template["home_state"],
         home_state,
         dir_mode=0o700,
-        secret_files=("server.json", "clients/smoke-pi.client.json"),
     )
     _copy_tree_preserving_modes(
         _provisioned_template["home_wg"],
         home_wg,
-        secret_files=("pb-home0.conf",),
     )
     _copy_tree_preserving_modes(
         _provisioned_template["client_dir"],
         client_dir,
         dir_mode=0o700,
-        secret_files=("keys.json", "client.json"),
     )
     run_dir.mkdir()
     state_dir.mkdir()
