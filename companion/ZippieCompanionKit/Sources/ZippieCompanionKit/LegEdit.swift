@@ -493,6 +493,146 @@ private extension CharacterSet {
     }()
 }
 
+/// Internal Keychain seam so unit tests can count backend invocations and
+/// simulate transient errors or concurrent mutations without device
+/// entitlements.
+internal protocol ConsoleWriteTokenBackend: Sendable {
+    func read(service: String, account: String) -> (status: OSStatus, data: Data?)
+    func save(data: Data, service: String, account: String) -> OSStatus
+    func remove(service: String, account: String) -> OSStatus
+}
+
+private struct KeychainConsoleWriteTokenBackend: ConsoleWriteTokenBackend {
+    func read(service: String, account: String) -> (status: OSStatus, data: Data?) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+    }
+
+    func save(data: Data, service: String, account: String) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        // AfterFirstUnlock rather than WhenUnlocked: the editor is a foreground
+        // screen today, but a token that vanishes behind a locked screen is a
+        // failure that only shows up on a phone in a pocket.
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updated == errSecSuccess { return errSecSuccess }
+        guard updated == errSecItemNotFound else { return updated }
+        return SecItemAdd(query.merging(attributes) { $1 } as CFDictionary, nil)
+    }
+
+    func remove(service: String, account: String) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        return SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// Process-wide in-memory cache for `ConsoleWriteToken`, keyed by service.
+///
+/// The cache lock is held only for dictionary access and released before any
+/// Security framework call so `@MainActor` reads never block on background
+/// Keychain I/O. A separate per-service write lock serializes `save(_:)` and
+/// `remove()` backend mutations together with their cache updates so
+/// overlapping writes always leave the cache matching the final Keychain value.
+/// A monotonic generation counter prevents a slow in-flight read from
+/// overwriting a concurrent `save(_:)`, `remove()`, or `invalidateCache()`.
+private final class ConsoleWriteTokenCache: @unchecked Sendable {
+    enum State {
+        case unloaded
+        case loaded(String?)
+    }
+
+    struct Entry {
+        var state: State
+        var generation: UInt64
+    }
+
+    static let shared = ConsoleWriteTokenCache()
+
+    private let lock = NSLock()
+    private var nextGeneration: UInt64 = 1
+    private var entries: [String: Entry] = [:]
+    private var writeLocks: [String: NSLock] = [:]
+
+    func withWriteLock<T>(service: String, _ body: () -> T) -> T {
+        let serviceLock = writeLock(for: service)
+        serviceLock.lock()
+        defer { serviceLock.unlock() }
+        return body()
+    }
+
+    private func writeLock(for service: String) -> NSLock {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = writeLocks[service] {
+            return existing
+        }
+        let created = NSLock()
+        writeLocks[service] = created
+        return created
+    }
+
+    func lookup(service: String) -> (state: State, generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let entry = entries[service] {
+            return (entry.state, entry.generation)
+        }
+        let entry = Entry(state: .unloaded, generation: nextGeneration)
+        entries[service] = entry
+        return (entry.state, entry.generation)
+    }
+
+    func storeReadIfUnchanged(service: String, generation: UInt64, value: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[service], entry.generation == generation else { return }
+        entry.state = .loaded(value)
+        entries[service] = entry
+    }
+
+    func recordWrite(service: String, value: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        nextGeneration &+= 1
+        entries[service] = Entry(state: .loaded(value), generation: nextGeneration)
+    }
+
+    func invalidate(service: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        nextGeneration &+= 1
+        entries[service] = Entry(state: .unloaded, generation: nextGeneration)
+    }
+
+    func invalidateAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        nextGeneration &+= 1
+        for key in entries.keys {
+            entries[key] = Entry(state: .unloaded, generation: nextGeneration)
+        }
+    }
+}
+
 /// The console's write token, kept in the keychain.
 ///
 /// NOT UserDefaults, which is where every other setting in this app lives.
@@ -507,8 +647,16 @@ public struct ConsoleWriteToken: Sendable {
 
     private let service: String
     private let account = "console-write-token"
+    private let backend: any ConsoleWriteTokenBackend
 
-    public init(service: String) { self.service = service }
+    public init(service: String) {
+        self.init(service: service, backend: KeychainConsoleWriteTokenBackend())
+    }
+
+    internal init(service: String, backend: any ConsoleWriteTokenBackend) {
+        self.service = service
+        self.backend = backend
+    }
 
     /// A pasted token, cleaned up, or nil when there is nothing usable.
     ///
@@ -527,18 +675,32 @@ public struct ConsoleWriteToken: Sendable {
     }
 
     public func read() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let value = String(data: data, encoding: .utf8) else { return nil }
-        return Self.normalise(value)
+        let snapshot = ConsoleWriteTokenCache.shared.lookup(service: service)
+        if case .loaded(let cached) = snapshot.state {
+            return cached
+        }
+        let result = backend.read(service: service, account: account)
+        switch result.status {
+        case errSecSuccess:
+            let normalized = result.data
+                .flatMap { String(data: $0, encoding: .utf8) }
+                .flatMap(Self.normalise)
+            ConsoleWriteTokenCache.shared.storeReadIfUnchanged(
+                service: service,
+                generation: snapshot.generation,
+                value: normalized
+            )
+            return normalized
+        case errSecItemNotFound:
+            ConsoleWriteTokenCache.shared.storeReadIfUnchanged(
+                service: service,
+                generation: snapshot.generation,
+                value: nil
+            )
+            return nil
+        default:
+            return nil
+        }
     }
 
     /// Stores the token, or reports that it could not. The boolean is not
@@ -550,32 +712,37 @@ public struct ConsoleWriteToken: Sendable {
         guard let token = Self.normalise(raw), let data = token.data(using: .utf8) else {
             return false
         }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        // AfterFirstUnlock rather than WhenUnlocked: the editor is a foreground
-        // screen today, but a token that vanishes behind a locked screen is a
-        // failure that only shows up on a phone in a pocket.
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updated == errSecSuccess { return true }
-        guard updated == errSecItemNotFound else { return false }
-        return SecItemAdd(query.merging(attributes) { $1 } as CFDictionary, nil) == errSecSuccess
+        return ConsoleWriteTokenCache.shared.withWriteLock(service: service) {
+            guard backend.save(data: data, service: service, account: account) == errSecSuccess else {
+                return false
+            }
+            ConsoleWriteTokenCache.shared.recordWrite(service: service, value: token)
+            return true
+        }
     }
 
     @discardableResult
     public func remove() -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        ConsoleWriteTokenCache.shared.withWriteLock(service: service) {
+            let status = backend.remove(service: service, account: account)
+            if status == errSecSuccess || status == errSecItemNotFound {
+                ConsoleWriteTokenCache.shared.recordWrite(service: service, value: nil)
+                return true
+            }
+            ConsoleWriteTokenCache.shared.invalidate(service: service)
+            return false
+        }
+    }
+
+    /// Drops the cached token for this service so the next `read()` queries
+    /// the keychain again.
+    public func invalidateCache() {
+        ConsoleWriteTokenCache.shared.invalidate(service: service)
+    }
+
+    /// Drops all cached tokens across services so the next `read()` queries
+    /// the keychain again.
+    public static func invalidateCache() {
+        ConsoleWriteTokenCache.shared.invalidateAll()
     }
 }
