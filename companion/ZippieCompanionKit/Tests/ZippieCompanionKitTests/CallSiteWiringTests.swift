@@ -468,5 +468,22 @@ final class CallSiteWiringTests: XCTestCase {
                     "BondModel is not caching LocalAddress.localIPv4() off the 1 Hz tick")
     }
 
+    func testBondModelReusesWinningStatusURLAndGuardsInFlightPolls() throws {
+        let model = try source("ZippieCompanionApp/Design/BondModel.swift")
+        let code = codeOnly(model, commentPrefix: "//")
+        assertCalls(code, "BondSeriesFetcher()",
+                    "BondModel is not using the tested BondSeriesFetcher helper")
+        assertCalls(code, "seriesFetcher.fetch(",
+                    "BondModel.refreshSeries is not delegating to BondSeriesFetcher.fetch")
+        assertCalls(code, "guard !isBondFetchInFlight else { return }",
+                    "BondModel.refreshBondIfDue lacks an in-flight guard against overlapping polls")
+        assertCalls(code, "defer { isBondFetchInFlight = false }",
+                    "BondModel.refreshBondIfDue must clear isBondFetchInFlight on every exit path")
+        assertCalls(code, "private nonisolated static func first(",
+                    "BondModel.first(of:timeout:) should stay nonisolated static")
+        assertDoesNotContain(code, "for candidate in Settings.consoleCandidates",
+                             "BondModel.refreshSeries is back to looping sequentially over LAN-first candidates")
+    }
+
 }
 
