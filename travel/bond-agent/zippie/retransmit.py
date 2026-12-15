@@ -70,22 +70,46 @@ class RetransmitBuffer:
     def __init__(self, config: RetransmitConfig | None = None, *, _clock=time.monotonic):
         self.config = config or RetransmitConfig()
         self._clock = _clock
+        self._hold_s = self.config.hold_ms / 1000.0
         # seq -> (payload, sent_at, path_id_it_went_out_on, resend_count)
         self._ring: OrderedDict[int, tuple[bytes, float, int, int]] = OrderedDict()
+        self._oldest_sent_at: float | None = None
         self.stats = RetransmitStats()
 
     def record(self, seq: int, payload: bytes, path_id: int) -> None:
-        self._ring[seq] = (payload, self._clock(), path_id, 0)
-        self._evict()
+        now = self._clock()
+        ring = self._ring
+        old_len = len(ring)
+        ring[seq] = (payload, now, path_id, 0)
+        if old_len == 0:
+            self._oldest_sent_at = now
+        elif len(ring) == old_len:
+            self._oldest_sent_at = next(iter(ring.values()))[1]
+        self._evict(now)
 
-    def _evict(self) -> None:
-        cutoff = self._clock() - (self.config.hold_ms / 1000.0)
-        while self._ring:
-            seq, (_, sent_at, _, _) = next(iter(self._ring.items()))
-            if sent_at >= cutoff and len(self._ring) <= self.config.max_packets:
-                break
-            self._ring.popitem(last=False)
+    def _evict(self, now: float | None = None) -> None:
+        ring = self._ring
+        if not ring:
+            self._oldest_sent_at = None
+            return
+        if now is None:
+            now = self._clock()
+        cutoff = now - self._hold_s
+        max_packets = self.config.max_packets
+        if (
+            self._oldest_sent_at is not None
+            and self._oldest_sent_at >= cutoff
+            and len(ring) <= max_packets
+        ):
+            return
+        while ring:
+            sent_at = next(iter(ring.values()))[1]
+            if sent_at >= cutoff and len(ring) <= max_packets:
+                self._oldest_sent_at = sent_at
+                return
+            ring.popitem(last=False)
             self.stats.expired += 1
+        self._oldest_sent_at = None
 
     def on_nack(self, seq: int, avoid_path_id: int | None = None) -> tuple[bytes, int] | None:
         """Answer a NACK. Returns (payload, avoid_path_id) or None.
@@ -127,6 +151,7 @@ class RetransmitBuffer:
         """
         if hold_ms != self.config.hold_ms:
             self.config = replace(self.config, hold_ms=hold_ms)
+            self._hold_s = hold_ms / 1000.0
 
 
 class NackTracker:
