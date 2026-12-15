@@ -35,11 +35,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _shell_harness import REAL_CARRYING_LIB, resolve_carrying_lib
 
 SCRIPT = Path(__file__).resolve().parents[2] / "gl-mt3000" / "lan-guard.sh"
-#: The REAL shared predicate, not a stub. Whether the guard asks the right
-#: question is the subject of half these tests; stubbing it would test nothing.
-CARRYING = Path(__file__).resolve().parents[2] / "gl-mt3000" / "carrying.sh"
+#: The REAL shared predicate. Used by ``real_rig`` for carrying-predicate and
+#: end-to-end revert tests; ``rig`` uses the pure-shell shim for loop tests.
+CARRYING = REAL_CARRYING_LIB
 
 
 def _constant(name: str) -> int:
@@ -48,21 +49,15 @@ def _constant(name: str) -> int:
     return int(m.group(1))
 
 
-@pytest.fixture
-def rig(tmp_path):
-    """A guard wired to stubs, with its state files inside tmp_path.
-
-    The script hardcodes /etc/zippie and /tmp paths, so the copy under test is
-    rewritten to point at the fixture. Rewriting rather than parameterising
-    keeps the SHIPPED script free of test-only knobs - a script that behaves
-    differently when a test variable is set is not the script that runs on the
-    router.
-    """
+def _write_rig_stubs(
+    tmp_path: Path,
+    verdict: Path,
+    calls: Path,
+    carrying_state: Path,
+    logged: Path,
+) -> tuple[Path, Path, Path]:
     health = tmp_path / "lan-health.sh"
     snap = tmp_path / "config-snapshot.sh"
-    calls = tmp_path / "revert-calls"
-    verdict = tmp_path / "verdict"
-
     health.write_text(
         "#!/bin/sh\n"
         f'v=$(cat "{verdict}" 2>/dev/null || echo fail)\n'
@@ -70,15 +65,12 @@ def rig(tmp_path):
         'echo "UNHEALTHY: stub"; exit 1\n'
     )
     snap.write_text(f'#!/bin/sh\necho "$1" >> "{calls}"\necho "restored 5 files; stub"\n')
-    for f in (health, snap):
-        f.chmod(0o755)
 
     # The console the shared predicate asks. CARRYING BY DEFAULT: every test in
     # this file predates the predicate, and each one describes a router where
     # zippie IS between clients and the internet - which is the only case the
     # revert was ever written for. Defaulting to not-carrying would silently
     # change what all of them mean while leaving them green.
-    carrying_state = tmp_path / "carrying"
     bindir = tmp_path / "bin"
     bindir.mkdir()
     curl = bindir / "curl"
@@ -94,22 +86,44 @@ def rig(tmp_path):
         '  *) echo \'{"paths":[{"name":"phone","in_bond": true, "effective_weight": 24}]}\' ;;\n'
         "esac\nexit 0\n"
     )
-    curl.chmod(0o755)
 
     # logger is absent from a CI container and its absence must not decide
     # anything - but discarding its output loses a real requirement: "the hold
     # was logged" matters, because a silent skip is indistinguishable from a
     # check that never ran. A stub on PATH keeps the SHIPPED line unmodified
     # and makes what it said assertable.
-    logged = tmp_path / "logger-out"
     logger = bindir / "logger"
     logger.write_text(f'#!/bin/sh\necho "$*" >> "{logged}"\n')
-    logger.chmod(0o755)
+
+    for f in (health, snap, curl, logger):
+        f.chmod(0o755)
+    return health, snap, bindir
+
+
+def _build_rig(tmp_path: Path, *, use_real_carrying: bool = False):
+    """Build a guard wired to stubs, with its state files inside tmp_path.
+
+    The script hardcodes /etc/zippie and /tmp paths, so the copy under test is
+    rewritten to point at the fixture. Rewriting rather than parameterising
+    keeps the SHIPPED script free of test-only knobs - a script that behaves
+    differently when a test variable is set is not the script that runs on the
+    router.
+    """
+    calls = tmp_path / "revert-calls"
+    verdict = tmp_path / "verdict"
+    carrying_state = tmp_path / "carrying"
+    logged = tmp_path / "logger-out"
+    health, snap, bindir = _write_rig_stubs(tmp_path, verdict, calls, carrying_state, logged)
+    carrying_lib = resolve_carrying_lib(
+        tmp_path / "carrying-shim.sh",
+        use_real=use_real_carrying,
+        state_file=carrying_state,
+    )
 
     src = SCRIPT.read_text()
     src = src.replace("/etc/zippie/lan-health.sh", str(health))
     src = src.replace("/etc/zippie/config-snapshot.sh", str(snap))
-    src = src.replace("/etc/zippie/carrying.sh", str(CARRYING))
+    src = src.replace("/etc/zippie/carrying.sh", str(carrying_lib))
     src = src.replace("/tmp/zippie-lan-guard.fails", str(tmp_path / "fails"))
     src = src.replace("/tmp/zippie-lan-guard.reverts", str(tmp_path / "reverts"))
     src = src.replace("/tmp/zippie-lan-guard-rollback.log", str(tmp_path / "log"))
@@ -133,6 +147,18 @@ def rig(tmp_path):
         return logged.read_text() if logged.exists() else ""
 
     return run, reverts, log
+
+
+@pytest.fixture
+def rig(tmp_path):
+    """Guard fixture using the pure-shell carrying shim for loop/counter tests."""
+    return _build_rig(tmp_path, use_real_carrying=False)
+
+
+@pytest.fixture
+def real_rig(tmp_path):
+    """Guard fixture sourcing the real carrying.sh for predicate and e2e tests."""
+    return _build_rig(tmp_path, use_real_carrying=True)
 
 
 def test_it_does_not_revert_on_the_first_failure(rig):
@@ -198,7 +224,7 @@ def test_a_healthy_lan_never_reverts(rig):
 # ------------------------------------------- the revert premise (#183)
 
 
-def test_it_does_not_revert_when_nothing_is_carrying(rig):
+def test_it_does_not_revert_when_nothing_is_carrying(real_rig):
     """THE COLD-BOOT REVERT, pinned.
 
     The revert restores a snapshot because a config THIS PROJECT installed can
@@ -217,7 +243,7 @@ def test_it_does_not_revert_when_nothing_is_carrying(rig):
     The leg had been up for 3m37s. On a cold boot with a phone uplink, "the
     resolver answers nothing" is the NORMAL starting state, not a broken config.
     """
-    run, reverts, _log = rig
+    run, reverts, _log = real_rig
     needed = _constant("FAILS_NEEDED")
     run(needed * 4, carrying=False)
     assert reverts() == 0, (
@@ -263,14 +289,14 @@ def test_partial_outage_does_not_bank_failures_against_a_new_leg(rig):
     assert reverts() == 1, "did not revert after a full streak of consecutive carrying failures"
 
 
-def test_an_unreadable_console_does_not_trigger_a_revert(rig):
+def test_an_unreadable_console_does_not_trigger_a_revert(real_rig):
     """FAILS CLOSED. Agent down, port shut, malformed body - all the same.
 
     An unreadable console means we do not know whether anything is carrying, and
     that is exactly the state where a revert is most useless: if the agent is
     down, restoring its config restores nothing. The uncertain case must not act.
     """
-    run, reverts, _log = rig
+    run, reverts, _log = real_rig
     needed = _constant("FAILS_NEEDED")
     run(needed * 4, carrying="dead")
     assert reverts() == 0, "reverted on an unreadable console instead of failing closed"
@@ -312,13 +338,13 @@ def test_the_predicate_is_shared_not_copied():
     assert "any_leg_carrying()" in CARRYING.read_text(), "carrying.sh lost the predicate"
 
 
-def test_a_carrying_bond_with_a_dead_lan_still_reverts(rig):
+def test_a_carrying_bond_with_a_dead_lan_still_reverts(real_rig):
     """The guard must not become toothless: the case it WAS written for.
 
     zippie is in the path and the LAN is unusable to clients - that is exactly
     when restoring the last known-good config is the right remedy.
     """
-    run, reverts, _log = rig
+    run, reverts, _log = real_rig
     needed = _constant("FAILS_NEEDED")
     run(needed * 4, carrying=False)  # hold first, so the reset applies
     run(needed, carrying=True)
