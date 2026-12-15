@@ -125,13 +125,16 @@ def try_join(ssid: str, radio: str, *, timeout_s: float = 25.0) -> bool:
     # `wifi reload` re-applies wireless config without bouncing every radio.
     net.run_or_dry(["wifi", "reload"], check=False)
 
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
         for link in net.list_links():
             if link.ssid == ssid and link.has_v4:
                 log.info("joined %s on %s (%s)", ssid, link.ifname, link.ipv4)
                 return True
-        time.sleep(1.0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1.0, remaining))
     log.warning("timed out joining SSID %s on %s", ssid, radio)
     return False
 

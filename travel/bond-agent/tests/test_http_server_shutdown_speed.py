@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import socket
+import socketserver
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
 
 
 class _QuietHandler(BaseHTTPRequestHandler):
@@ -56,19 +59,49 @@ def test_threading_http_server_shutdown_completes_well_below_half_second() -> No
     assert elapsed < 0.25, f"ThreadingHTTPServer.shutdown() took {elapsed:.3f}s (expected < 0.25s)"
 
 
-def test_explicit_positional_poll_interval_is_preserved() -> None:
+def _capture_poll_interval(
+    monkeypatch: pytest.MonkeyPatch,
+    *args: float,
+    **kwargs: float,
+) -> list[float | None]:
+    recorded: list[float | None] = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+
+    class _SpySelector:
+        def __enter__(self) -> _SpySelector:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def register(self, fileobj: object, events: int) -> None:
+            return None
+
+        def select(self, timeout: float | None = None) -> list[object]:
+            recorded.append(timeout)
+            # Exit serve_forever immediately on the first tick without sleeping.
+            server._BaseServer__shutdown_request = True
+            return []
+
+    monkeypatch.setattr(socketserver, "_ServerSelector", _SpySelector)
+    try:
+        server.serve_forever(*args, **kwargs)
+    finally:
+        server.server_close()
+    return recorded
+
+
+def test_explicit_positional_poll_interval_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     """Callers passing an explicit positional poll_interval must keep that interval."""
-    server, thread = _start_server(0.25)
-    elapsed = _measure_shutdown(server, thread)
-    assert elapsed >= 0.15, (
-        f"explicit positional poll_interval=0.25 was not preserved (elapsed {elapsed:.3f}s)"
+    recorded = _capture_poll_interval(monkeypatch, 0.25)
+    assert recorded == [0.25], (
+        f"explicit positional poll_interval=0.25 was not preserved (recorded {recorded!r})"
     )
 
 
-def test_explicit_keyword_poll_interval_is_preserved() -> None:
+def test_explicit_keyword_poll_interval_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     """Callers passing an explicit keyword poll_interval must keep that interval."""
-    server, thread = _start_server(poll_interval=0.25)
-    elapsed = _measure_shutdown(server, thread)
-    assert elapsed >= 0.15, (
-        f"explicit keyword poll_interval=0.25 was not preserved (elapsed {elapsed:.3f}s)"
+    recorded = _capture_poll_interval(monkeypatch, poll_interval=0.25)
+    assert recorded == [0.25], (
+        f"explicit keyword poll_interval=0.25 was not preserved (recorded {recorded!r})"
     )
