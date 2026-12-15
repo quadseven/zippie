@@ -1,4 +1,6 @@
 import java.io.File
+import javax.inject.Inject
+import org.gradle.api.configuration.BuildFeatures
 
 plugins {
     id("com.android.application")
@@ -37,7 +39,7 @@ plugins {
 val zippieVersionBase = "0.1.0"
 
 fun requiredEnv(name: String): String {
-    val value = System.getenv(name)
+    val value = providers.environmentVariable(name).orNull
     if (value.isNullOrBlank()) {
         throw GradleException(
             "$name must be set when ZIPPIE_KEYSTORE_PATH is set. " +
@@ -54,7 +56,7 @@ fun requiredEnv(name: String): String {
 // is what this file carried until there was a release pipeline, means no build
 // can ever be installed over another. CI derives it from the commit count of
 // the ref being built, which only moves forward along main.
-val zippieVersionCode: Int = System.getenv("ZIPPIE_VERSION_CODE").let { raw ->
+val zippieVersionCode: Int = providers.environmentVariable("ZIPPIE_VERSION_CODE").orNull.let { raw ->
     if (raw.isNullOrBlank()) {
         // Local builds. Deliberately the lowest possible code so that a hand
         // build can never sit above a CI build and block it.
@@ -72,7 +74,7 @@ val zippieVersionCode: Int = System.getenv("ZIPPIE_VERSION_CODE").let { raw ->
 // The label is what makes an APK self-identifying on the phone: Settings > Apps
 // shows this string, so a build signed with a throwaway CI key says TESTKEY
 // there rather than looking exactly like a real one.
-val zippieVersionLabel: String = System.getenv("ZIPPIE_VERSION_LABEL").orEmpty().also {
+val zippieVersionLabel: String = providers.environmentVariable("ZIPPIE_VERSION_LABEL").orNull.orEmpty().also {
     if (it.isNotEmpty() && !Regex("^[A-Za-z0-9._-]+$").matches(it)) {
         throw GradleException("ZIPPIE_VERSION_LABEL is '$it'; allowed: letters, digits, dot, underscore, dash")
     }
@@ -82,7 +84,7 @@ val zippieVersionName: String =
     if (zippieVersionLabel.isEmpty()) zippieVersionBase else "$zippieVersionBase-$zippieVersionLabel"
 
 val zippieKeystoreFile: File? =
-    System.getenv("ZIPPIE_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let { path ->
+    providers.environmentVariable("ZIPPIE_KEYSTORE_PATH").orNull?.takeIf { it.isNotBlank() }?.let { path ->
         val resolved = File(path).canonicalFile
         if (!resolved.isFile) {
             throw GradleException("ZIPPIE_KEYSTORE_PATH points at $resolved, which is not a file")
@@ -102,12 +104,34 @@ val zippieKeystoreFile: File? =
         resolved
     }
 
+interface ZippieBuildFeatures {
+    @get:Inject
+    val buildFeatures: BuildFeatures
+}
+
+// Signed builds resolve keystore credentials from the environment during
+// configuration. Refuse to configure a signed build with configuration caching
+// active so credential-bearing build state is never read into or serialized by
+// `.gradle/configuration-cache/` (pass `--no-configuration-cache`; CI's
+// `ci/build-signed-apk.sh` does this automatically).
+if (zippieKeystoreFile != null) {
+    val configurationCacheActive =
+        objects.newInstance(ZippieBuildFeatures::class.java).buildFeatures.configurationCache.active.get()
+    if (configurationCacheActive) {
+        throw GradleException(
+            "signed builds must run with --no-configuration-cache so signing credentials " +
+                "are never serialized into .gradle/configuration-cache/. " +
+                "companion-android/ci/build-signed-apk.sh passes this flag automatically."
+        )
+    }
+}
+
 // Matches companion-android/scripts/bind-datapath-aar.sh: default to ARM ABIs
 // so APKs and bundles only package the native libraries compiled by gomobile.
 // Override with ZIPPIE_ANDROID_TARGETS (e.g. android/amd64 for x86_64 emulator
 // builds, or android for all four ABIs).
 val zippieAndroidAbiFilters: Set<String> = run {
-    val spec = System.getenv("ZIPPIE_ANDROID_TARGETS") ?: "android/arm64,android/arm"
+    val spec = providers.environmentVariable("ZIPPIE_ANDROID_TARGETS").orNull ?: "android/arm64,android/arm"
     if (spec.isBlank() || spec.any { it.isWhitespace() }) {
         throw GradleException(
             "ZIPPIE_ANDROID_TARGETS is '$spec'; allowed: android, android/arm, " +
@@ -180,6 +204,11 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    testOptions {
+        unitTests.all {
+            it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+        }
+    }
 }
 
 // AN UNSIGNED RELEASE APK IS NOT A FAILURE TO AGP - IT IS AN OUTPUT.
@@ -190,8 +219,9 @@ android {
 // a configuration-time throw would break `testDebugUnitTest` too, and the unit
 // test job must keep working with no keystore anywhere near it.
 tasks.matching { it.name == "packageRelease" || it.name == "bundleRelease" }.configureEach {
+    val hasSigningKey = zippieKeystoreFile != null
     doFirst {
-        if (zippieKeystoreFile == null) {
+        if (!hasSigningKey) {
             throw GradleException(
                 "release packaging needs a signing key: set ZIPPIE_KEYSTORE_PATH, " +
                     "ZIPPIE_KEYSTORE_PASSWORD, ZIPPIE_KEY_ALIAS and ZIPPIE_KEY_PASSWORD. " +

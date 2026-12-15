@@ -227,7 +227,7 @@ def test_invalid_targets_rejected_before_invoking_gomobile(
 def test_gradle_abi_filters_match_gomobile_target_mapping() -> None:
     text = GRADLE_FILE.read_text(encoding="utf-8")
     expected_snippets = (
-        'System.getenv("ZIPPIE_ANDROID_TARGETS") ?: "android/arm64,android/arm"',
+        'providers.environmentVariable("ZIPPIE_ANDROID_TARGETS").orNull ?: "android/arm64,android/arm"',
         '"android" -> abis.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"))',
         '"android/arm64" -> abis.add("arm64-v8a")',
         '"android/arm" -> abis.add("armeabi-v7a")',
