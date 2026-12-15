@@ -21,6 +21,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _shell_harness import resolve_carrying_lib
 
 REPO = Path(__file__).resolve().parents[3]
 WATCHDOG = REPO / "travel/gl-mt3000/watchdog.sh"
@@ -36,7 +37,13 @@ class Harness:
 
     NOW = 2_000_000_000
 
-    def __init__(self, tmp: Path):
+    def __init__(
+        self,
+        tmp: Path,
+        *,
+        use_real_carrying: bool = False,
+        carrying_lib: Path | None = None,
+    ):
         self.tmp = tmp
         self.persist = tmp / "persist"
         self.volatile = tmp / "volatile"
@@ -45,6 +52,15 @@ class Harness:
             d.mkdir(parents=True)
         self.calls = tmp / "calls.log"
         self.events = tmp / "events.log"
+        self.carrying_lib = (
+            carrying_lib
+            if carrying_lib is not None
+            else resolve_carrying_lib(
+                tmp / "carrying-shim.sh",
+                use_real=use_real_carrying,
+                absent_files=(tmp / "not_carrying", tmp / "no_console"),
+            )
+        )
         # Keep the watchdog's clock aligned with the timestamps in its state files.
         self._stub("date", f'[ "$1" = "+%s" ] || exit 2\necho {self.NOW}\n')
         self._stub("ping", f'[ -f "{tmp}/unreachable" ] && exit 1\nexit 0\n')
@@ -190,9 +206,9 @@ class Harness:
             ZIPPIE_WATCHDOG_PERSIST_DIR=str(self.persist),
             ZIPPIE_WATCHDOG_TMP_DIR=str(self.volatile),
             ZIPPIE_INITD=str(self.bin / "initd"),
-            # The REAL shipped library, not a stub. The predicate is the thing
-            # these tests are about; stubbing it would test the harness.
-            ZIPPIE_CARRYING_LIB=str(REPO / "travel/gl-mt3000/carrying.sh"),
+            # Sources either the real carrying.sh (predicate & e2e teardown tests),
+            # a pure-shell shim (loop/state-machine tests), or an explicit path.
+            ZIPPIE_CARRYING_LIB=str(self.carrying_lib),
         )
         subprocess.run(["sh", str(WATCHDOG)], env=env, check=False, capture_output=True, timeout=60)
 
@@ -335,7 +351,7 @@ def test_no_teardown_when_nothing_is_carrying(tmp_path):
     cause, and removing it destroys the only path by which connectivity could
     arrive.
     """
-    hz = Harness(tmp_path)
+    hz = Harness(tmp_path, use_real_carrying=True)
     (tmp_path / "unreachable").touch()  # router has no internet
     (tmp_path / "not_carrying").touch()  # ...and zippie carries nothing
     (tmp_path / "running").touch()
@@ -357,7 +373,7 @@ def test_no_teardown_when_nothing_is_carrying(tmp_path):
 def test_teardown_still_fires_when_zippie_is_carrying(tmp_path):
     """The case the teardown WAS written for must be untouched: zippie in the
     path, router still dark, so zippie is the plausible cause."""
-    hz = Harness(tmp_path)
+    hz = Harness(tmp_path, use_real_carrying=True)
     (tmp_path / "unreachable").touch()  # no internet
     (tmp_path / "running").touch()  # and zippie IS carrying (default)
 
@@ -371,7 +387,7 @@ def test_an_unreadable_console_does_not_trigger_a_teardown(tmp_path):
     """Fails CLOSED. If the console cannot be read - agent down, port shut,
     malformed body - we do not know whether anything is carrying, and an
     unreadable console is exactly the state where a teardown is most useless."""
-    hz = Harness(tmp_path)
+    hz = Harness(tmp_path, use_real_carrying=True)
     (tmp_path / "unreachable").touch()
     (tmp_path / "no_console").touch()  # curl exits non-zero
     (tmp_path / "running").touch()
@@ -454,32 +470,12 @@ def test_a_missing_carrying_library_holds_rather_than_tears_down(tmp_path):
     fail the SAFE way, because the unsafe way is invisible: the watchdog would
     go back to tearing down cold boots and nothing in the log would say why.
     """
-    hz = Harness(tmp_path)
+    hz = Harness(tmp_path, carrying_lib=tmp_path / "does-not-exist.sh")
     (tmp_path / "unreachable").touch()
     (tmp_path / "running").touch()  # carrying, by the stub's default
 
-    env_lib = tmp_path / "does-not-exist.sh"
-    original = Harness.run
-
-    def run_without_lib(self) -> None:
-        import os as _os
-
-        env = dict(_os.environ)
-        env.update(
-            PATH=f"{self.bin}:{env['PATH']}",
-            ZIPPIE_WATCHDOG_PERSIST_DIR=str(self.persist),
-            ZIPPIE_WATCHDOG_TMP_DIR=str(self.volatile),
-            ZIPPIE_INITD=str(self.bin / "initd"),
-            ZIPPIE_CARRYING_LIB=str(env_lib),
-        )
-        subprocess.run(["sh", str(WATCHDOG)], env=env, check=False, capture_output=True, timeout=60)
-
-    Harness.run = run_without_lib
-    try:
-        for _ in range(2 * MAX_FAILS):
-            hz.run()
-    finally:
-        Harness.run = original
+    for _ in range(2 * MAX_FAILS):
+        hz.run()
 
     assert not hz.tripped, "a missing predicate library re-enabled the teardown"
     assert "carrying predicate missing" in hz.log, (
