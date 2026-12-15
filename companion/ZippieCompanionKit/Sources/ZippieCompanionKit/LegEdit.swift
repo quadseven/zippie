@@ -547,9 +547,12 @@ private struct KeychainConsoleWriteTokenBackend: ConsoleWriteTokenBackend {
 
 /// Process-wide in-memory cache for `ConsoleWriteToken`, keyed by service.
 ///
-/// The lock is held only for dictionary access and released before any Security
-/// framework call so `@MainActor` callers never block on background Keychain
-/// reads. A monotonic generation counter prevents a slow in-flight read from
+/// The cache lock is held only for dictionary access and released before any
+/// Security framework call so `@MainActor` reads never block on background
+/// Keychain I/O. A separate per-service write lock serializes `save(_:)` and
+/// `remove()` backend mutations together with their cache updates so
+/// overlapping writes always leave the cache matching the final Keychain value.
+/// A monotonic generation counter prevents a slow in-flight read from
 /// overwriting a concurrent `save(_:)`, `remove()`, or `invalidateCache()`.
 private final class ConsoleWriteTokenCache: @unchecked Sendable {
     enum State {
@@ -567,6 +570,25 @@ private final class ConsoleWriteTokenCache: @unchecked Sendable {
     private let lock = NSLock()
     private var nextGeneration: UInt64 = 1
     private var entries: [String: Entry] = [:]
+    private var writeLocks: [String: NSLock] = [:]
+
+    func withWriteLock<T>(service: String, _ body: () -> T) -> T {
+        let serviceLock = writeLock(for: service)
+        serviceLock.lock()
+        defer { serviceLock.unlock() }
+        return body()
+    }
+
+    private func writeLock(for service: String) -> NSLock {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = writeLocks[service] {
+            return existing
+        }
+        let created = NSLock()
+        writeLocks[service] = created
+        return created
+    }
 
     func lookup(service: String) -> (state: State, generation: UInt64) {
         lock.lock()
@@ -690,22 +712,26 @@ public struct ConsoleWriteToken: Sendable {
         guard let token = Self.normalise(raw), let data = token.data(using: .utf8) else {
             return false
         }
-        guard backend.save(data: data, service: service, account: account) == errSecSuccess else {
-            return false
+        return ConsoleWriteTokenCache.shared.withWriteLock(service: service) {
+            guard backend.save(data: data, service: service, account: account) == errSecSuccess else {
+                return false
+            }
+            ConsoleWriteTokenCache.shared.recordWrite(service: service, value: token)
+            return true
         }
-        ConsoleWriteTokenCache.shared.recordWrite(service: service, value: token)
-        return true
     }
 
     @discardableResult
     public func remove() -> Bool {
-        let status = backend.remove(service: service, account: account)
-        if status == errSecSuccess || status == errSecItemNotFound {
-            ConsoleWriteTokenCache.shared.recordWrite(service: service, value: nil)
-            return true
+        ConsoleWriteTokenCache.shared.withWriteLock(service: service) {
+            let status = backend.remove(service: service, account: account)
+            if status == errSecSuccess || status == errSecItemNotFound {
+                ConsoleWriteTokenCache.shared.recordWrite(service: service, value: nil)
+                return true
+            }
+            ConsoleWriteTokenCache.shared.invalidate(service: service)
+            return false
         }
-        ConsoleWriteTokenCache.shared.invalidate(service: service)
-        return false
     }
 
     /// Drops the cached token for this service so the next `read()` queries

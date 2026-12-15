@@ -464,10 +464,17 @@ extension LegEditTests {
         private var saveStatusOverride: OSStatus?
         private var removeStatusOverride: OSStatus?
         private var onReadHook: (@Sendable () -> Void)?
+        private var onSaveHook: (@Sendable (Data) -> Void)?
 
         private var _readCount = 0
         private var _saveCount = 0
         private var _removeCount = 0
+
+        var storedToken: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedData.flatMap { String(data: $0, encoding: .utf8) }
+        }
 
         var readCount: Int {
             lock.lock()
@@ -521,6 +528,12 @@ extension LegEditTests {
             onReadHook = hook
         }
 
+        func setOnSaveHook(_ hook: (@Sendable (Data) -> Void)?) {
+            lock.lock()
+            defer { lock.unlock() }
+            onSaveHook = hook
+        }
+
         func read(service: String, account: String) -> (status: OSStatus, data: Data?) {
             let hook: (@Sendable () -> Void)?
             let result: (OSStatus, Data?)
@@ -540,14 +553,20 @@ extension LegEditTests {
         }
 
         func save(data: Data, service: String, account: String) -> OSStatus {
+            let hook: (@Sendable (Data) -> Void)?
+            let status: OSStatus
             lock.lock()
-            defer { lock.unlock() }
             _saveCount += 1
+            hook = onSaveHook
             if let override = saveStatusOverride {
-                return override
+                status = override
+            } else {
+                storedData = data
+                status = errSecSuccess
             }
-            storedData = data
-            return errSecSuccess
+            lock.unlock()
+            hook?(data)
+            return status
         }
 
         func remove(service: String, account: String) -> OSStatus {
@@ -712,6 +731,50 @@ extension LegEditTests {
         // Generation counter must prevent the stale read from clobbering "fresh-token".
         XCTAssertEqual(token.read(), "fresh-token")
         XCTAssertEqual(backend.readCount, 1)
+    }
+
+    func testConsoleWriteTokenOverlappingSavesKeepCacheMatchingBackend() {
+        let backend = StubTokenBackend(initialToken: "initial-token")
+        let token = makeIsolatedToken(backend: backend)
+        let firstSaveInBackend = DispatchSemaphore(value: 0)
+        let allowFirstSaveReturn = DispatchSemaphore(value: 0)
+        let secondSaveStarted = DispatchSemaphore(value: 0)
+        let firstSaveDone = DispatchSemaphore(value: 0)
+        let secondSaveDone = DispatchSemaphore(value: 0)
+
+        backend.setOnSaveHook { data in
+            if String(data: data, encoding: .utf8) == "first-token" {
+                firstSaveInBackend.signal()
+                _ = allowFirstSaveReturn.wait(timeout: .now() + 5)
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            XCTAssertTrue(token.save("first-token"))
+            firstSaveDone.signal()
+        }
+
+        XCTAssertEqual(firstSaveInBackend.wait(timeout: .now() + 5), .success)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            secondSaveStarted.signal()
+            XCTAssertTrue(token.save("second-token"))
+            secondSaveDone.signal()
+        }
+
+        XCTAssertEqual(secondSaveStarted.wait(timeout: .now() + 5), .success)
+        // The second save must wait for the first save's backend + cache update
+        // to complete rather than interleaving ahead of it.
+        XCTAssertEqual(secondSaveDone.wait(timeout: .now() + 0.05), .timedOut)
+
+        allowFirstSaveReturn.signal()
+        XCTAssertEqual(firstSaveDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(secondSaveDone.wait(timeout: .now() + 5), .success)
+
+        XCTAssertEqual(backend.saveCount, 2)
+        XCTAssertEqual(backend.storedToken, "second-token")
+        XCTAssertEqual(token.read(), backend.storedToken)
+        XCTAssertEqual(backend.readCount, 0)
     }
 
     func testConsoleWriteTokenConcurrentReadsAndMutationsAreThreadSafe() {
