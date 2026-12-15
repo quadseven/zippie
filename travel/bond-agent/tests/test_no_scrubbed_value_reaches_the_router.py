@@ -23,11 +23,15 @@ reimplemented - against fixtures, so what is asserted is what ships.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from types import CodeType
 
 import pytest
 
@@ -38,8 +42,37 @@ LIVE_CONFIG_IN_REPO = REPO_ROOT / "travel" / "gl-mt3000" / "zippie.toml"
 REAL_KEY = "cMkhUCDaGTjInWtCEG8TpMRo40f5BimY1IWKZ18rmmc="
 
 
+@dataclass(frozen=True)
+class _CompiledHeredoc:
+    path: Path
+    code: CodeType
+
+
+def _run_heredoc(heredoc: _CompiledHeredoc, *args: str) -> tuple[int, str, str]:
+    """Execute a compiled heredoc in-process with isolated globals and argv."""
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    old_argv = sys.argv
+    sys.argv = [str(heredoc.path), *args]
+    returncode = 0
+    try:
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            exec(heredoc.code, {"__name__": "__main__", "__file__": str(heredoc.path)})  # noqa: S102
+    except SystemExit as exc:
+        if exc.code is None:
+            returncode = 0
+        elif isinstance(exc.code, int):
+            returncode = exc.code
+        else:
+            stderr_buf.write(f"{exc.code}\n")
+            returncode = 1
+    finally:
+        sys.argv = old_argv
+    return returncode, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
 @pytest.fixture(scope="module")
-def renderer(tmp_path_factory) -> Path:
+def renderer(tmp_path_factory) -> _CompiledHeredoc:
     """The renderer as the script actually runs it.
 
     EXTRACTED RATHER THAN REIMPLEMENTED. A copy of this logic in the test suite
@@ -55,24 +88,21 @@ def renderer(tmp_path_factory) -> Path:
     script = body[1].split("\nRENDER\n", 1)[0]
     out = tmp_path_factory.mktemp("renderer") / "render.py"
     out.write_text(script)
-    return out
+    return _CompiledHeredoc(path=out, code=compile(script, str(out), "exec"))
 
 
-def render(renderer: Path, repo: str, live: str, tmp_path: Path):
+def render(renderer: _CompiledHeredoc, repo: str, live: str, tmp_path: Path):
     """Run it. Returns (returncode, stdout+stderr, rendered text or None)."""
     repo_file = tmp_path / "repo.toml"
     live_file = tmp_path / "live.toml"
     out_file = tmp_path / "out.toml"
     repo_file.write_text(repo)
     live_file.write_text(live)
-    done = subprocess.run(
-        [sys.executable, str(renderer), str(repo_file), str(live_file), str(out_file)],
-        capture_output=True,
-        text=True,
-        check=False,
+    returncode, stdout, stderr = _run_heredoc(
+        renderer, str(repo_file), str(live_file), str(out_file)
     )
     rendered = out_file.read_text() if out_file.exists() else None
-    return done.returncode, done.stdout + done.stderr, rendered
+    return returncode, stdout + stderr, rendered
 
 
 LIVE = f"""[home]
@@ -307,7 +337,7 @@ def test_ports_and_home_port_defaults_are_byte_identical_when_absent_or_matching
 
 
 @pytest.fixture(scope="module")
-def bundle_extractor(tmp_path_factory) -> Path:
+def bundle_extractor(tmp_path_factory) -> _CompiledHeredoc:
     """The --client-bundle extractor as deploy-openwrt.sh actually runs it."""
     text = DEPLOY.read_text()
     body = text.split(
@@ -319,7 +349,15 @@ def bundle_extractor(tmp_path_factory) -> Path:
     script = body[1].split("\nBUNDLE\n", 1)[0]
     out = tmp_path_factory.mktemp("bundle_extractor") / "extract.py"
     out.write_text(script)
-    return out
+    return _CompiledHeredoc(path=out, code=compile(script, str(out), "exec"))
+
+
+def extract_bundle(
+    bundle_extractor: _CompiledHeredoc, bundle_file: Path, out_file: Path
+) -> tuple[int, str]:
+    """Run the extracted BUNDLE heredoc in-process and return (returncode, stdout+stderr)."""
+    returncode, stdout, stderr = _run_heredoc(bundle_extractor, str(bundle_file), str(out_file))
+    return returncode, stdout + stderr
 
 
 def test_invalid_identity_port_stops_the_deploy(renderer, tmp_path):
@@ -392,13 +430,8 @@ def test_client_bundle_extracts_home_identity_and_renders(bundle_extractor, rend
             }
         )
     )
-    ext = subprocess.run(
-        [sys.executable, str(bundle_extractor), str(bundle_file), str(extracted_file)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert ext.returncode == 0, ext.stdout + ext.stderr
+    ext_code, ext_out = extract_bundle(bundle_extractor, bundle_file, extracted_file)
+    assert ext_code == 0, ext_out
 
     code, output, rendered = render(
         renderer, LIVE_CONFIG_IN_REPO.read_text(), extracted_file.read_text(), tmp_path
@@ -416,14 +449,9 @@ def test_client_bundle_refuses_reserved_endpoint_and_missing_fields(
     bad_bundle = tmp_path / "missing.json"
     out_file = tmp_path / "out.toml"
     bad_bundle.write_text(json.dumps({"home": {"endpoint": "vpn.realhome.net"}}))
-    ext = subprocess.run(
-        [sys.executable, str(bundle_extractor), str(bad_bundle), str(out_file)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert ext.returncode != 0
-    assert "server_public_key" in (ext.stdout + ext.stderr)
+    ext_code, ext_out = extract_bundle(bundle_extractor, bad_bundle, out_file)
+    assert ext_code != 0
+    assert "server_public_key" in ext_out
 
     reserved_bundle = tmp_path / "reserved.json"
     reserved_toml = tmp_path / "reserved.toml"
@@ -432,19 +460,35 @@ def test_client_bundle_refuses_reserved_endpoint_and_missing_fields(
             {"home": {"endpoint": "vpn.example-home.invalid", "server_public_key": REAL_KEY}}
         )
     )
-    ext2 = subprocess.run(
-        [sys.executable, str(bundle_extractor), str(reserved_bundle), str(reserved_toml)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert ext2.returncode == 0, ext2.stdout + ext2.stderr
+    ext2_code, ext2_out = extract_bundle(bundle_extractor, reserved_bundle, reserved_toml)
+    assert ext2_code == 0, ext2_out
     code, output, _ = render(
         renderer, LIVE_CONFIG_IN_REPO.read_text(), reserved_toml.read_text(), tmp_path
     )
     assert code != 0
     assert "no real value to preserve" in output
     assert "NOTHING was sent" in output
+
+
+def test_renderer_subprocess_smoke(renderer, tmp_path):
+    """Explicit subprocess smoke test verifying the extracted RENDER CLI entry point."""
+    repo_file = tmp_path / "repo.toml"
+    live_file = tmp_path / "live.toml"
+    out_file = tmp_path / "out.toml"
+    repo_file.write_text(
+        f'[home]\nendpoint = "dns-e.example-home.invalid"\nserver_public_key = "{REAL_KEY}"\n'
+    )
+    live_file.write_text(LIVE)
+    done = subprocess.run(
+        [sys.executable, str(renderer.path), str(repo_file), str(live_file), str(out_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    rendered = out_file.read_text()
+    assert 'endpoint = "dns-e.realhome.net"' in rendered
+    assert "invalid" not in rendered
 
 
 def test_client_bundle_and_identity_flags_are_mutually_exclusive(tmp_path):
