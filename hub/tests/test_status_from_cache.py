@@ -484,31 +484,21 @@ def test_series_is_still_fetched_because_nothing_caches_it(router, hub_at):
 
 
 def test_series_keeps_the_since_cursor(router, hub_at):
-    """A regression guard, not a new behaviour.
-
-    #70 records the proxy as dropping `since`. It does not - the query string is
-    appended to the target - and this pins that, because an incremental client
-    silently refetching the whole hour is invisible until somebody measures it.
-    """
+    """Live proxy reads still forward the `since` cursor to the router."""
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
 
-    status, headers, body = _get(hostport, "/api/series?since=1754600000000")
+    status, headers, body = _get(hostport, "/api/series?since=1754600000000&live=1")
 
     assert status == 200
-    assert router.hits == ["/api/series?since=1754600000000"]
+    assert router.hits == ["/api/series?since=1754600000000&live=1"]
     payload = _json_body(body, headers)
     assert payload["since"] == "1754600000000"
     assert len(payload["points"]) == 1
 
 
 def test_the_routers_gzip_is_asked_for_and_passed_through(router, hub_at):
-    """urllib sends `Accept-Encoding: identity` unless told otherwise.
-
-    So the router's gzip was never requested and the body crossed the tailnet
-    uncompressed - the one hop that costs anything. This proves the header
-    reaches the router AND that what comes back is handed on intact.
-    """
+    """The hub always asks the router for gzip so the tailnet hop stays compressed."""
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
 
@@ -517,7 +507,7 @@ def test_the_routers_gzip_is_asked_for_and_passed_through(router, hub_at):
     )
 
     assert status == 200
-    assert router.accept_encodings == ["gzip, deflate"], (
+    assert router.accept_encodings == ["gzip"], (
         f"the router was offered {router.accept_encodings}"
     )
     lowered = {k.lower(): v for k, v in headers.items()}
@@ -528,20 +518,14 @@ def test_the_routers_gzip_is_asked_for_and_passed_through(router, hub_at):
 
 
 def test_a_client_that_cannot_gzip_gets_plain_json(router, hub_at):
-    """Nothing offered, nothing added.
-
-    urllib supplies `Accept-Encoding: identity` when the hub passes no header
-    of its own, which is the pre-#70 behaviour on every request and is exactly
-    right on this one: a client that did not offer gzip must not be handed a
-    gzip stream because the hop upstream could have used one.
-    """
+    """The hub still requests gzip from the router, then decompresses for plain clients."""
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
 
     status, headers, body = _get(hostport, "/api/series")
 
     assert status == 200
-    assert "gzip" not in (router.accept_encodings[0] or "")
+    assert "gzip" in (router.accept_encodings[0] or "").lower()
     lowered = {k.lower(): v for k, v in headers.items()}
     assert "content-encoding" not in lowered
     assert json.loads(body)["points"]

@@ -106,6 +106,12 @@ CLIENT_MAX = 256
 # dashboard and both apps read these paths without a token, so the answer cannot
 # be a login. A caller holding the report token is not limited (#392).
 LIVE_MIN_INTERVAL_S = 2.0
+# On-demand in-memory cache TTL for /api/series, keyed per router. Refreshed
+# only when a client asks for history (never polled in the background when
+# idle), and long enough to coalesce bursts of dashboard and mobile reads.
+SERIES_CACHE_TTL_S = 5.0
+# Upstream fetch timeout for /api/series over a slow bonded WAN link.
+SERIES_FETCH_TIMEOUT_S = 45
 # Largest /api/report body the hub will read. A ceiling rather than a guess: a
 # real report is a few hundred bytes, and Content-Length is attacker-controlled,
 # so the bound is what stops one request from tying up a thread and the memory
@@ -396,6 +402,217 @@ class PathHealthLog:
         """Nothing to drain or close: each line is written as it is taken."""
 
 
+def _parse_since_ms(request_path: str) -> int | None:
+    """Return integer `since` query parameter in ms, or None if absent/invalid."""
+    if "?" not in request_path:
+        return None
+    raw = (parse_qs(request_path.split("?", 1)[1]).get("since") or [None])[0]
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _extract_last_t(points: list[dict[str, Any]]) -> int | None:
+    """Return the timestamp of the newest point, or None if unavailable."""
+    for point in reversed(points):
+        t = point.get("t")
+        if isinstance(t, (int, float)) and not isinstance(t, bool):
+            return int(t)
+    return None
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _build_series_snapshot(doc: dict[str, Any], fetched_at: float) -> dict[str, Any]:
+    """Normalize a router /api/series payload into a cached snapshot."""
+    raw_points = doc.get("points")
+    if not isinstance(raw_points, list):
+        raw = json.dumps(doc).encode()
+        return {
+            "points": None,
+            "capacity": 0,
+            "downsampled": False,
+            "last_t": None,
+            "fetched_at": fetched_at,
+            "raw": raw,
+            "gz": gzip.compress(raw, mtime=0),
+        }
+    points = [p for p in raw_points if isinstance(p, dict)]
+    capacity = _positive_int(doc.get("capacity"))
+    downsampled = bool(doc.get("downsampled", False))
+    payload = {
+        "points": points,
+        "count": len(points),
+        "capacity": capacity if capacity is not None else len(points),
+        "downsampled": downsampled,
+    }
+    raw = json.dumps(payload).encode()
+    return {
+        "points": points,
+        "capacity": payload["capacity"],
+        "downsampled": downsampled,
+        "last_t": _extract_last_t(points),
+        "fetched_at": fetched_at,
+        "raw": raw,
+        "gz": gzip.compress(raw, mtime=0),
+    }
+
+
+def _merge_series_increment(
+    prior: dict[str, Any], inc_doc: dict[str, Any], fetched_at: float
+) -> dict[str, Any] | None:
+    """Merge an incremental `since=<last_t>` response into `prior`.
+
+    Returns None when a full fetch fallback is needed (empty stale window,
+    router restart / non-monotonic timestamp, or downsampled increment).
+    """
+    raw_inc = inc_doc.get("points")
+    if not isinstance(raw_inc, list) or prior["points"] is None:
+        return None
+    inc_points = [p for p in raw_inc if isinstance(p, dict)]
+    if not inc_points or bool(inc_doc.get("downsampled", False)):
+        return None
+    prior_last_t = prior["last_t"]
+    first_t = inc_points[0].get("t")
+    if (
+        prior_last_t is None
+        or not isinstance(first_t, (int, float))
+        or isinstance(first_t, bool)
+        or first_t <= prior_last_t
+    ):
+        return None
+    merged = list(prior["points"]) + inc_points
+    cap = _positive_int(inc_doc.get("capacity")) or prior["capacity"]
+    if isinstance(cap, int) and cap > 0 and len(merged) > cap:
+        merged = merged[-cap:]
+    return _build_series_snapshot(
+        {"points": merged, "capacity": cap, "downsampled": prior["downsampled"]},
+        fetched_at,
+    )
+
+
+def _fetch_router_series(url: str) -> dict[str, Any]:
+    """Fetch /api/series from one router, always requesting gzip over the WAN."""
+    # `url` is derived from config-validated status_url (http/https only).
+    req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip"})  # noqa: S310
+    with urllib.request.urlopen(req, timeout=SERIES_FETCH_TIMEOUT_S) as resp:  # noqa: S310
+        encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+        if encoding == "gzip":
+            try:
+                with gzip.GzipFile(fileobj=resp) as gz:
+                    doc = json.load(gz)
+            except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+                raise ValueError(f"corrupt gzip series body: {exc}") from exc
+        else:
+            doc = json.load(resp)
+    if not isinstance(doc, dict):
+        raise ValueError(f"series payload was {type(doc).__name__}, not an object")
+    return doc
+
+
+def _refresh_series_snapshot(
+    base_url: str, prior: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Fetch a fresh series snapshot, using incremental `since` when possible."""
+    if prior is not None and prior["last_t"] is not None:
+        inc_doc = _fetch_router_series(f"{base_url}?since={prior['last_t']}")
+        merged = _merge_series_increment(prior, inc_doc, time.monotonic())
+        if merged is not None:
+            return merged
+    full_doc = _fetch_router_series(base_url)
+    return _build_series_snapshot(full_doc, time.monotonic())
+
+
+class _SeriesFlight:
+    """In-flight upstream series fetch shared by concurrent waiters."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.status_code = 502
+        self.snapshot: dict[str, Any] | None = None
+        self.error_body = b'{"error":"router not answering"}'
+
+
+class SeriesCache:
+    """On-demand per-router series cache with single-flight coalescing.
+
+    Locks are never held across network I/O: the leader releases `_lock`
+    before opening the upstream socket and waiters release `_lock` before
+    waiting on the flight's event.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, Any]] = {}
+        self._in_flight: dict[str, _SeriesFlight] = {}
+
+    def _begin_lookup(
+        self, router_name: str
+    ) -> tuple[
+        dict[str, Any] | None,
+        _SeriesFlight | None,
+        dict[str, Any] | None,
+        bool,
+    ]:
+        with self._lock:
+            entry = self._entries.get(router_name)
+            if entry is not None and (
+                time.monotonic() - entry["fetched_at"] < SERIES_CACHE_TTL_S
+            ):
+                return entry, None, None, False
+            existing = self._in_flight.get(router_name)
+            if existing is not None:
+                return None, existing, None, False
+            flight = _SeriesFlight()
+            self._in_flight[router_name] = flight
+            return None, flight, entry, True
+
+    def _finish_flight(
+        self,
+        router_name: str,
+        flight: _SeriesFlight,
+        snapshot: dict[str, Any] | None,
+    ) -> None:
+        with self._lock:
+            if snapshot is not None:
+                self._entries[router_name] = snapshot
+                flight.status_code = 200
+                flight.snapshot = snapshot
+            else:
+                # Never serve stale series data after router failure.
+                self._entries.pop(router_name, None)
+                flight.status_code = 502
+                flight.snapshot = None
+            self._in_flight.pop(router_name, None)
+            flight.done.set()
+
+    def get_or_fetch(
+        self, router_name: str, base_url: str
+    ) -> tuple[int, dict[str, Any] | None, bytes]:
+        fresh, flight, prior, is_leader = self._begin_lookup(router_name)
+        if fresh is not None:
+            return 200, fresh, b""
+        assert flight is not None
+        if not is_leader:
+            flight.done.wait()
+            return flight.status_code, flight.snapshot, flight.error_body
+        snapshot: dict[str, Any] | None = None
+        try:
+            snapshot = _refresh_series_snapshot(base_url, prior)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            log.debug("series %s: %s", base_url, exc)
+        finally:
+            self._finish_flight(router_name, flight, snapshot)
+        return flight.status_code, flight.snapshot, flight.error_body
+
+
 class Registry:
     """Every node the hub knows about, and when it last spoke."""
 
@@ -405,6 +622,7 @@ class Registry:
         self._router_state: dict[str, dict] = {}
         self._clients: dict[str, dict] = {}
         self._live_at = float("-inf")
+        self.series_cache = SeriesCache()
 
     def live_wait_s(self) -> float:
         """Seconds to wait for a live fetch; 0 means go, and the slot is claimed."""
@@ -999,11 +1217,42 @@ def check_extra_headers(extra: dict[str, str] | None) -> dict[str, str]:
     return extra
 
 
+def _send_upstream_response(
+    handler: BaseHTTPRequestHandler, body: bytes, encoding: str
+) -> None:
+    """Send a proxied router body, decompressing gzip for non-gzip clients."""
+    enc = encoding.strip().lower()
+    wants_gzip = _accepts_gzip(handler.headers.get("Accept-Encoding"))
+    if enc == "gzip":
+        if wants_gzip:
+            return handler._send(
+                200,
+                body,
+                "application/json",
+                {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+        try:
+            plain = gzip.decompress(body)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            log.debug("proxy corrupt gzip: %s", exc)
+            return handler._send(
+                502, b'{"error":"router not answering"}', "application/json"
+            )
+        return handler._send(200, plain, "application/json")
+    if enc and enc != "identity":
+        return handler._send(
+            200,
+            body,
+            "application/json",
+            {"Content-Encoding": encoding.strip(), "Vary": "Accept-Encoding"},
+        )
+    return send_encoded(handler, 200, body, "application/json")
+
+
 def proxy_to_router(handler: BaseHTTPRequestHandler, primary: dict, path: str) -> None:
     """Fetch one path from the primary router and pass it straight back.
 
-    The only remaining live-fetch path: /api/series, which nothing caches, and
-    an explicit `?live=1`.
+    Used for explicit `?live=1` reads on /api/status and /api/series.
 
     MODULE LEVEL for the same reason traced_request is. Everything written
     inside make_handler's closure counts against make_handler's complexity, and
@@ -1023,37 +1272,17 @@ def proxy_to_router(handler: BaseHTTPRequestHandler, primary: dict, path: str) -
         # holding a cursor gets a few dozen bytes back; dropping it would
         # silently turn every incremental poll into a full fetch of the hour.
         target += "?" + handler.path.split("?", 1)[1]
-    # ACCEPT-ENCODING IS FORWARDED, and urllib will not do it for you: left
-    # alone it sends `Accept-Encoding: identity`, so the router's gzip (#43)
-    # was never asked for and the body crossed the tailnet uncompressed before
-    # Caddy re-compressed it at the edge (#61) - the one hop that is actually
-    # expensive was the one hop sending raw JSON. urllib does not decompress
-    # either, so whatever encoding comes back is handed to the client that
-    # asked for it, untouched.
-    headers = {}
-    offered = handler.headers.get("Accept-Encoding")
-    if offered:
-        headers["Accept-Encoding"] = offered
-    req = urllib.request.Request(target, headers=headers)
-    # A BARE /api/series IS 366 KB over a bonded link that is often a few
-    # Mbps, and a 6s timeout 502'd it on the first cutover attempt. Callers
-    # that pass `since` get a few dozen bytes and finish instantly; the long
-    # budget exists for the first fetch of a session and for anything that
-    # cannot use a cursor.
-    budget = 45 if path == "/api/series" else 10
+    # ALWAYS REQUEST GZIP UPSTREAM so router responses cross the metered
+    # tailnet compressed even when the client omitted Accept-Encoding. If the
+    # client does not advertise gzip, _send_upstream_response decompresses in
+    # hub memory before replying.
+    req = urllib.request.Request(target, headers={"Accept-Encoding": "gzip"})  # noqa: S310
+    budget = SERIES_FETCH_TIMEOUT_S if path == "/api/series" else 10
     try:
-        with urllib.request.urlopen(req, timeout=budget) as r:
+        with urllib.request.urlopen(req, timeout=budget) as r:  # noqa: S310
             body = r.read()
-            extra = {}
-            encoding = (r.headers.get("Content-Encoding") or "").strip()
-            if encoding and encoding.lower() != "identity":
-                extra["Content-Encoding"] = encoding
-                # Vary travels with it. A cache that stored the gzip response
-                # and served it to a client that asked for plain JSON hands
-                # back a gzip stream labelled application/json, which decodes
-                # as garbage.
-                extra["Vary"] = "Accept-Encoding"
-            return handler._send(200, body, "application/json", extra)
+            encoding = r.headers.get("Content-Encoding") or ""
+            return _send_upstream_response(handler, body, encoding)
     except (urllib.error.URLError, OSError) as exc:
         log.debug("proxy %s: %s", target, exc)
         return handler._send(
@@ -1173,6 +1402,64 @@ def send_encoded(
     handler._send(code, body, ctype, headers or None)
 
 
+def _series_response_bytes(
+    snapshot: dict[str, Any],
+    since_ms: int | None,
+    accept_encoding: str | None,
+) -> tuple[bytes, dict[str, str] | None]:
+    """Build HTTP body and optional encoding headers from a cached snapshot."""
+    wants_gz = _accepts_gzip(accept_encoding)
+    if since_ms is None or snapshot["points"] is None:
+        if wants_gz:
+            return snapshot["gz"], {
+                "Content-Encoding": "gzip",
+                "Vary": "Accept-Encoding",
+            }
+        return snapshot["raw"], None
+    pts = [
+        p
+        for p in snapshot["points"]
+        if isinstance(p.get("t"), (int, float))
+        and not isinstance(p.get("t"), bool)
+        and p["t"] > since_ms
+    ]
+    raw = json.dumps(
+        {
+            "points": pts,
+            "count": len(pts),
+            "capacity": snapshot["capacity"],
+            "downsampled": snapshot["downsampled"],
+        }
+    ).encode()
+    if wants_gz:
+        return gzip.compress(raw, mtime=0), {
+            "Content-Encoding": "gzip",
+            "Vary": "Accept-Encoding",
+        }
+    return raw, None
+
+
+def serve_cached_series(
+    handler: BaseHTTPRequestHandler, reg: Registry, primary: dict
+) -> None:
+    """Serve /api/series from the on-demand single-flight cache."""
+    status_url = primary.get("status_url", "")
+    if router_config_error(status_url):
+        return handler._send(
+            503, b'{"error":"invalid router configuration"}', "application/json"
+        )
+    resolved, _ = expand_env_refs(status_url)
+    base_url = resolved.rsplit("/api/", 1)[0] + "/api/series"
+    code, snapshot, err_body = reg.series_cache.get_or_fetch(primary["name"], base_url)
+    if code != 200 or snapshot is None:
+        return handler._send(code, err_body, "application/json")
+    since_ms = _parse_since_ms(handler.path)
+    body, extra = _series_response_bytes(
+        snapshot, since_ms, handler.headers.get("Accept-Encoding")
+    )
+    return handler._send(200, body, "application/json", extra)
+
+
 def serve_primary(
     handler: BaseHTTPRequestHandler, reg: Registry, routers: list[dict], path: str
 ) -> None:
@@ -1185,8 +1472,8 @@ def serve_primary(
     reachable" and nothing would say why.
 
     The primary router is the first one configured. /api/status is answered from
-    what the poller last got out of it; /api/series by fetching, because nothing
-    caches series.
+    what the poller last got out of it; /api/series is answered from the
+    on-demand single-flight cache unless `?live=1` is requested.
     """
     # Passed in, not hung off the server object - the first version read
     # self.server.routers, which never existed, and every proxied request died
@@ -1207,10 +1494,10 @@ def serve_primary(
     if path == "/api/status" and not wants_live_read(handler.path):
         code, body = cached_status(reg, primary["name"], status_max_age_s(len(routers)))
         return send_encoded(handler, code, body, "application/json")
-    # /api/series IS STILL PROXIED, and that is not an oversight: the poller does
-    # not collect series, so there is no snapshot to answer from. `?live=1` on
-    # /api/status lands here too, which is the deliberate escape hatch for a
-    # caller that needs a read taken now rather than one that says how old it is.
+    if path == "/api/series" and not wants_live_read(handler.path):
+        return serve_cached_series(handler, reg, primary)
+    # Explicit `?live=1` reads bypass caches and go live to the router behind
+    # the unauthenticated LIVE_MIN_INTERVAL_S gate (#392).
     if not report_authorised(handler):
         wait = reg.live_wait_s()
         if wait > 0:
