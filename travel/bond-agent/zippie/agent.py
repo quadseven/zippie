@@ -52,7 +52,7 @@ from zippie.models import (
     PolicyConfig,
 )
 from zippie.pairing import PairingRequests
-from zippie.route_tunnels import RouteTunnels
+from zippie.route_tunnels import PinResult, RouteTunnels, TunnelReady
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, UsageStore
 from zippie.leg_roster import DynamicChange, LegRoster
@@ -599,8 +599,8 @@ class BondAgent:
         )
         # Route-loss recovery renews are cooldown-guarded per interface so a
         # flapping upstream cannot turn into a DHCP renew storm.
-        self._renew_last: dict[str, float] = {}
         self._renew_cooldown_s = 30.0
+        self._renew_last: dict[str, float] = {}
         # The tick can escalate to a bounce. Its state is separate from the
         # monitor thread's renews.
         self._route_tunnels = RouteTunnels(self.config, heal_cooldown_s=self._renew_cooldown_s)
@@ -1372,21 +1372,32 @@ class BondAgent:
         return self._resolve_home_ip() or host
 
     def _ensure_path_tunnel(self, idx: int, path: PathRuntime, host: str) -> None:
-        self._route_tunnels.reconcile_leg(
+        ready = self._route_tunnels.ensure_leg(
             idx,
             path,
             host,
             wg_iface=self._wg_iface(path),
             conf_path=self._conf_path,
             tear_down=self._teardown_path,
-            pin_endpoint=self._pin_endpoint_route,
         )
+        if ready is not None:
+            self._pin_endpoint_route(ready.endpoint, ready.path, ready.index)
 
     def _pin_endpoint_route(self, host: str, path: PathRuntime, idx: int) -> None:
-        self._route_tunnels.pin_endpoint(host, path, idx)
+        pinned = self._route_tunnels.pin_endpoint(TunnelReady(host, path, idx))
+        if not pinned.pinned:
+            if pinned.gateway is None:
+                self._route_tunnels.heal_uplink(pinned)
+            else:
+                log.warning(
+                    "pin failed for %s on %s with gateway %s; link not pinnable",
+                    host,
+                    path.interface,
+                    pinned.gateway,
+                )
 
     def _heal_uplink(self, ifname: str) -> None:
-        self._route_tunnels.heal_uplink(ifname)
+        self._route_tunnels.heal_uplink(PinResult(ifname, False))
 
     @property
     def _heal_state(self) -> dict[str, dict]:

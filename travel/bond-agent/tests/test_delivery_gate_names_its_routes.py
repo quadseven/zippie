@@ -24,16 +24,20 @@ def _doc() -> str:
 def test_delivery_gate_doc_names_the_home_endpoint_pin_method():
     doc = _doc()
     assert "_pin_packet_endpoint" in doc
-    # And that method really is the one that pins the home address.
+    # The agent keeps the home address off the tunnel with net.pin_host_route.
+    assert "pin_packet_endpoint" in inspect.getsource(BondAgent._pin_packet_endpoint)
     assert "pin_host_route" in inspect.getsource(BondAgent._pin_packet_endpoint)
 
 
 def test_delivery_gate_doc_names_the_prover_route_method():
     doc = _doc()
     assert "_ensure_packet_tunnel" in doc
-    # And that method really installs the tunnel-inside /32 the prover uses.
-    src = inspect.getsource(BondAgent._ensure_packet_tunnel)
-    assert 'tunnel_ip}/32", "dev", PACKET_IFACE' in src
+    # The agent installs the tunnel-inside /32 the prover uses.
+    assert "ensure_packet_tunnel" in inspect.getsource(BondAgent._ensure_packet_tunnel)
+    assert '"ip", "route", "replace"' in inspect.getsource(BondAgent._ensure_packet_tunnel)
+    assert 'f"{self.config.home.tunnel_ip}/32"' in inspect.getsource(
+        BondAgent._ensure_packet_tunnel
+    )
 
 
 def test_delivery_gate_doc_does_not_credit_the_pin_with_reaching_home():

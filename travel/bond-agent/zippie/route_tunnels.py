@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -13,11 +14,29 @@ from zippie.models import AgentConfig, PathRuntime, PathState
 log = logging.getLogger("zippie.agent")
 
 
+@dataclass(frozen=True)
+class TunnelReady:
+    """A tunnel successfully reconciled and ready for endpoint pinning."""
+
+    endpoint: str
+    path: PathRuntime
+    index: int
+
+
+@dataclass(frozen=True)
+class PinResult:
+    """Outcome of pinning one tunnel to its uplink."""
+
+    interface: str | None
+    pinned: bool
+    gateway: str | None = None
+
+
 class RouteTunnelHost(Protocol):
     """Filesystem, WireGuard, routing, and recovery operations used by a tick."""
 
     def write_config(self, conf: Path, **settings: Any) -> None: ...
-    def bring_up(self, conf: Path, iface: str, *, address: str | None, mtu: int) -> None: ...
+    def bring_up(self, conf: Path, iface: str, *, address: str | None, mtu: int) -> bool: ...
     def config_exists(self, conf: Path) -> bool: ...
     def dry_run(self) -> bool: ...
     def bring_down(self, conf: Path, iface: str | None) -> None: ...
@@ -37,8 +56,8 @@ class NetRouteTunnelHost:
     def write_config(self, conf: Path, **settings: Any) -> None:
         net.write_wg_config(str(conf), **settings)
 
-    def bring_up(self, conf: Path, iface: str, *, address: str | None, mtu: int) -> None:
-        tunnel.bring_up_if_needed(conf, iface, address=address, mtu=mtu)
+    def bring_up(self, conf: Path, iface: str, *, address: str | None, mtu: int) -> bool:
+        return tunnel.bring_up_if_needed(conf, iface, address=address, mtu=mtu)
 
     def config_exists(self, conf: Path) -> bool:
         return conf.exists()
@@ -74,6 +93,68 @@ class NetRouteTunnelHost:
         net.netifd_bounce(iface)
 
 
+class MemoryRouteTunnelHost:
+    """In-memory lifecycle adapter with an ordered trace of host effects."""
+
+    def __init__(self, *, dry_run: bool = False) -> None:
+        self.is_dry_run = dry_run
+        self.now = 0.0
+        self.gateways: dict[str, str | None] = {}
+        self.pinnable_links: set[str] = set()
+        self.links_with_default: set[str] = set()
+        self.configs: set[Path] = set()
+        self.up_interfaces: set[str] = set()
+        self.trace: list[tuple] = []
+
+    def write_config(self, conf: Path, **settings: Any) -> None:
+        self.trace.append(("conf", conf.stem))
+        if not self.is_dry_run:
+            self.configs.add(conf)
+
+    def bring_up(self, conf: Path, iface: str, *, address: str | None, mtu: int) -> bool:
+        if not self.is_dry_run and iface not in self.up_interfaces:
+            self.up_interfaces.add(iface)
+            self.trace.append(("up", iface))
+            return True
+        return False
+
+    def config_exists(self, conf: Path) -> bool:
+        return conf in self.configs
+
+    def dry_run(self) -> bool:
+        return self.is_dry_run
+
+    def bring_down(self, conf: Path, iface: str | None) -> None:
+        self.trace.append(("down", iface))
+        if not self.is_dry_run and iface is not None:
+            self.up_interfaces.discard(iface)
+
+    def gateway(self, iface: str) -> str | None:
+        return self.gateways.get(iface)
+
+    def pin_table(self, table: int, iface: str, gateway: str | None) -> bool:
+        self.trace.append(("table", table, iface, gateway))
+        return iface in self.pinnable_links
+
+    def ensure_rule(self, mark: int, table: int) -> None:
+        self.trace.append(("rule", mark, table))
+
+    def resolve_endpoint(self, endpoint: str) -> None:
+        self.trace.append(("resolve", endpoint))
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def has_default(self, iface: str) -> bool:
+        return iface in self.links_with_default
+
+    def renew(self, iface: str) -> None:
+        self.trace.append(("renew", iface))
+
+    def bounce(self, iface: str) -> None:
+        self.trace.append(("bounce", iface))
+
+
 class RouteTunnels:
     """Own the route-mode tunnel lifecycle and the control tick's heal ladder."""
 
@@ -89,7 +170,7 @@ class RouteTunnels:
         self.host: RouteTunnelHost = NetRouteTunnelHost() if host is None else host
         self.heal_state: dict[str, dict] = {}
 
-    def reconcile_leg(
+    def ensure_leg(
         self,
         idx: int,
         path: PathRuntime,
@@ -98,8 +179,7 @@ class RouteTunnels:
         wg_iface: str,
         conf_path: Callable[[PathRuntime], Path],
         tear_down: Callable[[PathRuntime], None],
-        pin_endpoint: Callable[[str, PathRuntime, int], None],
-    ) -> None:
+    ) -> TunnelReady | None:
         # Give the leg a stable name even when it cannot be built this tick.
         path.wg_iface = wg_iface
         # Per-leg keys and addresses take priority over the legacy pair.
@@ -108,12 +188,12 @@ class RouteTunnels:
         if not private_key or not address:
             path.state = PathState.DOWN
             path.last_error = "missing per-path WireGuard key/address (re-import client bundle)"
-            return
+            return None
         if not path.interface:
             # The old tunnel would keep a socket on a link no longer owned.
             tear_down(path)
             path.state = PathState.DOWN
-            return
+            return None
 
         conf = conf_path(path)
         self._write_config(conf, idx, path, endpoint, private_key, address)
@@ -127,8 +207,8 @@ class RouteTunnels:
             path.last_error = str(exc)
             path.state = PathState.DOWN
             log.error("wg up failed for %s: %s", path.name, exc)
-            return
-        pin_endpoint(endpoint, path, idx)
+            return None
+        return TunnelReady(endpoint, path, idx)
 
     def _write_config(
         self, conf: Path, idx: int, path: PathRuntime, endpoint: str, private_key: str, address: str
@@ -150,10 +230,11 @@ class RouteTunnels:
             fwmark=self.config.fwmark_base + idx,
         )
 
-    def pin_endpoint(self, endpoint: str, path: PathRuntime, idx: int) -> None:
+    def pin_endpoint(self, ready: TunnelReady) -> PinResult:
         """Pin this leg's encrypted traffic to its own uplink by mark."""
+        endpoint, path, idx = ready.endpoint, ready.path, ready.index
         if not path.interface:
-            return
+            return PinResult(None, False)
         mark = self.config.fwmark_base + idx
         table = self.config.table_base + idx
         gateway = self.host.gateway(path.interface)
@@ -161,17 +242,21 @@ class RouteTunnels:
             path.last_error = (
                 f"no route in table {table} for {path.interface} (gateway {gateway or 'not found'})"
             )
-            if gateway is None:
-                self.heal_uplink(path.interface)
-            return
+            return PinResult(path.interface, False, gateway)
         self.host.ensure_rule(mark, table)
         try:
             self.host.resolve_endpoint(endpoint)
         except net.NetError as exc:
             path.last_error = str(exc)
+            log.error("endpoint resolve failed for %s on %s: %s", endpoint, path.interface, exc)
+            return PinResult(path.interface, False, gateway)
+        return PinResult(path.interface, True, gateway)
 
-    def heal_uplink(self, iface: str) -> None:
+    def heal_uplink(self, result: PinResult) -> None:
         """Try renew first, then bounce after cooldown if the route is still gone."""
+        iface = result.interface
+        if iface is None:
+            return
         now = self.host.monotonic()
         state = self.heal_state.setdefault(iface, {"stage": 0, "at": 0.0})
         if self.host.has_default(iface):
