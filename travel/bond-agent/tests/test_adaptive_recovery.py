@@ -278,3 +278,133 @@ class TestDerivedValues:
     def test_nack_ceiling_never_drops_below_nack_delay_ms_floor(self):
         ar, _ = _make(baseline_ms=10, nack_delay_ms=60)
         assert ar.nack_max_delay_ms() == 60
+
+
+class _NullSocket:
+    def sendto(self, data, _addr):
+        return len(data)
+
+    def setblocking(self, _flag):
+        pass
+
+    def setsockopt(self, *_a):
+        pass
+
+    def close(self):
+        pass
+
+    def fileno(self):
+        return -1
+
+    def getsockname(self):
+        return ("127.0.0.1", 0)
+
+
+class _NullSelector:
+    def register(self, *_a, **_k):
+        pass
+
+    def unregister(self, *_a, **_k):
+        pass
+
+    def close(self):
+        pass
+
+
+class TestTickGating:
+    def test_eval_due_and_explicit_now_skip_internal_clock_read(self):
+        calls = 0
+
+        def counting_clock() -> float:
+            nonlocal calls
+            calls += 1
+            return 1000.0
+
+        ar = AdaptiveRecovery(
+            baseline_deadline_ms=250,
+            hold_margin_ms=150,
+            nack_delay_ms=60,
+            _clock=counting_clock,
+        )
+        assert ar.eval_due(1000.0)
+        assert not ar.maybe_adapt(capped_total=0, abandoned_total=0, worst_rtt_ms=1.0, now=1000.0)
+        assert calls == 0
+        assert not ar.eval_due(1000.5)
+        assert ar.eval_due(1001.0)
+
+    def test_transport_tick_skips_link_rtt_scan_between_eval_intervals(self, monkeypatch):
+        from zippie.transport import LinkEndpoint, Transport
+
+        clock = _Clock()
+        tr = Transport(
+            local_bind=("127.0.0.1", 0),
+            socket_factory=lambda _dev, _bind: _NullSocket(),
+            selector_factory=_NullSelector,
+            _clock=clock,
+        )
+        for pid in (0, 1):
+            tr.add_link(LinkEndpoint(pid, f"leg{pid}", None, ("127.0.0.1", 51820 + pid)))
+            tr._link_rtt[pid] = 20.0 + pid * 10.0
+            tr._link_rx[pid] = clock()
+        tr.tick()  # primes first adaptive evaluation
+
+        scans = 0
+        real_worst = tr._worst_known_rtt_ms
+
+        def counted_worst(now=None):
+            nonlocal scans
+            scans += 1
+            return real_worst(now)
+
+        monkeypatch.setattr(tr, "_worst_known_rtt_ms", counted_worst)
+        for _ in range(10):
+            clock.advance(0.05)
+            tr.tick()
+        assert scans == 0
+
+        clock.advance(0.6)
+        tr.tick()
+        assert scans == 1
+        tr.close()
+
+    def test_transport_tick_widens_immediately_on_peer_rtt_without_link_rtt_scan(self, monkeypatch):
+        import struct
+
+        from zippie.datapath import FLAG_KEEPALIVE, Frame
+        from zippie.transport import LinkEndpoint, Transport
+
+        clock = _Clock()
+        tr = Transport(
+            local_bind=("127.0.0.1", 0),
+            socket_factory=lambda _dev, _bind: _NullSocket(),
+            selector_factory=_NullSelector,
+            _clock=clock,
+        )
+        for pid in (0, 1):
+            tr.add_link(LinkEndpoint(pid, f"leg{pid}", None, ("127.0.0.1", 51820 + pid)))
+            tr._link_rtt[pid] = 20.0
+            tr._link_rx[pid] = clock()
+        tr.tick()  # primes first adaptive evaluation
+
+        scans = 0
+        real_worst = tr._worst_known_rtt_ms
+
+        def counted_worst(now=None):
+            nonlocal scans
+            scans += 1
+            return real_worst(now)
+
+        monkeypatch.setattr(tr, "_worst_known_rtt_ms", counted_worst)
+        clock.advance(0.1)
+        tr._answer_control(
+            Frame(seq=1, path_id=0, payload=struct.pack("!H", 10), flags=FLAG_KEEPALIVE),
+            path_id=0,
+        )
+        tr._answer_control(
+            Frame(seq=2, path_id=1, payload=struct.pack("!H", 260), flags=FLAG_KEEPALIVE),
+            path_id=1,
+        )
+        tr.tick()
+        assert tr._adaptive.deadline_ms == 450
+        assert scans == 0
+        tr.close()

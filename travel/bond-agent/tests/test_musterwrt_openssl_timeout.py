@@ -57,7 +57,7 @@ def hung_openssl(tmp_path, monkeypatch):
     # holding the captured pipes open after the timeout fires.
     _stand_in_openssl(tmp_path, "exec sleep 30")
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
-    monkeypatch.setattr(musterwrt, "_OPENSSL_TIMEOUT_S", 0.5, raising=False)
+    monkeypatch.setattr(musterwrt, "_OPENSSL_TIMEOUT_S", 0.05, raising=False)
 
 
 def test_a_hung_openssl_step_is_bounded_and_reported_unreachable(hung_openssl):

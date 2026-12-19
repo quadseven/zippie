@@ -51,56 +51,49 @@ wipe? Use [docs/rebuild-from-clean-openwrt.md](../../docs/rebuild-from-clean-ope
 pinned image, first-boot script, deploy, and a repeatable proof. The steps below
 describe the vendor firmware this directory was first written against.
 
-### 1. Enable SSH, then install packages
+### 1. Enable SSH and install your SSH key
 
-This exact set was installed and verified on the live device 2026-07-27
-(~2.9 MB of downloads, ~10 MB on `/overlay`):
+All provisioning scripts (`scripts/install-runtime.sh`, `scripts/deploy-openwrt.sh`,
+and `scripts/openwrt-first-boot.sh`) connect with `ssh -o BatchMode=yes` (key
+authentication only, no interactive password prompt). Before running them,
+enable SSH in the GL.iNet admin UI and copy your SSH public key into
+`/etc/dropbear/authorized_keys` on the router:
 
 ```sh
-opkg update
-opkg install python3-light python3-logging python3-urllib python3-email python3-codecs python3-openssl python3-pynacl
-# wireguard-tools + kmod-wireguard are ALREADY present on GL 4.8.1 - check first
-opkg list-installed | grep -E 'wireguard|iwinfo|ip-full'
+# Install your SSH public key (enter the router's root password once):
+ssh root@<router> 'mkdir -p /etc/dropbear && cat >> /etc/dropbear/authorized_keys && chmod 600 /etc/dropbear/authorized_keys' < ~/.ssh/id_ed25519.pub
+
+# Verify non-interactive key login works:
+ssh -o BatchMode=yes root@<router> true
 ```
 
-See `travel/gl-mt3000/packages.list` for the full single-source-of-truth package
-list read by both `scripts/openwrt-first-boot.sh` and `scripts/deploy-openwrt.sh`.
+### 1b. Install the pinned Python runtime
 
-Package notes, each learned by hitting it:
+GL 4.8.1 is built on OpenWrt 21.02, which ships no Python by default and whose
+frozen package feed only offers end-of-life Python 3.9. Do **not** install
+`python3-*` from `opkg` or vendor `tomli` by hand. Instead, install the pinned
+standalone CPython 3.13 runtime (which includes stdlib `tomllib` and PyNaCl)
+from your workstation:
 
-- `python3-light`, not full `python3`. But light alone is not enough:
-  - `python3-logging`, `python3-urllib` - the agent imports both.
-  - `python3-email` - `http.server` (the dashboard) pulls it in.
-  - `python3-codecs` - **not optional.** Without it the dashboard dies with
-    `LookupError: unknown encoding: idna` inside `socket.getfqdn()`. Easy to
-    miss because the agent gets all the way to starting up first.
-  - `python3-openssl` - **not optional.** Stock OpenWrt Python omits `_ssl`,
-    so the agent fails to import without it.
-  - `python3-pynacl` - required for cryptographic signing and key operations.
-- `wireguard-tools` and `kmod-wireguard` ship with GL 4.8.1 already; so does
-  `iwinfo`. Check before spending cellular data on them.
+```sh
+# from the repo root
+scripts/install-runtime.sh <router>
+```
+
+See [Python on the vendor firmware: the pinned runtime](#python-on-the-vendor-firmware-the-pinned-runtime)
+below for what `scripts/install-runtime.sh` verifies and swaps into `/opt/python`.
+`scripts/deploy-openwrt.sh` skips feed `python3-*` packages once `/opt/python` is
+present, while still reading `travel/gl-mt3000/packages.list` as the
+single-source-of-truth package list for base tools.
+
+Base tool notes on GL 4.8.1:
+
+- `wireguard-tools`, `kmod-wireguard`, and `iwinfo` already ship with GL 4.8.1.
+  Check with `opkg list-installed | grep -E 'wireguard|iwinfo|ip-full'`.
 - `iwinfo` is what the agent reads SSIDs with. There is **no `iwgetid`, no
-  `iw`, and no `nmcli`** on this platform - see the SSID note below.
-- **No NetworkManager.** OpenWrt has no `nmcli`; Wi-Fi lives in UCI. The agent
-  detects this and uses its UCI backend (`zippie/wifi_uci.py`). Before that
-  backend existed, SSID auto-join silently did nothing on this hardware while
-  the agent still reported healthy.
-
-### 1b. Python is 3.9, and that is not a choice
-
-GL 4.8.1 is built on OpenWrt 21.02, which ships **Python 3.9.15** - EOL since
-October 2025. The feed has no newer build, and packages are ABI-matched to that
-toolchain, so 3.11+ is not available without GL rebasing their firmware.
-
-The agent therefore targets **>=3.9** (`pyproject.toml`), not 3.11. The only
-real 3.11 dependency was stdlib `tomllib`; `config.py` already falls back to
-`tomli`, which is NOT packaged for OpenWrt. Vendor the pure-Python files:
-
-```sh
-# on your laptop - ship ONLY the .py files, never the compiled .so wheels
-uv pip install --target /tmp/tv tomli
-tar czf - -C /tmp/tv tomli/*.py | ssh root@<router> 'tar xzf - -C /opt/zippie-agent'
-```
+  `iw`, and no `nmcli`** on this platform.
+- **No NetworkManager.** OpenWrt has no `nmcli`; Wi-Fi lives in UCI (`zippie/wifi_uci.py`
+  on stock OpenWrt, or GL's repeater UI on vendor firmware — see below).
 
 ### 2. Create the station network
 
@@ -117,16 +110,37 @@ uci commit network
 
 **Use the script. Do not copy files by hand.**
 
+On a fresh router (no live `/etc/zippie/zippie.toml` yet), supply the home
+server's identity so `deploy-openwrt.sh` can replace the scrubbed
+`server_public_key` and `endpoint` placeholders in `travel/gl-mt3000/zippie.toml`.
+You can either pass `--client-bundle ~/client.json` directly (if you do not need
+`lan_endpoints` or custom ports), or write a small `~/identity.toml`:
+
+```toml
+# ~/identity.toml (replace placeholders with your real home server values)
+[home]
+endpoint = "vpn.your-home-domain.net"
+server_public_key = "<your-home-server-public-key>"
+# Optional: omit if you do not need home-LAN shortcut routing or custom ports
+# lan_endpoints = [{ network = "<home-lan-cidr>", address = "<home-lan-ip>", port = 51931 }]
+# ports = [51820, 51821, 51822, 51823]
+#
+# [policy]
+# home_port = 51820
+```
+
 ```sh
 # from the repo root
-# Fresh router (no live /etc/zippie/zippie.toml yet): pass --identity FILE so
-# deploy-openwrt.sh can replace the scrubbed server_public_key and endpoint
-# placeholders in travel/gl-mt3000/zippie.toml:
+# Fresh router (option A): extract home.endpoint and home.server_public_key from client.json
+scripts/deploy-openwrt.sh <router> --client-bundle ~/client.json --dry-run
+scripts/deploy-openwrt.sh <router> --client-bundle ~/client.json
+
+# Fresh router (option B): supply ~/identity.toml (supports optional lan_endpoints and ports)
 scripts/deploy-openwrt.sh <router> --identity ~/identity.toml --dry-run
 scripts/deploy-openwrt.sh <router> --identity ~/identity.toml
 
 # Existing router that already has a live /etc/zippie/zippie.toml: omit
-# --identity so the deploy preserves the router's live identity values:
+# --identity and --client-bundle so the deploy preserves the router's live identity values:
 scripts/deploy-openwrt.sh <router> --dry-run   # what would change
 scripts/deploy-openwrt.sh <router>             # deploy, then prove it
 ```
@@ -190,8 +204,8 @@ This is what drifted. It verifies nothing, records nothing, and leaves no way
 to tell afterwards what is running.
 </details>
 
-There is no `pip` in `python3-light`, and none is needed - the agent is stdlib
-only, so run it straight off `PYTHONPATH`:
+No package manager is needed on the router - the agent runs directly off
+`PYTHONPATH` using the pinned runtime's stdlib and PyNaCl:
 
 ```sh
 ssh root@<router> 'PYTHONPATH=/opt/zippie-agent python3 -m zippie.cli status'
@@ -296,6 +310,12 @@ ssh root@<router> 'zippie status'
 
 See [docs/laptop-bonding-guide.md](../../docs/laptop-bonding-guide.md) for the
 complete zero-to-verified laptop onboarding flow.
+
+## Python on the vendor firmware: the pinned runtime
+
+The vendor's current firmware ships no Python, and its frozen package feed only offers an end-of-life interpreter. `scripts/install-runtime.sh <host>` installs a standalone CPython 3.13 for aarch64 musl under `/opt/python`, with PyNaCl from pinned wheels, and points `/usr/bin/python3` at it. Every input and its sha256 are in `runtime.lock`; bump a line there and re-run. The script stages the build in a root-only directory beside `/opt/python` and, before it swaps anything, runs a check on the router: the agent's imports, PyNaCl encryption, an HTTPS request, and an import of every remaining compiled module, so a prune that removes a library something still links fails the install. A re-run on a current router changes nothing. The script prints the pruned size on its `size:` line (35M for the current lock), and the check runs on the firmware's older musl 1.1.
+
+`scripts/deploy-openwrt.sh` skips the feed's `python3-*` packages once the pinned runtime is in place. Stock OpenWrt keeps using its own feed's Python.
 
 ## Who owns the WANs: mwan3 or the agent?
 

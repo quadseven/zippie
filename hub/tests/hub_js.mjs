@@ -58,8 +58,10 @@ function matchesSelector(el, sel) {
 function makeEl(tag) {
   const el = {
     tagName: tag, className: '', title: '', textContent: '',
-    dataset: {}, parentNode: null, tabIndex: undefined,
+    dataset: {}, _attrs: {}, parentNode: null, tabIndex: undefined,
     children: [], _l: {}, _open: false, _focusOpts: null,
+    setAttribute(name, value) { this._attrs[name] = String(value); },
+    getAttribute(name) { return name in this._attrs ? this._attrs[name] : null; },
     contains(target) {
       return this === target || this.children.some((c) => c.contains(target));
     },
@@ -432,8 +434,44 @@ async function checkHubOutageAndRecovery() {
   check('hub recovery clears assertive region', assertiveWrites.slice(), ['']);
 }
 
+function checkLegTickAccessibility() {
+  render([
+    node('router-a', {
+      legs: [
+        { name: 'eth0', label: 'Starlink', effective_weight: 5, state: 'up', in_bond: true },
+        { name: 'wlan0', label: 'Hotel Wi-Fi', effective_weight: 2, state: 'degraded', in_bond: true },
+        { name: 'wwan0', label: 'LTE', effective_weight: 0, state: 'down', in_bond: false },
+        { name: 'usb0', label: 'Backup', effective_weight: 3, state: 'up', in_bond: false },
+      ],
+    }),
+    node('router-empty', { legs: [] }),
+  ]);
+
+  const legsA = summaryFor('router-a').querySelector('.legs');
+  check('legs container exposes role="group"', legsA.getAttribute('role'), 'group');
+  check('legs container summarizes all leg states in aria-label',
+        legsA.getAttribute('aria-label'),
+        '4 legs: 1 carrying, 1 degraded, 1 down, 1 inactive');
+
+  const ticks = legsA.children;
+  check('tick classes match all four states',
+        ticks.map((t) => t.className),
+        ['tick carrying', 'tick degraded', 'tick down', 'tick']);
+  check('ticks do not rely on title attribute',
+        ticks.map((t) => t.title),
+        ['', '', '', '']);
+  check('each tick exposes a visually hidden leg summary',
+        ticks.map((t) => t.querySelector('.sr-only')?.textContent),
+        ['Starlink: carrying', 'Hotel Wi-Fi: degraded', 'LTE: down', 'Backup: inactive']);
+
+  const legsEmpty = summaryFor('router-empty').querySelector('.legs');
+  check('empty legs container uses "No legs" aria-label',
+        legsEmpty.getAttribute('aria-label'), 'No legs');
+}
+
 await checkHubLiveTransitions();
 await checkHubOutageAndRecovery();
+checkLegTickAccessibility();
 
 for (const r of results) {
   console.log(`${r.ok ? 'pass' : 'FAIL'}  ${r.name}`

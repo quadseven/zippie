@@ -1,6 +1,9 @@
 package app.zippie.companion
 
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * A hard ceiling on how much cellular the relay may spend.
@@ -63,62 +66,166 @@ sealed class BudgetVerdict {
  * into it, and a lost increment is a byte that was spent and not counted.
  */
 class BudgetLedger private constructor(
-    var budget: DataBudget,
+    @Volatile var budget: DataBudget,
     dayUsed: Long,
     monthUsed: Long,
     dayStamp: Int,
     monthStamp: Int,
+    dayStartMs: Long,
+    nextDayBoundaryMs: Long,
+    monthStartMs: Long,
+    nextMonthBoundaryMs: Long,
+    cachedZone: ZoneId?,
 ) {
-    var dayUsed: Long = dayUsed
-        private set
-    var monthUsed: Long = monthUsed
-        private set
+    private val dayUsedAtomic = AtomicLong(dayUsed)
+    private val monthUsedAtomic = AtomicLong(monthUsed)
+
+    val dayUsed: Long
+        get() = dayUsedAtomic.get()
+
+    val monthUsed: Long
+        get() = monthUsedAtomic.get()
 
     /**
      * Which day and month the counters belong to, as a comparable stamp rather
      * than a timer. A timer would have to survive the process being killed,
      * which on a phone it will not; a date comparison survives anything.
      */
+    @Volatile
     var dayStamp: Int = dayStamp
         private set
+
+    @Volatile
     var monthStamp: Int = monthStamp
         private set
 
-    constructor(budget: DataBudget = DataBudget.unlimited, today: LocalDate = LocalDate.now()) :
-        this(budget, 0, 0, dayIndex(today), monthIndex(today))
+    @Volatile
+    private var dayStartMs: Long = dayStartMs
 
-    /** Rolls the day and month counters if the calendar has moved on.
-     *  Idempotent, and safe to call on every datagram. */
+    @Volatile
+    private var nextDayBoundaryMs: Long = nextDayBoundaryMs
+
+    @Volatile
+    private var monthStartMs: Long = monthStartMs
+
+    @Volatile
+    private var nextMonthBoundaryMs: Long = nextMonthBoundaryMs
+
+    @Volatile
+    private var cachedZone: ZoneId? = cachedZone
+
+    constructor(budget: DataBudget = DataBudget.unlimited, today: LocalDate = LocalDate.now()) :
+        this(
+            budget = budget,
+            dayUsed = 0L,
+            monthUsed = 0L,
+            dayStamp = dayIndex(today),
+            monthStamp = monthIndex(today),
+            dayStartMs = dayStartMillis(today, ZoneId.systemDefault()),
+            nextDayBoundaryMs = dayStartMillis(today.plusDays(1), ZoneId.systemDefault()),
+            monthStartMs = dayStartMillis(today.withDayOfMonth(1), ZoneId.systemDefault()),
+            nextMonthBoundaryMs = dayStartMillis(today.withDayOfMonth(1).plusMonths(1), ZoneId.systemDefault()),
+            cachedZone = ZoneId.systemDefault(),
+        )
+
+    private fun isWithinCachedBounds(nowMs: Long, zone: ZoneId): Boolean =
+        cachedZone == zone &&
+            nowMs >= dayStartMs && nowMs < nextDayBoundaryMs &&
+            nowMs >= monthStartMs && nowMs < nextMonthBoundaryMs
+
     @Synchronized
-    fun rollover(today: LocalDate = LocalDate.now()) {
+    private fun rolloverAtLocked(nowMs: Long, zone: ZoneId) {
+        if (isWithinCachedBounds(nowMs, zone)) return
+        val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        applyRolloverLocked(today, zone)
+    }
+
+    private fun applyRolloverLocked(today: LocalDate, zone: ZoneId) {
         val d = dayIndex(today)
         val m = monthIndex(today)
         if (d != dayStamp) {
-            dayUsed = 0
+            dayUsedAtomic.set(0L)
             dayStamp = d
         }
         if (m != monthStamp) {
-            monthUsed = 0
+            monthUsedAtomic.set(0L)
             monthStamp = m
         }
+        dayStartMs = dayStartMillis(today, zone)
+        nextDayBoundaryMs = dayStartMillis(today.plusDays(1), zone)
+        monthStartMs = dayStartMillis(today.withDayOfMonth(1), zone)
+        nextMonthBoundaryMs = dayStartMillis(today.withDayOfMonth(1).plusMonths(1), zone)
+        cachedZone = zone
     }
 
-    @Synchronized
-    fun record(bytes: Long, today: LocalDate = LocalDate.now()) {
-        if (bytes <= 0) return
-        rollover(today)
-        dayUsed = saturatingAdd(dayUsed, bytes)
-        monthUsed = saturatingAdd(monthUsed, bytes)
-    }
-
-    @Synchronized
-    fun verdict(today: LocalDate = LocalDate.now()): BudgetVerdict {
-        rollover(today)
-        if (budget.monthlyBytes > 0 && monthUsed >= budget.monthlyBytes) {
-            return BudgetVerdict.MonthlyExhausted(monthUsed, budget.monthlyBytes)
+    /** Rolls the day and month counters if the calendar has moved on.
+     *  Lock-free when within the cached day/month epoch-ms window. */
+    fun rollover() {
+        val nowMs = System.currentTimeMillis()
+        val zone = ZoneId.systemDefault()
+        if (!isWithinCachedBounds(nowMs, zone)) {
+            rolloverAtLocked(nowMs, zone)
         }
-        if (budget.dailyBytes > 0 && dayUsed >= budget.dailyBytes) {
-            return BudgetVerdict.DailyExhausted(dayUsed, budget.dailyBytes)
+    }
+
+    /** Explicit-date rollover overload for deterministic tests and callers. */
+    @Synchronized
+    fun rollover(today: LocalDate) {
+        applyRolloverLocked(today, ZoneId.systemDefault())
+    }
+
+    fun record(bytes: Long) {
+        recordAt(bytes, System.currentTimeMillis(), ZoneId.systemDefault())
+    }
+
+    internal fun recordAt(bytes: Long, nowMs: Long, zone: ZoneId = ZoneId.systemDefault()) {
+        if (bytes <= 0L) return
+        if (!isWithinCachedBounds(nowMs, zone)) {
+            rolloverAtLocked(nowMs, zone)
+        }
+        saturatingAddAtomic(dayUsedAtomic, bytes)
+        saturatingAddAtomic(monthUsedAtomic, bytes)
+    }
+
+    @Synchronized
+    fun record(bytes: Long, today: LocalDate) {
+        if (bytes <= 0L) return
+        applyRolloverLocked(today, ZoneId.systemDefault())
+        saturatingAddAtomic(dayUsedAtomic, bytes)
+        saturatingAddAtomic(monthUsedAtomic, bytes)
+    }
+
+    fun verdict(): BudgetVerdict {
+        val currentBudget = budget
+        if (!currentBudget.isConfigured) return BudgetVerdict.Allowed
+        return verdictAt(System.currentTimeMillis(), ZoneId.systemDefault())
+    }
+
+    internal fun verdictAt(nowMs: Long, zone: ZoneId = ZoneId.systemDefault()): BudgetVerdict {
+        val currentBudget = budget
+        if (!currentBudget.isConfigured) return BudgetVerdict.Allowed
+        if (!isWithinCachedBounds(nowMs, zone)) {
+            rolloverAtLocked(nowMs, zone)
+        }
+        return evaluateCounters(currentBudget)
+    }
+
+    @Synchronized
+    fun verdict(today: LocalDate): BudgetVerdict {
+        val currentBudget = budget
+        if (!currentBudget.isConfigured) return BudgetVerdict.Allowed
+        applyRolloverLocked(today, ZoneId.systemDefault())
+        return evaluateCounters(currentBudget)
+    }
+
+    private fun evaluateCounters(currentBudget: DataBudget): BudgetVerdict {
+        val currentMonth = monthUsedAtomic.get()
+        if (currentBudget.monthlyBytes > 0L && currentMonth >= currentBudget.monthlyBytes) {
+            return BudgetVerdict.MonthlyExhausted(currentMonth, currentBudget.monthlyBytes)
+        }
+        val currentDay = dayUsedAtomic.get()
+        if (currentBudget.dailyBytes > 0L && currentDay >= currentBudget.dailyBytes) {
+            return BudgetVerdict.DailyExhausted(currentDay, currentBudget.dailyBytes)
         }
         return BudgetVerdict.Allowed
     }
@@ -133,11 +240,25 @@ class BudgetLedger private constructor(
             monthUsed: Long,
             dayStamp: Int,
             monthStamp: Int,
-        ) = BudgetLedger(budget, dayUsed, monthUsed, dayStamp, monthStamp)
+        ) = BudgetLedger(
+            budget = budget,
+            dayUsed = dayUsed,
+            monthUsed = monthUsed,
+            dayStamp = dayStamp,
+            monthStamp = monthStamp,
+            dayStartMs = 0L,
+            nextDayBoundaryMs = 0L,
+            monthStartMs = 0L,
+            nextMonthBoundaryMs = 0L,
+            cachedZone = null,
+        )
 
         fun dayIndex(d: LocalDate): Int = d.toEpochDay().toInt()
 
         fun monthIndex(d: LocalDate): Int = d.year * 12 + d.monthValue
+
+        private fun dayStartMillis(d: LocalDate, zone: ZoneId): Long =
+            d.atStartOfDay(zone).toInstant().toEpochMilli()
 
         /**
          * Saturating rather than wrapping. Wrapping past Long.MAX_VALUE would
@@ -147,6 +268,14 @@ class BudgetLedger private constructor(
         private fun saturatingAdd(a: Long, b: Long): Long {
             val sum = a + b
             return if (sum < a) Long.MAX_VALUE else sum
+        }
+
+        private fun saturatingAddAtomic(target: AtomicLong, delta: Long): Long {
+            while (true) {
+                val current = target.get()
+                val next = saturatingAdd(current, delta)
+                if (target.compareAndSet(current, next)) return next
+            }
         }
     }
 }

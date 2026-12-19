@@ -458,8 +458,11 @@ def test_loop_once_steady_state_subprocess_counts(tmp_path):
 
     assert wg_writes == 0
     assert ["iwinfo", "eth0", "info"] not in calls
-    # One iwinfo from list_links (wifi_ssid) + one shared between auto_label and auto_cost_class.
-    assert calls.count(["iwinfo", "apclix0", "info"]) == 2
+    # Single iwinfo call shared across deferred bound-SSID lookup, auto_label, and auto_cost_class.
+    assert calls.count(["iwinfo", "apclix0", "info"]) == 1
+    assert ag.paths[1].ssid == "HouseAP"
+    assert ag.paths[1].auto_label == "Wi-Fi Repeater - HouseAP"
+    assert ag.paths[1].auto_cost_class is CostClass.FREE
     assert calls.count(["ip", "-j", "route", "show", "default"]) == 1
     assert not [c for c in calls if c[0] == "tc"]
     assert not [c for c in calls if c[:3] == ["ip", "route", "replace"]]
@@ -590,3 +593,355 @@ def test_update_bond_shaper_rate_skips_tc_when_steady_and_retries_when_cake_miss
     ag._update_bond_shaper_rate()
     assert cake_checks == 2
     assert len(applies) == 1
+
+
+# ----------------------------------------- deferred SSID & per-tick iwinfo
+_UNASSOC_BSSID = "00:00:00:00:00:00"  # leak-guard-allow: unassociated AP sentinel MAC
+_GL_MT3000_IP_ADDR_JSON = json.dumps(
+    [
+        {
+            "ifname": "eth0",
+            "operstate": "UP",
+            "addr_info": [{"family": "inet", "local": "192.0.2.10"}],
+        },
+        {
+            "ifname": "ra0",
+            "operstate": "UP",
+            "addr_info": [],
+        },
+        {
+            "ifname": "rax0",
+            "operstate": "UP",
+            "addr_info": [],
+        },
+        {
+            "ifname": "apcli0",
+            "operstate": "DOWN",
+            "addr_info": [],
+        },
+        {
+            "ifname": "apclix0",
+            "operstate": "UP",
+            "addr_info": [{"family": "inet", "local": "198.51.100.20"}],
+        },
+    ]
+)
+_GL_MT3000_WIRELESS_IFACES = frozenset({"ra0", "rax0", "apcli0", "apclix0"})
+
+
+def _gl_mt3000_isdir(orig_isdir):
+    def fake_isdir(p):
+        text = str(p)
+        for iface in _GL_MT3000_WIRELESS_IFACES:
+            if text == f"/sys/class/net/{iface}/wireless":
+                return True
+        if text == "/sys/class/net/eth0/wireless":
+            return False
+        return orig_isdir(p)
+
+    return fake_isdir
+
+
+def _gl_mt3000_run_response(
+    args: list[str], *, apclix0_ssid: str = "HouseAP"
+) -> subprocess.CompletedProcess[str]:
+    if args[:3] == ["ip", "-j", "addr"]:
+        return subprocess.CompletedProcess(args, 0, _GL_MT3000_IP_ADDR_JSON, "")
+    if args[:1] == ["iwinfo"] and len(args) >= 2 and args[1] == "apclix0":
+        out = (
+            f'apclix0   ESSID: "{apclix0_ssid}"\n'
+            f"          Mode: Client\n"
+            f"          Access Point: {AP_BSSID}\n"
+        )
+        return subprocess.CompletedProcess(args, 0, out, "")
+    return _steady_state_run_response(args)
+
+
+def test_loop_once_gl_mt3000_skips_ap_radios_and_unassociated_station(tmp_path):
+    ag, tr = _make_packet_agent(tmp_path)
+    (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+    calls: list[list[str]] = []
+
+    def fake_run(args, check=True, timeout=10, **kw):
+        calls.append(list(args))
+        return _gl_mt3000_run_response(list(args))
+
+    with (
+        mock.patch.object(net, "run", side_effect=fake_run),
+        mock.patch.object(net, "run_or_dry", side_effect=fake_run),
+        mock.patch.object(net, "which", side_effect=_steady_state_which),
+        mock.patch.object(net, "dry_run", return_value=False),
+        mock.patch.object(net, "link_is_up", return_value=True),
+        mock.patch.object(net, "write_wg_config"),
+        mock.patch.object(wifi_uci, "uci_available", return_value=True),
+        mock.patch.object(os.path, "isdir", side_effect=_gl_mt3000_isdir(os.path.isdir)),
+        mock.patch.object(Path, "exists", _steady_state_path_exists(Path.exists)),
+        mock.patch.object(ag._isp_name_resolver, "update", return_value={}),
+        mock.patch.object(ag, "sample_counters"),
+        mock.patch.object(ag, "_sync_bootstrap_probe"),
+        mock.patch.object(ag, "_sync_idle_cadence"),
+    ):
+        for _ in range(3):
+            tr.reassembler.stats.delivered += 20
+            tr.reassembler.stats.delivered_bytes += 50_000
+            ag.loop_once()
+
+        calls.clear()
+        tr.reassembler.stats.delivered += 20
+        tr.reassembler.stats.delivered_bytes += 50_000
+        ag.loop_once()
+
+    # Exactly 3 subprocesses total: ip -j addr, ip -j route show default, iwinfo apclix0 info.
+    assert calls == [
+        ["ip", "-j", "addr"],
+        ["ip", "-j", "route", "show", "default"],
+        ["iwinfo", "apclix0", "info"],
+    ]
+    assert ag.paths[1].ssid == "HouseAP"
+    assert ag.paths[1].auto_label == "Wi-Fi Repeater - HouseAP"
+    assert ag.paths[1].auto_cost_class is CostClass.FREE
+
+
+def test_wifi_ssid_no_fallthrough_for_iwinfo_and_iw_while_iwgetid_falls_through(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run_iwinfo(args, check=False, timeout=20, **kw):
+        calls.append(list(args))
+        if args[0] == "iwinfo":
+            out = (
+                "apcli0    ESSID: unknown\n"
+                f"          Access Point: {_UNASSOC_BSSID}\n"
+                "          Mode: Client\n"
+            )
+            return subprocess.CompletedProcess(args, 0, out, "")
+        raise AssertionError(f"unexpected fallback tool: {args}")
+
+    monkeypatch.setattr(net, "which", lambda cmd: f"/usr/sbin/{cmd}")
+    monkeypatch.setattr(net, "run", fake_run_iwinfo)
+    assert net.wifi_ssid("apcli0") is None
+    assert calls == [["iwinfo", "apcli0", "info"]]
+
+    # Without iwinfo: iwgetid non-zero falls through to iw; iw exit 0 stops before nmcli.
+    calls.clear()
+
+    def fake_run_iw_unassoc(args, check=False, timeout=20, **kw):
+        calls.append(list(args))
+        if args[0] == "iwgetid":
+            return subprocess.CompletedProcess(args, 255, "", "")
+        if args[0] == "iw":
+            return subprocess.CompletedProcess(args, 0, "Not connected.\n", "")
+        raise AssertionError(f"unexpected fallback tool: {args}")
+
+    monkeypatch.setattr(net, "which", lambda cmd: None if cmd == "iwinfo" else f"/usr/sbin/{cmd}")
+    monkeypatch.setattr(net, "run", fake_run_iw_unassoc)
+    assert net.wifi_ssid("wlan0") is None
+    assert calls == [["iwgetid", "-r", "wlan0"], ["iw", "dev", "wlan0", "link"]]
+
+    # Same setup with iw reporting an SSID returns it without calling nmcli.
+    calls.clear()
+
+    def fake_run_iw_assoc(args, check=False, timeout=20, **kw):
+        calls.append(list(args))
+        if args[0] == "iwgetid":
+            return subprocess.CompletedProcess(args, 255, "", "")
+        if args[0] == "iw":
+            return subprocess.CompletedProcess(
+                args, 0, f"Connected to {AP_BSSID}\n\tSSID: CafeNet\n", ""
+            )
+        raise AssertionError(f"unexpected fallback tool: {args}")
+
+    monkeypatch.setattr(net, "run", fake_run_iw_assoc)
+    assert net.wifi_ssid("wlan0") == "CafeNet"
+    assert calls == [["iwgetid", "-r", "wlan0"], ["iw", "dev", "wlan0", "link"]]
+
+
+def test_wifi_ssid_iwinfo_quoted_unknown_embedded_quotes_and_non_ascii(monkeypatch):
+    outputs = {
+        "real_unknown": f'apclix0   ESSID: "unknown"\n          Access Point: {AP_BSSID}\n',
+        "unassoc_quoted": f'apcli0    ESSID: "unknown"\n          Access Point: {_UNASSOC_BSSID}\n',
+        "embedded": f'apclix0   ESSID: "Co-operator\'s "Guest" Wifi"\n          Access Point: {AP_BSSID}\n',
+        "non_ascii": f'apclix0   ESSID: "Caf\u00e9 R\u00e9seau \U0001f4f6"\n          Access Point: {AP_BSSID}\n',
+    }
+    calls: list[list[str]] = []
+
+    def fake_run(args, check=False, timeout=20, **kw):
+        calls.append(list(args))
+        if args[0] == "iwinfo":
+            return subprocess.CompletedProcess(args, 0, outputs[args[1]], "")
+        raise AssertionError(f"unexpected fallback tool: {args}")
+
+    monkeypatch.setattr(net, "which", lambda cmd: f"/usr/sbin/{cmd}")
+    monkeypatch.setattr(net, "run", fake_run)
+
+    assert net.wifi_ssid("real_unknown") == "unknown"
+    assert net.wifi_ssid("unassoc_quoted") is None
+    assert net.wifi_ssid("embedded") == 'Co-operator\'s "Guest" Wifi'
+    assert net.wifi_ssid("non_ascii") == "Caf\u00e9 R\u00e9seau \U0001f4f6"
+    assert all(c[0] == "iwinfo" for c in calls)
+
+
+def test_loop_once_ssid_matched_path_reuses_single_iwinfo_call(tmp_path):
+    cfg = parse_config(
+        {
+            "agent": {
+                "private_key": "cHJpdi1rZXk=",
+                "state_dir": str(tmp_path / "state"),
+                "run_dir": str(tmp_path / "run"),
+            },
+            "home": {
+                "endpoint": "203.0.113.10:51900",
+                "server_public_key": "c2VydmVy",
+                "address_cidr": "198.51.100.10/24",
+                "tunnel_ip": "198.51.100.1",
+                "ports": [51900],
+            },
+            "policy": {
+                "datapath": "packet",
+                "transport_port": 51830,
+                "mode": "aggregate",
+                "shaper_auto_rate": False,
+            },
+            "paths": [
+                {"name": "wifi_ssid", "ssid": "OtherAP", "tier": 2},
+                {
+                    "name": "hotspot",
+                    "interface": "apclix0",
+                    "tier": 1,
+                    "cost_class": "metered",
+                    "free_ssids": ["HouseAP"],
+                },
+            ],
+        }
+    )
+    ag = agent_mod.BondAgent(cfg)
+    (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+    ag._transport = _FakeTransport()
+    ag._transport_ids = {"wifi_ssid": 0, "hotspot": 1}
+    ag._transport_links = {0, 1}
+    for path in ag.paths:
+        path.state = PathState.UP
+    ag._home_ip = "203.0.113.10"
+    ag._home_ip_at = time.monotonic()
+
+    calls: list[list[str]] = []
+
+    def fake_run(args, check=True, timeout=10, **kw):
+        calls.append(list(args))
+        return _steady_state_run_response(list(args))
+
+    with (
+        mock.patch.object(net, "run", side_effect=fake_run),
+        mock.patch.object(net, "run_or_dry", side_effect=fake_run),
+        mock.patch.object(net, "which", side_effect=_steady_state_which),
+        mock.patch.object(net, "dry_run", return_value=False),
+        mock.patch.object(net, "link_is_up", return_value=True),
+        mock.patch.object(net, "write_wg_config"),
+        mock.patch.object(wifi, "auto_join_configured"),
+        mock.patch.object(os.path, "isdir", side_effect=_steady_state_isdir(os.path.isdir)),
+        mock.patch.object(Path, "exists", _steady_state_path_exists(Path.exists)),
+        mock.patch.object(ag._isp_name_resolver, "update", return_value={}),
+        mock.patch.object(ag, "sample_counters"),
+        mock.patch.object(ag, "_sync_bootstrap_probe"),
+        mock.patch.object(ag, "_sync_idle_cadence"),
+    ):
+        ag.loop_once()
+
+    assert ag.paths[1].interface == "apclix0"
+    assert ag.paths[1].ssid == "HouseAP"
+    assert ag.paths[1].auto_label == "Wi-Fi Repeater - HouseAP"
+    assert ag.paths[1].auto_cost_class is CostClass.FREE
+    assert calls.count(["iwinfo", "apclix0", "info"]) == 1
+
+
+def test_leg_roster_match_non_openwrt_fallback_populates_path_ssid(tmp_path, monkeypatch):
+    calls: list[list[str]] = []
+    ip_addr = json.dumps(
+        [
+            {
+                "ifname": "wlan0",
+                "operstate": "UP",
+                "addr_info": [{"family": "inet", "local": "198.51.100.30"}],
+            }
+        ]
+    )
+
+    def fake_which(cmd: str) -> str | None:
+        if cmd in ("ip", "iw"):
+            return f"/usr/sbin/{cmd}"
+        return None
+
+    def fake_run(args, check=False, timeout=20, **kw):
+        calls.append(list(args))
+        if args[:3] == ["ip", "-j", "addr"]:
+            return subprocess.CompletedProcess(args, 0, ip_addr, "")
+        if args == ["ip", "-j", "route", "show", "default"]:
+            routes = json.dumps([{"dev": "wlan0", "gateway": "198.51.100.1", "metric": 10}])
+            return subprocess.CompletedProcess(args, 0, routes, "")
+        if args == ["iw", "dev", "wlan0", "link"]:
+            return subprocess.CompletedProcess(
+                args, 0, f"Connected to {AP_BSSID}\n\tSSID: OfficeWiFi\n", ""
+            )
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+    orig_isdir = os.path.isdir
+
+    def fake_isdir(p):
+        if str(p) == "/sys/class/net/wlan0/wireless":
+            return True
+        return orig_isdir(p)
+
+    monkeypatch.setattr(net, "dry_run", lambda: False)
+    monkeypatch.setattr(net, "which", fake_which)
+    monkeypatch.setattr(net, "run", fake_run)
+    monkeypatch.setattr(os.path, "isdir", fake_isdir)
+
+    paths = [
+        PathRuntime(
+            name="wifi0",
+            config=PathConfig(name="wifi0", match=PathMatch(type="interface", interface="wlan0")),
+        )
+    ]
+    roster = LegRoster(paths, leg_store=LegStore(str(tmp_path / "state")))
+    roster.match(paths, station_cache={})
+
+    assert paths[0].interface == "wlan0"
+    assert paths[0].ssid == "OfficeWiFi"
+    assert calls.count(["iw", "dev", "wlan0", "link"]) == 1
+
+
+def test_loop_once_clears_iwinfo_and_station_caches_between_ticks(tmp_path):
+    ag, tr = _make_packet_agent(tmp_path)
+    (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+    current_ssid = {"value": "HouseAP"}
+
+    def fake_run(args, check=True, timeout=10, **kw):
+        return _gl_mt3000_run_response(list(args), apclix0_ssid=current_ssid["value"])
+
+    with (
+        mock.patch.object(net, "run", side_effect=fake_run),
+        mock.patch.object(net, "run_or_dry", side_effect=fake_run),
+        mock.patch.object(net, "which", side_effect=_steady_state_which),
+        mock.patch.object(net, "dry_run", return_value=False),
+        mock.patch.object(net, "link_is_up", return_value=True),
+        mock.patch.object(net, "write_wg_config"),
+        mock.patch.object(wifi_uci, "uci_available", return_value=True),
+        mock.patch.object(os.path, "isdir", side_effect=_gl_mt3000_isdir(os.path.isdir)),
+        mock.patch.object(Path, "exists", _steady_state_path_exists(Path.exists)),
+        mock.patch.object(ag._isp_name_resolver, "update", return_value={}),
+        mock.patch.object(ag, "sample_counters"),
+        mock.patch.object(ag, "_sync_bootstrap_probe"),
+        mock.patch.object(ag, "_sync_idle_cadence"),
+    ):
+        ag.loop_once()
+        assert ag.paths[1].ssid == "HouseAP"
+        assert ag.paths[1].auto_label == "Wi-Fi Repeater - HouseAP"
+        assert ag.paths[1].auto_cost_class is CostClass.FREE
+        assert ag._tick_station_cache is None
+
+        # Roam to a different AP before the next tick; caches must not carry stale data.
+        current_ssid["value"] = "HotelWiFi"
+        ag.loop_once()
+        assert ag.paths[1].ssid == "HotelWiFi"
+        assert ag.paths[1].auto_label == "Wi-Fi Repeater - HotelWiFi"
+        assert ag.paths[1].auto_cost_class is None
+        assert ag._tick_station_cache is None

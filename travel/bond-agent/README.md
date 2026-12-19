@@ -15,7 +15,7 @@ cd travel/bond-agent
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 pytest
-ZIPPIE_DRY_RUN=1 zippie once -c ../../configs/examples/zippie.toml
+ZIPPIE_DRY_RUN=1 zippie -c ../../configs/examples/zippie.toml once
 ```
 
 ## Runtime layout

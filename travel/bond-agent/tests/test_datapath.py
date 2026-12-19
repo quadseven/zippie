@@ -146,6 +146,58 @@ class TestScheduler:
         assert s.select(SendMode.DUPLICATE) == []
         assert s.build(b"x", SendMode.SPRAY) == ([], [])
 
+    def test_cached_selection_order_and_mutator_refresh(self):
+        s = self._sched(
+            PathState(0, "a", weight=100),
+            PathState(1, "b", weight=100),
+            PathState(2, "c", weight=50),
+            PathState(3, "d", weight=25),
+        )
+        assert s.healthy_path_count == 4
+        # healthy_paths and carrying_paths return fresh lists, not the cache.
+        h = s.healthy_paths
+        h.clear()
+        assert s.healthy_path_count == 4
+        assert len(s.carrying_paths) == 4
+
+        # Exact tie-breaking for SINGLE, DUPLICATE, and SPRAY.
+        assert s.select(SendMode.SINGLE) == [0]
+        assert s.select(SendMode.DUPLICATE) == [0, 1]
+        picks = [s.select(SendMode.SPRAY)[0] for _ in range(11)]
+        assert picks == [0, 1, 2, 0, 1, 3, 0, 1, 2, 0, 1]
+
+        # Mutators refresh cached targets immediately.
+        s.set_weight(2, 200)
+        assert s.select(SendMode.SINGLE) == [2]
+        assert s.select(SendMode.DUPLICATE) == [2, 0]
+
+        s.set_healthy(2, False)
+        assert s.healthy_path_count == 3
+        assert s.select(SendMode.SINGLE) == [0]
+        assert s.select(SendMode.DUPLICATE) == [0, 1]
+
+        s.remove_path(0)
+        assert s.healthy_path_count == 2
+        assert s.select(SendMode.SINGLE) == [1]
+
+        # All-zero bootstrap fallback selects across healthy legs equally.
+        boot = self._sched(PathState(1, "b", weight=0), PathState(3, "d", weight=0))
+        assert boot.select(SendMode.SINGLE) == [1]
+        assert boot.select(SendMode.DUPLICATE) == [1, 3]
+        assert [boot.select(SendMode.SPRAY)[0] for _ in range(4)] == [1, 3, 1, 3]
+
+    def test_cached_duplicate_targets_widen_and_narrow_on_loss(self):
+        s = Scheduler(duplicate_fanout=2)
+        for pid, weight in [(0, 100), (1, 90), (2, 80), (3, 70)]:
+            s.add_path(PathState(pid, f"leg{pid}", weight=weight))
+        assert s.select(SendMode.DUPLICATE) == [0, 1]
+        for _ in range(3):
+            s.update_duplicate_loss({0: 25.0, 1: 25.0, 2: 25.0, 3: 25.0}, threshold=20.0)
+        assert s.select(SendMode.DUPLICATE) == [0, 1, 2, 3]
+        for _ in range(3):
+            s.update_duplicate_loss({0: 5.0, 1: 25.0, 2: 25.0, 3: 25.0}, threshold=20.0)
+        assert s.select(SendMode.DUPLICATE) == [0, 1]
+
 
 class TestHotPathChanges:
     """Adding a hotspot mid-drive, or unplugging the dongle, must not disturb

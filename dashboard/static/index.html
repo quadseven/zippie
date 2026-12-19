@@ -26,6 +26,7 @@
     --panel-recessed: #121820;
     --panel-raised:   #1B242F;
     --line:           #24303D;
+    --track-border:   #64748B;
     --ink:            #E8EDF2;
     --ink-dim:        #93A2B4;
     --ink-faint:      #7B8C9F;
@@ -98,14 +99,70 @@
   .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
   .tab:focus-visible { outline: 2px solid var(--ink-dim); outline-offset: -2px; border-radius: 4px; }
 
-  .graph-head { display: flex; align-items: baseline; justify-content: space-between; padding: 14px 18px 4px; }
+  .graph-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 14px 18px 4px; }
+  .graph-actions { display: flex; align-items: center; gap: 10px; }
   .graph-value { font-family: var(--mono); font-size: 26px; font-variant-numeric: tabular-nums; }
   .graph-unit  { color: var(--ink-dim); font-size: 13px; margin-left: 5px; }
   .graph-label { color: var(--ink-faint); font-size: 11.5px; letter-spacing: 0.07em; text-transform: uppercase; }
+  .table-toggle {
+    appearance: none;
+    background: var(--panel-recessed);
+    color: var(--ink-dim);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-family: var(--ui);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .table-toggle:hover { color: var(--ink); background: var(--panel-raised); }
+  .table-toggle:focus-visible { outline: 2px solid var(--ink-dim); outline-offset: -2px; border-radius: 4px; }
   canvas { display: block; width: 100%; height: 96px; }
+  canvas:focus-visible { outline: 2px solid var(--ink-dim); outline-offset: -2px; border-radius: 4px; }
   /* Hover readout. The chart is the only place that shows which link carried
      what, and "which one is the amber line" was previously unanswerable. */
   .chart-wrap { position: relative; }
+  .chart-table-wrap {
+    border-top: 1px solid var(--line);
+    background: var(--panel-recessed);
+    padding: 10px 18px 12px;
+    max-height: 240px;
+    overflow: auto;
+  }
+  .chart-table-wrap[hidden] { display: none; }
+  .chart-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .chart-table th {
+    color: var(--ink-dim);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    text-align: right;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .chart-table th:first-child,
+  .chart-table td:first-child { text-align: left; padding-left: 0; }
+  .chart-table th:last-child,
+  .chart-table td:last-child { padding-right: 0; }
+  .chart-table td {
+    color: var(--ink);
+    text-align: right;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--panel-raised);
+    white-space: nowrap;
+  }
+  .chart-table tbody tr:last-child td { border-bottom: 0; }
+  .chart-table td:first-child { color: var(--ink-dim); }
+  .chart-table .table-empty { text-align: left; color: var(--ink-dim); font-family: var(--ui); }
   .tip {
     position: absolute; pointer-events: none; z-index: 5;
     background: #0C1218F2; color: var(--ink); border: 1px solid var(--line); border-radius: 8px;
@@ -139,7 +196,7 @@
   }
 
   .link-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .link-name { font-weight: 600; font-size: 15.5px; }
+  .link-name { margin: 0; font-weight: 600; font-size: 15.5px; }
   .link-where { color: var(--ink-faint); font-size: 12.5px; font-family: var(--mono); }
 
   .pill {
@@ -158,6 +215,7 @@
   .metric .v small { color: var(--ink-dim); font-size: 11px; margin-left: 2px; }
   .metric .v[data-warn="true"] { color: var(--degraded); }
   .metric .v[data-bad="true"]  { color: var(--down); }
+  .metric .metric-cue { margin-right: 4px; font-size: 12px; }
 
   .io {
     margin-top: 9px; font-family: var(--mono);
@@ -165,13 +223,13 @@
   }
   .io-stall { color: var(--degraded); }
   .share { margin-top: 13px; }
-  .share-track { height: 5px; border-radius: 999px; background: var(--panel-raised); overflow: hidden; }
+  .share-track { height: 6px; border: 1px solid var(--track-border); border-radius: 999px; background: var(--panel-raised); overflow: hidden; }
   .share-fill { height: 100%; background: var(--hue); border-radius: 999px; transition: width .5s ease; }
 
   /* Data cap. Rarely surfaced by anything; on a metered SIM it is the
      number that actually bites, so it gets a permanent row, not a sub-menu. */
   .cap { margin-top: 11px; display: flex; align-items: center; gap: 9px; }
-  .cap-track { flex: 1; height: 5px; border-radius: 999px; background: var(--panel-raised); overflow: hidden; }
+  .cap-track { flex: 1; height: 6px; border: 1px solid var(--track-border); border-radius: 999px; background: var(--panel-raised); overflow: hidden; }
   .cap-fill { height: 100%; border-radius: 999px; background: var(--ink-faint); transition: width .5s ease; }
   .cap-fill[data-level="warn"] { background: var(--degraded); }
   .cap-fill[data-level="crit"] { background: var(--down); }
@@ -199,42 +257,57 @@
 </head>
 <body>
 <div class="wrap">
-  <div class="banner">
+  <header class="banner">
     <span class="beacon" id="beacon" data-state="down"></span>
     <div>
       <h1 id="headline">Connecting…</h1>
       <p class="sub" id="subline">Waiting for the agent</p>
     </div>
-  </div>
+  </header>
 
-  <div class="economy" id="economy" hidden></div>
+  <main>
+    <div class="economy" id="economy" hidden></div>
 
-  <div class="graph-card">
-    <div class="tabs" role="tablist" aria-label="Metric">
-      <button class="tab" role="tab" aria-selected="true"  data-metric="throughput">Traffic</button>
-      <button class="tab" role="tab" aria-selected="false" data-metric="rtt">Latency</button>
-      <button class="tab" role="tab" aria-selected="false" data-metric="loss">Loss</button>
+    <div class="graph-card">
+      <div class="tabs" role="tablist" aria-label="Metric">
+        <button id="tab-throughput" type="button" class="tab" role="tab" aria-selected="true" aria-controls="chart-panel" tabindex="0" data-metric="throughput">Traffic</button>
+        <button id="tab-rtt" type="button" class="tab" role="tab" aria-selected="false" aria-controls="chart-panel" tabindex="-1" data-metric="rtt">Latency</button>
+        <button id="tab-loss" type="button" class="tab" role="tab" aria-selected="false" aria-controls="chart-panel" tabindex="-1" data-metric="loss">Loss</button>
+      </div>
+      <div id="chart-panel" role="tabpanel" aria-labelledby="tab-throughput">
+        <div class="graph-head">
+          <div><span class="graph-value" id="gval">—</span><span class="graph-unit" id="gunit"></span></div>
+          <div class="graph-actions">
+            <span class="graph-label" id="glabel">combined</span>
+            <button id="chart-table-toggle" type="button" class="table-toggle" aria-expanded="false" aria-controls="chart-table-wrap">View data table</button>
+          </div>
+        </div>
+        <p id="chart-summary" class="sr-only"></p>
+        <div class="chart-wrap">
+          <canvas id="chart" height="96" tabindex="0" role="img" aria-label="Recent history, one line per link" aria-describedby="chart-summary"></canvas>
+          <div class="tip" id="tip" hidden role="status" aria-live="off"></div>
+        </div>
+        <div id="chart-table-wrap" class="chart-table-wrap" hidden>
+          <table id="chart-table" class="chart-table">
+            <caption id="chart-table-caption" class="sr-only">Recent Traffic samples</caption>
+            <thead id="chart-table-head"></thead>
+            <tbody id="chart-table-body"></tbody>
+          </table>
+        </div>
+      </div>
     </div>
-    <div class="graph-head">
-      <div><span class="graph-value" id="gval">—</span><span class="graph-unit" id="gunit"></span></div>
-      <span class="graph-label" id="glabel">combined</span>
-    </div>
-    <div class="chart-wrap">
-      <canvas id="chart" height="96" aria-label="Recent history, one line per link"></canvas>
-      <div class="tip" id="tip" hidden role="status" aria-live="off"></div>
-    </div>
-  </div>
 
-  <div class="links" id="links"></div>
+    <div class="links" id="links"></div>
 
-  <div class="foot">
+    <div class="notice" id="notice" hidden></div>
+    <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  </main>
+
+  <footer class="foot">
     <span>home <code id="home">—</code></span>
     <span>up <code id="uptime">—</code> · zippie <code id="version">—</code> · pid <code id="pid">—</code> · cfg <code id="cfghash">—</code></span>
-  </div>
-
-  <div class="notice" id="notice" hidden></div>
-  <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-  <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  </footer>
 </div>
 
 <script>
@@ -263,12 +336,44 @@
   // something went wrong, which is exactly when the in-browser-only history
   // was still empty.
   const HISTORY = 240;              // ~4 min at a 1 s poll; server caps at 720
+  const TABLE_MAX_ROWS = 30;        // newest samples rendered when table is open
+  const METRIC_NAMES = { throughput: "Traffic", rtt: "Latency", loss: "Loss" };
   let metric = "throughput";
-  let series = new Map();           // link name -> [{t, v}]
+  const series = new Map();         // link name -> [{t, throughput, rtt, loss}]
   const lastBytes = new Map();      // link name -> {total, at}
   let hoverX = null;                // canvas px, or null when not hovering
-  let lastPaths = [];               // for the tooltip to name/colour rows
+  let hoverIdx = null;              // shared sample index when scrubbing via keyboard
+  let hoverMode = null;             // "pointer" | "keyboard" | null
+  let lastPaths = [];               // for the tooltip and data table to name/colour rows
   let seeded = false;
+
+  const sampleValue = (s) => (s ? (s[metric] ?? 0) : 0);
+
+  function seriesSample(t, m) {
+    return {
+      t: t,
+      throughput: (m.tx_bps || 0) + (m.rx_bps || 0),
+      rtt: m.rtt_ms ?? 0,
+      loss: m.loss_pct ?? 0,
+    };
+  }
+
+  function mergeSeriesHistory(pts) {
+    const byName = new Map();
+    pts.forEach((pt) => {
+      Object.entries(pt.paths || {}).forEach(([name, m]) => {
+        const arr = byName.get(name) || [];
+        arr.push(seriesSample(pt.t, m));
+        byName.set(name, arr);
+      });
+    });
+    byName.forEach((arr, name) => {
+      const live = series.get(name) || [];
+      const cutoff = live.length ? live[0].t : Infinity;
+      const merged = arr.filter((pt) => pt.t < cutoff).concat(live);
+      series.set(name, merged.length > HISTORY ? merged.slice(-HISTORY) : merged);
+    });
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -397,7 +502,9 @@
       const arr = series.get(p.name) || [];
       arr.push({
         t: now,
-        v: metric === "throughput" ? bps : metric === "rtt" ? (p.rtt_ms ?? 0) : (p.loss_pct ?? 0),
+        throughput: bps,
+        rtt: p.rtt_ms ?? 0,
+        loss: p.loss_pct ?? 0,
       });
       while (arr.length > HISTORY) arr.shift();
       series.set(p.name, arr);
@@ -457,6 +564,14 @@
     $("pid").textContent = s.pid ?? "—";
     $("cfghash").textContent = (s.config_sha256 ?? "").slice(0, 8) || "—";
 
+    updateGraphHead(paths);
+    renderLinks(paths, tier);
+    updateChartSummary(paths);
+    renderDataTable(paths);
+    draw(paths);
+  }
+
+  function updateGraphHead(paths) {
     if (metric === "throughput") {
       const agg = fmtRate(paths.reduce((a, p) => a + (p._bps || 0), 0));
       $("gval").textContent = agg[0]; $("gunit").textContent = agg[1]; $("glabel").textContent = "combined";
@@ -471,9 +586,61 @@
       const worst = live.length ? Math.max.apply(null, live.map((p) => p.loss_pct || 0)) : 0;
       $("gval").textContent = worst.toFixed(1); $("gunit").textContent = "%"; $("glabel").textContent = "worst link";
     }
+  }
 
-    renderLinks(paths, tier);
-    draw(paths);
+  function metricCell(label, value, unit, warn, bad) {
+    const d = document.createElement("div"); d.className = "metric";
+    const k = document.createElement("span"); k.className = "k"; k.textContent = label;
+    const v = document.createElement("span"); v.className = "v";
+    if (warn) v.dataset.warn = "true";
+    if (bad) v.dataset.bad = "true";
+    if (bad || warn) {
+      const cue = document.createElement("span");
+      cue.className = "metric-cue";
+      cue.setAttribute("aria-hidden", "true");
+      cue.textContent = bad ? "\u2715" : "\u25b2";
+      v.appendChild(cue);
+    }
+    const num = document.createElement("span");
+    num.textContent = value;
+    v.appendChild(num);
+    if (unit) {
+      const u = document.createElement("small");
+      u.textContent = unit;
+      v.appendChild(u);
+    }
+    if (bad || warn) {
+      const sr = document.createElement("span");
+      sr.className = "sr-only";
+      sr.textContent = bad ? " critical" : " warning";
+      v.appendChild(sr);
+    }
+    d.append(k, v);
+    return d;
+  }
+
+  function setProgressAttrs(el, label, value) {
+    el.setAttribute("role", "progressbar");
+    el.setAttribute("aria-valuemin", "0");
+    el.setAttribute("aria-valuemax", "100");
+    el.setAttribute("aria-valuenow", String(Math.round(value * 10) / 10));
+    el.setAttribute("aria-label", label);
+  }
+
+  function buildCapRow(p, linkLabel) {
+    const used = p.usage_gb || 0;
+    const pct = Math.min(100, (used / p.monthly_cap_gb) * 100);
+    const cap = document.createElement("div"); cap.className = "cap";
+    const ct = document.createElement("div"); ct.className = "cap-track";
+    setProgressAttrs(ct, linkLabel + " monthly data cap", pct);
+    const cf = document.createElement("div"); cf.className = "cap-fill";
+    cf.dataset.level = pct >= 90 ? "crit" : pct >= 75 ? "warn" : "ok";
+    cf.style.width = pct.toFixed(1) + "%";
+    ct.appendChild(cf);
+    const txt = document.createElement("span"); txt.className = "cap-text";
+    txt.textContent = used.toFixed(1) + " / " + p.monthly_cap_gb + " GB";
+    cap.append(ct, txt);
+    return cap;
   }
 
   function renderLinks(paths, tier) {
@@ -505,7 +672,10 @@
 
       const top = document.createElement("div");
       top.className = "link-top";
-      const nameEl = document.createElement("span");
+      const headingId = "link-heading-" + i;
+      el.setAttribute("aria-labelledby", headingId);
+      const nameEl = document.createElement("h2");
+      nameEl.id = headingId;
       nameEl.className = "link-name";
       // Operator-set label; falls back to the identifier when unset.
       nameEl.textContent = p.label || p.name;
@@ -532,25 +702,15 @@
       top.appendChild(pill);
       el.appendChild(top);
 
-      const cell = (label, value, unit, warn, bad) => {
-        const d = document.createElement("div"); d.className = "metric";
-        const k = document.createElement("span"); k.className = "k"; k.textContent = label;
-        const v = document.createElement("span"); v.className = "v"; v.textContent = value;
-        if (unit) { const u = document.createElement("small"); u.textContent = unit; v.appendChild(u); }
-        if (warn) v.dataset.warn = "true";
-        if (bad) v.dataset.bad = "true";
-        d.append(k, v);
-        return d;
-      };
-
+      const linkLabel = p.label || p.name;
       const loss = p.loss_pct ?? 0;
       const metrics = document.createElement("div");
       metrics.className = "metrics";
       metrics.append(
-        cell("Throughput", rate[0], rate[1], false, false),
-        cell("Latency", p.rtt_ms == null ? "—" : p.rtt_ms.toFixed(0), p.rtt_ms == null ? "" : "ms", (p.rtt_ms ?? 0) > 150, false),
-        cell("Loss", loss.toFixed(1), "%", loss > 1, loss > 5),
-        cell("Share", share.toFixed(0), "%", false, false)
+        metricCell("Throughput", rate[0], rate[1], false, false),
+        metricCell("Latency", p.rtt_ms == null ? "—" : p.rtt_ms.toFixed(0), p.rtt_ms == null ? "" : "ms", (p.rtt_ms ?? 0) > 150, false),
+        metricCell("Loss", loss.toFixed(1), "%", loss > 1, loss > 5),
+        metricCell("Share", share.toFixed(0), "%", false, false)
       );
       el.appendChild(metrics);
 
@@ -577,23 +737,13 @@
 
       const shareWrap = document.createElement("div"); shareWrap.className = "share";
       const track = document.createElement("div"); track.className = "share-track";
+      setProgressAttrs(track, linkLabel + " traffic share", share);
       const fill = document.createElement("div"); fill.className = "share-fill";
       fill.style.width = share.toFixed(1) + "%";
       track.appendChild(fill); shareWrap.appendChild(track); el.appendChild(shareWrap);
 
       if (p.monthly_cap_gb) {
-        const used = p.usage_gb || 0;
-        const pct = Math.min(100, (used / p.monthly_cap_gb) * 100);
-        const cap = document.createElement("div"); cap.className = "cap";
-        const ct = document.createElement("div"); ct.className = "cap-track";
-        const cf = document.createElement("div"); cf.className = "cap-fill";
-        cf.dataset.level = pct >= 90 ? "crit" : pct >= 75 ? "warn" : "ok";
-        cf.style.width = pct.toFixed(1) + "%";
-        ct.appendChild(cf);
-        const txt = document.createElement("span"); txt.className = "cap-text";
-        txt.textContent = used.toFixed(1) + " / " + p.monthly_cap_gb + " GB";
-        cap.append(ct, txt);
-        el.appendChild(cap);
+        el.appendChild(buildCapRow(p, linkLabel));
       }
 
       if (p.last_error) {
@@ -617,7 +767,7 @@
 
     const all = paths.map((p) => series.get(p.name) || []);
     let peak = 1;
-    all.forEach((a) => a.forEach((s) => { if (s.v > peak) peak = s.v; }));
+    all.forEach((a) => a.forEach((s) => { const v = sampleValue(s); if (v > peak) peak = v; }));
 
     ctx.strokeStyle = "#1B242F"; ctx.lineWidth = 1;
     for (let i = 1; i < 3; i++) {
@@ -633,7 +783,7 @@
       const xy = (v, idx) => [(idx + offset) * step, h - (v / peak) * (h - 10) - 5];
 
       ctx.beginPath();
-      arr.forEach((s, idx) => { const pt = xy(s.v, idx); idx ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]); });
+      arr.forEach((s, idx) => { const pt = xy(sampleValue(s), idx); idx ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]); });
       ctx.strokeStyle = colour; ctx.lineWidth = 1.75; ctx.stroke();
 
       ctx.lineTo((HISTORY - 1) * step, h);
@@ -643,12 +793,12 @@
       ctx.fill();
 
       // Emphasised endpoint: "now" should be findable without counting across.
-      const last = xy(arr[arr.length - 1].v, arr.length - 1);
+      const last = xy(sampleValue(arr[arr.length - 1]), arr.length - 1);
       ctx.beginPath(); ctx.arc(last[0], last[1], 2.75, 0, Math.PI * 2);
       ctx.fillStyle = colour; ctx.fill();
     });
 
-    if (hoverX != null) drawHover(ctx, paths, all, w, h, step, peak);
+    if (hoverX != null || hoverIdx != null) drawHover(ctx, paths, all, w, h, step, peak);
   }
 
   // Nearest sample to the cursor, by index rather than by timestamp: every
@@ -659,19 +809,135 @@
   // this wrong reads a neighbouring sample and quietly mislabels the tooltip.
   const at = (arr, idx, longest) => arr[idx - (longest - arr.length)];
 
-  function hoverIndex(step) {
-    const longest = Math.max(0, ...[...series.values()].map((a) => a.length));
+  function longestSeries(all) {
+    const lists = all || [...series.values()];
+    return lists.reduce((max, a) => Math.max(max, a.length), 0);
+  }
+
+  function fmtSampleValue(v) {
+    // fmtRate returns a [value, unit] TUPLE; assigning it straight to
+    // textContent stringifies the array and renders "10.0,Kbps".
+    if (metric === "throughput") return fmtRate(v).join(" ");
+    if (metric === "rtt") return v ? v.toFixed(0) + " ms" : "—";
+    return v.toFixed(1) + " %";
+  }
+
+  function setTipLive(mode) {
+    const tip = $("tip");
+    if (tip) tip.setAttribute("aria-live", mode);
+  }
+
+  function hideTip() {
+    const tip = $("tip");
+    if (tip) tip.hidden = true;
+  }
+
+  function clearHover() {
+    hoverX = null;
+    hoverIdx = null;
+    hoverMode = null;
+    setTipLive("off");
+    hideTip();
+  }
+
+  function updateChartSummary(paths) {
+    const el = $("chart-summary");
+    if (!el) return;
+    const label = METRIC_NAMES[metric] || "Traffic";
+    const linkCount = paths.length;
+    const sampleCount = longestSeries(paths.map((p) => series.get(p.name) || []));
+    const linkWord = linkCount === 1 ? "link" : "links";
+    const sampleWord = sampleCount === 1 ? "sample" : "samples";
+    el.textContent = label + " chart, " + linkCount + " " + linkWord + ", "
+      + sampleCount + " " + sampleWord
+      + ". Use Left and Right arrows to scrub samples, Shift with arrows to jump by 10, Home and End for bounds, Escape to clear.";
+  }
+
+  function buildTableHeader(paths) {
+    const tr = document.createElement("tr");
+    const timeTh = document.createElement("th");
+    timeTh.setAttribute("scope", "col");
+    timeTh.textContent = "Time";
+    tr.appendChild(timeTh);
+    paths.forEach((p) => {
+      const th = document.createElement("th");
+      th.setAttribute("scope", "col");
+      th.textContent = p.label || p.name;
+      tr.appendChild(th);
+    });
+    return tr;
+  }
+
+  function buildTableRow(paths, all, idx, longest) {
+    const tr = document.createElement("tr");
+    let stamp = null;
+    const cells = paths.map((p, i) => {
+      const s = at(all[i] || [], idx, longest);
+      if (s && stamp == null) stamp = s.t;
+      const td = document.createElement("td");
+      td.textContent = s ? fmtSampleValue(sampleValue(s)) : "—";
+      return td;
+    });
+    const timeTd = document.createElement("td");
+    timeTd.textContent = stamp ? new Date(stamp).toLocaleTimeString() : "—";
+    tr.append(timeTd, ...cells);
+    return tr;
+  }
+
+  function renderDataTable(paths) {
+    const wrap = $("chart-table-wrap");
+    const head = $("chart-table-head");
+    const body = $("chart-table-body");
+    if (!wrap || !head || !body || wrap.hidden) return;
+    const caption = $("chart-table-caption");
+    if (caption) caption.textContent = "Recent " + (METRIC_NAMES[metric] || "Traffic") + " samples";
+
+    head.textContent = "";
+    body.textContent = "";
+    head.appendChild(buildTableHeader(paths));
+
+    const all = paths.map((p) => series.get(p.name) || []);
+    const longest = longestSeries(all);
+    if (!paths.length || !longest) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.className = "table-empty";
+      td.setAttribute("colspan", String(paths.length + 1));
+      td.textContent = "No samples recorded yet.";
+      tr.appendChild(td);
+      body.appendChild(tr);
+      return;
+    }
+
+    const start = Math.max(0, longest - TABLE_MAX_ROWS);
+    for (let idx = longest - 1; idx >= start; idx--) {
+      body.appendChild(buildTableRow(paths, all, idx, longest));
+    }
+  }
+
+  function hoverIndex(step, longest) {
     if (!longest) return null;
     const offset = HISTORY - longest;
     const i = Math.round(hoverX / step) - offset;
     return Math.max(0, Math.min(longest - 1, i));
   }
 
+  function nextScrubIndex(key, cur, longest, shiftKey) {
+    const delta = shiftKey ? 10 : 1;
+    if (key === "ArrowLeft") return Math.max(0, cur - delta);
+    if (key === "ArrowRight") return Math.min(longest - 1, cur + delta);
+    if (key === "Home") return 0;
+    if (key === "End") return longest - 1;
+    return -1;
+  }
+
   function drawHover(ctx, paths, all, w, h, step, peak) {
-    const longest = Math.max(0, ...all.map((a) => a.length));
-    if (longest < 2) return;
+    const longest = longestSeries(all);
+    if (longest < 2) { hideTip(); return; }
     const offset = HISTORY - longest;
-    const idx = hoverIndex(step);
+    const idx = hoverIdx != null
+      ? Math.max(0, Math.min(longest - 1, hoverIdx))
+      : hoverIndex(step, longest);
     if (idx == null) return;
     const x = (idx + offset) * step;
 
@@ -683,7 +949,7 @@
     all.forEach((arr, i) => {
       const s = at(arr, idx, longest);
       if (!s) return;
-      const y = h - (s.v / peak) * (h - 10) - 5;
+      const y = h - (sampleValue(s) / peak) * (h - 10) - 5;
       ctx.beginPath(); ctx.arc(x, y, 3.25, 0, Math.PI * 2);
       ctx.fillStyle = HEX[i % HEX.length]; ctx.fill();
       ctx.strokeStyle = "#0C1218"; ctx.lineWidth = 1.5; ctx.stroke();
@@ -696,7 +962,7 @@
     const tip = $("tip");
     tip.textContent = "";
     let stamp = null;
-    const longest = Math.max(0, ...all.map((a) => a.length));
+    const longest = longestSeries(all);
 
     const head = document.createElement("div");
     head.className = "tip-t";
@@ -715,11 +981,7 @@
       nm.className = "nm"; nm.textContent = p.label || p.name;
       const vl = document.createElement("span");
       vl.className = "vl";
-      // fmtRate returns a [value, unit] TUPLE; assigning it straight to
-      // textContent stringifies the array and renders "10.0,Kbps".
-      vl.textContent = metric === "throughput" ? fmtRate(s.v).join(" ")
-        : metric === "rtt" ? (s.v ? s.v.toFixed(0) + " ms" : "—")
-        : s.v.toFixed(1) + " %";
+      vl.textContent = fmtSampleValue(sampleValue(s));
       row.append(sw, nm, vl);
       tip.appendChild(row);
     });
@@ -735,31 +997,131 @@
     tip.style.top = "6px";
   }
 
-  document.querySelectorAll(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
-      metric = btn.dataset.metric;
-      series = new Map();   // ms, % and bps share no scale; never mix them
-      seeded = false;       // refill this metric from the agent's history
-      $("tip").hidden = true;
-      seedSeries();
+  const tabs = Array.from(document.querySelectorAll(".tab"));
+
+  function nextTabIndex(key, idx, count) {
+    if (key === "ArrowRight") return (idx + 1) % count;
+    if (key === "ArrowLeft") return (idx - 1 + count) % count;
+    if (key === "Home") return 0;
+    if (key === "End") return count - 1;
+    return -1;
+  }
+
+  function selectTab(btn, moveFocus) {
+    if (!btn) return;
+    const nextMetric = btn.dataset.metric;
+    tabs.forEach((b) => {
+      const active = b === btn;
+      b.setAttribute("aria-selected", String(active));
+      b.setAttribute("tabindex", active ? "0" : "-1");
     });
+    const panel = $("chart-panel");
+    if (panel && btn.id) panel.setAttribute("aria-labelledby", btn.id);
+    if (moveFocus && typeof btn.focus === "function") btn.focus();
+    if (nextMetric === metric) return;
+    metric = nextMetric;
+    clearHover();
+    updateGraphHead(lastPaths);
+    updateChartSummary(lastPaths);
+    renderDataTable(lastPaths);
+    draw(lastPaths);
+  }
+
+  tabs.forEach((btn) => {
+    btn.addEventListener("click", () => selectTab(btn, false));
   });
+
+  const tablist = document.querySelectorAll(".tabs")[0];
+  if (tablist) {
+    tablist.addEventListener("keydown", (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target && typeof e.target.closest === "function"
+        ? e.target.closest(".tab")
+        : e.target;
+      const idx = tabs.indexOf(target);
+      if (idx === -1) return;
+      const next = nextTabIndex(e.key, idx, tabs.length);
+      if (next === -1) return;
+      e.preventDefault();
+      selectTab(tabs[next], true);
+    });
+  }
+
+  function handleChartKeydown(e) {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      clearHover();
+      draw(lastPaths);
+      return;
+    }
+    const longest = longestSeries();
+    const cur = hoverIdx == null ? Math.max(0, longest - 1) : hoverIdx;
+    const next = nextScrubIndex(e.key, cur, longest, Boolean(e.shiftKey));
+    if (next === -1) return;
+    e.preventDefault();
+    if (longest < 2) {
+      hoverIdx = null;
+      hideTip();
+      draw(lastPaths);
+      return;
+    }
+    hoverMode = "keyboard";
+    hoverX = null;
+    hoverIdx = next;
+    setTipLive("polite");
+    draw(lastPaths);
+  }
 
   (function wireHover() {
     const c = $("chart");
     const move = (clientX) => {
       const r = c.getBoundingClientRect();
+      hoverMode = "pointer";
+      hoverIdx = null;
+      setTipLive("off");
       hoverX = Math.max(0, Math.min(r.width, clientX - r.left));
       draw(lastPaths);
     };
+    const leavePointer = () => {
+      if (hoverMode === "keyboard") return;
+      clearHover();
+      draw(lastPaths);
+    };
     c.addEventListener("mousemove", (e) => move(e.clientX));
-    c.addEventListener("mouseleave", () => { hoverX = null; $("tip").hidden = true; draw(lastPaths); });
+    c.addEventListener("mouseleave", leavePointer);
     // Touch: a phone in the car is the likeliest place this gets read.
     c.addEventListener("touchmove", (e) => {
       if (e.touches[0]) { move(e.touches[0].clientX); e.preventDefault(); }
     }, { passive: false });
-    c.addEventListener("touchend", () => { hoverX = null; $("tip").hidden = true; draw(lastPaths); });
+    c.addEventListener("touchend", leavePointer);
+    c.addEventListener("focus", () => {
+      const longest = longestSeries();
+      hoverMode = "keyboard";
+      hoverX = null;
+      setTipLive("polite");
+      hoverIdx = longest >= 2 ? longest - 1 : null;
+      if (hoverIdx == null) hideTip();
+      draw(lastPaths);
+    });
+    c.addEventListener("blur", () => {
+      clearHover();
+      draw(lastPaths);
+    });
+    c.addEventListener("keydown", handleChartKeydown);
+  })();
+
+  (function wireTableToggle() {
+    const btn = $("chart-table-toggle");
+    const wrap = $("chart-table-wrap");
+    if (!btn || !wrap) return;
+    btn.addEventListener("click", () => {
+      const open = wrap.hidden;
+      wrap.hidden = !open;
+      btn.setAttribute("aria-expanded", String(open));
+      btn.textContent = open ? "Hide data table" : "View data table";
+      if (open) renderDataTable(lastPaths);
+    });
   })();
 
   // Backfill the chart from the agent's own history so it is useful on first
@@ -773,23 +1135,11 @@
       if (!r.ok) return;
       const d = await r.json();
       const pts = d.points || [];
-      if (pts.length < 2) return;
-      const byName = new Map();
-      pts.forEach((pt) => {
-        Object.entries(pt.paths || {}).forEach(([name, m]) => {
-          const v = metric === "throughput" ? ((m.tx_bps || 0) + (m.rx_bps || 0))
-            : metric === "rtt" ? (m.rtt_ms ?? 0)
-            : (m.loss_pct ?? 0);
-          const arr = byName.get(name) || [];
-          arr.push({ t: pt.t, v: v });
-          byName.set(name, arr);
-        });
-      });
-      byName.forEach((arr, name) => {
-        while (arr.length > HISTORY) arr.shift();
-        // Do not clobber live samples already collected while this was in flight.
-        if (!(series.get(name) || []).length) series.set(name, arr);
-      });
+      if (!pts.length) return;
+      mergeSeriesHistory(pts);
+      updateChartSummary(lastPaths);
+      renderDataTable(lastPaths);
+      if (lastPaths.length) draw(lastPaths);
     } catch (err) {
       /* history is a nicety; live polling still works without it */
     }

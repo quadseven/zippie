@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import gzip
 import http.client
 import json
@@ -41,7 +42,11 @@ def hub_with_static(tmp_path, monkeypatch):
         reg = hub.Registry(routers)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, routers))
         srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=srv.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        ).start()
         started["srv"] = srv
         return f"127.0.0.1:{srv.server_address[1]}", reg, static
 
@@ -152,6 +157,8 @@ class _SlowGzipRouterHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         srv = self.server
         srv.accept_encodings.append(self.headers.get("Accept-Encoding"))
+        if srv.barrier is not None:
+            srv.barrier.wait()
         if srv.delay_s:
             time.sleep(srv.delay_s)
         if srv.corrupt_gzip:
@@ -175,14 +182,24 @@ class _SlowGzipRouterHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _start_router(payload: dict, delay_s: float = 0.0, corrupt_gzip: bool = False):
+def _start_router(
+    payload: dict,
+    delay_s: float = 0.0,
+    corrupt_gzip: bool = False,
+    barrier: threading.Barrier | None = None,
+):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowGzipRouterHandler)
     srv.daemon_threads = True
     srv.payload = payload
     srv.delay_s = delay_s
     srv.corrupt_gzip = corrupt_gzip
+    srv.barrier = barrier
     srv.accept_encodings = []
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    ).start()
     return srv
 
 
@@ -212,8 +229,10 @@ def test_fetch_router_status_handles_corrupt_gzip_as_reachable_failure():
 
 
 def test_poll_routers_polls_multiple_routers_concurrently(monkeypatch):
-    delay_s = 0.25
-    servers = [_start_router({"router": f"r{i}"}, delay_s=delay_s) for i in range(3)]
+    # All three handlers must reach the barrier simultaneously; serial polling
+    # blocks on the first router until the barrier times out.
+    barrier = threading.Barrier(3, timeout=5.0)
+    servers = [_start_router({"router": f"r{i}"}, barrier=barrier) for i in range(3)]
     try:
         routers = [
             {
@@ -226,7 +245,6 @@ def test_poll_routers_polls_multiple_routers_concurrently(monkeypatch):
         monkeypatch.setattr(hub, "POLL_INTERVAL_S", 10.0)
         reg = hub.Registry(routers)
         stop = threading.Event()
-        t0 = time.monotonic()
         poller = threading.Thread(
             target=hub.poll_routers, args=(reg, routers, stop), daemon=True
         )
@@ -236,17 +254,193 @@ def test_poll_routers_polls_multiple_routers_concurrently(monkeypatch):
             while time.monotonic() < deadline:
                 if all(reg.router_sample(f"r{i}")[0] is not None for i in range(3)):
                     break
-                time.sleep(0.01)
-            elapsed = time.monotonic() - t0
+                time.sleep(0.005)
         finally:
             stop.set()
+            barrier.abort()
             poller.join(timeout=5.0)
 
         for i in range(3):
             assert reg.router_sample(f"r{i}")[0] == {"router": f"r{i}"}
-        # Serial polling of 3 x 0.25s routers takes >= 0.75s; concurrent takes ~0.25s.
-        assert elapsed < delay_s * 2.2, f"polled serially in {elapsed:.2f}s"
     finally:
+        barrier.abort()
         for srv in servers:
             srv.shutdown()
             srv.server_close()
+
+
+def test_loopback_router_shutdown_completes_under_200ms():
+    """Loopback test servers must not stall on BaseServer's 0.5s default poll_interval."""
+    srv = _start_router({"mode": "packet", "paths": []})
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/api/status"
+        status, reachable = hub.fetch_router_status("r1", url)
+        assert reachable is True
+        assert status == {"mode": "packet", "paths": []}
+        t0 = time.monotonic()
+        srv.shutdown()
+        elapsed = time.monotonic() - t0
+    finally:
+        srv.server_close()
+    assert elapsed < 0.2, (
+        f"loopback server shutdown took {elapsed:.3f}s (expected < 0.2s)"
+    )
+
+
+def _extract_poll_interval(call: ast.Call) -> float | None:
+    """Return literal poll_interval from Thread(..., kwargs={'poll_interval': ...})."""
+    for kw in call.keywords:
+        if kw.arg != "kwargs" or not isinstance(kw.value, ast.Dict):
+            continue
+        for key, val in zip(kw.value.keys, kw.value.values, strict=True):
+            if (
+                isinstance(key, ast.Constant)
+                and key.value == "poll_interval"
+                and isinstance(val, ast.Constant)
+                and isinstance(val.value, (int, float))
+            ):
+                return float(val.value)
+    return None
+
+
+def _is_serve_forever_thread_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if not (isinstance(node.func, ast.Attribute) and node.func.attr == "Thread"):
+        return False
+    return any(
+        kw.arg == "target"
+        and isinstance(kw.value, ast.Attribute)
+        and kw.value.attr == "serve_forever"
+        for kw in node.keywords
+    )
+
+
+def test_all_hub_test_servers_pass_poll_interval():
+    """Every loopback serve_forever thread in hub/tests/ sets poll_interval <= 0.05s."""
+    tests_dir = Path(__file__).resolve().parent
+    checked: list[str] = []
+    missing: list[str] = []
+    for path in sorted(tests_dir.glob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not _is_serve_forever_thread_call(node):
+                continue
+            loc = f"{path.name}:{node.lineno}"
+            checked.append(loc)
+            interval = _extract_poll_interval(node)
+            if interval is None or not (0.0 < interval <= 0.05):
+                missing.append(f"{loc} (poll_interval={interval!r})")
+    assert len(checked) >= 11, f"expected >= 11 server call sites, found {len(checked)}"
+    assert not missing, (
+        f"serve_forever threads missing poll_interval <= 0.05: {missing}"
+    )
+
+
+def _realistic_series_payload(num_points: int = 180) -> dict:
+    """180-point, 3-leg series matching bond-agent's downsampled WAN payload."""
+    legs = ("ethernet", "hotspot", "iphone")
+    points = [
+        {
+            "t": 1_700_000_000_000 + i * 20_000,
+            "paths": {
+                leg: {
+                    "tx_bps": 125_000.0 + i * 17.5,
+                    "rx_bps": 480_000.0 + i * 23.25,
+                    "rtt_ms": 28.5 + (i % 7) * 1.1,
+                    "loss_pct": 0.0,
+                    "state": "up",
+                    "weight": 100,
+                }
+                for leg in legs
+            },
+        }
+        for i in range(num_points)
+    ]
+    return {
+        "points": points,
+        "count": num_points,
+        "capacity": 720,
+        "downsampled": True,
+    }
+
+
+def _run_concurrent_gets(
+    at: str,
+    path: str,
+    concurrency: int,
+    headers: dict[str, str] | None = None,
+) -> tuple[list[tuple[int, dict[str, str], bytes]], float]:
+    """Issue `concurrency` parallel GET requests and return `(results, elapsed_s)`."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futs = [pool.submit(_get, at, path, headers) for _ in range(concurrency)]
+        results = [f.result() for f in futs]
+    return results, time.monotonic() - started
+
+
+def _assert_all_200(
+    results: list[tuple[int, dict[str, str], bytes]], expected_len: int
+) -> None:
+    codes = [r[0] for r in results]
+    assert codes == [200] * expected_len
+
+
+def _assert_gzip_series_responses(
+    results: list[tuple[int, dict[str, str], bytes]], expected_count: int
+) -> None:
+    for _code, headers, body in results:
+        assert headers.get("content-encoding") == "gzip"
+        assert headers.get("vary") == "Accept-Encoding"
+        assert json.loads(gzip.decompress(body))["count"] == expected_count
+
+
+def test_series_cache_coalescing_and_gzip_benchmark(hub_with_static, monkeypatch):
+    """Repeatable before/after benchmark for concurrent /api/series reads."""
+    monkeypatch.setenv("ZIPPIE_HUB_TOKEN", "bench-token")
+    payload = _realistic_series_payload(180)
+    raw = json.dumps(payload).encode()
+    compressed_bytes = len(gzip.compress(raw, mtime=0))
+    delay_s = 0.12
+    concurrency = 6
+
+    router = _start_router(payload, delay_s=delay_s)
+    try:
+        router_cfg = {
+            "name": "r1",
+            "label": "Router 1",
+            "status_url": f"http://127.0.0.1:{router.server_address[1]}/api/status",
+        }
+        at, _reg, _static = hub_with_static([router_cfg])
+
+        # Baseline (uncached live reads via ?live=1 with token): N callers = N WAN hits.
+        auth = {"Authorization": "Bearer bench-token"}
+        base_results, base_elapsed = _run_concurrent_gets(
+            at, "/api/series?live=1", concurrency, auth
+        )
+        _assert_all_200(base_results, concurrency)
+        assert len(router.accept_encodings) == concurrency
+
+        # Post-fix: N concurrent unauthenticated cache-miss callers coalesce to 1 hit,
+        # and N subsequent warm-cache callers trigger 0 additional upstream hits.
+        router.accept_encodings.clear()
+        cold_results, _ = _run_concurrent_gets(at, "/api/series", concurrency)
+        _assert_all_200(cold_results, concurrency)
+        assert router.accept_encodings == ["gzip"]
+
+        warm_results, warm_elapsed = _run_concurrent_gets(
+            at, "/api/series", concurrency, {"Accept-Encoding": "gzip"}
+        )
+        _assert_all_200(warm_results, concurrency)
+        assert len(router.accept_encodings) == 1
+        assert warm_elapsed < delay_s / 2, (
+            f"warm cache took {warm_elapsed:.3f}s vs baseline {base_elapsed:.3f}s"
+        )
+        assert compressed_bytes < 64_000
+        assert compressed_bytes * 4 < len(raw)
+        _assert_gzip_series_responses(warm_results, expected_count=180)
+    finally:
+        router.shutdown()
+        router.server_close()

@@ -322,8 +322,36 @@ class LegRoster:
             if path.state != PathState.DOWN:
                 path.last_error = path.bind_error
 
-    def match(self, paths: list[PathRuntime]) -> None:
-        links = self.host.list_links()
+    def _populate_bound_ssid(
+        self,
+        path: PathRuntime,
+        chosen: Optional[net.LinkInfo],
+        lookup: StationLookup,
+    ) -> None:
+        if (
+            chosen is None
+            or path.interface != chosen.ifname
+            or chosen.ssid is not None
+            or not getattr(chosen, "is_wireless", False)
+        ):
+            return
+        info = lookup(chosen.ifname)
+        if info is not None:
+            path.ssid = info.ssid
+        elif isinstance(self.host, NetRosterHost):
+            path.ssid = net.wifi_ssid(chosen.ifname)
+
+    def match(
+        self,
+        paths: list[PathRuntime],
+        *,
+        station_cache: Optional[dict[str, Optional[wifi_uci.StationInfo]]] = None,
+    ) -> None:
+        need_ssid = any(
+            path.config.match.type == "ssid" and bool(path.config.match.ssid) for path in paths
+        )
+        with net.list_links_ssid_policy(need_ssid):
+            links = self.host.list_links()
         self._iface_wireless = {
             link.ifname: bool(link.is_wireless) for link in links if hasattr(link, "is_wireless")
         }
@@ -355,12 +383,14 @@ class LegRoster:
         # and was silently dropped because the first had already claimed br-lan.
         used: set[str] = set()
         used_relays: set[str] = set()
+        lookup = self._station_lookup(station_cache)
         for path in paths:
             relay = (path.config.relay_endpoint or "").strip()
             chosen = self._resolve_match(
                 path.config.match, links, by_iface, by_ssid, used, gateways
             )
             self._bind_path(path, chosen, relay, used, used_relays)
+            self._populate_bound_ssid(path, chosen, lookup)
 
         # AFTER the loop, because "unclaimed" is only knowable once every leg
         # has had its turn. Computed mid-loop, a link that a LATER leg legally

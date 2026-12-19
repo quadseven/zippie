@@ -29,11 +29,20 @@ persistent_keepalive = 15
 # ]
 
 [policy]
-# prefer     = ONE active path, chosen by health → budget → cost_class → priority
+# datapath   = "route" (default in travel/bond-agent/zippie/models.py, Datapath.ROUTE):
+#              one WireGuard tunnel per leg (pb0, pb1, ...) with kernel routes.
+#              Set datapath = "packet" for single-tunnel (pbz0) per-packet spraying
+#              as used on the live travel router (travel/gl-mt3000/zippie.toml).
+datapath = "route"
+# `mode` applies in route mode (datapath = "route") only; in packet mode
+# (`datapath = "packet"`), [policy] mode is not consulted because weighting
+# happens per packet inside the transport.
+# prefer     = ONE active path, chosen by health -> budget -> cost_class -> priority
 #              (pick the right internet; default for travel + data caps)
 # failover   = alias of prefer
 # aggregate  = weighted multipath (burn all links; use when you want max multi-flow speed)
-# redundant  = aggregate routing today; packet-duplication later
+# redundant  = aggregate routing today; packet-duplication is controlled by
+#              duplicate_enabled in packet mode
 mode = "prefer"
 min_paths = 1
 probe_interval_ms = 500

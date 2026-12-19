@@ -37,7 +37,7 @@ public struct BondStatus: Codable, Sendable, Equatable {
         public let lastError: String?
         /// For companion legs only: the address:port the router dials to reach
         /// that phone. A phone matches this against its own wifi address and
-        /// listen port to know which leg is itself - see infra#2247. Empty on
+        /// listen port to know which leg is itself. Empty on
         /// physical legs, and absent entirely on a router too old to publish
         /// it, which is why it is optional rather than defaulted here.
         public let relayEndpoint: String?

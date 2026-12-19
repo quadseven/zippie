@@ -468,5 +468,45 @@ final class CallSiteWiringTests: XCTestCase {
                     "BondModel is not caching LocalAddress.localIPv4() off the 1 Hz tick")
     }
 
+    func testBondModelReusesWinningStatusURLAndGuardsInFlightPolls() throws {
+        let model = try source("ZippieCompanionApp/Design/BondModel.swift")
+        let code = codeOnly(model, commentPrefix: "//")
+        assertCalls(code, "BondSeriesFetcher()",
+                    "BondModel is not using the tested BondSeriesFetcher helper")
+        assertCalls(code, "seriesFetcher.fetch(",
+                    "BondModel.refreshSeries is not delegating to BondSeriesFetcher.fetch")
+        assertCalls(code, "guard !isBondFetchInFlight else { return }",
+                    "BondModel.refreshBondIfDue lacks an in-flight guard against overlapping polls")
+        assertCalls(code, "defer { isBondFetchInFlight = false }",
+                    "BondModel.refreshBondIfDue must clear isBondFetchInFlight on every exit path")
+        assertCalls(code, "private nonisolated static func first(",
+                    "BondModel.first(of:timeout:) should stay nonisolated static")
+        assertDoesNotContain(code, "for candidate in Settings.consoleCandidates",
+                             "BondModel.refreshSeries is back to looping sequentially over LAN-first candidates")
+    }
+
+    func testResumeInvalidatesConsoleWriteTokenCacheAndRelayHeaderBindsVerdictOnce() throws {
+        let model = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        let resumeStart = try XCTUnwrap(model.range(of: "case .resume:"))
+        let pauseStart = try XCTUnwrap(model.range(of: "case .pause:", range: resumeStart.upperBound..<model.endIndex))
+        let resumeBlock = String(model[resumeStart.lowerBound..<pauseStart.lowerBound])
+        assertCalls(resumeBlock, "ConsoleWriteToken.shared.invalidateCache()",
+                    "BondModel.setSceneActive(_:) must invalidate the cached token on foreground resume")
+
+        let relay = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
+        let headerStart = try XCTUnwrap(relay.range(of: "private var header: some View"))
+        let verdictStart = try XCTUnwrap(relay.range(of: "private var verdict: RelayVerdict",
+                                                     range: headerStart.upperBound..<relay.endIndex))
+        let headerBlock = String(relay[headerStart.lowerBound..<verdictStart.lowerBound])
+        assertCalls(headerBlock, "let currentVerdict = verdict",
+                    "RelayScreen.header should evaluate verdict once per render")
+        assertCalls(headerBlock, "currentVerdict.headline",
+                    "RelayScreen.header headline should read the bound currentVerdict")
+        assertCalls(headerBlock, "currentVerdict.detail(",
+                    "RelayScreen.header detail should read the bound currentVerdict")
+        assertDoesNotContain(headerBlock, "Text(verdict.",
+                             "RelayScreen.header is evaluating verdict twice per render again")
+    }
+
 }
 

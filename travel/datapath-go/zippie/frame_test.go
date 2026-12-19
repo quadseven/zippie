@@ -42,6 +42,7 @@ var goldenFromPython = []struct {
 }
 
 func TestPackMatchesPythonBytes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range goldenFromPython {
 		t.Run(tc.name, func(t *testing.T) {
 			want, err := hex.DecodeString(tc.hex)
@@ -57,6 +58,7 @@ func TestPackMatchesPythonBytes(t *testing.T) {
 }
 
 func TestUnpackParsesPythonBytes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range goldenFromPython {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, _ := hex.DecodeString(tc.hex)
@@ -78,6 +80,7 @@ func TestUnpackParsesPythonBytes(t *testing.T) {
 // Bytes off the internet: every one of these must be a clean error the caller
 // can drop, never a panic and never a silent misparse.
 func TestMalformedInputIsAnErrorNotAPanic(t *testing.T) {
+	t.Parallel()
 	cases := map[string][]byte{
 		"empty":            {},
 		"one byte short":   make([]byte, HeaderLen-1),
@@ -94,6 +97,7 @@ func TestMalformedInputIsAnErrorNotAPanic(t *testing.T) {
 }
 
 func TestHeaderLenIsSeventeen(t *testing.T) {
+	t.Parallel()
 	// v1 was 13 bytes. If this ever changes silently, every deployed peer
 	// stops understanding this build.
 	if HeaderLen != 17 {

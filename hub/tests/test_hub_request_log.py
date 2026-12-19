@@ -89,7 +89,11 @@ def hub_server():
         reg = registry if registry is not None else hub.Registry(routers or [])
         server_cls = _QuietHTTPServer if quiet else ThreadingHTTPServer
         srv = server_cls(("127.0.0.1", 0), hub.make_handler(reg, routers or []))
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=srv.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        ).start()
         started["srv"] = srv
         return f"http://127.0.0.1:{srv.server_address[1]}"
 

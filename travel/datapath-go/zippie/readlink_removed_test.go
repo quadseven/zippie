@@ -11,6 +11,7 @@ import (
 // link the transport does not know, which is exactly the state RemoveLink
 // leaves behind for a reader that is mid-frame.
 func TestReadLinkIgnoresFramesFromRemovedLink(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {

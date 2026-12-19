@@ -33,6 +33,10 @@ extension Ink {
     static let gen_rule = Color(
         light: .init(red: 0.8784, green: 0.8784, blue: 0.8784),
         dark: .init(red: 0.2000, green: 0.2000, blue: 0.2000))
+    /// non-text contrast for inactive tracks and borders
+    static let gen_track = Color(
+        light: .init(red: 0.4627, green: 0.4784, blue: 0.5216),
+        dark: .init(red: 0.4627, green: 0.4824, blue: 0.5255))
     /// CARRYING TRAFFIC RIGHT NOW - the only accent, and it means exactly one thing
     static let gen_live = Color(
         light: .init(red: 0.0902, green: 0.3412, blue: 0.8392),

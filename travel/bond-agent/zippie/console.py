@@ -44,6 +44,10 @@ log = logging.getLogger("zippie.agent")
 # (#22), so the cheap thing is to not bother on small bodies.
 GZIP_MIN_BYTES = 1024
 
+# Fastest deflate level: JSON status/series payloads compress nearly as well at
+# level 1 as at the default level 9 while using a fraction of the router CPU.
+GZIP_COMPRESS_LEVEL = 1
+
 # Largest request body any route reads. An unbounded read lets anything on the
 # LAN sit on a socket and grow the router's memory until it dies.
 MAX_BODY_BYTES = 16384
@@ -86,7 +90,7 @@ def encode_body(raw: bytes, accept_encoding: str | None) -> tuple[bytes, str | N
     # mtime=0: without it gzip stamps the current time into the header, so two
     # identical payloads produce different bytes and nothing downstream can
     # cache or compare them.
-    return gzip.compress(raw, mtime=0), "gzip"
+    return gzip.compress(raw, compresslevel=GZIP_COMPRESS_LEVEL, mtime=0), "gzip"
 
 
 def encode_json_body(payload: Any, accept_encoding: str | None):
@@ -551,6 +555,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             # The reason is optional and only ever logged and echoed (zippie#522).
             reason = withdraw_reason(body.get("reason"))
             gone = self.seam.dynamic.withdraw(name)
+            self._invalidate_status_cache()
             log.info(
                 "leg withdrawn name=%r existed=%s reason=%s by=%s",
                 name or "<unnamed>",
@@ -595,6 +600,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         # in the bond with no record of who asked for it, and a phone
         # that announces then goes quiet cannot be told apart from one
         # that never announced at all.
+        self._invalidate_status_cache()
         log.info(
             "leg announced name=%s endpoint=%s by=%s",
             leg.name.rstrip("\n"),
@@ -631,6 +637,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             device = self.seam.issue_device_key(collected.name)
             if device is not None:
                 reply["device"] = device
+            self._invalidate_status_cache()
             self._ok(json.dumps(reply).encode())
             return
         known = any(r["host"] == host for r in self.seam.pairing.pending())
@@ -644,6 +651,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._reject(400, str(exc))
             return
+        self._invalidate_status_cache()
         # Once per request, not once per poll. Never the code.
         if not known:
             log.info("pairing requested name=%r link=ethernet by=%s", req.name, actor)
@@ -660,6 +668,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if req is None:
             self._reject(403, "no pending pairing with that code")
             return
+        self._invalidate_status_cache()
         log.info(
             "pairing approved name=%r host=%s by=%s",
             req.name,
@@ -695,6 +704,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def _ok_json(self, payload: Any) -> None:
         body, encoding = encode_json_body(payload, self.headers.get("Accept-Encoding"))
         self._ok(body, "application/json", encoding=encoding)
+
+    def _invalidate_status_cache(self) -> None:
+        invalidate = getattr(self.seam, "invalidate_status_cache", None)
+        if callable(invalidate):
+            invalidate()
+
+    def _serve_status(self) -> None:
+        status_response = getattr(self.seam, "status_response", None)
+        if callable(status_response):
+            body, encoding = status_response(self.headers.get("Accept-Encoding"))
+            self._ok(body, "application/json", encoding=encoding, vary=True)
+            return
+        self._ok_json(self.seam.status_dict())
 
     def _serve_dashboard(self) -> None:
         raw, gz_bytes, etag = _dashboard_asset()
@@ -756,6 +778,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._reject(400, str(exc))
             return
 
+        self._invalidate_status_cache()
         log.info("leg fields updated name=%r by=%s", name, actor)
         self._ok(json.dumps({"leg": name, "applied": entry}).encode("utf-8"))
 
@@ -786,7 +809,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._serve_dashboard()
             return
         if parsed.path == "/api/status":
-            self._ok_json(self.seam.status_dict())
+            self._serve_status()
             return
         if parsed.path == "/api/series":
             self._series(parsed.query)

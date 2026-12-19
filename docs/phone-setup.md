@@ -17,9 +17,10 @@ router's bond.
 
 - A working travel router and home exit (see
   [docs/laptop-bonding-guide.md](laptop-bonding-guide.md)).
-- Zippie Companion installed on the phone (iOS TestFlight or Android APK; see
+- Zippie Companion built and installed from source on the phone (see
+  [companion/README.md](../companion/README.md) for iOS source build steps or
   [companion-android/README.md](../companion-android/README.md) for Android
-  install steps).
+  source build and sideload steps).
 - SSH access to the travel router.
 
 ## 1. Bind `dashboard_host` to the router LAN bridge IP
@@ -57,12 +58,21 @@ ssh root@<router-lan-ip> '/etc/init.d/zippie restart || systemctl restart zippie
 
 Console reads (`GET /api/status`) are open, while writes
 (`POST /api/legs/announce`, `POST /api/legs/withdraw`) require authentication.
-The agent generates a write token on first use and stores it at
-`<state_dir>/console_token` (default `/var/lib/zippie/console_token`).
+The agent creates `<state_dir>/console_token` with `0600` permissions when the
+dashboard starts:
+
+- GL-MT3000 (`travel/gl-mt3000/zippie.toml` sets `state_dir = "/etc/zippie/state"`):
+  `/etc/zippie/state/console_token`
+- Default Linux (`state_dir = "/var/lib/zippie"`):
+  `/var/lib/zippie/console_token`
 
 Read the token over SSH:
 
 ```bash
+# On GL-MT3000:
+ssh root@<router-lan-ip> 'cat /etc/zippie/state/console_token'
+
+# On default Linux:
 ssh root@<router-lan-ip> 'cat /var/lib/zippie/console_token'
 ```
 
@@ -81,28 +91,36 @@ phone can reach `http://<router-lan-ip>:8787`.
 
 ### iOS
 
-1. Open **Zippie Companion** and switch to the **Diagnostics** tab
-   ([DiagnosticsScreen.swift](../companion/ZippieCompanionApp/Design/DiagnosticsScreen.swift)).
+1. Open **Zippie Companion**. On the **Status** tab, tap the **Diagnostics**
+   stethoscope button in the top-right toolbar
+   ([BondScreen.swift](../companion/ZippieCompanionApp/Design/BondScreen.swift)
+   -> [DiagnosticsScreen.swift](../companion/ZippieCompanionApp/Design/DiagnosticsScreen.swift)).
 2. Under **Write token**, paste the value of `<state_dir>/console_token` into
    the **Token** field and tap **Store token**. The token is saved in the
    phone's Keychain (`On this phone: stored`) and is never displayed again.
-3. Switch to the **Relay** tab, confirm the home host and ports are configured,
-   and start the relay. The phone will begin announcing itself to the router
-   every 15 seconds (45-second lease).
+3. Switch to the **Relay** tab, set **Router console** (`consoleLANHost`) to
+   `<router-lan-ip>:8787` and tap **Save router console** (private IP literals
+   or `localhost` with a valid port only), confirm the home host and ports are
+   configured, and start the relay. The phone will begin announcing itself to
+   the router every 15 seconds (45-second lease).
 
 ### Android
 
 1. Open **Zippie Companion** and grant the notification permission when asked
    so the foreground relay notification stays visible.
-2. Confirm the router console address points to `<router-lan-ip>:8787` (or push
-   it via managed configuration `app_restrictions`, as described in
-   [companion-android/README.md](../companion-android/README.md)).
-3. Scroll to the bottom of **This phone**, paste the value of
-   `<state_dir>/console_token` into the masked token field, and save. The token
-   is never read back onto the screen and never logged; saving an empty field
-   clears it.
-4. Start the relay. Without a stored token the app relays locally without
-   announcing, so the router will not add it as a leg until the token is saved.
+2. Switch to the **Relay** tab
+   ([MainActivity.kt](../companion-android/app/src/main/java/app/zippie/companion/MainActivity.kt)).
+3. Under **Endpoint settings** in **This phone**, enter **Home host**, **Home
+   port**, and **Router console (host:port)** (`<router-lan-ip>:8787`, private
+   IP literal or `localhost` only), then tap **Save endpoint settings**. (On
+   MDM-managed handsets, fields controlled by `app_restrictions` show as
+   **Controlled by MDM** and take precedence over local values.)
+4. Below **Endpoint settings**, paste the value of `<state_dir>/console_token`
+   into **Console write token** and tap **Save the token**. The token is never
+   read back onto the screen and never logged; saving an empty field clears it.
+5. Tap **Start contributing**. Without a stored token the app relays locally
+   without announcing, so the router will not add it as a leg until the token
+   is saved.
 
 ## 4. Verify leg announcement and carrying state
 

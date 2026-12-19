@@ -8,7 +8,7 @@
 ## Install
 
 ```bash
-git clone git@github.com:quadseven/zippie.git && cd zippie
+git clone https://github.com/quadseven/zippie.git && cd zippie
 sudo ./scripts/install-travel.sh
 ```
 
@@ -37,17 +37,17 @@ sudo nmcli connection up zippie-lan
 
 Plug your laptop directly into Pi `eth0`, or plug a generic access point's WAN/uplink port into Pi `eth0` and join its Wi-Fi. (The UniFi UTR previously used behind `eth0` is retired; for a single-box router + AP, use the GL-MT3000 per [docs/laptop-bonding-guide.md](../../docs/laptop-bonding-guide.md).)
 
-From the connected laptop, verify the home exit IP with `curl https://ifconfig.me` and check carrying legs via `zippie status` or `/api/status`.
-
 ## Import client + start
 
 ```bash
 sudo zippie import ./travel-pi.client.json
-sudoeditor /etc/zippie/zippie.toml   # fix SSIDs
-sudoeditor /etc/zippie/wifi-secrets.json
+sudoedit /etc/zippie/zippie.toml   # fix SSIDs
+sudoedit /etc/zippie/wifi-secrets.json
 sudo systemctl enable --now zippie
 zippie status
 ```
+
+From the connected laptop, verify the home exit IP with `curl https://ifconfig.me` and check carrying legs via `zippie status` or `/api/status`.
 
 ## Dashboard
 

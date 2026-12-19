@@ -6,13 +6,13 @@
 #
 # WHY THIS EXISTS, AND WHAT IT IS NOT
 #
-# Zippie has no release signing key. There is nothing under /infra/android/ in
-# SSM (checked 2026-08-10, 227 parameters, zero matches for android/keystore/
-# jks), and minting one is a ceremony with permanent consequences: an Android
-# app is identified by its signing certificate for as long as it is installed,
-# so a key that is generated carelessly or lost means the app can never be
-# updated again on the phones that have it. That decision is Operator's, and
-# companion-android/README.md has the exact command.
+# The release signing key was minted once, by the operator, on 2026-08-11 and
+# lives under /infra/android/release_keystore/ in SSM; release builds use it
+# (`keystore: release`). Minting it was a ceremony with permanent consequences:
+# an Android app is identified by its signing certificate for as long as it is
+# installed, so a key that is generated carelessly or lost means the app can
+# never be updated again on the phones that have it. companion-android/README.md
+# records it. This script never touches that key.
 #
 # So the pipeline is built and PROVEN with a key that is created inside the job,
 # used once, and deleted. It is never committed, never uploaded, never printed,
@@ -67,17 +67,19 @@ fi
 
 # -storepass:env / -keypass:env, never -storepass <value>: a password on the
 # command line is readable by any process that can run `ps`.
-# RSA 2048 matches Google's own guidance for an upload key, and it is what the
-# real key should use as well - see the README for the reason (an SSM standard
-# tier parameter tops out at 4096 characters and a base64 4096-bit PKCS12 is
-# about 5900).
+# EC P-256, not RSA. RSA below 3072 bits is under the org's key-size bar, and a
+# base64 RSA-3072 PKCS12 (4480 characters, measured with keytool 27) does not
+# fit a standard-tier SSM parameter's 4096; a P-256 one is 1504. apksigner signs
+# v2/v3 with an ECDSA key at this app's minSdk (29). This is the throwaway CI
+# key only: the real release key was minted RSA-2048 and stays that way (see
+# the README; replacing it would strand every installed copy).
 keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
     -storetype PKCS12 \
     -storepass:env ZIPPIE_KEYSTORE_PASSWORD \
     -keypass:env ZIPPIE_KEY_PASSWORD \
     -alias "$ZIPPIE_KEY_ALIAS" \
-    -keyalg RSA -keysize 2048 \
+    -keyalg EC -groupname secp256r1 \
     -validity 365 \
     -dname "CN=Zippie Companion THROWAWAY CI KEY, OU=DO NOT SHIP, O=zippie, C=US"
 

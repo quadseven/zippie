@@ -1,6 +1,6 @@
 # Publishing the companion as a private app
 
-**Superseded 2026-10-16.** FleetDM is decommissioned (infra#5389): its tunnel
+**Superseded 2026-10-16.** FleetDM is decommissioned: its tunnel
 routes, workloads and data are gone, and Muster replaces it. The Fleet steps
 below are history. The bundle build and the managed Play notes still hold for
 any EMM that installs private apps. The app reached Play Production and was

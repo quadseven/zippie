@@ -517,3 +517,96 @@ public enum BondSeriesClient {
         }
     }
 }
+
+/// Fetches `/api/series` by trying the winning status console URL first and
+/// racing any remaining unique fallback URLs concurrently.
+///
+/// Trying the already-proven status host first avoids paying a dead-LAN
+/// timeout on every off-LAN poll, while the concurrent fallback race keeps
+/// recovery fast if `/api/series` fails on the preferred host.
+public struct BondSeriesFetcher: Sendable {
+    public struct Answer: Sendable, Equatable {
+        public let url: URL
+        public let series: BondSeries
+
+        public init(url: URL, series: BondSeries) {
+            self.url = url
+            self.series = series
+        }
+    }
+
+    public typealias Transport = @Sendable (
+        _ url: URL,
+        _ since: Int?,
+        _ timeout: TimeInterval
+    ) async -> Result<BondSeries, BondSeriesError>
+
+    private let transport: Transport
+
+    public init(
+        transport: @escaping Transport = { url, since, timeout in
+            await BondSeriesClient.fetch(url: url, since: since, timeout: timeout)
+        }
+    ) {
+        self.transport = transport
+    }
+
+    public func fetch(
+        preferredStatusURL: URL?,
+        candidateStatusURLs: [URL],
+        since: Int? = nil,
+        timeout: TimeInterval = 6
+    ) async -> Answer? {
+        let preferredSeriesURL = preferredStatusURL.flatMap(BondSeriesClient.seriesURL(forStatusURL:))
+        if let preferredSeriesURL,
+           case let .success(series) = await transport(preferredSeriesURL, since, timeout) {
+            return Answer(url: preferredSeriesURL, series: series)
+        }
+        let fallbacks = Self.uniqueSeriesURLs(
+            from: candidateStatusURLs,
+            excluding: preferredSeriesURL
+        )
+        guard !fallbacks.isEmpty else { return nil }
+        return await race(urls: fallbacks, since: since, timeout: timeout)
+    }
+
+    private func race(
+        urls: [URL],
+        since: Int?,
+        timeout: TimeInterval
+    ) async -> Answer? {
+        let transport = self.transport
+        return await withTaskGroup(of: Answer?.self) { group in
+            for url in urls {
+                group.addTask {
+                    if case let .success(series) = await transport(url, since, timeout) {
+                        return Answer(url: url, series: series)
+                    }
+                    return nil
+                }
+            }
+            for await answer in group where answer != nil {
+                group.cancelAll()
+                return answer
+            }
+            return nil
+        }
+    }
+
+    private static func uniqueSeriesURLs(
+        from statusURLs: [URL],
+        excluding excluded: URL?
+    ) -> [URL] {
+        var seen = Set<String>()
+        if let excluded {
+            seen.insert(excluded.absoluteString)
+        }
+        var out: [URL] = []
+        for statusURL in statusURLs {
+            guard let seriesURL = BondSeriesClient.seriesURL(forStatusURL: statusURL),
+                  seen.insert(seriesURL.absoluteString).inserted else { continue }
+            out.append(seriesURL)
+        }
+        return out
+    }
+}

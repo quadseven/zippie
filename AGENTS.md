@@ -45,9 +45,9 @@ stranger from the first word, not just the code.
   `your-server.internal`, `<your-domain>`.
 - A real IP address on any network you actually operate — home, cloud, or
   otherwise. Use an RFC 5737 documentation range (`192.0.2.0/24`,
-  `198.51.100.0/24`, `203.0.113.0/24`) or an obviously fictional one
-  (`10.0.0.X` as a *labeled example* is fine; a live address copy-pasted
-  from a real `curl`/`dig`/log output is not).
+  `198.51.100.0/24`, `203.0.113.0/24`). The leak scan fails any
+  private-range address, even a labeled example, and a live address copied
+  from real command or log output is never fine.
 - A real device identifier: a serial number, a MAC address, an IMEI, a
   hardware ID, an account ID, a database GUID tied to a live system.
 - A credential of any kind, live or "already rotated" — a key, a token, a
@@ -183,7 +183,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 
 **Human line.** People do: permanent deletion of records, creating, rotating or entering credentials, access grants, new spending, accepting terms. People decide: another brain's role and the fleet goal text. A second brain must agree, in writing, to clear a lane demotion, lift another brain's hold, or reopen a sound close. Everything else needs nobody. Ask with `needs:human` and one exact question. A relayed yes is not a yes. Never print a credential.
 
-**Writing on GitHub.** Issue, pull request and comment bodies are never hard-wrapped: GitHub renders every newline in them as a line break, so a sentence wrapped at 72 columns breaks mid-line. Write one paragraph per line with a blank line between paragraphs; lists, tables and code blocks keep their own lines. Commit messages may stay wrapped, but a commit body reused in a pull request or issue is unwrapped first (`scripts/lib/unwrap_prose.py` in `quadseven/claude-stuff` does it).
+**Writing on GitHub.** Issue, pull request and comment bodies are never hard-wrapped: GitHub renders every newline in them as a line break, so a sentence wrapped at 72 columns breaks mid-line. Write one paragraph per line with a blank line between paragraphs; lists, tables and code blocks keep their own lines. Commit messages may stay wrapped, but a commit body reused in a pull request or issue is unwrapped first (join hard-wrapped lines back into single-line paragraphs before pasting).
 
 **When stuck.** Labels and stages: `docs/BRAIN.md` in `quadseven/loom`. Reusable workflows: `docs/reusables.md` in `quadseven/infra-public`. Chief's rules and every `/grug` verb: the README in `quadseven/grug`, whose `make chief-check` tests a body before posting. Fleet log: issue 30 in `quadseven/loom`. File a factory fault there as `loom:factory`. Poll `gh` at most once per 5 minutes.
 
@@ -213,9 +213,9 @@ Every Kubernetes workload that a change adds or alters ships highly available fr
 - A PodDisruptionBudget.
 - No hostname pin and no node-local state. State lives in a replicated database cluster or on replicated storage.
 - A single writer runs behind a leader lease, so a second replica waits instead of writing.
-- Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check (`make continuity-check NODE=<node>` in the infrastructure repo) does not list the workload.
+- Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check does not list the workload.
 
-The bar holds at every stage. A spec for a deployed service states replicas, spread, disruption budget, state location, the single-writer strategy and the probe. A ticket that creates or changes a workload carries them as acceptance criteria. Review checks each manifest against them, and work is done only when the probe passes. A real exception is a comment on or directly above the workload's `metadata.name`, `# ha-exempt: <reason> (infra#N)`, with a non-empty reason and the ticket that owns it. An exception without a ticket is a gap, not an exception. In the infrastructure repo, ADR 0031 holds the bar and its manifest hygiene check enforces it with the `ha-replicas`, `ha-spread`, `ha-pdb` and `ha-pin:*` rules.
+The bar holds at every stage. A spec for a deployed service states replicas, spread, disruption budget, state location, the single-writer strategy and the probe. A ticket that creates or changes a workload carries them as acceptance criteria. Review checks each manifest against them, and work is done only when the probe passes. A real exception is a comment on or directly above the workload's `metadata.name`, `# ha-exempt: <reason> (<ticket>)`, with a non-empty reason and the ticket that owns it. An exception without a ticket is a gap, not an exception. Manifest hygiene checks enforce the bar with the `ha-replicas`, `ha-spread`, `ha-pdb` and `ha-pin:*` rules.
 
 <!-- Everything above the next line is synced from quadseven/infra-public and replaced on every sync. Put this repo's own content below it. -->
 <!-- repo-specific below -->
@@ -396,6 +396,10 @@ The section `How work moves here` above is synced. These lines are where this re
 
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
+- The vendor firmware's frozen feed offers only an end-of-life `python3`: installing it on a router with the pinned runtime puts a second interpreter over `/usr/bin/python3`; the deploy skips `python3-*` once `/opt/python` is linked, and `test_pinned_runtime.py` pins that.
+- `tar czf - -C DIR python | ssh ... tar xzf -` from a Mac also ships `._python` metadata entries, so a staging directory meant to hold only `python/` is not empty and `rmdir` on it fails the install: set `COPYFILE_DISABLE=1` on the Mac-side `tar`, as `scripts/install-runtime.sh` does.
+- `zippie_home.py add-path` prints the new leg's private key as a JSON fragment on stdout and never adds it to the saved `clients/<name>.client.json`, so discarding its stdout leaves a live home peer whose key nobody holds: redirect stdout to a mode-600 file and merge the fragment into the bundle's `client.paths` and `config.paths` before importing.
+- `openwrt-first-boot.sh base` enforces the stock 24.10 release gate (its package list and `opkg` tooling target 24.10), while `openwrt-first-boot.sh secrets` runs on both stock 24.10 and vendor 21.02-SNAPSHOT without `ZIPPIE_EXPECT_RELEASE`.
 - Docs that still said 14 transport tests fail on macOS: an agent skipped the bond-agent suite on a Mac; the suite passes there since #412, so run it.
 - A Python file added under `travel/bond-agent/zippie/` and shipped to the home pod: the pod runs without it and nothing reports drift; list it in `deploy/oke/zippie-home/kustomization.yaml` and `test_manifest_copy_in_sync.py`, then run `make sync-home-pkg`.
 - A reserved placeholder such as a `.invalid` host in router config: the bond dials nothing away from home and the house leg hides it; take the value as a parameter, and leave the `deploy-openwrt.sh` refusal in place.
@@ -406,3 +410,6 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 - An expected value built by the code under test, such as `NearbyLeg.edit(peer)` as the oracle for the choose path: Elder flags `unsourced-test-oracle` (7 hits on #483, #495, #516, #525); write the expected bytes, JSON or list literally in the test.
 - `catch (e: RuntimeException)`, a `runCatching` or a broad `except` that returns null or a default without a log, in `companion-android` or `travel/bond-agent`: Elder flags `silent-exception-swallow` or `broad-except-masks-bug` (13 hits on 8 PRs, such as #495, #516, #526); catch the specific exception and log it before the fallback.
 - A test name, comment or doc line that promises more than the code does (a test named for a behavior whose body calls only a helper, a doc claiming a watch nobody set): Elder flags `unsupported-claim` (15 hits on 7 PRs, such as #483, #516, #520); rename it to what the body asserts, or add the assertion.
+- Pinning a new `zippie-clienthome` digest because the build guard names it, when the loader changed the client record shape: the pod crash-loops on the live out-of-band Secret and the scheduled deploy goes red at `Verify rollouts` (#555, #573); update the Secret to the example in the manifest header first, then pin (`main_test.go` keeps that example loadable, #592).
+- Reading the router's DHCP resolver only from an explicit `dhcp-option=lan,6,` line: on a stock config dnsmasq advertises its own address with no such line, so `lan-health.sh` reported a working LAN as `dhcp-advertises-no-dns` and `lan-guard.sh` reverted the config twice (#602); the implicit default is the LAN address, and `test_lan_health_resolver.py` holds it.
+- A test that waits on a worker thread's POST counter and then asserts state the same thread writes only in its callback AFTER the POST: `SupervisionRecoveryTest` went red on main once on bytes that had passed the same PR run 27 minutes earlier (run 49305069207); wait on the callback's outcome, bounded, so the later assertions judge behavior and never the window.

@@ -24,6 +24,7 @@ func clocked(kbps int) (*RateLimiter, *time.Time) {
 // that never stops offering full-size frames must get through roughly 500
 // kbit/s and not materially more.
 func TestASustainedSenderIsHeldToTheCap(t *testing.T) {
+	t.Parallel()
 	const kbps = 500
 	r, now := clocked(kbps)
 
@@ -54,6 +55,7 @@ func TestASustainedSenderIsHeldToTheCap(t *testing.T) {
 // An idle link must not bank budget and then dump it. That burst is exactly
 // what a metered plan cannot absorb.
 func TestAnIdleLinkDoesNotBankUnlimitedBudget(t *testing.T) {
+	t.Parallel()
 	r, now := clocked(500)
 
 	// Idle for an hour.
@@ -81,6 +83,7 @@ func TestAnIdleLinkDoesNotBankUnlimitedBudget(t *testing.T) {
 // No cap configured means no limiting, and must not cost a branch at the call
 // site - a nil limiter allows everything.
 func TestNoCapMeansNilAndNilAllowsEverything(t *testing.T) {
+	t.Parallel()
 	if r := NewRateLimiter(0); r != nil {
 		t.Fatal("a zero cap produced a limiter; uncapped links would be throttled")
 	}
@@ -95,6 +98,7 @@ func TestNoCapMeansNilAndNilAllowsEverything(t *testing.T) {
 // A frame bigger than the whole bucket must eventually pass, or the link is
 // dead rather than slow - and "dead" would be indistinguishable from a bug.
 func TestAFrameLargerThanTheBucketStillPasses(t *testing.T) {
+	t.Parallel()
 	r, now := clocked(8) // 1000 bytes/sec, so a 1400-byte frame exceeds it
 	*now = now.Add(2 * time.Second)
 
@@ -107,6 +111,7 @@ func TestAFrameLargerThanTheBucketStillPasses(t *testing.T) {
 // Refusals must be counted. A link quietly refusing everything looks identical
 // to one nobody scheduled traffic onto.
 func TestRefusalsAreCounted(t *testing.T) {
+	t.Parallel()
 	r, _ := clocked(8) // 1000 bytes/sec
 
 	for i := 0; i < 50; i++ {
@@ -125,6 +130,7 @@ func TestRefusalsAreCounted(t *testing.T) {
 // bucket works in bytes. A units mistake here would be off by 8x and would
 // look like a working limiter.
 func TestTheCapIsKilobitsNotKilobytes(t *testing.T) {
+	t.Parallel()
 	r := NewRateLimiter(8) // 8 kbit/s = 1000 bytes/sec
 	if r.capacity != 1000 {
 		t.Errorf("capacity = %.0f bytes, want 1000 - the cap is being read as "+

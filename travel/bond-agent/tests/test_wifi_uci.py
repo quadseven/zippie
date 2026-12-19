@@ -7,6 +7,8 @@ one-station-per-radio ceiling, and never touching sections we do not own.
 
 from __future__ import annotations
 
+import time
+
 from zippie import wifi, wifi_uci
 from zippie.models import PathConfig, PathMatch
 
@@ -161,6 +163,33 @@ def test_try_join_disables_our_other_station_on_the_same_radio(monkeypatch):
     flat = [" ".join(c) for c in calls]
     assert any("wireless.pb_STARLINK.disabled=0" in f for f in flat)
     assert any("wireless.pb_OTHER.disabled=1" in f for f in flat)
+
+
+def test_try_join_clamps_sleep_to_short_timeout(monkeypatch):
+    """A short timeout_s must not overshoot by a full 1.0s polling sleep."""
+    stub_net(monkeypatch, have=("uci", "wifi"), outputs={"uci show": UCI_SHOW})
+    monkeypatch.setattr(wifi_uci.net, "list_links", list)
+
+    started = time.monotonic()
+    joined = wifi_uci.try_join("STARLINK", "radio0", timeout_s=0.01)
+    elapsed = time.monotonic() - started
+
+    assert joined is False
+    assert elapsed < 0.2, f"try_join(timeout_s=0.01) took {elapsed:.3f}s (expected < 0.2s)"
+
+
+def test_try_join_non_positive_timeout_exits_without_sleeping(monkeypatch):
+    """Non-positive timeout_s returns False without polling or sleeping."""
+    stub_net(monkeypatch, have=("uci", "wifi"), outputs={"uci show": UCI_SHOW})
+    polled: list[bool] = []
+    slept: list[float] = []
+    monkeypatch.setattr(wifi_uci.net, "list_links", lambda: polled.append(True) or [])
+    monkeypatch.setattr(wifi_uci.time, "sleep", slept.append)
+
+    assert wifi_uci.try_join("STARLINK", "radio0", timeout_s=0) is False
+    assert wifi_uci.try_join("STARLINK", "radio0", timeout_s=-1.0) is False
+    assert polled == []
+    assert slept == []
 
 
 def test_scan_ssids_parses_iwinfo_and_drops_hidden(monkeypatch):

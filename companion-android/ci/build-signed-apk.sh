@@ -76,7 +76,7 @@ require_env ZIPPIE_KEY_PASSWORD
 #
 # THE OFFSET IS NOT COSMETIC - WITHOUT IT NOTHING MERGED HERE CAN REACH A PHONE.
 # A commit count is monotonic only within ONE history. This repository was
-# recreated from scratch on 2026-08-28 (24657d1, infra#2958) and the count
+# recreated from scratch on 2026-08-28 (24657d1) and the count
 # restarted at 1, while both handsets were carrying a build minted from the
 # retired history at 157. Every build from the new history therefore numbered
 # BELOW what was installed, and `adb install` answered
@@ -148,16 +148,30 @@ printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
+BUILD_BUNDLE=0
+if [ -n "${ZIPPIE_BUILD_BUNDLE:-}" ] && [ "$ZIPPIE_BUILD_BUNDLE" != "0" ]; then
+    BUILD_BUNDLE=1
+fi
+
+GRADLE_TASKS=(assembleRelease)
+if [ "$BUILD_BUNDLE" = "1" ]; then
+    GRADLE_TASKS+=(bundleRelease)
+fi
+
 OUT_DIR="app/build/outputs/apk/release"
 DIST_DIR="app/build/dist"
+AAB_OUT_DIR="app/build/outputs/bundle/release"
 
-# The runners are self-hosted and their workspaces persist, so an APK from an
-# earlier run can sit in the output directory and be picked up as if this run
-# had produced it. Same shape as the leftover xcframework the iOS app job used
-# to build against. Delete first, then assert what appears.
-rm -rf "$OUT_DIR" "$DIST_DIR"
+# The runners are self-hosted and their workspaces persist, so an APK or AAB
+# from an earlier run can sit in the output directory and be picked up as if
+# this run had produced it. Same shape as the leftover xcframework the iOS
+# app job used to build against. Delete first, then assert what appears.
+rm -rf "$OUT_DIR" "$DIST_DIR" "$AAB_OUT_DIR"
 
-./gradlew --no-daemon assembleRelease
+# Disable the configuration cache on signed release builds so signing
+# credentials resolved from the environment are never serialized into
+# .gradle/configuration-cache/ on persistent self-hosted runners.
+./gradlew --no-daemon --no-configuration-cache "${GRADLE_TASKS[@]}"
 
 # ---------------------------------------------------------------------------
 # Verify what came out, rather than trusting that gradle exited 0
@@ -328,12 +342,7 @@ echo "  signer      SHA-256 $CERT_DIGEST"
 # Built from the SAME invocation as the APK, so both carry VERSION_CODE.
 # ---------------------------------------------------------------------------
 AAB_DIST=""
-if [ -n "${ZIPPIE_BUILD_BUNDLE:-}" ]; then
-    AAB_OUT_DIR="app/build/outputs/bundle/release"
-    rm -rf "$AAB_OUT_DIR"
-
-    ./gradlew --no-daemon bundleRelease
-
+if [ "$BUILD_BUNDLE" = "1" ]; then
     [ -d "$AAB_OUT_DIR" ] || fail "gradle exited 0 but $AAB_OUT_DIR does not exist"
 
     AAB_LIST="$(mktemp)"

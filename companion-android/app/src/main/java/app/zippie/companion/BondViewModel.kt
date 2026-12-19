@@ -49,6 +49,16 @@ data class BondUiState(
     /** Whether a console write token is stored. The token itself is never read
      *  back into the UI: announcing needs it, looking at it does not. */
     val hasAnnounceToken: Boolean = false,
+    /** Effective endpoint settings (MDM policy merged over local storage). */
+    val homeHost: String = "",
+    val homePort: Int = RelayConfiguration().homePort,
+    val consoleLanHost: String = "",
+    /** Keys currently controlled by MDM so the UI can mark them read-only. */
+    val managedKeys: Set<String> = emptySet(),
+    /** Validation error from the most recent endpoint save attempt, if any. */
+    val endpointError: String? = null,
+    /** True after the most recent endpoint save succeeded. */
+    val endpointSaved: Boolean = false,
     /**
      * The bond's throughput over the last few minutes, computed from the byte
      * counters in polls this app was already making.
@@ -124,7 +134,11 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
             val context = getApplication<Application>()
             // All three touch disk or the telephony binder, and this runs every
             // few seconds behind a screen that must stay responsive.
-            val config = withContext(Dispatchers.IO) { AndroidManagedConfig.effectiveConfig(context) }
+            val managed = withContext(Dispatchers.IO) { AndroidManagedConfig.read(context) }
+            val config = withContext(Dispatchers.IO) {
+                ManagedConfig.merge(RelayConfiguration.load(context), managed)
+            }
+            val managedKeys = ManagedConfig.managedKeys(managed).toSet()
             val localIp = withContext(Dispatchers.IO) { LocalAddress.wifiIPv4(context) }
             val carrier = withContext(Dispatchers.IO) { CarrierInfo.read(context) }
             // READ, never minted here. The relay service mints the name when it
@@ -167,6 +181,10 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                         listenPort = config.listenPort,
                         legName = legName,
                         hasAnnounceToken = config.announceToken.isNotEmpty(),
+                        homeHost = config.homeHost,
+                        homePort = config.homePort,
+                        consoleLanHost = config.consoleLanHost,
+                        managedKeys = managedKeys,
                         throughput = history.chart(),
                         nowMs = now,
                     )
@@ -227,6 +245,10 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                         listenPort = config.listenPort,
                         legName = legName,
                         hasAnnounceToken = config.announceToken.isNotEmpty(),
+                        homeHost = config.homeHost,
+                        homePort = config.homePort,
+                        consoleLanHost = config.consoleLanHost,
+                        managedKeys = managedKeys,
                         nowMs = now,
                     )
                 }
@@ -292,10 +314,110 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Validate and persist local endpoint settings (`homeHost`, `homePort`,
+     * `consoleLanHost`), preserving any stored `announceToken`, mirroring into
+     * device-protected storage for locked boot, and refreshing immediately.
+     *
+     * MDM precedence in [ManagedConfig.merge] is untouched: if an MDM key is
+     * active, [refresh] continues to surface the managed value.
+     */
+    fun saveEndpointSettings(homeHost: String, homePortRaw: String, consoleLanHost: String) {
+        val validated = validateEndpointSettings(homeHost, homePortRaw, consoleLanHost)
+        if (validated is EndpointValidation.Invalid) {
+            _state.value = _state.value.copy(
+                endpointError = validated.message,
+                endpointSaved = false,
+            )
+            return
+        }
+        val valid = validated as EndpointValidation.Valid
+        viewModelScope.launch {
+            val context = getApplication<Application>()
+            withContext(Dispatchers.IO) {
+                saveValidatedEndpoints(
+                    valid = valid,
+                    loadStored = { RelayConfiguration.load(context) },
+                    saveConfig = { RelayConfiguration.save(context, it) },
+                    mirrorForLockedBoot = { RelayConfiguration.mirrorForLockedBoot(context) },
+                    triggerRefresh = {},
+                )
+            }
+            _state.value = _state.value.copy(
+                endpointError = null,
+                endpointSaved = true,
+            )
+            refresh()
+        }
+    }
+
     companion object {
         internal const val CONSOLE_INTERVAL_MS = 5_000L
         private const val TAG = "ZippieBond"
     }
+}
+
+internal sealed interface EndpointValidation {
+    data class Valid(
+        val homeHost: String,
+        val homePort: Int,
+        val consoleLanHost: String,
+    ) : EndpointValidation
+
+    data class Invalid(val message: String) : EndpointValidation
+}
+
+/**
+ * Pure validator for in-app endpoint fields.
+ *
+ * Enforces [ManagedConfig.validConsoleLanHost] so phones never send the router
+ * write token over cleartext HTTP to public IPs or hostnames.
+ */
+internal fun validateEndpointSettings(
+    homeHost: String,
+    homePortRaw: String,
+    consoleLanHost: String,
+): EndpointValidation {
+    val host = homeHost.trim()
+    if (host.isEmpty()) {
+        return EndpointValidation.Invalid("Home host cannot be empty.")
+    }
+    val port = homePortRaw.trim().toIntOrNull()
+    if (port == null || port !in 1..65535) {
+        return EndpointValidation.Invalid("Home port must be between 1 and 65535.")
+    }
+    val validConsole = ManagedConfig.validConsoleLanHost(consoleLanHost)
+        ?: return EndpointValidation.Invalid(
+            "Router console must be a private IP literal or localhost with a valid port (host:port).",
+        )
+    return EndpointValidation.Valid(
+        homeHost = host,
+        homePort = port,
+        consoleLanHost = validConsole,
+    )
+}
+
+/**
+ * Persists validated endpoint fields without overwriting the stored
+ * `announceToken` or other unrelated preferences, then mirrors into
+ * device-protected storage for locked boot and triggers a refresh.
+ */
+internal fun saveValidatedEndpoints(
+    valid: EndpointValidation.Valid,
+    loadStored: () -> RelayConfiguration,
+    saveConfig: (RelayConfiguration) -> Unit,
+    mirrorForLockedBoot: () -> Unit,
+    triggerRefresh: () -> Unit,
+): RelayConfiguration {
+    val updated = loadStored().copy(
+        homeHost = valid.homeHost,
+        homePort = valid.homePort,
+        consoleLanHost = valid.consoleLanHost,
+    )
+    saveConfig(updated)
+    mirrorForLockedBoot()
+    triggerRefresh()
+    return updated
 }
 
 /**

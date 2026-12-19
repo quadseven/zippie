@@ -33,10 +33,12 @@ Pick an always-on Debian or Ubuntu host on your home LAN and forward UDP ports
 ```bash
 git clone https://github.com/quadseven/zippie && cd zippie
 sudo scripts/install-home.sh
-sudo zippie-home init --public-endpoint home.example.com
-sudo systemctl enable --now zippie-home
-sudo zippie-home add-client travel-router
+sudo zippie-home init --public-endpoint home.example.com --transport-port 51831
+sudo systemctl enable --now zippie-home zippie-home-transport
+sudo zippie-home add-client travel-router --profile gl-mt3000
 ```
+
+Passing `--transport-port 51831` enables packet mode on the bare host: `zippie-home up` writes `/var/lib/zippie-home/transport.env` and redirects UDP `51820-51823` to `51831`, and `zippie-home-transport.service` runs `python3 -m zippie.home_transport` after `zippie-home.service`. (Hosts that omit `--transport-port` stay in route mode and skip `zippie-home-transport.service` automatically.) Passing `--profile gl-mt3000` provisions the `ethernet,hotspot,hotspot-2ghz` path names expected by `travel/gl-mt3000/zippie.toml`.
 
 Copy the generated client bundle
 (`/var/lib/zippie-home/clients/travel-router.client.json`) to your workstation
@@ -48,6 +50,22 @@ nc -vzu home.example.com 51820
 ```
 
 ## 2. Set up the travel router (GL-MT3000)
+
+When deploying a GL-MT3000 against a bare-host home exit with
+`scripts/deploy-openwrt.sh --identity ~/identity.toml`, include matching `ports`
+and `home_port` in your identity file so the router targets your bare-host ports
+(`51820-51823` / `51820`) instead of the `51900-51903` / `51902` defaults in
+`travel/gl-mt3000/zippie.toml`:
+
+```toml
+[home]
+endpoint = "home.example.com"
+server_public_key = "<server-public-key>"
+ports = [51820, 51821, 51822, 51823]
+
+[policy]
+home_port = 51820
+```
 
 Choose the path that matches your router's firmware:
 
@@ -72,7 +90,8 @@ until you configure them. If you flashed clean OpenWrt, enable at least one LAN
 AP interface over SSH before trying to join wirelessly:
 
 ```sh
-# On the router (replace SSID and passphrase with your own values):
+# On the router (replace country code, SSID, and passphrase with your own values):
+uci set wireless.radio0.country='US'
 uci set wireless.radio0.disabled='0'
 uci set wireless.default_radio0.disabled='0'
 uci set wireless.default_radio0.network='lan'
@@ -81,6 +100,7 @@ uci set wireless.default_radio0.ssid='Zippie-2G'
 uci set wireless.default_radio0.encryption='psk2'
 uci set wireless.default_radio0.key='change-this-passphrase'
 
+uci set wireless.radio1.country='US'
 uci set wireless.radio1.disabled='0'
 uci set wireless.default_radio1.disabled='0'
 uci set wireless.default_radio1.network='lan'

@@ -11,6 +11,11 @@ are reading this months later, re-check the two support pages linked below
 before trusting a CLOSED verdict - the whole point of writing it down is to
 know what was true when, not to freeze it.
 
+**Status update (2026-12-13):** Headwind MDM is **not active** here (zero
+enrolled devices recorded in [docs/coldboot-testing.md](coldboot-testing.md)),
+and Fleet MDM was **retired on 2026-10-16** (see [README.md](../README.md);
+`fleet/` is kept as history).
+
 ## The short version
 
 The phone is managed by an app holding **Device Owner**. There are only a few
@@ -21,8 +26,8 @@ ways to become that app, and most of them are now gated by Google.
 | Call the Android Management API ourselves | **CLOSED** | Commercial-EMM eligibility |
 | Our own DPC, provisioned by QR / 6-tap | **CLOSED** | Play Protect DPC allowlist |
 | Our own DPC, provisioned by `adb dpm set-device-owner` | **OPEN** | Cable + wiped device |
-| An already-approved third-party DPC (Headwind) | **OPEN** | In use today |
-| Fleet Premium | **OPEN** | Licence cost |
+| An already-approved third-party DPC (Headwind) | **OPEN** | Not active (0 devices enrolled; see `docs/coldboot-testing.md`) |
+| Fleet Premium | **OPEN** | Licence cost (Fleet MDM retired 2026-10-16; see `README.md`) |
 
 The one that survives is the third. It gives full Device Owner powers to code
 we write, with no Google approval - it just costs the QR-scan experience and
@@ -118,17 +123,22 @@ which secure settings a Device Owner may write and the charging-optimization
 setting is not among them. That stays `companion-android/mdm/provision-device.sh`
 over adb - which is fine, because door 3 already has a cable attached.
 
-## Door 4: Headwind - OPEN, in use today
+## Door 4: Headwind - OPEN, not active
 
 Headwind ships its own DPC and never calls AMAPI, so door 1 does not apply to
-it, and it is currently allowlisted, so door 2 does not either. It manages the
-live Pixel now and delivers managed configuration to the companion (#137).
+it, and it is currently allowlisted, so door 2 does not either. It was
+previously evaluated to manage a Pixel and deliver managed configuration to the
+companion (#137), but it is **not active today**: [docs/coldboot-testing.md](coldboot-testing.md)
+records `devices: 0` (nothing enrolled).
 
 Its cost is not technical: it replaces the launcher and its management model is
-not what this household wants long term. It is the incumbent, not the
-destination.
+not what this household wants long term. It is not the destination.
 
-## Door 5: Fleet Premium - OPEN, costs money
+## Door 5: Fleet Premium - OPEN, costs money (retired here)
+
+Fleet MDM was **retired on 2026-10-16** (see [README.md](../README.md);
+`fleet/` is history). The technical notes from the 2026-08-18 evaluation remain
+below for reference:
 
 Works, for the reason in door 1. Fleet free tier does everything except install
 applications: policy profiles apply and converge in under a minute, but the
@@ -148,8 +158,10 @@ For a two-phone appliance fleet the honest ranking is:
 
 1. **Door 3**, if owning the stack is the goal. Real work, no gates, no fees,
    and it grows into whatever else needs managing later.
-2. **Door 5**, if working today matters more than owning it.
-3. **Door 4**, which is what is running while the other two are decided.
+2. **Door 5**, if paying for commercial MDM matters more than owning it
+   (retired here on 2026-10-16).
+3. **Door 4**, which remains technically open if re-enrolled later, though it
+   currently has zero enrolled devices.
 
 Do not spend another night on doors 1 and 2. They are closed by policy, they
 were closed before this project started caring, and the evidence is above.

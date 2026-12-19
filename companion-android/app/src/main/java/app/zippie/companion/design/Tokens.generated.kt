@@ -25,6 +25,9 @@ object Tok {
     /** hairlines, the structural device in place of cards */
     val ruleLight = Color(0xFFE0E0E0)
     val ruleDark = Color(0xFF333333)
+    /** non-text contrast for inactive tracks and borders */
+    val trackLight = Color(0xFF767A85)
+    val trackDark = Color(0xFF767B86)
     /** CARRYING TRAFFIC RIGHT NOW - the only accent, and it means exactly one thing */
     val liveLight = Color(0xFF1757D6)
     val liveDark = Color(0xFF70A3FF)

@@ -2,10 +2,15 @@
 
 Contributor mode works on a travel router's LAN today (see
 [docs/phone-setup.md](../docs/phone-setup.md) for the single end-to-end phone
-setup guide). Standalone Client mode is **planned and not runnable yet**
-(blocked on `#31`, `#138`, and `#2246`; see `ZippieVpnService.kt`,
-[docs/ios-client-mode.md](../docs/ios-client-mode.md), and
-[README.md](../README.md)).
+setup guide). **Verified on hardware (Pixel 6a):** builds `0.1.0-157-735a31b`
+(installed 2026-08-23; proven announcing, carrying traffic, and recovering
+across unattended cold boots on 2026-09-01) and `195` (upgraded in place over
+157 on 2026-09-03 with `DataBudget` counters preserved and
+`MY_PACKAGE_REPLACED` auto-restart observed — see "The upgrade path" and
+"Getting a build onto the handsets" below). Standalone Client mode is **planned
+and not runnable yet** (blocked on `#31`, `#138`, and `#2246`; see
+`ZippieVpnService.kt`, [docs/ios-client-mode.md](../docs/ios-client-mode.md),
+and [README.md](../README.md)).
 
 If you only need a cellular phone leg right away without building or installing
 an app, connect your phone to the travel router via Wi-Fi hotspot or USB
@@ -19,8 +24,10 @@ External users build and sideload the debug APK from source.
 
 ### Prerequisites
 
-- **JDK 17** (AGP 8.5 rejects newer JDKs such as JDK 26).
-- **Android SDK** with platform 34 and build-tools 34, plus `adb`.
+- **JDK 17** (or JDK 21; AGP 8.11.1 and Gradle 8.13 via the checked-in `./gradlew`
+  wrapper).
+- **Android SDK** with platform 36 (`compileSdk = 36`, `targetSdk = 36`) and
+  build-tools 36, plus `adb`.
 - **Android NDK `26.3.11579264`** installed under `$ANDROID_HOME/ndk/26.3.11579264`.
 - **Go** matching `travel/datapath-go/mobile/go.mod` (`scripts/bind-datapath-aar.sh`
   installs the pinned `gomobile` / `gobind` tools automatically).
@@ -34,14 +41,15 @@ create `companion-android/local.properties` (gitignored):
 sdk.dir=/path/to/your/Android/Sdk
 ```
 
-### 2. Set your router LAN IP in `network_security_config.xml`
+### 2. Verify your router LAN IP in `network_security_config.xml`
 
-Cleartext HTTP is permitted only to the literal router LAN IP compiled into
-`companion-android/app/src/main/res/xml/network_security_config.xml` (plus
-`localhost` / `127.0.0.1` for `adb` forwarding). Before building, replace the
-`<domain>` entry in `app/src/main/res/xml/network_security_config.xml` with
-your travel router's `<router-lan-ip>`; otherwise Android refuses console
-requests with `Cleartext HTTP traffic not permitted`.
+Cleartext HTTP is permitted only to the literal router LAN IPs compiled into
+`companion-android/app/src/main/res/xml/network_security_config.xml` (standard
+travel router LAN addresses plus `localhost` / `127.0.0.1` for `adb`
+forwarding; global cleartext remains disabled). If your travel router uses a
+different `<router-lan-ip>`, add a `<domain>` entry in
+`app/src/main/res/xml/network_security_config.xml` before building; otherwise
+Android refuses console requests with `Cleartext HTTP traffic not permitted`.
 
 ### 3. Bind the Go datapath library
 
@@ -52,6 +60,14 @@ From `companion-android/`, build the gitignored gomobile `.aar` into
 cd companion-android
 bash scripts/bind-datapath-aar.sh
 ```
+
+By default this binds ARM targets (`android/arm64,android/arm`), matching
+`defaultConfig.ndk.abiFilters` in `app/build.gradle.kts`. To build for another
+ABI—for example, a local `x86_64` emulator—set `ZIPPIE_ANDROID_TARGETS` to a
+comma-separated list from `android`, `android/arm`, `android/arm64`,
+`android/386`, `android/amd64` for both the bind and Gradle commands (for
+example, `ZIPPIE_ANDROID_TARGETS=android/amd64 bash scripts/bind-datapath-aar.sh`
+and `ZIPPIE_ANDROID_TARGETS=android/amd64 ./gradlew assembleDebug`).
 
 ### 4. Build and test the debug APK
 
@@ -67,9 +83,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 On the phone, grant the notification permission when asked (so the foreground
-relay notification stays visible), confirm the router console address matches
-your `<router-lan-ip>:8787`, and follow
-[docs/phone-setup.md](../docs/phone-setup.md) to configure
+relay notification stays visible), open the **Relay** tab, enter **Home host**,
+**Home port**, and **Router console (host:port)** (`<router-lan-ip>:8787`), and
+follow [docs/phone-setup.md](../docs/phone-setup.md) to configure
 `<state_dir>/console_token`.
 
 ## What it does
@@ -221,12 +237,13 @@ For the full router LAN `dashboard_host` bind and phone onboarding sequence,
 see [docs/phone-setup.md](../docs/phone-setup.md).
 
 Announce is authenticated - unauthenticated is a 401, and a public (non-RFC1918)
-host is a 400. The token is the router's own
-`/var/lib/zippie/console_token`, which it generates on first use. Paste it into
-the field at the bottom of "This phone"; it is masked, never read back onto the
-screen, and never logged. Saving an empty field clears it. Without a token the
-phone still relays and simply does not announce, which the screen says in as
-many words.
+host is a 400. The token is the router's `<state_dir>/console_token`
+(`/etc/zippie/state/console_token` on GL-MT3000, `/var/lib/zippie/console_token`
+on default Linux), which the agent creates on dashboard startup with `0600`
+permissions. On the **Relay** tab, paste it into **Console write token** under
+"This phone"; it is masked, never read back onto the screen, and never logged.
+Saving an empty field clears it. Without a token the phone still relays and
+simply does not announce, which the screen says in as many words.
 
 ## Data budget
 
@@ -246,10 +263,11 @@ The sections below document operator-managed release signing, CI artifacts, and
 fleet deployment to operator handsets. External self-builders only need the
 source build steps at the top of this file.
 
-### Operator runner build notes (2026-08-05)
+### Operator runner build notes
 
-Originally verified on the operator's self-hosted macOS runner (JDK 17 Temurin,
-SDK platform 34, build-tools 34, Gradle 8.9 via the checked-in wrapper):
+Current builds target Android SDK 36 (`compileSdk = 36`, `targetSdk = 36`) with
+AGP 8.11.1 and Gradle 8.13 via the checked-in wrapper (originally brought up on
+the operator's self-hosted macOS runner on 2026-08-05):
 
 ```
 JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home \
@@ -324,11 +342,27 @@ by a human, and backed up before it signs anything.
      -dname "CN=Zippie Companion, O=zippie, C=US"
    ```
 
-   `-keysize 2048`, not 4096, for two reasons: it is what Google's own upload
-   key guidance says, and a base64 4096-bit PKCS12 is about 5900 characters,
-   over the 4096-character ceiling on a standard-tier SSM parameter. Measured:
+   That is the command the 2026-08-11 ceremony ran, kept as the record. The
+   key it made is RSA-2048, read back from the v2 signing certificate of a
+   release build (the `EC:AA:F6:95...` certificate above), and **it stays**:
+   an app is identified by its signing key, so replacing it would leave every
+   installed copy unable to update. Do not regenerate it to match the line
+   below.
+
+   `-keysize 2048`, not 4096, was chosen because it is Google's own upload key
+   guidance and a base64 4096-bit PKCS12 is about 5900 characters, over the
+   4096-character ceiling on a standard-tier SSM parameter. Measured then:
    2048 gives 2748 bytes raw, 3664 base64. `-validity 10000` is ~27 years; a
    certificate that expires while the app is installed is a dead upgrade path.
+
+   **If a new key is ever minted from scratch** (a new app id, or a deliberate
+   start-over that accepts reinstalling every phone), use EC P-256 instead:
+   `-keyalg EC -groupname secp256r1` in place of `-keyalg RSA -keysize 2048`.
+   RSA below 3072 bits is under the org's key-size bar, a base64 RSA-3072
+   PKCS12 is 4480 characters (over the ceiling), and a P-256 one is 1504,
+   measured with keytool 27. apksigner signs v2/v3 with an ECDSA key at this
+   app's minSdk (29). The CI throwaway key (`ci/with-throwaway-keystore.sh`)
+   already uses it, so every pull request exercises EC signing.
 
 2. **Back it up before it signs anything.** The password goes in 1Password, the
    `.jks` goes somewhere that survives this laptop. This is the step that cannot

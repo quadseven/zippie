@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 )
 
@@ -45,6 +46,7 @@ func homeWith(t *testing.T, ids ...*Identity) (*ClientHome, *capture) {
 }
 
 func TestAnEncryptedPacketReachesTheHandlerDecrypted(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, id)
 	want := []byte("an IP packet")
@@ -64,6 +66,7 @@ func TestAnEncryptedPacketReachesTheHandlerDecrypted(t *testing.T) {
 
 // A stranger's frame must never reach the TUN. This is a public UDP port.
 func TestAnUnregisteredClientNeverReachesTheHandler(t *testing.T) {
+	t.Parallel()
 	known := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, known)
 
@@ -80,6 +83,7 @@ func TestAnUnregisteredClientNeverReachesTheHandler(t *testing.T) {
 
 // THE ONE THAT MATTERS MOST. Two phones must not have their traffic mixed.
 func TestTwoClientsPacketsAreAttributedSeparately(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	b := sealedID(t, 2, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 	h, cap := homeWith(t, a, b)
@@ -102,6 +106,7 @@ func TestTwoClientsPacketsAreAttributedSeparately(t *testing.T) {
 // Replies must follow a phone across carrier changes without waiting for a
 // control message that may never arrive.
 func TestRepliesFollowTheClientAcrossCarrierChanges(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -128,6 +133,7 @@ func TestRepliesFollowTheClientAcrossCarrierChanges(t *testing.T) {
 // Reply traffic is sealed too. Home sends the phone's own inbound packets back
 // over the same hostile networks.
 func TestReturnTrafficIsEncrypted(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 	h.Accept(Frame{Seq: 0, Payload: []byte("x")}.PackAs(id), addr(t, "203.0.113.5:1"))
@@ -153,6 +159,7 @@ func TestReturnTrafficIsEncrypted(t *testing.T) {
 // A reply to a phone home has never heard from has nowhere to go, and must say
 // so rather than being dropped invisibly.
 func TestReplyingToAnUnseenClientIsAnError(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -167,6 +174,7 @@ func TestReplyingToAnUnseenClientIsAnError(t *testing.T) {
 // Each phone reassembles its own stream, so sequence numbers must be per
 // client. A shared counter looks like massive loss to everyone.
 func TestReturnSequencesArePerClient(t *testing.T) {
+	t.Parallel()
 	a := sealedID(t, 1, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	b := sealedID(t, 2, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 	h, _ := homeWith(t, a, b)
@@ -195,6 +203,7 @@ func TestReturnSequencesArePerClient(t *testing.T) {
 // A cleartext frame from a client whose identity seals must be refused - the
 // downgrade guard, checked at the home boundary rather than only in the codec.
 func TestACleartextFrameFromASealedClientIsRefused(t *testing.T) {
+	t.Parallel()
 	sealed := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, sealed)
 
@@ -207,6 +216,7 @@ func TestACleartextFrameFromASealedClientIsRefused(t *testing.T) {
 }
 
 func TestGarbageOnThePortIsCountedNotCrashed(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, cap := homeWith(t, id)
 
@@ -222,6 +232,7 @@ func TestGarbageOnThePortIsCountedNotCrashed(t *testing.T) {
 }
 
 func TestClientHomeClonesCallerAddressOnAccept(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 	from := &net.UDPAddr{IP: net.IP{203, 0, 113, 5}, Port: 4100}
@@ -246,6 +257,7 @@ func TestClientHomeClonesCallerAddressOnAccept(t *testing.T) {
 }
 
 func TestClientHomeNilFromOnAccept(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -273,6 +285,7 @@ func TestClientHomeNilFromOnAccept(t *testing.T) {
 }
 
 func TestClientHomeNoteSourceEmptyAndInvalid(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -304,6 +317,7 @@ func TestClientHomeNoteSourceEmptyAndInvalid(t *testing.T) {
 }
 
 func TestClientHomeRoamUpdatesPortAndZone(t *testing.T) {
+	t.Parallel()
 	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
 	h, _ := homeWith(t, id)
 
@@ -330,6 +344,155 @@ func TestClientHomeRoamUpdatesPortAndZone(t *testing.T) {
 	}
 	if to.String() != "[2001:db8::1%eth1]:4200" {
 		t.Errorf("reply target after zone roam = %s, want [2001:db8::1%%eth1]:4200", to)
+	}
+}
+
+func TestClientHomeAcceptAddrPortIPv4AndUnmap(t *testing.T) {
+	t.Parallel()
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	v4 := netip.MustParseAddrPort("203.0.113.5:4100")
+	h.AcceptAddrPort(Frame{Seq: 0, Epoch: 7, Payload: []byte("a")}.PackAs(id), v4)
+
+	_, to1, err := h.Reply(1, []byte("r1"))
+	if err != nil {
+		t.Fatalf("Reply after IPv4 AcceptAddrPort: %v", err)
+	}
+	if to1.String() != "203.0.113.5:4100" {
+		t.Fatalf("reply target = %s, want 203.0.113.5:4100", to1)
+	}
+
+	// Same peer reported as IPv4-mapped IPv6 on a dual-stack socket must unmap
+	// and reuse the existing *net.UDPAddr without allocating a new one.
+	mappedSame := netip.MustParseAddrPort("[::ffff:203.0.113.5]:4100")
+	h.AcceptAddrPort(Frame{Seq: 1, Epoch: 7, Payload: []byte("b")}.PackAs(id), mappedSame)
+	_, to2, err := h.Reply(1, []byte("r2"))
+	if err != nil {
+		t.Fatalf("Reply after mapped same peer: %v", err)
+	}
+	if to2 != to1 {
+		t.Errorf("mapped IPv4-in-IPv6 replaced stored *net.UDPAddr pointer")
+	}
+
+	// Roaming via an IPv4-mapped IPv6 address must store the unmapped IPv4 address.
+	mappedRoam := netip.MustParseAddrPort("[::ffff:198.51.100.7]:4200")
+	h.AcceptAddrPort(Frame{Seq: 2, Epoch: 7, Payload: []byte("c")}.PackAs(id), mappedRoam)
+	_, to3, err := h.Reply(1, []byte("r3"))
+	if err != nil {
+		t.Fatalf("Reply after mapped roam: %v", err)
+	}
+	if to3.String() != "198.51.100.7:4200" {
+		t.Errorf("reply target after mapped roam = %s, want 198.51.100.7:4200", to3)
+	}
+}
+
+func TestClientHomeAcceptAddrPortIPv6ZoneRoam(t *testing.T) {
+	t.Parallel()
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	h.AcceptAddrPort(Frame{Seq: 0, Epoch: 7, Payload: []byte("a")}.PackAs(id),
+		netip.MustParseAddrPort("[2001:db8::1%eth0]:4100"))
+	_, to, err := h.Reply(1, []byte("r0"))
+	if err != nil {
+		t.Fatalf("Reply initial IPv6+zone: %v", err)
+	}
+	if to.String() != "[2001:db8::1%eth0]:4100" {
+		t.Fatalf("reply target = %s, want [2001:db8::1%%eth0]:4100", to)
+	}
+
+	// Port-only roam preserves zone.
+	h.AcceptAddrPort(Frame{Seq: 1, Epoch: 7, Payload: []byte("b")}.PackAs(id),
+		netip.MustParseAddrPort("[2001:db8::1%eth0]:4200"))
+	_, to, err = h.Reply(1, []byte("r1"))
+	if err != nil {
+		t.Fatalf("Reply after port roam: %v", err)
+	}
+	if to.String() != "[2001:db8::1%eth0]:4200" {
+		t.Errorf("reply target after port roam = %s, want [2001:db8::1%%eth0]:4200", to)
+	}
+
+	// Zone-only roam updates zone.
+	h.AcceptAddrPort(Frame{Seq: 2, Epoch: 7, Payload: []byte("c")}.PackAs(id),
+		netip.MustParseAddrPort("[2001:db8::1%eth1]:4200"))
+	_, to, err = h.Reply(1, []byte("r2"))
+	if err != nil {
+		t.Fatalf("Reply after zone roam: %v", err)
+	}
+	if to.String() != "[2001:db8::1%eth1]:4200" {
+		t.Errorf("reply target after zone roam = %s, want [2001:db8::1%%eth1]:4200", to)
+	}
+}
+
+func TestClientHomeAcceptAddrPortInvalidAndUnauthenticated(t *testing.T) {
+	t.Parallel()
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	// Unauthenticated / malformed frames must not record a return path.
+	h.AcceptAddrPort([]byte("not-a-valid-frame"), netip.MustParseAddrPort("203.0.113.9:9999"))
+	if h.Stats().Refused != 1 {
+		t.Errorf("Refused = %d, want 1", h.Stats().Refused)
+	}
+	if _, _, err := h.Reply(1, []byte("r0")); !errors.Is(err, ErrNoReturnPath) {
+		t.Fatalf("Reply after refused frame = %v, want ErrNoReturnPath", err)
+	}
+
+	// Zero netip.AddrPort{} leaves return path unset, matching Accept(..., nil).
+	h.AcceptAddrPort(Frame{Seq: 0, Epoch: 7, Payload: []byte("a")}.PackAs(id), netip.AddrPort{})
+	if _, _, err := h.Reply(1, []byte("r1")); !errors.Is(err, ErrNoReturnPath) {
+		t.Fatalf("Reply after invalid AddrPort = %v, want ErrNoReturnPath", err)
+	}
+
+	// Once set, invalid AddrPort values must not clear the known return path.
+	h.AcceptAddrPort(Frame{Seq: 1, Epoch: 7, Payload: []byte("b")}.PackAs(id),
+		netip.MustParseAddrPort("203.0.113.5:4100"))
+	h.AcceptAddrPort(Frame{Seq: 2, Epoch: 7, Payload: []byte("c")}.PackAs(id), netip.AddrPort{})
+	h.AcceptAddrPort(Frame{Seq: 3, Epoch: 7, Payload: []byte("d")}.PackAs(id),
+		netip.AddrPortFrom(netip.Addr{}, 4100))
+
+	_, to, err := h.Reply(1, []byte("r2"))
+	if err != nil {
+		t.Fatalf("Reply after invalid AddrPort: %v", err)
+	}
+	if to.String() != "203.0.113.5:4100" {
+		t.Errorf("reply target = %s, want 203.0.113.5:4100", to)
+	}
+}
+
+// Kept serial (no t.Parallel()): testing.AllocsPerRun measures process-wide
+// heap allocations and flakes if parallel tests allocate concurrently.
+func TestNoteSourceAddrPortZeroAllocsAndSyncWithNoteSource(t *testing.T) {
+	id := sealedID(t, 1, "client-one-key-client-one-key-32b")
+	h, _ := homeWith(t, id)
+
+	v4 := netip.MustParseAddrPort("203.0.113.5:4100")
+	mapped := netip.MustParseAddrPort("[::ffff:203.0.113.5]:4100")
+
+	// Prime the client's return path.
+	h.home.noteSourceAddrPort(1, v4)
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		h.home.noteSourceAddrPort(1, v4)
+	}); allocs != 0 {
+		t.Errorf("steady-state IPv4 noteSourceAddrPort allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		h.home.noteSourceAddrPort(1, mapped)
+	}); allocs != 0 {
+		t.Errorf("steady-state IPv4-mapped noteSourceAddrPort allocs = %v, want 0", allocs)
+	}
+
+	// Clearing via NoteSource(1, "") must also clear replyAddrPort so re-seeing
+	// the same address re-establishes replyAddr.
+	h.home.NoteSource(1, "")
+	if got := h.home.ReplyTarget(1); got != "" {
+		t.Fatalf("ReplyTarget after clear = %q, want empty", got)
+	}
+	h.home.noteSourceAddrPort(1, v4)
+	if got := h.home.ReplyTarget(1); got != "203.0.113.5:4100" {
+		t.Errorf("ReplyTarget after re-learn = %q, want 203.0.113.5:4100", got)
 	}
 }
 

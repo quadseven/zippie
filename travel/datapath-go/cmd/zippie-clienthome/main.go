@@ -103,13 +103,13 @@ func main() {
 	buf := make([]byte, 65535)
 	go func() {
 		for {
-			n, from, err := sock.ReadFromUDP(buf)
+			n, from, err := sock.ReadFromUDPAddrPort(buf)
 			if err != nil {
 				return
 			}
 			// A NACK from a phone is answered here, from that phone's own
 			// retransmit ring.
-			send(sock, home.Accept(buf[:n], from))
+			send(sock, home.AcceptAddrPort(buf[:n], from))
 		}
 	}()
 

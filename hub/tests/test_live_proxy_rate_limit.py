@@ -8,8 +8,6 @@ before it reaches the router.
 
 from __future__ import annotations
 
-import time
-
 import pytest
 from test_status_from_cache import _get, hub_at, router  # noqa: F401
 
@@ -21,7 +19,7 @@ def _token(monkeypatch):
     monkeypatch.setenv("ZIPPIE_HUB_TOKEN", "test-token")
 
 
-@pytest.mark.parametrize("path", ["/api/series", "/api/status?live=1"])
+@pytest.mark.parametrize("path", ["/api/series?live=1", "/api/status?live=1"])
 def test_a_second_unauthenticated_live_read_is_refused(router, hub_at, path):  # noqa: F811
     hostport, _ = hub_at([router.config])
 
@@ -38,7 +36,7 @@ def test_the_report_token_is_not_limited(router, hub_at):  # noqa: F811
     hostport, _ = hub_at([router.config])
     auth = {"Authorization": "Bearer test-token"}
 
-    codes = [_get(hostport, "/api/series", auth)[0] for _ in range(3)]
+    codes = [_get(hostport, "/api/series?live=1", auth)[0] for _ in range(3)]
 
     assert codes == [200, 200, 200]
     assert len(router.hits) == 3
@@ -48,18 +46,18 @@ def test_a_wrong_token_is_limited_like_no_token(router, hub_at):  # noqa: F811
     hostport, _ = hub_at([router.config])
     bad = {"Authorization": "Bearer nope"}
 
-    assert _get(hostport, "/api/series", bad)[0] == 200
-    assert _get(hostport, "/api/series", bad)[0] == 429
+    assert _get(hostport, "/api/series?live=1", bad)[0] == 200
+    assert _get(hostport, "/api/series?live=1", bad)[0] == 429
 
 
-def test_the_slot_reopens_after_the_window(router, hub_at, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(hub, "LIVE_MIN_INTERVAL_S", 0.2)
-    hostport, _ = hub_at([router.config])
+def test_the_slot_reopens_after_the_window(router, hub_at):  # noqa: F811
+    hostport, reg = hub_at([router.config])
 
-    assert _get(hostport, "/api/series")[0] == 200
-    assert _get(hostport, "/api/series")[0] == 429
-    time.sleep(0.3)
-    assert _get(hostport, "/api/series")[0] == 200
+    assert _get(hostport, "/api/series?live=1")[0] == 200
+    assert _get(hostport, "/api/series?live=1")[0] == 429
+    with reg._lock:
+        reg._live_at -= hub.LIVE_MIN_INTERVAL_S + 1.0
+    assert _get(hostport, "/api/series?live=1")[0] == 200
 
 
 def test_the_cached_status_is_never_limited(router, hub_at):  # noqa: F811
@@ -70,3 +68,12 @@ def test_the_cached_status_is_never_limited(router, hub_at):  # noqa: F811
 
     assert codes == [200] * 4
     assert router.hits == []
+
+
+def test_the_cached_series_is_never_limited(router, hub_at):  # noqa: F811
+    hostport, _ = hub_at([router.config])
+
+    codes = [_get(hostport, "/api/series")[0] for _ in range(4)]
+
+    assert codes == [200] * 4
+    assert len(router.hits) == 1

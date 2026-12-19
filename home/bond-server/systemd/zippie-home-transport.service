@@ -1,0 +1,17 @@
+[Unit]
+Description=Zippie home packet-mode transport
+After=network-online.target zippie-home.service
+Wants=network-online.target zippie-home.service
+ConditionPathExists=/var/lib/zippie-home/transport.env
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=/opt/zippie-home
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/var/lib/zippie-home/transport.env
+ExecStart=/usr/bin/python3 -m zippie.home_transport --listen-port ${ZIPPIE_TRANSPORT_PORT} --wg-server-port ${ZIPPIE_WG_SERVER_PORT}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

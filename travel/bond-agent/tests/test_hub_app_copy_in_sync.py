@@ -67,7 +67,7 @@ def test_no_shipped_file_is_unlisted():
 
     That is the exact hole zippie-home had: agent.py and policy.py sat in
     zippie-pkg/ in neither the generator list nor the drift guard, unshipped and
-    unchecked, one of them already two changes stale (quadseven/infra#2277).
+    unchecked, one of them already two changes stale.
     """
     on_disk = {p.name for p in SHIPPED.iterdir() if p.is_file()}
     assert on_disk == set(PAIRS), (

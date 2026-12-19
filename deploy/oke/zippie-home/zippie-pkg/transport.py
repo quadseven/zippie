@@ -304,6 +304,9 @@ class AdaptiveRecovery:
         self._healthy_streak = 0
         self.stats = AdaptiveRecoveryStats(reorder_deadline_ms=baseline_deadline_ms)
 
+    def eval_due(self, now: float) -> bool:
+        return self._last_eval is None or (now - self._last_eval) >= self._eval_interval_s
+
     def maybe_adapt(
         self,
         *,
@@ -311,6 +314,7 @@ class AdaptiveRecovery:
         abandoned_total: int,
         worst_rtt_ms: float | None,
         peer_skew_ms: float | None = None,
+        now: float | None = None,
     ) -> bool:
         """Call as often as you like; internally rate-limited to
         `eval_interval_s`. Returns True if the deadline moved, which is the
@@ -321,7 +325,7 @@ class AdaptiveRecovery:
         objects Transport already owns); deltas are tracked here so the
         caller does not have to.
         """
-        now = self._clock()
+        now = self._clock() if now is None else now
         skew_floor_ms = self.baseline_ms
         if peer_skew_ms is not None:
             # Leave the same 40% of the reorder window for a NACK round trip.
@@ -335,7 +339,7 @@ class AdaptiveRecovery:
                 self.stats.reorder_deadline_ms = target
                 self._healthy_streak = 0
                 return True
-        if self._last_eval is not None and (now - self._last_eval) < self._eval_interval_s:
+        if not self.eval_due(now):
             return False
         first_eval = self._last_eval is None
         self._last_eval = now
@@ -440,6 +444,7 @@ PEER_SILENT_S = 30.0
 # six seconds stand a path down even if it still sends frames upstream.
 HOME_PROBE_INTERVAL_S = 2.0
 HOME_STANDDOWN_S = 6.0
+HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
 
 # WireGuard's public wire format leaves its message type and total length
 # visible. That is enough to separate its own handshakes and empty transport
@@ -808,6 +813,7 @@ class Transport:
         self._started_at = self._clock()
         self._link_rtt: dict[int, float] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
+        self._peer_rtt_dirty = False
         # path_id -> {probe_id: sent_at}. Per PROBE, not per leg: a reply has
         # to be matched to the probe that caused it, or a DROPPED probe is
         # indistinguishable from a SLOW one and the leg reports one full probe
@@ -984,6 +990,11 @@ class Transport:
         """
         return pack_auth(frame, self._identity, self._auth)
 
+    def _should_skip_home_probe(self, path_id: int) -> bool:
+        return self._home_downstream and (
+            path_id not in self._link_rx_bytes or not self._heard_recently(path_id)
+        )
+
     def send_keepalives(self) -> None:
         """Probe every link, including the ones currently marked unhealthy.
 
@@ -995,8 +1006,8 @@ class Transport:
         paths = self._links if self._home_downstream else self._socks
         for path_id in list(paths):
             # Home's path 0 starts with the listen address as a placeholder.
-            # Probe only paths that have actually sent a frame upstream.
-            if self._home_downstream and path_id not in self._link_rx_bytes:
+            # Probe only paths that have recently sent a frame upstream.
+            if self._should_skip_home_probe(path_id):
                 continue
             with self._adaptive_lock:
                 self._ka_probe += 1
@@ -1219,7 +1230,7 @@ class Transport:
             self._last_client_payload_at = self._clock()
         with self._adaptive_lock:
             mode = self.classifier.mode_for(
-                len(payload), paths_available=len(self.scheduler.healthy_paths), overhead=overhead
+                len(payload), paths_available=self.scheduler.healthy_path_count, overhead=overhead
             )
             targets = self.scheduler.select(mode)
             if not targets:
@@ -1256,13 +1267,11 @@ class Transport:
 
     def _healthy_path_ids(self) -> list[int]:
         with self._adaptive_lock:
-            return [path.path_id for path in self.scheduler.healthy_paths]
+            return [path.path_id for path in self.scheduler.carrying_paths]
 
     def _carrying_path_ids(self) -> list[int]:
         with self._adaptive_lock:
-            healthy = self.scheduler.healthy_paths
-            carrying = [path for path in healthy if path.weight > 0] or healthy
-            return [path.path_id for path in carrying]
+            return [path.path_id for path in self.scheduler.carrying_paths]
 
     def _send_nack(self, seq: int, healthy_paths: list[int] | None = None) -> None:
         """Ask the far end for a missing sequence, on any healthy link."""
@@ -1514,8 +1523,34 @@ class Transport:
             self.reassembler.reset_stream()
             self._reset_gap_tracking()
             self._peer_rtt.clear()
+            self._peer_rtt_dirty = False
+            keep_probe = (path_id, frame.seq) if answered and path_id is not None else None
+            self._reset_probe_state_for_epoch(keep_probe)
         self._peer_epoch = frame.epoch
         return True
+
+    def _reset_probe_state_for_epoch(self, keep_probe: tuple[int, int] | None = None) -> None:
+        """Clear stale outstanding probes and adaptive evidence on peer restart.
+
+        When a keepalive reply itself triggered epoch adoption, preserve only
+        that matched probe so `_note_keepalive_reply` still records its RTT.
+        """
+        with self._adaptive_lock:
+            preserved: float | None = None
+            if keep_probe is not None:
+                keep_path, keep_seq = keep_probe
+                preserved = self._ka_sent.get(keep_path, {}).get(keep_seq)
+            affected = (
+                set(self._ka_sent)
+                | set(self._adaptive_ka)
+                | set(self._adaptive_pending)
+                | set(self._links)
+            )
+            self._ka_sent.clear()
+            for pid in affected:
+                self._clear_adaptive_evidence(pid)
+            if keep_probe is not None and preserved is not None:
+                self._ka_sent[keep_probe[0]] = {keep_probe[1]: preserved}
 
     def _credit_leg(self, path_id: int, wire_len: int) -> None:
         """Owns the decision "this leg round-trips". Sits after the gate
@@ -1548,9 +1583,10 @@ class Transport:
         # frame silently dropped, while the wg server was visibly replying
         # on loopback. The bond looked alive from both ends and moved
         # nothing.
-        path = self.scheduler._paths.get(path_id)
-        if path is not None and path.healthy:
-            return
+        with self._adaptive_lock:
+            path = self.scheduler._paths.get(path_id)
+            if path is None or path.healthy or path.weight <= 0:
+                return
         if not self._home_downstream or not self._home_probe_overdue(path_id):
             self.set_link_health(path_id, True)
 
@@ -1602,6 +1638,7 @@ class Transport:
             if len(frame.payload) == 2:
                 rtt_ms = struct.unpack("!H", frame.payload)[0]
                 self._peer_rtt[frame.path_id] = (rtt_ms, self._clock())
+                self._peer_rtt_dirty = True
                 if self._home_downstream:
                     # Travel measured this path's round trip. Give slow paths
                     # a smaller share while retaining a positive recovery
@@ -1756,17 +1793,26 @@ class Transport:
         reassigned wholesale via dataclasses.replace to keep it hashable-safe.
         """
         link = self._links.get(path_id)
-        if link is None and self._roam:
+        if link is None:
+            if not self._roam:
+                return
             # The home listener is physically path 0, but each sender path
             # gets an independent logical endpoint and return address.
             template = self._links.get(0)
-            if template is not None:
-                link = replace(template, path_id=path_id)
-                with self._adaptive_lock:
-                    self.scheduler.add_path(PathState(path_id, link.name, weight=link.weight))
-        if link is None or link.remote == addr:
+            if template is None:
+                return
+            link = replace(template, path_id=path_id, remote=addr)
+            self._links[path_id] = link
+            with self._adaptive_lock:
+                self.scheduler.add_path(PathState(path_id, link.name, weight=link.weight))
+            log.debug("link %s roamed to %s", link.name, addr)
+            return
+        if link.remote == addr:
             return
         self._links[path_id] = replace(link, remote=addr)
+        with self._adaptive_lock:
+            self._ka_sent.pop(path_id, None)
+            self._clear_adaptive_evidence(path_id)
         log.debug("link %s roamed to %s", link.name, addr)
 
     def _deliver_to_wireguard(self, payloads: list[bytes]) -> None:
@@ -1788,15 +1834,29 @@ class Transport:
 
     # ---- the loop --------------------------------------------------------
 
+    def _tick_home_downstream(self) -> None:
+        if self._clock() - self._last_home_probe_at >= HOME_PROBE_INTERVAL_S:
+            self.send_keepalives()
+            self._last_home_probe_at = self._clock()
+        for path_id in list(self._links):
+            age = self.link_rx_age_s(path_id)
+            if (
+                path_id != 0
+                and path_id not in self._socks
+                and age is not None
+                and age >= HOME_LINK_PRUNE_S
+            ):
+                self.remove_link(path_id)
+                self.forget_link(path_id)
+                self._peer_rtt.pop(path_id, None)
+                continue
+            if not self._heard_recently(path_id) or self._home_probe_overdue(path_id):
+                self.set_link_health(path_id, False)
+
     def tick(self) -> None:
         """Time-driven work: release stalled reorder gaps, send due NACKs."""
         if self._home_downstream:
-            if self._clock() - self._last_home_probe_at >= HOME_PROBE_INTERVAL_S:
-                self.send_keepalives()
-                self._last_home_probe_at = self._clock()
-            for path_id in self._links:
-                if not self._heard_recently(path_id) or self._home_probe_overdue(path_id):
-                    self.set_link_health(path_id, False)
+            self._tick_home_downstream()
         now = self._clock()
         if now - self._last_duplicate_loss_sample >= 2.0:
             self._last_duplicate_loss_sample = now
@@ -1812,7 +1872,7 @@ class Transport:
             healthy_paths = self._healthy_path_ids()
             for seq in due:
                 self._send_nack(seq, healthy_paths)
-        self._maybe_adapt_recovery()
+        self._maybe_adapt_recovery(now)
 
     def _adaptive_loss_pct(self, path_id: int, now: float) -> float | None:
         """Use enough recent probe outcomes from the current link episode.
@@ -1833,7 +1893,7 @@ class Transport:
                 return None
             return 100.0 * sum(recent) / len(recent)
 
-    def _worst_known_rtt_ms(self) -> float | None:
+    def _worst_known_rtt_ms(self, now: float | None = None) -> float | None:
         """Max RTT among legs `_heard_recently` still trusts (#62).
 
         Reuses the SAME recency rule #4's healthy flag does rather than a new
@@ -1842,26 +1902,36 @@ class Transport:
         before dying pin a stale, possibly-bad RTT in the adaptive decision
         forever - the deadline would never relax back toward baseline.
         """
+        if not self._link_rtt:
+            return None
+        now = self._clock() if now is None else now
         worst = None
+        link_rx = self._link_rx
         for path_id, rtt in self._link_rtt.items():
-            if not self._heard_recently(path_id):
+            last = link_rx.get(path_id)
+            if last is None or (now - last) >= PEER_SILENT_S:
                 continue
             if worst is None or rtt > worst:
                 worst = rtt
         return worst
 
-    def _maybe_adapt_recovery(self) -> None:
-        peer_rtts = [
-            rtt for rtt, seen in self._peer_rtt.values() if self._clock() - seen < PEER_SILENT_S
-        ]
+    def _maybe_adapt_recovery(self, now: float | None = None) -> None:
+        now = self._clock() if now is None else now
+        eval_due = self._adaptive.eval_due(now)
+        if not self._peer_rtt_dirty and not eval_due:
+            return
+        self._peer_rtt_dirty = False
+        peer_rtts = [rtt for rtt, seen in self._peer_rtt.values() if now - seen < PEER_SILENT_S]
         peer_skew_ms = max(peer_rtts) - min(peer_rtts) if len(peer_rtts) >= 2 else None
+        worst_rtt_ms = self._worst_known_rtt_ms(now) if eval_due else None
         changed = self._adaptive.maybe_adapt(
             capped_total=self.nacks.stats.capped,
             abandoned_total=(
                 self.reassembler.stats.too_late_dropped + self.reassembler.stats.gaps_abandoned
             ),
-            worst_rtt_ms=self._worst_known_rtt_ms(),
+            worst_rtt_ms=worst_rtt_ms,
             peer_skew_ms=peer_skew_ms,
+            now=now,
         )
         if not changed:
             return

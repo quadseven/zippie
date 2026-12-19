@@ -117,8 +117,10 @@ def test_full_round_trip_through_the_home_entrypoint():
         )
     )
 
-    threading.Thread(target=home.run, daemon=True).start()
-    threading.Thread(target=travel.run, daemon=True).start()
+    home_thread = threading.Thread(target=home.run, daemon=True)
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    home_thread.start()
+    travel_thread.start()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", wg_server_port))
@@ -143,9 +145,16 @@ def test_full_round_trip_through_the_home_entrypoint():
     finally:
         travel.stop()
         home.stop()
+        travel_thread.join(timeout=2.0)
+        home_thread.join(timeout=2.0)
         client.close()
         server.close()
-        time.sleep(0.1)
+        assert not travel_thread.is_alive(), (
+            f"transport thread {travel_thread.name} still alive after stop"
+        )
+        assert not home_thread.is_alive(), (
+            f"transport thread {home_thread.name} still alive after stop"
+        )
 
 
 def test_home_routes_replies_by_the_arriving_frame_path_id():
@@ -419,6 +428,46 @@ def test_home_stands_down_an_unanswering_path_once_the_far_end_has_answered():
         home.close()
 
 
+def _run_home_session(home_listen, wg_server_port, travel_local, travel, client, server, payload):
+    """One home lifetime: fresh transport, fresh epoch. Returns echoes."""
+    home, home_thread = _start_home(home_listen, wg_server_port)
+    got = []
+    try:
+        # Upstream frames only, for well past the stand-down window: home
+        # learns the leg and probes it, and travel (on the old epoch) drops
+        # every probe. A real travel end sends keepalives every 2 s and a
+        # WireGuard handshake only every 5 s, so this order is the live one.
+        for _ in range(6):
+            travel.send_keepalives()
+            time.sleep(0.02)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not got:
+            client.sendto(payload, ("127.0.0.1", travel_local))
+            try:
+                data, addr = server.recvfrom(65535)
+                server.sendto(data, addr)  # the fake wg server echoes
+            except socket.timeout:
+                pass
+            try:
+                got.append(client.recvfrom(65535)[0])
+            except socket.timeout:
+                pass
+    finally:
+        _stop_home(home, home_thread)
+    return got
+
+
+def _poll_keepalive_refresh(travel, timeout_s=2.0, fresh_age_s=0.05):
+    """Send keepalives until leg 0's receive age refreshes below fresh_age_s."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        travel.send_keepalives()
+        age = travel.link_rx_age_s(0)
+        if age is not None and age < fresh_age_s:
+            return
+        time.sleep(0.01)
+
+
 def test_a_restarted_home_gets_through_to_a_travel_end_on_the_old_epoch(monkeypatch):
     """#334 end to end: the mirror of the restarted-travel loopback test.
 
@@ -431,79 +480,49 @@ def test_a_restarted_home_gets_through_to_a_travel_end_on_the_old_epoch(monkeypa
 
     # Shrink the stand-down clock so the test waits well past it in under a
     # second. Both names are read at call time.
-    monkeypatch.setattr(transport_mod, "HOME_PROBE_INTERVAL_S", 0.05)
-    monkeypatch.setattr(transport_mod, "HOME_STANDDOWN_S", 0.15)
+    monkeypatch.setattr(transport_mod, "HOME_PROBE_INTERVAL_S", 0.02)
+    monkeypatch.setattr(transport_mod, "HOME_STANDDOWN_S", 0.06)
 
     home_listen, travel_local, wg_server_port = _free_port(), _free_port(), _free_port()
     travel = Transport(
-        ("127.0.0.1", travel_local), reorder_deadline_ms=50, epoch_takeover_idle_s=0.2
+        ("127.0.0.1", travel_local), reorder_deadline_ms=50, epoch_takeover_idle_s=0.05
     )
     travel.add_link(
         LinkEndpoint(
             path_id=0, name="leg", device=None, remote=("127.0.0.1", home_listen), weight=100
         )
     )
-    threading.Thread(target=travel.run, daemon=True).start()
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    travel_thread.start()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", wg_server_port))
-    server.settimeout(0.05)
+    server.settimeout(0.02)
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     client.bind(("127.0.0.1", 0))
-    client.settimeout(0.05)
-
-    def home_session(payload):
-        """One home lifetime: fresh transport, fresh epoch. Returns echoes."""
-        home = build_home_transport(
-            HomeTransportConfig(
-                listen_addr=("127.0.0.1", home_listen),
-                local_addr=("127.0.0.1", _free_port()),
-                wg_server=("127.0.0.1", wg_server_port),
-                reorder_deadline_ms=50,
-            )
-        )
-        threading.Thread(target=home.run, daemon=True).start()
-        got = []
-        try:
-            # Upstream frames only, for well past the stand-down window: home
-            # learns the leg and probes it, and travel (on the old epoch) drops
-            # every probe. A real travel end sends keepalives every 2 s and a
-            # WireGuard handshake only every 5 s, so this order is the live one.
-            for _ in range(8):
-                travel.send_keepalives()
-                time.sleep(0.05)
-            deadline = time.monotonic() + 1.5
-            while time.monotonic() < deadline and not got:
-                client.sendto(payload, ("127.0.0.1", travel_local))
-                try:
-                    data, addr = server.recvfrom(65535)
-                    server.sendto(data, addr)  # the fake wg server echoes
-                except socket.timeout:
-                    pass
-                try:
-                    got.append(client.recvfrom(65535)[0])
-                except socket.timeout:
-                    pass
-        finally:
-            home.stop()
-            time.sleep(0.1)
-            home.close()
-        return got
+    client.settimeout(0.02)
 
     try:
-        assert home_session(b"home-one"), "baseline home session never echoed back"
+        assert _run_home_session(
+            home_listen, wg_server_port, travel_local, travel, client, server, b"home-one"
+        ), "baseline home session never echoed back"
         # Travel's stream must go quiet past its takeover window before a new
         # epoch is believed, exactly as a real pod restart leaves it.
-        time.sleep(0.3)
-        assert home_session(b"home-two"), (
+        time.sleep(0.08)
+        assert _run_home_session(
+            home_listen, wg_server_port, travel_local, travel, client, server, b"home-two"
+        ), (
             "a restarted home never reached a travel end on the old epoch: "
             "home stood every path down on probes travel was refusing"
         )
     finally:
         travel.stop()
+        travel_thread.join(timeout=2.0)
         server.close()
         client.close()
-        time.sleep(0.1)
+        assert not travel_thread.is_alive(), (
+            f"transport thread {travel_thread.name} still alive after stop"
+        )
 
 
 def _start_home(home_listen, wg_server_port):
@@ -515,14 +534,16 @@ def _start_home(home_listen, wg_server_port):
             reorder_deadline_ms=50,
         )
     )
-    threading.Thread(target=home.run, daemon=True).start()
-    return home
+    thread = threading.Thread(target=home.run, daemon=True)
+    thread.start()
+    return home, thread
 
 
-def _stop_home(home):
+def _stop_home(home, thread):
     home.stop()
-    time.sleep(0.1)
+    thread.join(timeout=2.0)
     home.close()
+    assert not thread.is_alive(), f"transport thread {thread.name} still alive after stop"
 
 
 def test_travel_hears_a_restarted_home_on_keepalives_alone():
@@ -537,37 +558,32 @@ def test_travel_hears_a_restarted_home_on_keepalives_alone():
     """
     home_listen, travel_local, wg_server_port = _free_port(), _free_port(), _free_port()
     travel = Transport(
-        ("127.0.0.1", travel_local), reorder_deadline_ms=50, epoch_takeover_idle_s=0.2
+        ("127.0.0.1", travel_local), reorder_deadline_ms=50, epoch_takeover_idle_s=0.05
     )
     travel.add_link(
         LinkEndpoint(
             path_id=0, name="leg", device=None, remote=("127.0.0.1", home_listen), weight=100
         )
     )
-    threading.Thread(target=travel.run, daemon=True).start()
+    travel_thread = threading.Thread(target=travel.run, daemon=True)
+    travel_thread.start()
 
-    def probe_for(seconds):
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            travel.send_keepalives()
-            time.sleep(0.05)
-
-    home = _start_home(home_listen, wg_server_port)
+    home, home_thread = _start_home(home_listen, wg_server_port)
     try:
         baseline_deadline = time.monotonic() + 5.0
         while travel.link_rtt_ms(0) is None and time.monotonic() < baseline_deadline:
             travel.send_keepalives()
-            time.sleep(0.05)
+            time.sleep(0.01)
         assert travel.link_rtt_ms(0) is not None, "baseline: the first home never answered"
     finally:
-        _stop_home(home)
+        _stop_home(home, home_thread)
 
     # Home is gone longer than travel's takeover window, as a pod restart is.
-    time.sleep(0.3)
-    home = _start_home(home_listen, wg_server_port)
+    time.sleep(0.08)
+    home, home_thread = _start_home(home_listen, wg_server_port)
     try:
         rejected_before = travel.stats.unauthenticated
-        probe_for(0.6)
+        _poll_keepalive_refresh(travel)
         age = travel.link_rx_age_s(0)
         assert age is not None and age < 0.2, (
             "travel still reads the leg as silent: it refused every probe reply "
@@ -575,9 +591,12 @@ def test_travel_hears_a_restarted_home_on_keepalives_alone():
         )
         assert travel.stats.unauthenticated - rejected_before <= 1
     finally:
-        _stop_home(home)
+        _stop_home(home, home_thread)
         travel.stop()
-        time.sleep(0.1)
+        travel_thread.join(timeout=2.0)
+        assert not travel_thread.is_alive(), (
+            f"transport thread {travel_thread.name} still alive after stop"
+        )
 
 
 def test_only_a_reply_to_an_outstanding_probe_claims_a_restart():
@@ -617,3 +636,217 @@ def test_only_a_reply_to_an_outstanding_probe_claims_a_restart():
         assert t._peer_epoch == 99
     finally:
         t.close()
+
+
+def _establish_answered_home_leg(home, sent, path_id, addr, epoch):
+    """Bring up a home logical leg and answer one home probe on it."""
+    upstream = Frame(
+        seq=1,
+        path_id=path_id,
+        payload=struct.pack("!H", 40),
+        flags=FLAG_KEEPALIVE,
+        epoch=epoch,
+    )
+    home._on_link_data(upstream.pack(), path_id=0, addr=addr)
+    sent.clear()
+    home.send_keepalives()
+    probe = _keepalive_probes(sent, addr)[-1]
+    reply = Frame(
+        seq=probe.seq,
+        path_id=path_id,
+        payload=b"",
+        flags=FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY,
+        epoch=epoch,
+    )
+    home._on_link_data(reply.pack(), path_id=0, addr=addr)
+
+
+def _drive_home_probe_outage(home, now, steps):
+    """Advance fake clock in 2 s steps without upstream frames so probes go overdue."""
+    for _ in range(steps):
+        now[0] += 2.0
+        home.tick()
+
+
+def _assert_immediate_downstream_delivery(home, sent, expected_addr):
+    sent.clear()
+    assert home.send_payload(b"reply") == 1
+    assert sent[0][1] == expected_addr
+    assert home.stats.no_path == 0
+
+
+def _verify_epoch_adoption_recovery(initial_addr, restart_addr):
+    home, sockets = _fake_home()
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    try:
+        _establish_answered_home_leg(home, sockets[1].sent, 3, initial_addr, epoch=10)
+        _drive_home_probe_outage(home, now, 4)
+        assert home._home_probe_overdue(3)
+
+        restarted = Frame(seq=1, path_id=3, payload=b"wg-handshake", flags=0, epoch=11)
+        home._on_link_data(restarted.pack(), path_id=0, addr=restart_addr)
+        assert not home._home_probe_overdue(3)
+        _assert_immediate_downstream_delivery(home, sockets[1].sent, restart_addr)
+    finally:
+        home.close()
+
+
+def test_home_roam_clears_stale_probe_state_after_outage():
+    """NAT rebinding after a >= 6 s outage clears stale probes and restores health immediately."""
+    home, sockets = _fake_home()
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    old_addr = ("198.51.100.10", 40003)
+    new_addr = ("203.0.113.20", 41003)
+    try:
+        _establish_answered_home_leg(home, sockets[1].sent, 3, old_addr, epoch=10)
+        _drive_home_probe_outage(home, now, 4)
+        assert home._home_probe_overdue(3)
+
+        roamed = Frame(seq=2, path_id=3, payload=b"wg-data", flags=0, epoch=10)
+        home._on_link_data(roamed.pack(), path_id=0, addr=new_addr)
+        assert not home._home_probe_overdue(3)
+        _assert_immediate_downstream_delivery(home, sockets[1].sent, new_addr)
+    finally:
+        home.close()
+
+
+def test_home_epoch_adoption_clears_stale_probe_state():
+    """Peer restart after an outage clears stale probes on both same and new NAT addresses."""
+    same_addr = ("198.51.100.10", 40003)
+    new_addr = ("203.0.113.20", 41003)
+    _verify_epoch_adoption_recovery(same_addr, same_addr)
+    _verify_epoch_adoption_recovery(same_addr, new_addr)
+
+
+def _assert_path_pruned(home, path_id):
+    assert path_id not in home._links
+    assert path_id not in home.scheduler._paths
+    assert path_id not in home._ka_sent
+    assert path_id not in home._ka_loss
+    assert path_id not in home._peer_rtt
+
+
+def _keep_home_leg_active(home, sent, path_id, addr, seq, epoch):
+    keepalive = Frame(seq=seq, path_id=path_id, payload=b"", flags=FLAG_KEEPALIVE, epoch=epoch)
+    home._on_link_data(keepalive.pack(), path_id=0, addr=addr)
+    sent.clear()
+    home.tick()
+    probes = _keepalive_probes(sent, addr)
+    if probes:
+        reply = Frame(
+            seq=probes[-1].seq,
+            path_id=path_id,
+            payload=b"",
+            flags=FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY,
+            epoch=epoch,
+        )
+        home._on_link_data(reply.pack(), path_id=0, addr=addr)
+
+
+def test_home_prunes_silent_retired_logical_links():
+    """Silent logical links are skipped in probes, pruned after 60 s, and recreate on return."""
+    home, sockets = _fake_home()
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    retired_addr = ("198.51.100.10", 40003)
+    active_addr = ("198.51.100.11", 40007)
+    returned_addr = ("203.0.113.30", 42003)
+    try:
+        _establish_answered_home_leg(home, sockets[1].sent, 3, retired_addr, epoch=10)
+        _establish_answered_home_leg(home, sockets[1].sent, 7, active_addr, epoch=10)
+
+        for step in range(7):
+            now[0] += 10.0
+            _keep_home_leg_active(home, sockets[1].sent, 7, active_addr, step + 2, epoch=10)
+
+        _assert_path_pruned(home, 3)
+        assert 0 in home._links and 0 in home._socks
+
+        sockets[1].sent.clear()
+        home.send_keepalives()
+        assert not _keepalive_probes(sockets[1].sent, retired_addr)
+        assert _keepalive_probes(sockets[1].sent, active_addr)
+
+        returned = Frame(seq=99, path_id=3, payload=b"back", flags=0, epoch=10)
+        home._on_link_data(returned.pack(), path_id=0, addr=returned_addr)
+        assert 3 in home._links
+        assert home._links[3].remote == returned_addr
+        _assert_downstream_targets(home, sockets[1].sent, {active_addr, returned_addr})
+    finally:
+        home.close()
+
+
+def _healthy_path_ids(home):
+    ids = []
+    for path in home.scheduler.healthy_paths:
+        ids.append(path.path_id)
+    return ids
+
+
+def _assert_roamed_path_send_and_probe(home, sent, path_id, addr):
+    sent.clear()
+    assert home.send_payload(b"reply" * 100) == 1
+    assert len(sent) == 1
+    assert sent[0][1] == addr
+    assert Frame.unpack(sent[0][0]).path_id == path_id
+
+    sent.clear()
+    home.send_keepalives()
+    probes = _keepalive_probes(sent, addr)
+    assert any(probe.path_id == path_id for probe in probes)
+
+
+def test_home_roam_stores_new_path_matching_path0_remote():
+    """A new roamed path sharing path 0's remote must be stored, probed, and liveness-checked."""
+    home, sockets = _fake_home()
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    addr = ("198.51.100.1", 40000)
+    try:
+        frame0 = Frame(seq=1, path_id=0, payload=b"up0", flags=0, epoch=10)
+        home._on_link_data(frame0.pack(), path_id=0, addr=addr)
+        home.set_link_health(0, False)
+
+        frame1 = Frame(seq=2, path_id=1, payload=b"up1", flags=0, epoch=10)
+        home._on_link_data(frame1.pack(), path_id=0, addr=addr)
+
+        assert 1 in home._links
+        assert home._links[1].remote == addr
+        assert 1 in _healthy_path_ids(home)
+        _assert_roamed_path_send_and_probe(home, sockets[1].sent, 1, addr)
+
+        now[0] += 31.0
+        home.tick()
+        assert 1 not in _healthy_path_ids(home)
+    finally:
+        home.close()
+
+
+def test_home_roam_without_path0_template_is_noop():
+    """Without path 0 as a template, _roam_link does not mutate _links or scheduler."""
+    home, _sockets = _fake_home()
+    try:
+        home._links.pop(0)
+        home._roam_link(1, ("198.51.100.1", 40000))
+        assert 1 not in home._links
+        assert 1 not in home.scheduler._paths
+    finally:
+        home.close()
+
+
+def test_home_roam_path1_matching_initial_path0_placeholder_remote():
+    """Path 1 arriving from path 0's initial placeholder address still gets its own link entry."""
+    home, sockets = _fake_home()
+    placeholder_addr = ("127.0.0.1", 51901)
+    try:
+        home.set_link_health(0, False)
+        frame1 = Frame(seq=1, path_id=1, payload=b"up1", flags=0, epoch=10)
+        home._on_link_data(frame1.pack(), path_id=0, addr=placeholder_addr)
+
+        assert 1 in home._links
+        assert home._links[1].remote == placeholder_addr
+        _assert_immediate_downstream_delivery(home, sockets[1].sent, placeholder_addr)
+    finally:
+        home.close()

@@ -194,11 +194,38 @@ function reconcileList(list, ordered) {
   restoreFocus(list, focusState, nextRows);
 }
 
+function legTickStateLabel(cls) {
+  if (cls === 'carrying') return 'carrying';
+  if (cls === 'degraded') return 'degraded';
+  if (cls === 'down') return 'down';
+  return 'inactive';
+}
+
+function summarizeLegs(legs) {
+  if (!legs.length) return 'No legs';
+  const counts = { carrying: 0, degraded: 0, down: 0, inactive: 0 };
+  for (const leg of legs) {
+    counts[legTickStateLabel(legClass(leg))] += 1;
+  }
+  const parts = [];
+  for (const state of ['carrying', 'degraded', 'down', 'inactive']) {
+    if (counts[state] > 0) parts.push(`${counts[state]} ${state}`);
+  }
+  const noun = legs.length === 1 ? 'leg' : 'legs';
+  return `${legs.length} ${noun}: ${parts.join(', ')}`;
+}
+
 function updateTicks(legsEl, legs) {
+  legsEl.setAttribute('role', 'group');
+  legsEl.setAttribute('aria-label', summarizeLegs(legs));
   const ticks = legs.map((leg) => {
+    const cls = legClass(leg);
     const t = document.createElement('span');
-    t.className = `tick ${legClass(leg)}`.trim();
-    t.title = leg.label || leg.name;
+    t.className = `tick ${cls}`.trim();
+    const sr = document.createElement('span');
+    sr.className = 'sr-only';
+    sr.textContent = `${leg.label || leg.name}: ${legTickStateLabel(cls)}`;
+    t.append(sr);
     return t;
   });
   legsEl.replaceChildren(...ticks);

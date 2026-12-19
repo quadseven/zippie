@@ -48,12 +48,6 @@ if out=$("$HEALTH" 2>&1); then
     exit 0
 fi
 
-n=$(( $(cat "$STATE" 2>/dev/null || echo 0) + 1 ))
-echo "$n" > "$STATE"
-log "check $n/$FAILS_NEEDED failed: $out"
-
-[ "$n" -lt "$FAILS_NEEDED" ] && exit 0
-
 # REVERTING ONLY HELPS IF THE CONFIG IS IN THE PATH (#183).
 #
 # This guard reverts because a config THIS PROJECT installed can make the LAN
@@ -77,14 +71,21 @@ log "check $n/$FAILS_NEEDED failed: $out"
 # it. Both read "no internet" as "I broke something" during the one window where
 # no internet is expected.
 #
-# The counter is reset too, for the same reason as #184: checks that failed
-# while nothing was carrying are not evidence about the config, so they must not
-# accumulate toward a revert the moment a leg appears.
+# This check runs BEFORE counting failures, and resets the counter, for the same
+# reason as #184: checks that failed while nothing was carrying are not evidence
+# about the config, so partial outage counts must not bank against a newly
+# formed leg.
 if ! any_leg_carrying; then
     echo 0 > "$STATE"
     log "NOT reverting: no leg is carrying, so the config is not what is between clients and the internet and restoring it cannot help; not counted: $out"
     exit 0
 fi
+
+n=$(( $(cat "$STATE" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$STATE"
+log "check $n/$FAILS_NEEDED failed: $out"
+
+[ "$n" -lt "$FAILS_NEEDED" ] && exit 0
 
 reverts=$(cat "$COUNT" 2>/dev/null || echo 0)
 if [ "$reverts" -ge "$MAX_REVERTS" ]; then

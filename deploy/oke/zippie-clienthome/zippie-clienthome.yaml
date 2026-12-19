@@ -14,6 +14,20 @@
 #   - `ghcr`, the image pull secret. The GHCR package is private, because
 #     this repo is.
 #
+# The client list Secret has one key, `clients.json`: a JSON array of records
+# shaped like the example between the markers below (the key is a dummy).
+# Every field is required. A record without `allowed_ips` stops the pod at
+# startup since #543, so a new image that changes this shape needs the live
+# Secret updated BEFORE its digest is pinned (#592). `main_test.go` in the
+# program's directory loads this example through the real loader, so a shape
+# change that forgets this comment fails `go test`.
+#
+# clients-example-begin
+# [{"id": 1, "name": "test-1",
+#   "key_hex": "00112233445566778899aabbccddeeff",
+#   "allowed_ips": ["203.0.113.2/32"]}]
+# clients-example-end
+#
 # There is nothing on the other end until the phone client ships (#138).
 #
 # deploy/oke/targets.tsv has it at `auto`: with no committed client list, an
@@ -95,10 +109,16 @@ spec:
           # in the image config. So changing the datapath is a two-push loop:
           # push the change, read the digest out of the red check, paste, push.
           #
-          # The readable twin of this digest is the tag `sha-7963dc4a2be9`.
+          # The readable twin of this digest is the tag `sha-0089c1b20d23`.
           # More than one tag may point here, and that is information rather
           # than a bug: those commits did not change the image.
-          image: ghcr.io/quadseven/zippie-clienthome@sha256:6a6aaf648ca1cdbc7e3afc9334a57711d2a72508521c5b929a480114ed92f253
+          #
+          # HELD BEHIND MAIN on purpose (#592): this is the last image that
+          # loads the live client list. Images from #543 on refuse a record
+          # without `allowed_ips`, and the live Secret's record has none yet.
+          # Update the Secret to the shape in the header first, then pin the
+          # digest the guard names.
+          image: ghcr.io/quadseven/zippie-clienthome@sha256:e1d241ef51bbffb83a7b053126daa50f2848a0dcc9f55757c35d46fc79f6b994
           args:
             - -listen=:51920           # NOT 51901/51902 - those are the live bond
             - -tun=zippie0

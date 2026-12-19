@@ -103,8 +103,16 @@ internal class BatteryExemptionCache(
     private val refreshIntervalMs: Long = DEFAULT_REFRESH_INTERVAL_MS,
     private val read: () -> Boolean,
 ) {
+    @Volatile
     private var cached: Boolean = true
     private var lastReadAtMs: Long? = null
+
+    /**
+     * Lock-free, non-blocking read of the last cached exemption value.
+     * Packet threads call this through `snapshot()` / `publish()` so they
+     * never invoke synchronous `PowerManager` Binder IPC.
+     */
+    fun cachedValue(): Boolean = cached
 
     @Synchronized
     fun get(nowMs: Long = System.currentTimeMillis()): Boolean {

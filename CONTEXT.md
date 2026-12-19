@@ -56,14 +56,15 @@ identity and credentials.
 > cellular interface, and the handset's persisted boot log showing the relay
 > up 12s after an unattended cold boot with `token=present`. An Android leg
 > carried the household alone (`primary=android-leg-a`). Numbers and method
-> in docs/state-of-play.md, "Update (2026-09-01)".
+> in docs/state-of-play.md.
 >
-> The four buckets, as of 2026-09-01 evening. DEPLOYED, NEVER EXERCISED: the
-> credential-locked branch of BootReceiver.kt (no handset has a PIN).
-> MERGED, NOT DEPLOYED: all of companion-android on main - the handsets run
-> build 157 from the history the clean-slate commit replaced, and this repo's
-> commit count (24) makes every build from it a refused downgrade. NOT BUILT:
-> a versionCode that clears 157. The status doc has the measurements.
+> Updated 2026-09-03: `RETIRED_HISTORY_COMMITS` (166) landed on 2026-09-02 so
+> builds from `main` clear `versionCode` 157, and release build 195 was
+> installed in place over 157 on both Pixel 6a handsets on 2026-09-03 with
+> counters preserved and `MY_PACKAGE_REPLACED` auto-restart verified. Remaining
+> deployed-but-unexercised path: the credential-locked branch of
+> `BootReceiver.kt` (no handset has a PIN). See `docs/state-of-play.md` and
+> `companion-android/README.md` for the measurements.
 
 **uplink** - anything the router can reach the internet through. The bond is one
 uplink; an ethernet cable is another.
@@ -75,8 +76,14 @@ and is now heavily guarded - see below.
 **datapath** - the per-packet machinery. `packet mode` sends each frame over a
 chosen leg; `route mode` uses kernel routes.
 
-**home hub** - the server side of the transport, in Kubernetes. It answers
-keepalives and reassembles the stream.
+**home transport** (`zippie-home`) - the server side of the datapath at home
+(systemd host or Kubernetes pod). It terminates the bonded UDP transport,
+answers keepalives and NACKs, reassembles the stream, and hands frames to
+WireGuard.
+
+**fleet hub** (`zippie-hub`) - the optional control-plane service running at
+home that polls routers every few seconds to surface status even when the bond
+itself is down. Distinct from `home transport`.
 
 ## The verbs that matter
 
@@ -148,8 +155,8 @@ which in practice means the router's own files and counters.
     travel/gl-mt3000/           router scripts: watchdog, guards, test harness
     companion-android/          the relay app
     companion/                  the iOS relay (app, kit, tunnel)
-    hub/                        home-side services
-    deploy/oke/                 home hub manifests
+    hub/                        fleet hub (zippie-hub) control-plane service
+    deploy/oke/                 maintainer Kubernetes manifests (zippie-home, zippie-hub, zippie-clienthome)
     docs/coldboot-testing.md    how to test recovery without stranding a device
 
 ## The one sentence

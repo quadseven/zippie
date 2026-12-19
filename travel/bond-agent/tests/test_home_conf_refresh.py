@@ -1,4 +1,4 @@
-"""pb-home0.conf is DERIVED state, re-rendered on every `up` (infra#2048).
+"""pb-home0.conf is DERIVED state, re-rendered on every `up`.
 
 server.json holds the thing that must never change by accident - the server
 keypair and the peer list. The wg conf is a rendering of it. Before #2048 the

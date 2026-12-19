@@ -164,6 +164,7 @@ func TestAFailedRebindReportsTheLegAsFailed(t *testing.T) {
 // ping used to answer "travel" no matter what it was serving, so an agent could
 // not tell it had connected to the wrong process.
 func TestPingReportsTheRoleItIsActuallyServing(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	srv, err := NewControlServer(tr, shortTempSocket(t), "home")
 	if err != nil {

@@ -16,6 +16,7 @@ import (
 // traffic through both.
 
 func TestV2FramesStillPackAndParseUnchanged(t *testing.T) {
+	t.Parallel()
 	// The Python home end speaks v2 and nothing about that may move. The
 	// golden-vector tests cover the exact bytes; this covers the round trip
 	// staying on v2 when no identity is configured.
@@ -37,6 +38,7 @@ func TestV2FramesStillPackAndParseUnchanged(t *testing.T) {
 }
 
 func TestV3CarriesTheClientIdAndRoundTrips(t *testing.T) {
+	t.Parallel()
 	id := NewIdentity(0xA1B2C3D4, []byte("a-32-byte-key-for-hmac-sha256!!!"))
 	f := Frame{Seq: 99, Epoch: 5, PathID: 1, Payload: []byte("payload")}
 
@@ -63,6 +65,7 @@ func TestV3CarriesTheClientIdAndRoundTrips(t *testing.T) {
 // THE POINT OF THE MAC. Without it an id is a claim, not a credential, and
 // multi-client home would hand any sender another client's stream.
 func TestAForgedFrameIsRejected(t *testing.T) {
+	t.Parallel()
 	real := NewIdentity(1, []byte("client-one-key-client-one-key-32b"))
 	attacker := NewIdentity(1, []byte("WRONG-key-WRONG-key-WRONG-key-32b"))
 
@@ -76,6 +79,7 @@ func TestAForgedFrameIsRejected(t *testing.T) {
 
 // A single flipped bit anywhere - header or payload - must fail the check.
 func TestTamperingAnywhereIsDetected(t *testing.T) {
+	t.Parallel()
 	id := NewIdentity(7, []byte("seven-key-seven-key-seven-key-32b"))
 	orig := Frame{Seq: 500, Epoch: 9, PathID: 2, Payload: []byte("abcdefghij")}.PackAs(id)
 
@@ -93,6 +97,7 @@ func TestTamperingAnywhereIsDetected(t *testing.T) {
 // A v2 frame must not be silently accepted by a v3 reader that has a key:
 // downgrade-to-unauthenticated is the classic way an auth layer is bypassed.
 func TestAV2FrameCannotDowngradeAnAuthenticatedReader(t *testing.T) {
+	t.Parallel()
 	id := NewIdentity(3, []byte("three-key-three-key-three-key-32b"))
 	v2 := Frame{Seq: 1, Epoch: 1, Payload: []byte("plain")}.Pack()
 
@@ -106,6 +111,7 @@ func TestAV2FrameCannotDowngradeAnAuthenticatedReader(t *testing.T) {
 // per client, so the lookup has to happen on untrusted bytes first, and only
 // then is the MAC checked. That peek must never be mistaken for verification.
 func TestPeekClientIDReadsWithoutVerifying(t *testing.T) {
+	t.Parallel()
 	id := NewIdentity(0xDEADBEEF, []byte("peek-key-peek-key-peek-key-32byte"))
 	raw := Frame{Seq: 1, Epoch: 1, Payload: []byte("x")}.PackAs(id)
 
@@ -129,6 +135,7 @@ func TestPeekClientIDReadsWithoutVerifying(t *testing.T) {
 }
 
 func TestHeaderLenV3LeavesLessRoomAndSaysSo(t *testing.T) {
+	t.Parallel()
 	// MTU math is load-bearing on this project: pbz0 is sized as
 	// (smallest leg MTU - header). A wider header means a smaller tunnel MTU,
 	// and getting it wrong fragments or silently drops large packets.
@@ -143,6 +150,7 @@ func TestHeaderLenV3LeavesLessRoomAndSaysSo(t *testing.T) {
 }
 
 func TestV3WireFormatExactBytes(t *testing.T) {
+	t.Parallel()
 	id := NewIdentity(0x01020304, []byte("0123456789abcdef0123456789abcdef"))
 	f := Frame{Seq: 1, Epoch: 2, PathID: 3, Flags: 0, Payload: []byte("hello")}
 	want := []byte{
@@ -171,6 +179,7 @@ func TestV3WireFormatExactBytes(t *testing.T) {
 }
 
 func TestZeroInitializedIdentityFallback(t *testing.T) {
+	t.Parallel()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	zeroID := &Identity{ClientID: 7, key: key}
 	f := Frame{Seq: 11, Epoch: 4, PathID: 2, Payload: []byte("fallback")}
@@ -189,6 +198,7 @@ func TestZeroInitializedIdentityFallback(t *testing.T) {
 }
 
 func TestPackAsInitialCapacityUnsealedAndSealed(t *testing.T) {
+	t.Parallel()
 	payload := make([]byte, 100)
 	f := Frame{Seq: 1, Epoch: 1, PathID: 1, Payload: payload}
 
@@ -233,6 +243,7 @@ func runIdentityRoundTripWorker(id *Identity, workerID, iters int, errCh chan<- 
 }
 
 func TestIdentityConcurrentSignAndVerify(t *testing.T) {
+	t.Parallel()
 	plain := NewIdentity(42, []byte("0123456789abcdef0123456789abcdef")).
 		WithPreviousKey([]byte("fedcba9876543210fedcba9876543210"))
 	sealed, err := NewSealedIdentity(42, []byte("0123456789abcdef0123456789abcdef"))

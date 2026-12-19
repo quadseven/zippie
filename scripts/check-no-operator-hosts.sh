@@ -88,6 +88,28 @@ cd "$(dirname "$0")/.."
 PERMITTED_TEN='^10\.(0|3|4|9|50|66|77|99)\.'
 PERMITTED_CGNAT='^100\.64\.'
 CGNAT_CONSTANTS='^(100\.100\.100\.100|100\.127\.255\.25[45])$'
+CGNAT_RANGE='^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.'
+IP_RE='(10|100)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}'
+
+is_permitted_address() {
+    local addr="$1"
+    case "$addr" in
+        10.*)
+            [[ "$addr" =~ $PERMITTED_TEN ]]
+            ;;
+        100.*)
+            # Only 100.64/10 (RFC 6598) is CGNAT; 100.1.x etc is ordinary public
+            # space and not this guard's business.
+            if ! [[ "$addr" =~ $CGNAT_RANGE ]]; then
+                return 0
+            fi
+            [[ "$addr" =~ $PERMITTED_CGNAT || "$addr" =~ $CGNAT_CONSTANTS ]]
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
 
 part_two() {
     echo
@@ -97,41 +119,21 @@ part_two() {
     # counts and their reasons. This script names them too, in ALLOW. Neither
     # is re-judged here.
     local pinned
-    pinned=$(echo "$ALLOW" | awk -F'\t' 'NF {print $1}' | sort -u)
+    pinned=$'\n'$(printf '%s\n' "$ALLOW" | awk -F'\t' 'NF {print $1}' | sort -u)$'\n'
 
-    local scanned=0 offenders=""
+    local files=() file
     while IFS= read -r -d '' file; do
         case "$file" in
             scripts/check-no-operator-hosts.sh) continue ;;
-        esac
-        if echo "$pinned" | grep -qxF "$file"; then continue; fi
-        case "$file" in
             *.png|*.jpg|*.jpeg|*.gif|*.ico|*.pdf|*.jar|*.keystore|*.jks) continue ;;
         esac
-        scanned=$((scanned + 1))
-
-        local hits
-        hits=$(grep -oE '(^|[^0-9.])(10|100)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([^0-9.]|$)' "$file" 2>/dev/null \
-               | grep -oE '(10|100)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' || true)
-        [ -n "$hits" ] || continue
-
-        local addr
-        while IFS= read -r addr; do
-            [ -n "$addr" ] || continue
-            case "$addr" in
-                10.*) echo "$addr" | grep -qE "$PERMITTED_TEN" && continue ;;
-                100.*)
-                    # Only 100.64.0.0/10 is CGNAT; 100.1.x etc is ordinary public
-                    # space and not this guard's business.
-                    echo "$addr" | grep -qE '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.' || continue
-                    echo "$addr" | grep -qE "$PERMITTED_CGNAT" && continue
-                    echo "$addr" | grep -qE "$CGNAT_CONSTANTS" && continue
-                    ;;
-            esac
-            offenders="${offenders}    ${file}: ${addr}"$'\n'
-        done <<< "$hits"
+        case "$pinned" in
+            *$'\n'"$file"$'\n'*) continue ;;
+        esac
+        files+=("$file")
     done < <(git ls-files -z)
 
+    local scanned=${#files[@]}
     # SAME RULE AS PART 1. An absence found by reading nothing is not evidence.
     echo "  scanned $scanned tracked files"
     if [ "$scanned" -lt 100 ]; then
@@ -139,6 +141,23 @@ part_two() {
         echo "Refusing to report 'clean' from a scan that looked at nothing."
         exit 1
     fi
+
+    local offenders="" line rest addr
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        [[ "$line" == *:* ]] || continue
+        file="${line%%:*}"
+        rest="${line#*:}"
+        [[ "$rest" =~ $IP_RE ]] || continue
+        addr="${BASH_REMATCH[0]}"
+        if ! is_permitted_address "$addr"; then
+            offenders="${offenders}    ${file}: ${addr}"$'\n'
+        fi
+    done < <(
+        printf '%s\0' "${files[@]}" \
+            | xargs -0 grep -oHE '(^|[^0-9.])(10|100)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([^0-9.]|$)' 2>/dev/null \
+            || true
+    )
 
     if [ -z "$offenders" ]; then
         echo "  clean - every private address is in a permitted range"
@@ -162,22 +181,15 @@ part_two() {
 if [ "${1:-}" = "--self-test" ]; then
     ok=0
     for probe in 10.13.0.7 100.93.210.210; do
-        if echo "$probe" | grep -qE '^10\.' && echo "$probe" | grep -qE "$PERMITTED_TEN"; then
-            echo "SELF-TEST FAILED: $probe was treated as permitted 10/8 space"; exit 1
-        fi
-        if echo "$probe" | grep -qE '^100\.' \
-           && echo "$probe" | grep -qE '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.' \
-           && { echo "$probe" | grep -qE "$PERMITTED_CGNAT" || echo "$probe" | grep -qE "$CGNAT_CONSTANTS"; }; then
-            echo "SELF-TEST FAILED: $probe was treated as permitted CGNAT space"; exit 1
+        if is_permitted_address "$probe"; then
+            echo "SELF-TEST FAILED: $probe was treated as permitted"; exit 1
         fi
         ok=$((ok + 1))
     done
     for permitted in 10.99.0.151 10.66.0.10 100.64.100.1 100.100.100.100; do
-        case "$permitted" in
-            10.*) echo "$permitted" | grep -qE "$PERMITTED_TEN" || { echo "SELF-TEST FAILED: $permitted should be permitted"; exit 1; } ;;
-            100.*) { echo "$permitted" | grep -qE "$PERMITTED_CGNAT" || echo "$permitted" | grep -qE "$CGNAT_CONSTANTS"; } \
-                     || { echo "SELF-TEST FAILED: $permitted should be permitted"; exit 1; } ;;
-        esac
+        if ! is_permitted_address "$permitted"; then
+            echo "SELF-TEST FAILED: $permitted should be permitted"; exit 1
+        fi
         ok=$((ok + 1))
     done
     echo "self-test passed ($ok controls: 2 must-catch, 4 must-permit)"
@@ -249,12 +261,23 @@ actual=$(
         # through silently - proven by a test that expected a failure and got a
         # pass. Occurrences are what the allowlist pins, so occurrences are what
         # must be counted.
-        shipped | xargs -0 -n1 sh -c '
-            n=$(grep -oE "$1" "$2" 2>/dev/null | wc -l | tr -d " ")
-            [ "$n" -gt 0 ] && printf "%s\t%s\n" "$2" "$n"
-            exit 0
-        ' _ "$pat" \
-            | awk -F'\t' -v p="$plain" '{print $1"\t"p"\t"$2}'
+        { shipped | xargs -0 grep -oHE "$pat" 2>/dev/null || true; } \
+            | awk -v p="$plain" '
+                {
+                    suffix = ":" p
+                    if (length($0) > length(suffix) && substr($0, length($0) - length(suffix) + 1) == suffix) {
+                        f = substr($0, 1, length($0) - length(suffix))
+                        counts[f]++
+                    }
+                }
+                END {
+                    for (f in counts) {
+                        if (f != "") {
+                            print f "\t" p "\t" counts[f]
+                        }
+                    }
+                }
+            '
     done | sort
 )
 expected=$(echo "$ALLOW" | awk -F'\t' 'NF' | sort)

@@ -22,8 +22,10 @@ BANNER = "GENERATED FROM design/tokens.json - DO NOT EDIT.\nRun design/generate.
 
 
 TEXT_TOKENS = ("primary", "secondary", "tertiary", "live", "down")
+NON_TEXT_TOKENS = ("track",)
 SURFACE_TOKENS = ("ground", "raised")
 MIN_TEXT_CONTRAST = 4.5
+MIN_NON_TEXT_CONTRAST = 3.0
 
 
 def hex_to_rgb(h: str) -> tuple[float, float, float]:
@@ -47,25 +49,36 @@ def contrast_ratio(fg: str, bg: str) -> float:
     return (lighter + 0.05) / (darker + 0.05)
 
 
-def check_contrast(
-    tokens: dict = TOKENS,
-    min_ratio: float = MIN_TEXT_CONTRAST,
+def _check_token_group(
+    colors: dict,
+    token_names: tuple[str, ...],
+    min_ratio: float,
 ) -> list[str]:
-    """Return human-readable failure lines for text tokens below min_ratio."""
-    colors = tokens["color"]
     failures: list[str] = []
     for theme in ("light", "dark"):
-        for text_name in TEXT_TOKENS:
-            fg = colors[text_name][theme]
+        for name in token_names:
+            fg = colors[name][theme]
             for surface_name in SURFACE_TOKENS:
                 bg = colors[surface_name][theme]
                 ratio = contrast_ratio(fg, bg)
                 if ratio < min_ratio:
                     failures.append(
-                        f"{theme} color.{text_name} ({fg}) on color.{surface_name} ({bg}): "
+                        f"{theme} color.{name} ({fg}) on color.{surface_name} ({bg}): "
                         f"{ratio:.2f}:1 < {min_ratio:.1f}:1"
                     )
     return failures
+
+
+def check_contrast(
+    tokens: dict = TOKENS,
+    min_ratio: float = MIN_TEXT_CONTRAST,
+    non_text_min_ratio: float = MIN_NON_TEXT_CONTRAST,
+) -> list[str]:
+    """Return human-readable failure lines for text and non-text tokens below threshold."""
+    colors = tokens["color"]
+    return _check_token_group(colors, TEXT_TOKENS, min_ratio) + _check_token_group(
+        colors, NON_TEXT_TOKENS, non_text_min_ratio
+    )
 
 
 def swift() -> str:

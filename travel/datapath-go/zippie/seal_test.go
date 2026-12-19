@@ -21,6 +21,7 @@ func testSealer(t *testing.T, secret string) *Sealer {
 }
 
 func TestRoundTrip(t *testing.T) {
+	t.Parallel()
 	s := testSealer(t, "client-one-key-client-one-key-32b")
 	hdr := []byte("header-bytes")
 	plain := []byte("a DNS query nobody else should read")
@@ -41,6 +42,7 @@ func TestRoundTrip(t *testing.T) {
 // THE POINT OF THE WHOLE FILE. The cleartext must not be recoverable by reading
 // the wire.
 func TestTheCleartextIsNotOnTheWire(t *testing.T) {
+	t.Parallel()
 	s := testSealer(t, "client-one-key-client-one-key-32b")
 	plain := []byte("api.private-service.example")
 
@@ -53,6 +55,7 @@ func TestTheCleartextIsNotOnTheWire(t *testing.T) {
 // A frame sealed by one client must not open under another's key. Without this,
 // "encrypted" would mean only "encoded".
 func TestAnotherClientsKeyCannotOpenIt(t *testing.T) {
+	t.Parallel()
 	mine := testSealer(t, "aaaa-key-aaaa-key-aaaa-key-aaaa32")
 	theirs := testSealer(t, "bbbb-key-bbbb-key-bbbb-key-bbbb32")
 
@@ -66,6 +69,7 @@ func TestAnotherClientsKeyCannotOpenIt(t *testing.T) {
 // renumber it unless the header is covered - and a reassembler fed forged
 // sequence numbers can be made to drop real traffic as duplicates.
 func TestRenumberingAFrameIsDetected(t *testing.T) {
+	t.Parallel()
 	s := testSealer(t, "client-one-key-client-one-key-32b")
 	sealed, _ := s.Seal(nil, []byte("payload"), []byte("seq=7"))
 
@@ -76,6 +80,7 @@ func TestRenumberingAFrameIsDetected(t *testing.T) {
 }
 
 func TestAFlippedBitIsDetected(t *testing.T) {
+	t.Parallel()
 	s := testSealer(t, "client-one-key-client-one-key-32b")
 	hdr := []byte("hdr")
 	sealed, _ := s.Seal(nil, []byte("payload"), hdr)
@@ -93,6 +98,7 @@ func TestAFlippedBitIsDetected(t *testing.T) {
 // plaintext relationships, it destroys the authentication guarantee. Sealing
 // the same bytes twice must not produce the same frame.
 func TestTheSameMessageSealsDifferentlyEveryTime(t *testing.T) {
+	t.Parallel()
 	s := testSealer(t, "client-one-key-client-one-key-32b")
 	hdr := []byte("hdr")
 	plain := []byte("identical every time")
@@ -115,6 +121,7 @@ func TestTheSameMessageSealsDifferentlyEveryTime(t *testing.T) {
 // (epoch, seq). Two runs colliding on a 32-bit epoch would then replay nonces.
 // Random nonces make the restart count irrelevant, which is what this pins.
 func TestNoncesDoNotRepeatAcrossRestarts(t *testing.T) {
+	t.Parallel()
 	secret := "client-one-key-client-one-key-32b"
 	hdr := []byte("epoch=1 seq=0")
 	seen := make(map[string]bool)
@@ -133,6 +140,7 @@ func TestNoncesDoNotRepeatAcrossRestarts(t *testing.T) {
 }
 
 func TestTruncatedFramesAreRefusedNotPanicked(t *testing.T) {
+	t.Parallel()
 	s := testSealer(t, "client-one-key-client-one-key-32b")
 	sealed, _ := s.Seal(nil, []byte("payload"), []byte("hdr"))
 
@@ -146,6 +154,7 @@ func TestTruncatedFramesAreRefusedNotPanicked(t *testing.T) {
 // The overhead is a real cost on every packet, so it is pinned rather than
 // left to drift.
 func TestOverheadIsWhatWeClaim(t *testing.T) {
+	t.Parallel()
 	s := testSealer(t, "client-one-key-client-one-key-32b")
 	plain := make([]byte, 1400)
 	sealed, _ := s.Seal(nil, plain, []byte("hdr"))
@@ -157,6 +166,7 @@ func TestOverheadIsWhatWeClaim(t *testing.T) {
 
 // The MAC key and the traffic key must not be the same bytes.
 func TestTheTrafficKeyIsNotTheRawSecret(t *testing.T) {
+	t.Parallel()
 	secret := []byte("client-one-key-client-one-key-32b")
 	s, _ := NewSealer(secret)
 	sealed, _ := s.Seal(nil, []byte("x"), nil)
@@ -166,12 +176,14 @@ func TestTheTrafficKeyIsNotTheRawSecret(t *testing.T) {
 }
 
 func TestEmptySecretIsRefused(t *testing.T) {
+	t.Parallel()
 	if _, err := NewSealer(nil); err == nil {
 		t.Fatal("an empty secret produced a working sealer")
 	}
 }
 
 func TestPooledNoncesAreUniqueAcrossRefills(t *testing.T) {
+	t.Parallel()
 	s := testSealer(t, "client-one-key-client-one-key-32b")
 	const workers = 4
 	const perWorker = 150 // 600 nonces = 7200 bytes > 4096-byte pool buffer

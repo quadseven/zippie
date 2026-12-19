@@ -17,6 +17,7 @@ import (
 // whole reason this test exists.
 
 func TestStatsSnapshotHasEveryPythonSection(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	snap := tr.StatsSnapshot()
 
@@ -31,6 +32,7 @@ func TestStatsSnapshotHasEveryPythonSection(t *testing.T) {
 }
 
 func TestTransportStatsSnapshot(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	tr.Stats.RateLimited.Store(7)
 	tr.Stats.Unauthenticated.Store(11)
@@ -50,6 +52,7 @@ func TestTransportStatsSnapshot(t *testing.T) {
 }
 
 func TestRetransmitStatsUseThePythonKeys(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	got, ok := tr.StatsSnapshot()["retransmit"].(map[string]uint64)
 	if !ok {
@@ -63,6 +66,7 @@ func TestRetransmitStatsUseThePythonKeys(t *testing.T) {
 }
 
 func TestClassifierStatsUseThePythonKeys(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	got, ok := tr.StatsSnapshot()["classifier"].(map[string]uint64)
 	if !ok {
@@ -79,6 +83,7 @@ func TestClassifierStatsUseThePythonKeys(t *testing.T) {
 // duplicate_pct is a percentage of ALL classified payloads, and Python divides
 // by `or 1` so an idle transport reports 0 rather than dividing by zero.
 func TestDuplicatePctIsZeroOnAnIdleTransportAndRoundsLikePython(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	if got := tr.StatsSnapshot()["classifier"].(map[string]uint64)["duplicate_pct"]; got != 0 {
 		t.Errorf("idle duplicate_pct = %d, want 0 (division by zero guard)", got)
@@ -98,6 +103,7 @@ func TestDuplicatePctIsZeroOnAnIdleTransportAndRoundsLikePython(t *testing.T) {
 // (link_rx_age_s / link_rtt_ms); across the control socket they have to travel
 // inside the stats payload or the agent goes blind per-leg.
 func TestPathsSectionCarriesPerLegHealthTheAgentNeeds(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	sink := mustSink(t)
 	if err := tr.AddLink(LinkEndpoint{
@@ -140,6 +146,7 @@ func TestPathsSectionCarriesPerLegHealthTheAgentNeeds(t *testing.T) {
 // Zero reads as "heard from just now", which is the most dangerous possible
 // lie: it is exactly the value that keeps a dead leg in the bond.
 func TestNeverHeardLegReportsNullAgeNotZero(t *testing.T) {
+	t.Parallel()
 	tr := newTestTransport(t)
 	sink := mustSink(t)
 	if err := tr.AddLink(LinkEndpoint{PathID: 1, Name: "dongle", Remote: sink, Weight: 10}); err != nil {

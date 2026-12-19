@@ -158,7 +158,7 @@ def test_bootstrap_still_selects_when_every_leg_is_at_weight_zero():
     earn a weight. The bound must trim that fallback, not empty it."""
     got = _even(5, duplicate_fanout=2)
     for p in got.healthy_paths:
-        p.weight = 0
+        got.set_weight(p.path_id, 0)
     assert len(got.select(SendMode.DUPLICATE)) == 2
 
 

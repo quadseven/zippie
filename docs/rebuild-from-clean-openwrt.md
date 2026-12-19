@@ -43,8 +43,8 @@ standard input, never as a command-line argument.
 | Needed | Used by | Comes from |
 |---|---|---|
 | SSH public key(s) allowed to log in as root | `openwrt-first-boot.sh base --authorized-key` | The operator's deploy identity and the CI deploy identity: the public halves of the keys the agents and the deploy workflow use. Public keys, not secrets. |
-| `TS_AUTHKEY` and `TS_HOSTNAME` | `openwrt-first-boot.sh base` | A single-use, pre-authorised tailnet key minted by a tailnet admin for this rebuild, and the device name the tailnet's access rules already expect. A stale device of the same name must be removed from the tailnet first, or the tailnet appends a suffix to the new name and the rules stop matching. |
-| `--identity FILE` (`endpoint`, `server_public_key`, optional `lan_endpoints`) | `deploy-openwrt.sh` | The home server's operator. The repository ships these scrubbed on purpose (see the comment above the renderer in the script). On a router that already has them the deploy preserves them; a freshly flashed router has none, so they come from this file. Same TOML shape as `travel/gl-mt3000/zippie.toml`. |
+| `TS_AUTHKEY` and `TS_HOSTNAME` | `openwrt-first-boot.sh base` | Optional. If `TS_AUTHKEY` is unset, `tailscaled` is enabled and started without joining a tailnet (continue using `${STOCK_ADDR}` in later steps). When set, provide a single-use, pre-authorised tailnet key and the `TS_HOSTNAME` the tailnet's access rules expect (remove any stale device of the same name first so the tailnet does not append a suffix). |
+| `--identity FILE` or `--client-bundle FILE` (`endpoint`, `server_public_key`, optional `lan_endpoints`, `ports`, `home_port`) | `deploy-openwrt.sh` | The home server's operator (or `client.json` directly via `--client-bundle` when `lan_endpoints` and custom ports are not needed). The repository ships these scrubbed on purpose (see the comment above the renderer in the script). On a router that already has them the deploy preserves them; a freshly flashed router has none, so they come from this file. |
 | Client bundle (`client.json`) | `openwrt-first-boot.sh secrets --client-bundle` | `zippie-home add-client` on the home server. It carries one WireGuard private key per leg, so it is a secret. |
 | Wi-Fi passphrases (JSON map of SSID to passphrase) | `openwrt-first-boot.sh secrets --wifi-secrets` | The operator's password manager. |
 | `NEXTDNS_PROFILE` | `openwrt-first-boot.sh base` | The resolver account's profile id. Optional: unset leaves the package default. |
@@ -94,22 +94,42 @@ and only then removes the guard. If the key does not work, the guard turns
 password login back on after four minutes.
 
 ```sh
-export TS_AUTHKEY=...          # from the table above
-export TS_HOSTNAME=...         # the name the tailnet's rules expect
+export TS_AUTHKEY=...          # optional: omit to skip tailnet join
+export TS_HOSTNAME=...         # optional: required only when TS_AUTHKEY is set
 export NEXTDNS_PROFILE=...     # optional
 bash scripts/openwrt-first-boot.sh base "${STOCK_ADDR}" --authorized-key ~/keys.pub
 ```
 
-`keys.pub` holds one public key per line. After this the router is on the tailnet
-and every later step can use its tailnet name instead of the LAN address.
+`keys.pub` holds one public key per line. If you set `TS_AUTHKEY` and
+`TS_HOSTNAME`, the router joins the tailnet and later steps can use its tailnet
+name; if you omitted them, keep using `${STOCK_ADDR}` (the LAN address).
 
 The package list is `travel/gl-mt3000/packages.list`. It is read by this script
 and by the deploy script, so there is one list.
 
 ### 3. Deploy the agent
 
+On a freshly flashed router, pass either `--client-bundle ~/client.json`
+(extracts `home.endpoint` and `home.server_public_key` directly when you do not
+need `lan_endpoints` or custom ports) or `--identity ~/identity.toml`:
+
+```toml
+# ~/identity.toml (replace placeholders with your real home server values)
+[home]
+endpoint = "vpn.your-home-domain.net"
+server_public_key = "<your-home-server-public-key>"
+# Optional: omit if you do not need home-LAN shortcut routing or custom ports
+# lan_endpoints = [{ network = "<home-lan-cidr>", address = "<home-lan-ip>", port = 51931 }]
+# ports = [51820, 51821, 51822, 51823]
+#
+# [policy]
+# home_port = 51820
+```
+
 ```sh
 bash scripts/deploy-openwrt.sh <router> --identity ~/identity.toml
+# Or, if you do not need lan_endpoints or custom ports:
+bash scripts/deploy-openwrt.sh <router> --client-bundle ~/client.json
 ```
 
 The first deploy takes about five minutes, most of it the rollback pre-test: the
@@ -151,14 +171,16 @@ infra#8894 <!-- leak-guard-allow -->). Before them, read the deploy's "checking 
 a leg that matches an interface this router does not have is printed as a
 warning.
 
-### 6. Enable the LAN Wi-Fi AP and verify from a laptop
+### 6. Enable the LAN Wi-Fi AP and configure stock OpenWrt Wi-Fi WAN stations
 
 Stock OpenWrt 24.10.8 ships with **Wi-Fi radios disabled** (`disabled='1'`).
 Before connecting a laptop wirelessly, enable the LAN AP on the router with
 OpenWrt `uci` commands (or plug the laptop into the router's LAN Ethernet port):
 
 ```sh
+# Replace country code ('US'), SSID, and passphrase with your own values:
 ssh root@<router> "
+uci set wireless.radio0.country='US'
 uci set wireless.radio0.disabled='0'
 uci set wireless.default_radio0.disabled='0'
 uci set wireless.default_radio0.network='lan'
@@ -167,6 +189,7 @@ uci set wireless.default_radio0.ssid='Zippie-2G'
 uci set wireless.default_radio0.encryption='psk2'
 uci set wireless.default_radio0.key='change-this-passphrase'
 
+uci set wireless.radio1.country='US'
 uci set wireless.radio1.disabled='0'
 uci set wireless.default_radio1.disabled='0'
 uci set wireless.default_radio1.network='lan'
@@ -184,28 +207,12 @@ wifi reload
 a radio that also runs a Wi-Fi WAN station, **the AP inherits the station's
 channel** (see [travel/gl-mt3000/README.md](../travel/gl-mt3000/README.md#the-radio-budget-read-this-first)).
 
-Join the new LAN Wi-Fi AP (or LAN Ethernet) from your laptop, ensure the router
-is using an external WAN (not home Wi-Fi), and verify both the home exit IP and
-active carrying legs:
-
-```sh
-# On the laptop: must return your home public IP
-curl https://ifconfig.me
-
-# On the router (or via SSH tunnel to http://127.0.0.1:8787/api/status):
-ssh root@<router> 'zippie status'
-```
-
-For the full end-to-end onboarding flow, see
-[docs/laptop-bonding-guide.md](laptop-bonding-guide.md).
-
-### 7. Configure stock OpenWrt Wi-Fi WAN stations
-
-Stock OpenWrt does not have the vendor firmware's `apclix0` and `apcli0`
-station interfaces (`travel/gl-mt3000/zippie.toml` defaults to those vendor
-names). On stock OpenWrt, Wi-Fi WAN stations are standard UCI `wifi-iface`
-sections with `mode=sta` attached to a DHCP `network.wwan` interface (matching
-`travel/bond-agent/zippie/wifi_uci.py`).
+Next, configure stock OpenWrt Wi-Fi WAN stations (skip to Step 7 if you are only
+testing over Ethernet WAN). Stock OpenWrt does not have the vendor firmware's
+`apclix0` and `apcli0` station interfaces (`travel/gl-mt3000/zippie.toml`
+defaults to those vendor names). On stock OpenWrt, Wi-Fi WAN stations are
+standard UCI `wifi-iface` sections with `mode=sta` attached to a DHCP
+`network.wwan` interface (matching `travel/bond-agent/zippie/wifi_uci.py`).
 
 1. Create the `network.wwan` DHCP client interface that stations attach to:
 
@@ -249,8 +256,36 @@ ssh root@<router> "ip -br link; iwinfo"
 
 4. Update the Wi-Fi `[[paths]]` entries in `travel/gl-mt3000/zippie.toml` to
    match those exact interface names (`match = { type = "interface", interface = "<sta-ifname>" }`)
-   instead of vendor `apclix0` / `apcli0`, then re-deploy with
-   `scripts/deploy-openwrt.sh <router>`.
+   instead of vendor `apclix0` / `apcli0`. Because `scripts/deploy-openwrt.sh`
+   refuses uncommitted changes to `travel/gl-mt3000/zippie.toml` by default,
+   either **commit** the edit before re-deploying, or pass `--allow-dirty`:
+
+```sh
+# Option A: commit your zippie.toml edit first, then re-deploy
+git add travel/gl-mt3000/zippie.toml && git commit -m "Match stock OpenWrt Wi-Fi station interfaces"
+bash scripts/deploy-openwrt.sh <router>
+
+# Option B: test an uncommitted edit with --allow-dirty
+bash scripts/deploy-openwrt.sh <router> --allow-dirty
+```
+
+### 7. Verify bonded traffic from a laptop
+
+Join the router's LAN Wi-Fi AP (or LAN Ethernet) from your laptop, ensure the
+router is using an external WAN (Ethernet WAN and/or the Wi-Fi WAN station
+configured in Step 6, not home Wi-Fi), and verify both the home exit IP and
+active carrying legs:
+
+```sh
+# On the laptop: must return your home public IP
+curl https://ifconfig.me
+
+# On the router (or via SSH tunnel to http://127.0.0.1:8787/api/status):
+ssh root@<router> 'zippie status'
+```
+
+For the full end-to-end onboarding flow, see
+[docs/laptop-bonding-guide.md](laptop-bonding-guide.md).
 
 ## Proof run
 

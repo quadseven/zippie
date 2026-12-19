@@ -268,23 +268,52 @@ class Scheduler:
         # 70 measured live); accumulating credit spreads them smoothly, which
         # matters because clumping shows up as jitter.
         self._credit: dict[int, float] = {}
+        self._healthy_cache: tuple[PathState, ...] = ()
+        self._carrying_cache: tuple[PathState, ...] = ()
+        self._single_target: int | None = None
+        self._duplicate_targets_cache: tuple[int, ...] = ()
+        self._spray_shares: tuple[tuple[int, float], ...] = ()
+        self._rebuild_cache()
+
+    def _rebuild_cache(self) -> None:
+        """Recompute immutable views and pre-sorted targets on membership/weight changes."""
+        healthy = tuple(p for p in self._paths.values() if p.healthy)
+        carrying = tuple(p for p in healthy if p.weight > 0) or healthy
+        self._healthy_cache = healthy
+        self._carrying_cache = carrying
+        if not carrying:
+            self._single_target = None
+            self._duplicate_targets_cache = ()
+            self._spray_shares = ()
+            return
+        self._single_target = max(carrying, key=lambda p: p.weight).path_id
+        self._duplicate_targets_cache = tuple(self._duplicate_targets(carrying))
+        total = sum(p.weight for p in carrying)
+        if total > 0:
+            self._spray_shares = tuple((p.path_id, p.weight / total) for p in carrying)
+        else:
+            equal_share = 1.0 / len(carrying)
+            self._spray_shares = tuple((p.path_id, equal_share) for p in carrying)
 
     def add_path(self, path: PathState) -> None:
         self._reset_duplicate_loss()
         self._paths[path.path_id] = path
         self._credit.setdefault(path.path_id, 0.0)
+        self._rebuild_cache()
 
     def remove_path(self, path_id: int) -> None:
         if path_id in self._paths:
             self._reset_duplicate_loss()
         self._paths.pop(path_id, None)
         self._credit.pop(path_id, None)
+        self._rebuild_cache()
 
     def set_healthy(self, path_id: int, healthy: bool) -> None:
         if path_id in self._paths:
             if self._paths[path_id].healthy != healthy:
                 self._reset_duplicate_loss()
             self._paths[path_id].healthy = healthy
+            self._rebuild_cache()
 
     def set_weight(self, path_id: int, weight: int) -> None:
         """Install a leg's share. NO FLOOR - zero means zero (#92).
@@ -306,10 +335,19 @@ class Scheduler:
             if (self._paths[path_id].weight > 0) != (weight > 0):
                 self._reset_duplicate_loss()
             self._paths[path_id].weight = max(0, weight)
+            self._rebuild_cache()
+
+    @property
+    def healthy_path_count(self) -> int:
+        return len(self._healthy_cache)
 
     @property
     def healthy_paths(self) -> list[PathState]:
-        return [p for p in self._paths.values() if p.healthy]
+        return list(self._healthy_cache)
+
+    @property
+    def carrying_paths(self) -> list[PathState]:
+        return list(self._carrying_cache)
 
     def next_seq(self) -> int:
         seq = self._seq
@@ -323,9 +361,6 @@ class Scheduler:
         total outage every packet returns empty, and that is exactly the moment
         the code must stay calm and keep trying.
         """
-        healthy = self.healthy_paths
-        if not healthy:
-            return []
         # WEIGHT ZERO MEANS CARRY NOTHING, and until 2026-08-05 it did not.
         #
         # The policy layer sets weight 0 to hold a leg OUT of the bond - the
@@ -345,19 +380,27 @@ class Scheduler:
         # traffic can flow and the legs can earn their weight. Keepalives are
         # unaffected either way - send_keepalives bypasses the scheduler
         # entirely and probes every link, so a weight-0 leg can still recover.
-        carrying = [p for p in healthy if p.weight > 0] or healthy
+        if not self._carrying_cache:
+            return []
         if mode is SendMode.DUPLICATE:
-            return self._duplicate_targets(carrying)
+            return list(self._duplicate_targets_cache)
         if mode is SendMode.SINGLE:
-            return [max(carrying, key=lambda p: p.weight).path_id]
+            return [self._single_target] if self._single_target is not None else []
 
         # SPRAY: weighted round-robin by credit.
-        total = sum(p.weight for p in carrying) or 1
-        for p in carrying:
-            self._credit[p.path_id] = self._credit.get(p.path_id, 0.0) + p.weight / total
-        chosen = max(carrying, key=lambda p: self._credit[p.path_id])
-        self._credit[chosen.path_id] -= 1.0
-        return [chosen.path_id]
+        credit = self._credit
+        best_id: int | None = None
+        best_credit = 0.0
+        for pid, share in self._spray_shares:
+            c = credit.get(pid, 0.0) + share
+            credit[pid] = c
+            if best_id is None or c > best_credit:
+                best_id = pid
+                best_credit = c
+        if best_id is None:
+            return []
+        credit[best_id] = best_credit - 1.0
+        return [best_id]
 
     def update_duplicate_loss(self, losses: dict[int, float | None], threshold: float) -> None:
         """Widen only on sustained loss across the actual carrying set.
@@ -366,8 +409,7 @@ class Scheduler:
         band avoid oscillating around the threshold; a changed set must earn
         widening afresh so an unmeasured new path never inherits it.
         """
-        healthy = self.healthy_paths
-        carrying = [p for p in healthy if p.weight > 0] or healthy
+        carrying = self._carrying_cache
         members = frozenset(p.path_id for p in carrying)
         if members != self._duplicate_carrying:
             self._reset_duplicate_loss()
@@ -377,6 +419,7 @@ class Scheduler:
             self._reset_duplicate_loss()
             return
         self._step_duplicate_loss(values, threshold)
+        self._rebuild_cache()
 
     def _step_duplicate_loss(self, values: list[float], threshold: float) -> None:
         """One hysteresis step: three samples to enter, three to leave.
@@ -406,8 +449,9 @@ class Scheduler:
         """Drop adaptive evidence: back to the configured bound."""
         self._duplicate_wide = False
         self._duplicate_high = self._duplicate_low = 0
+        self._rebuild_cache()
 
-    def _duplicate_targets(self, carrying: list[PathState]) -> list[int]:
+    def _duplicate_targets(self, carrying: tuple[PathState, ...]) -> list[int]:
         """The best `duplicate_fanout` legs, so a copy costs the same at 8 legs
         as at 2. See DEFAULT_DUPLICATE_FANOUT for why the bound exists at all.
 

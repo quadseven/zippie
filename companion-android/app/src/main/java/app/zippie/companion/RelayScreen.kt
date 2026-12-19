@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
@@ -20,6 +21,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.zippie.companion.design.Hairline as Rule
@@ -59,6 +62,7 @@ fun RelayScreen(
     onStartRelay: () -> Unit,
     onStopRelay: () -> Unit,
     onStartClient: () -> Unit,
+    onSaveEndpoints: (String, String, String) -> Unit,
     onSaveToken: (String) -> Unit,
     onRequestExemption: () -> Unit,
     onContributeChanged: (Boolean) -> Unit,
@@ -70,7 +74,7 @@ fun RelayScreen(
     ) {
         SectionTitle("This phone")
         ContributeSwitch(onContributeChanged)
-        RelaySection(state, onStartRelay, onStopRelay, onSaveToken, onRequestExemption)
+        RelaySection(state, onStartRelay, onStopRelay, onSaveEndpoints, onSaveToken, onRequestExemption)
 
         Spacer(Modifier.height(Space.section))
         SectionTitle("Client mode")
@@ -94,6 +98,7 @@ private fun RelaySection(
     state: BondUiState,
     onStartRelay: () -> Unit,
     onStopRelay: () -> Unit,
+    onSaveEndpoints: (String, String, String) -> Unit,
     onSaveToken: (String) -> Unit,
     onRequestExemption: () -> Unit,
 ) {
@@ -265,7 +270,133 @@ private fun RelaySection(
         color = Ink.secondary,
     )
 
+    EndpointSettings(state, onSaveEndpoints)
     AnnounceSettings(state, onSaveToken)
+}
+
+@Composable
+private fun RelayFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = Ink.live,
+    unfocusedBorderColor = Ink.rule,
+    disabledBorderColor = Ink.rule,
+    cursorColor = Ink.live,
+    focusedLabelColor = Ink.live,
+    unfocusedLabelColor = Ink.secondary,
+    disabledLabelColor = Ink.secondary,
+    focusedTextColor = Ink.primary,
+    unfocusedTextColor = Ink.primary,
+    disabledTextColor = Ink.secondary,
+)
+
+/**
+ * Editable endpoint settings for unmanaged installs, with clear MDM indicators
+ * when managed policy controls a field so local edits never silently fail.
+ */
+@Composable
+private fun EndpointSettings(
+    state: BondUiState,
+    onSaveEndpoints: (String, String, String) -> Unit,
+) {
+    var homeHost by remember { mutableStateOf(state.homeHost) }
+    var homePort by remember { mutableStateOf(state.homePort.toString()) }
+    var consoleLanHost by remember { mutableStateOf(state.consoleLanHost) }
+
+    LaunchedEffect(state.homeHost, state.homePort, state.consoleLanHost) {
+        homeHost = state.homeHost
+        homePort = state.homePort.toString()
+        consoleLanHost = state.consoleLanHost
+    }
+
+    val homeHostManaged = ManagedConfig.KEY_HOME_HOST in state.managedKeys
+    val homePortManaged = ManagedConfig.KEY_HOME_PORT in state.managedKeys
+    val consoleManaged = ManagedConfig.KEY_CONSOLE_LAN_HOST in state.managedKeys
+    val allManaged = homeHostManaged && homePortManaged && consoleManaged
+    val fieldColors = RelayFieldColors()
+
+    Spacer(Modifier.height(16.dp))
+    SectionTitle("Endpoint settings")
+    if (homeHostManaged || homePortManaged || consoleManaged) {
+        Text(
+            "Fields marked as managed are controlled by MDM policy and cannot be overwritten locally.",
+            style = Kind.caption,
+            color = Ink.secondary,
+        )
+        Spacer(Modifier.height(8.dp))
+    }
+
+    EndpointTextField(
+        value = homeHost,
+        onValueChange = { homeHost = it },
+        label = "Home host",
+        managed = homeHostManaged,
+        colors = fieldColors,
+    )
+    Spacer(Modifier.height(8.dp))
+    EndpointTextField(
+        value = homePort,
+        onValueChange = { homePort = it },
+        label = "Home port",
+        managed = homePortManaged,
+        keyboardType = KeyboardType.Number,
+        colors = fieldColors,
+    )
+    Spacer(Modifier.height(8.dp))
+    EndpointTextField(
+        value = consoleLanHost,
+        onValueChange = { consoleLanHost = it },
+        label = "Router console (host:port)",
+        managed = consoleManaged,
+        colors = fieldColors,
+    )
+
+    state.endpointError?.let { error ->
+        Spacer(Modifier.height(8.dp))
+        Text(error, style = Kind.caption, color = Ink.down)
+    }
+    if (state.endpointSaved && state.endpointError == null) {
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Endpoint settings saved. Restart the relay if it is already running.",
+            style = Kind.caption,
+            color = Ink.secondary,
+        )
+    }
+
+    Spacer(Modifier.height(8.dp))
+    OutlinedButton(
+        onClick = { onSaveEndpoints(homeHost, homePort, consoleLanHost) },
+        enabled = !allManaged,
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink.live),
+    ) {
+        Text("Save endpoint settings")
+    }
+}
+
+@Composable
+private fun EndpointTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    managed: Boolean,
+    colors: androidx.compose.material3.TextFieldColors,
+    keyboardType: KeyboardType = KeyboardType.Uri,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(if (managed) "$label (MDM)" else label) },
+        supportingText = if (managed) {
+            { Text("Controlled by MDM", style = Kind.caption, color = Ink.secondary) }
+        } else {
+            null
+        },
+        enabled = !managed,
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        modifier = Modifier.fillMaxWidth(),
+        textStyle = Kind.body,
+        colors = colors,
+    )
 }
 
 /**
@@ -298,7 +429,8 @@ private fun AnnounceSettings(state: BondUiState, onSaveToken: (String) -> Unit) 
                 "next started."
         } else {
             "No console write token, so the router will refuse to add this phone " +
-                "as a leg. It is the router's /var/lib/zippie/console_token."
+                "as a leg. It is the router's <state_dir>/console_token " +
+                "(/etc/zippie/state/console_token on GL-MT3000)."
         },
         style = Kind.caption,
         color = Ink.secondary,

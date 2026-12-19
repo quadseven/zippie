@@ -126,7 +126,11 @@ class _FakeRouter(ThreadingHTTPServer):
 @pytest.fixture
 def router():
     srv = _FakeRouter()
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    ).start()
     try:
         yield srv
     finally:
@@ -143,7 +147,11 @@ def hub_at():
         reg = reg if reg is not None else hub.Registry(routers)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, routers))
         srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=srv.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        ).start()
         started["srv"] = srv
         return f"127.0.0.1:{srv.server_address[1]}", reg
 
@@ -352,7 +360,8 @@ def test_a_sample_the_poller_stopped_refreshing_expires(router, hub_at, monkeypa
     monkeypatch.setattr(hub, "status_max_age_s", lambda count: 0.05)
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
-    time.sleep(0.12)
+    with reg._lock:
+        reg._router_state["travel-router"]["at"] -= 0.12
 
     status, headers, body = _get(hostport, "/api/status")
 
@@ -476,31 +485,21 @@ def test_series_is_still_fetched_because_nothing_caches_it(router, hub_at):
 
 
 def test_series_keeps_the_since_cursor(router, hub_at):
-    """A regression guard, not a new behaviour.
-
-    #70 records the proxy as dropping `since`. It does not - the query string is
-    appended to the target - and this pins that, because an incremental client
-    silently refetching the whole hour is invisible until somebody measures it.
-    """
+    """Live proxy reads still forward the `since` cursor to the router."""
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
 
-    status, headers, body = _get(hostport, "/api/series?since=1754600000000")
+    status, headers, body = _get(hostport, "/api/series?since=1754600000000&live=1")
 
     assert status == 200
-    assert router.hits == ["/api/series?since=1754600000000"]
+    assert router.hits == ["/api/series?since=1754600000000&live=1"]
     payload = _json_body(body, headers)
     assert payload["since"] == "1754600000000"
     assert len(payload["points"]) == 1
 
 
 def test_the_routers_gzip_is_asked_for_and_passed_through(router, hub_at):
-    """urllib sends `Accept-Encoding: identity` unless told otherwise.
-
-    So the router's gzip was never requested and the body crossed the tailnet
-    uncompressed - the one hop that costs anything. This proves the header
-    reaches the router AND that what comes back is handed on intact.
-    """
+    """The hub always asks the router for gzip so the tailnet hop stays compressed."""
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
 
@@ -509,7 +508,7 @@ def test_the_routers_gzip_is_asked_for_and_passed_through(router, hub_at):
     )
 
     assert status == 200
-    assert router.accept_encodings == ["gzip, deflate"], (
+    assert router.accept_encodings == ["gzip"], (
         f"the router was offered {router.accept_encodings}"
     )
     lowered = {k.lower(): v for k, v in headers.items()}
@@ -520,20 +519,14 @@ def test_the_routers_gzip_is_asked_for_and_passed_through(router, hub_at):
 
 
 def test_a_client_that_cannot_gzip_gets_plain_json(router, hub_at):
-    """Nothing offered, nothing added.
-
-    urllib supplies `Accept-Encoding: identity` when the hub passes no header
-    of its own, which is the pre-#70 behaviour on every request and is exactly
-    right on this one: a client that did not offer gzip must not be handed a
-    gzip stream because the hop upstream could have used one.
-    """
+    """The hub still requests gzip from the router, then decompresses for plain clients."""
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
 
     status, headers, body = _get(hostport, "/api/series")
 
     assert status == 200
-    assert "gzip" not in (router.accept_encodings[0] or "")
+    assert "gzip" in (router.accept_encodings[0] or "").lower()
     lowered = {k.lower(): v for k, v in headers.items()}
     assert "content-encoding" not in lowered
     assert json.loads(body)["points"]
@@ -589,7 +582,12 @@ def test_live_proxy_reports_invalid_router_configuration(
         attempts.append(request.full_url)
         raise hub.urllib.error.URLError("no router available in this test")
 
+    def no_http_get(url, timeout):
+        attempts.append(url)
+        raise OSError("no router available in this test")
+
     monkeypatch.setattr(hub.urllib.request, "urlopen", no_router)
+    monkeypatch.setattr(hub, "_http_get_router", no_http_get)
     hostport, _ = hub_at([{"name": "travel-router", "status_url": status_url}])
 
     status, headers, body = _get(hostport, path)

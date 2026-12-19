@@ -321,4 +321,182 @@ final class BondSeriesTests: XCTestCase {
         XCTAssertEqual(BondSeriesClient.requestURL(base: base, since: 2).absoluteString,
                        "http://host/api/series?since=2")
     }
+
+    // MARK: - series fetcher
+
+    private actor SeriesRequestRecorder {
+        struct Request: Equatable, Sendable {
+            let url: URL
+            let since: Int?
+            let timeout: TimeInterval
+        }
+
+        private(set) var requests: [Request] = []
+        private(set) var cancelledURLs: [URL] = []
+
+        func record(url: URL, since: Int?, timeout: TimeInterval) {
+            requests.append(Request(url: url, since: since, timeout: timeout))
+        }
+
+        func recordCancellation(url: URL) {
+            cancelledURLs.append(url)
+        }
+    }
+
+    func testFetcherReusesPreferredURLWithoutContactingDeadLAN() async throws {
+        let lanStatus = URL(string: "http://192.0.2.1:8787/api/status")!
+        let remoteStatus = URL(string: "https://console.example.com/api/status")!
+        let remoteSeries = URL(string: "https://console.example.com/api/series")!
+        let expected = BondSeries(points: [.init(t: 5000, paths: nil)], count: 1, capacity: 720)
+        let recorder = SeriesRequestRecorder()
+
+        let fetcher = BondSeriesFetcher { url, since, timeout in
+            await recorder.record(url: url, since: since, timeout: timeout)
+            if url == remoteSeries {
+                return .success(expected)
+            }
+            return .failure(BondSeriesError("unexpected LAN probe"))
+        }
+
+        let answer = await fetcher.fetch(
+            preferredStatusURL: remoteStatus,
+            candidateStatusURLs: [lanStatus, remoteStatus],
+            since: 4000,
+            timeout: 6
+        )
+
+        let unwrapped = try XCTUnwrap(answer)
+        XCTAssertEqual(unwrapped.url, remoteSeries)
+        XCTAssertEqual(unwrapped.series, expected)
+
+        let recorded = await recorder.requests
+        XCTAssertEqual(recorded, [
+            SeriesRequestRecorder.Request(url: remoteSeries, since: 4000, timeout: 6)
+        ], "off-LAN series fetch must reuse the winning status host with zero LAN requests")
+    }
+
+    func testFetcherRacesFallbacksConcurrentlyAndCancelsLosers() async throws {
+        let preferredStatus = URL(string: "https://preferred.example.com/api/status")!
+        let preferredSeries = URL(string: "https://preferred.example.com/api/series")!
+        let slowLANStatus = URL(string: "http://192.0.2.1:8787/api/status")!
+        let slowLANSeries = URL(string: "http://192.0.2.1:8787/api/series")!
+        let fastFallbackStatus = URL(string: "http://198.51.100.1:8787/api/status")!
+        let fastFallbackSeries = URL(string: "http://198.51.100.1:8787/api/series")!
+        let expected = BondSeries(points: [.init(t: 9000, paths: nil)], count: 1, capacity: 720)
+        let recorder = SeriesRequestRecorder()
+
+        let fetcher = BondSeriesFetcher { url, since, timeout in
+            await recorder.record(url: url, since: since, timeout: timeout)
+            if url == preferredSeries {
+                return .failure(BondSeriesError("HTTP 503"))
+            }
+            if url == slowLANSeries {
+                do {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return .failure(BondSeriesError("LAN timeout"))
+                } catch is CancellationError {
+                    await recorder.recordCancellation(url: url)
+                    return .failure(BondSeriesError("cancelled"))
+                } catch {
+                    return .failure(BondSeriesError("unexpected"))
+                }
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            return .success(expected)
+        }
+
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let answer = await fetcher.fetch(
+            preferredStatusURL: preferredStatus,
+            candidateStatusURLs: [slowLANStatus, fastFallbackStatus, preferredStatus],
+            since: 8000,
+            timeout: 6
+        )
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+
+        let unwrapped = try XCTUnwrap(answer)
+        XCTAssertEqual(unwrapped.url, fastFallbackSeries)
+        XCTAssertEqual(unwrapped.series, expected)
+        XCTAssertLessThan(elapsed, 1.0,
+                          "concurrent fallback race must not wait for the slow LAN candidate")
+
+        let cancelled = await recorder.cancelledURLs
+        XCTAssertEqual(cancelled, [slowLANSeries],
+                       "the losing fallback task must be cancelled on first success")
+
+        let recordedURLs = await recorder.requests.map(\.url)
+        XCTAssertEqual(recordedURLs.first, preferredSeries)
+        XCTAssertEqual(recordedURLs.filter { $0 == preferredSeries }.count, 1,
+                       "preferred URL must not be retried during fallback racing")
+    }
+
+    func testFetcherForwardsSinceCursorAndHandlesAllFailures() async {
+        let lanStatus = URL(string: "http://192.0.2.1:8787/api/status")!
+        let remoteStatus = URL(string: "https://console.example.com/api/status")!
+        let recorder = SeriesRequestRecorder()
+
+        let fetcher = BondSeriesFetcher { url, since, timeout in
+            await recorder.record(url: url, since: since, timeout: timeout)
+            return .failure(BondSeriesError("unreachable"))
+        }
+
+        let answer = await fetcher.fetch(
+            preferredStatusURL: remoteStatus,
+            candidateStatusURLs: [lanStatus, lanStatus, remoteStatus],
+            since: 1_785_972_773_580,
+            timeout: 6
+        )
+
+        XCTAssertNil(answer)
+        let recorded = await recorder.requests
+        XCTAssertEqual(recorded.count, 2,
+                       "duplicate candidate URLs must be deduplicated before racing")
+        XCTAssertTrue(recorded.allSatisfy { $0.since == 1_785_972_773_580 && $0.timeout == 6 })
+    }
+
+    func testFetcherAvoidsSequentialLANTimeoutLatency() async throws {
+        let lanStatus = URL(string: "http://192.0.2.1:8787/api/status")!
+        let lanSeries = URL(string: "http://192.0.2.1:8787/api/series")!
+        let remoteStatus = URL(string: "https://console.example.com/api/status")!
+        let remoteSeries = URL(string: "https://console.example.com/api/series")!
+        let simulatedLANTimeoutNs: UInt64 = 300_000_000
+        let expected = BondSeries(points: [.init(t: 12_000, paths: nil)], count: 1, capacity: 720)
+
+        let transport: BondSeriesFetcher.Transport = { url, _, _ in
+            if url == lanSeries {
+                try? await Task.sleep(nanoseconds: simulatedLANTimeoutNs)
+                return .failure(BondSeriesError("timed out"))
+            }
+            return .success(expected)
+        }
+
+        // Baseline: sequential LAN-first loop pays the dead-LAN timeout before remote.
+        let sequentialStart = ProcessInfo.processInfo.systemUptime
+        var sequentialAnswer: BondSeries?
+        for statusURL in [lanStatus, remoteStatus] {
+            if let seriesURL = BondSeriesClient.seriesURL(forStatusURL: statusURL),
+               case let .success(series) = await transport(seriesURL, nil, 6) {
+                sequentialAnswer = series
+                break
+            }
+        }
+        let sequentialElapsed = ProcessInfo.processInfo.systemUptime - sequentialStart
+        XCTAssertEqual(sequentialAnswer, expected)
+
+        // Optimized: preferred remote URL succeeds immediately without waiting on LAN.
+        let fetcher = BondSeriesFetcher(transport: transport)
+        let optimizedStart = ProcessInfo.processInfo.systemUptime
+        let optimizedAnswer = await fetcher.fetch(
+            preferredStatusURL: remoteStatus,
+            candidateStatusURLs: [lanStatus, remoteStatus],
+            since: nil,
+            timeout: 6
+        )
+        let optimizedElapsed = ProcessInfo.processInfo.systemUptime - optimizedStart
+
+        XCTAssertEqual(try XCTUnwrap(optimizedAnswer).url, remoteSeries)
+        XCTAssertGreaterThanOrEqual(sequentialElapsed, 0.25)
+        XCTAssertLessThan(optimizedElapsed, sequentialElapsed / 2,
+                          "reusing the winning status URL must eliminate the sequential LAN timeout")
+    }
 }

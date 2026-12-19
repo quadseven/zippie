@@ -41,6 +41,7 @@ func fakeNackTracker(delayMs, maxDelayMs int) (*NackTracker, func(time.Duration)
 // ---- the gate itself, unit level (mirrors Python's TestTheGateItself) ----
 
 func TestEveryLegHasToHaveMovedPastAGapNotJustOne(t *testing.T) {
+	t.Parallel()
 	// THE MINIMUM OVER LEGS, NOT THE MAXIMUM: a bond is only out of excuses
 	// for a sequence once there is no leg left that could still carry it.
 	n, advance := fakeNackTracker(60, 150)
@@ -58,6 +59,7 @@ func TestEveryLegHasToHaveMovedPastAGapNotJustOne(t *testing.T) {
 }
 
 func TestARetransmitProvesNothingAboutItsLeg(t *testing.T) {
+	t.Parallel()
 	// A resend deliberately goes out on a leg OTHER than the one that lost
 	// the packet, so it carries a sequence far ahead of anything that leg's
 	// own traffic has reached. Crediting it as progress would let one
@@ -83,6 +85,7 @@ func TestARetransmitProvesNothingAboutItsLeg(t *testing.T) {
 }
 
 func TestASlowLegEarnsAMarkEvenWhenEveryFrameWasAskedFor(t *testing.T) {
+	t.Parallel()
 	// THE BOOTSTRAP. A leg slower than the base delay has every one of its
 	// frames asked for before it lands, including the first - so a mark that
 	// refused to move for an asked sequence would never be set at all, and
@@ -105,6 +108,7 @@ func TestASlowLegEarnsAMarkEvenWhenEveryFrameWasAskedFor(t *testing.T) {
 }
 
 func TestAGapThatFillsItselfIsCountedAsReordering(t *testing.T) {
+	t.Parallel()
 	n, advance := fakeNackTracker(60, 150)
 	n.Resolve(10, fastLeg, true)
 	n.Resolve(10, slowLeg, true)
@@ -123,6 +127,7 @@ func TestAGapThatFillsItselfIsCountedAsReordering(t *testing.T) {
 }
 
 func TestAskingWithoutProofIsCountedApartFromAskingWithIt(t *testing.T) {
+	t.Parallel()
 	n, advance := fakeNackTracker(60, 150)
 	n.Resolve(10, fastLeg, true)
 	n.Resolve(10, slowLeg, true)
@@ -148,6 +153,7 @@ func TestAskingWithoutProofIsCountedApartFromAskingWithIt(t *testing.T) {
 }
 
 func TestAPeerRestartForgetsThePerLegMarks(t *testing.T) {
+	t.Parallel()
 	// Sequence numbers restart with the peer. A mark left at 9000 would sit
 	// far above every sequence of the new stream and - because marks only
 	// ever move forward - would wave every gap through immediately, since
@@ -253,6 +259,7 @@ func stormScenario(reorderMs, nackMs, maxDelayMs, skewMs, warm, measure int) map
 // at roughly 62ms and 167ms RTT, a Wi-Fi repeater and a phone's cellular -
 // not a toy difference, the actual band #108 describes.
 func TestPreFixWiringStormsTheSlowLeg(t *testing.T) {
+	t.Parallel()
 	got := stormScenario(250, 60, 0 /* no ceiling: the pre-#108 gate */, 105, 400, 400)
 	if len(got) < 300 {
 		t.Fatalf("pre-fix wiring only NACKed %d of ~400 slow-leg frames; this "+
@@ -265,6 +272,7 @@ func TestPreFixWiringStormsTheSlowLeg(t *testing.T) {
 // skew, so the slow leg's own next frame proves the gap is not loss before
 // the wait ever runs out.
 func TestRealisticSkewMatchingTheLiveOperatorBondIsNotStormed(t *testing.T) {
+	t.Parallel()
 	maxDelayMs := int(250 * NackMaxDelayFraction)
 	got := stormScenario(250, 60, maxDelayMs, 105, 400, 400)
 	if len(got) != 0 {
@@ -279,6 +287,7 @@ func TestRealisticSkewMatchingTheLiveOperatorBondIsNotStormed(t *testing.T) {
 // base delay: both legs' marks clear it within a packet or two of the gap
 // opening, long before the 150ms ceiling would ever matter.
 func TestGenuineLossIsStillRecoveredAtTheBaseDelay(t *testing.T) {
+	t.Parallel()
 	start := time.Unix(0, 0)
 	now := start
 	reassembler := NewReassembler(250 * time.Millisecond)
@@ -348,6 +357,7 @@ func TestGenuineLossIsStillRecoveredAtTheBaseDelay(t *testing.T) {
 // Transport over real loopback sockets and reads the bytes that actually
 // crossed them.
 func TestAnAnsweredNackCarriesFlagRetransmitOnTheWire(t *testing.T) {
+	t.Parallel()
 	tr, err := New(Config{
 		LocalBind:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
 		Classifier: DefaultClassifierConfig(),
@@ -439,6 +449,7 @@ func reanchorBelow(t *testing.T, r *Reassembler, n *NackTracker, base uint64) ui
 // it, so gaps noted in the old space sat in pending and asked forever. This
 // opens real gaps, NACKs them, re-anchors, and asserts none of it survives.
 func TestReanchorWithPendingNacksClearsTracker(t *testing.T) {
+	t.Parallel()
 	r, n, advance := reanchorTestPair()
 
 	const highStart = 100000
@@ -481,6 +492,7 @@ func TestReanchorWithPendingNacksClearsTracker(t *testing.T) {
 // place they read as "every leg already passed this gap" and a NACK goes out at
 // the bare delay with no leg evidence, the storm the gate exists to stop (#108).
 func TestReanchorLegProgressGateWaitsForNewSpace(t *testing.T) {
+	t.Parallel()
 	r, n, advance := reanchorTestPair()
 
 	// Both legs deliver in the old space.
@@ -524,26 +536,41 @@ func TestReanchorLegProgressGateWaitsForNewSpace(t *testing.T) {
 // MultiClientHome feeds each phone's stream through clientState.push, which
 // must reach the same re-anchor handling as Transport.
 func TestClientStatePushClearsTrackerOnReanchor(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(0, 0)
 	cs := newClientState(150*time.Millisecond, func() time.Time { return now })
 
 	const highStart = 100000
+	var owned []*[]byte
 	for seq := uint64(highStart); seq < highStart+20; seq++ {
 		if seq == highStart+10 {
 			continue
 		}
-		cs.push(Frame{Seq: seq, PathID: fastLeg, Payload: []byte("x")}, nil)
+		owned = owned[:0]
+		cs.push(Frame{Seq: seq, PathID: fastLeg, Payload: []byte("x")}, nil, &owned)
+		releasePayloads(owned)
 	}
 	if cs.nacks.Pending() != 1 {
 		t.Fatalf("precondition: Pending = %d, want 1", cs.nacks.Pending())
 	}
+	reanchorOwned := 0
 	for i := uint64(0); i < maxMisanchoredStreak; i++ {
-		cs.push(Frame{Seq: 10 + i, PathID: fastLeg, Payload: []byte("x")}, nil)
+		owned = owned[:0]
+		cs.push(Frame{Seq: 10 + i, PathID: fastLeg, Payload: []byte("x")}, nil, &owned)
+		reanchorOwned += len(owned)
+		releasePayloads(owned)
 	}
 	if cs.reassembler.Stats.Reanchors != 1 {
 		t.Fatalf("Reanchors = %d, want 1", cs.reassembler.Stats.Reanchors)
 	}
 	if cs.nacks.Pending() != 0 {
 		t.Fatalf("Pending = %d after re-anchor, want 0", cs.nacks.Pending())
+	}
+	// Hand-worked trace: the loop above pushes highStart..highStart+19 while
+	// skipping highStart+10, so highStart..highStart+9 deliver in order and
+	// the 9 sequences highStart+11..highStart+19 (19 - 11 + 1 = 9) are
+	// buffered out-of-order and returned in owned on re-anchor.
+	if reanchorOwned != 9 {
+		t.Fatalf("reanchor collected %d owned buffers, want 9", reanchorOwned)
 	}
 }

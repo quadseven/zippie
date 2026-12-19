@@ -3,6 +3,7 @@ package zippie
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -127,17 +128,42 @@ func (c *ClientHome) Accept(raw []byte, from *net.UDPAddr) []Datagram {
 		c.bump(&c.stats.Refused)
 		return nil
 	}
-	out, current := c.home.receive(f, nil)
+	var owned []*[]byte
+	out, current := c.home.receiveOwned(f, nil, &owned)
 	if !current {
+		releasePayloads(owned)
 		return nil
 	}
 	c.noteReturnPath(f.ClientID, from)
+	return c.finishAccept(f, id, out, owned)
+}
 
+// AcceptAddrPort is the allocation-free counterpart to Accept for callers
+// reading with ReadFromUDPAddrPort. An invalid netip.AddrPort is treated like
+// a nil *net.UDPAddr and never clears a known return path.
+func (c *ClientHome) AcceptAddrPort(raw []byte, from netip.AddrPort) []Datagram {
+	f, id, err := c.registry.Verify(raw)
+	if err != nil {
+		c.bump(&c.stats.Refused)
+		return nil
+	}
+	var owned []*[]byte
+	out, current := c.home.receiveOwned(f, nil, &owned)
+	if !current {
+		releasePayloads(owned)
+		return nil
+	}
+	c.noteReturnPathAddrPort(f.ClientID, from)
+	return c.finishAccept(f, id, out, owned)
+}
+
+func (c *ClientHome) finishAccept(f Frame, id *Identity, out [][]byte, owned []*[]byte) []Datagram {
 	c.mu.Lock()
 	c.stats.Accepted++
 	c.stats.Delivered += uint64(len(out))
 	c.mu.Unlock()
 	c.deliver(f.ClientID, out)
+	releasePayloads(owned)
 
 	if f.IsNack() {
 		return c.answerNack(id, f.Seq)
@@ -185,6 +211,13 @@ func (c *ClientHome) noteReturnPath(clientID uint32, from *net.UDPAddr) {
 	c.home.noteSourceAddr(clientID, from)
 }
 
+func (c *ClientHome) noteReturnPathAddrPort(clientID uint32, from netip.AddrPort) {
+	if !from.IsValid() {
+		return
+	}
+	c.home.noteSourceAddrPort(clientID, from)
+}
+
 // Reply frames a packet destined for a client, returning the bytes to send and
 // where to send them.
 //
@@ -222,6 +255,7 @@ func (c *ClientHome) Tick() []Datagram {
 		c.stats.Delivered += uint64(len(t.released))
 		c.mu.Unlock()
 		c.deliver(t.clientID, t.released)
+		releasePayloads(t.owned)
 		send = c.appendNacks(send, t)
 	}
 	return send

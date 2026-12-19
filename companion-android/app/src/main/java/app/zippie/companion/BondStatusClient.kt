@@ -1,12 +1,24 @@
 package app.zippie.companion
 
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Reading the router's console.
@@ -49,6 +61,27 @@ data class ConsoleCandidate(val url: String, val isLocal: Boolean)
 
 object BondStatusClient {
 
+    private const val TAG = "BondStatusClient"
+
+    @Volatile
+    internal var onBackgroundFailure: (String, Throwable) -> Unit = ::logWarning
+
+    private val ioScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            if (throwable is CancellationException) throw throwable
+            onBackgroundFailure("background probe coroutine failed", throwable)
+        }
+    )
+
+    private fun logWarning(message: String, error: Throwable) {
+        try {
+            Log.w(TAG, message, error)
+        } catch (_: RuntimeException) {
+            // android.util.Log is stubbed in plain JVM unit tests.
+            System.err.println("$TAG: $message: $error")
+        }
+    }
+
     /**
      * @param wifi non-null for a LOCAL candidate, and null for a remote one.
      *   A LAN address must be dialled over wifi even when wifi is unvalidated and
@@ -59,11 +92,38 @@ object BondStatusClient {
         url: String,
         timeoutMs: Int,
         wifi: WifiRoute? = null,
-    ): ConsoleResult = withContext(Dispatchers.IO) {
-        var connection: HttpURLConnection? = null
+    ): ConsoleResult = suspendCancellableCoroutine { cont ->
+        if (!cont.isActive) return@suspendCancellableCoroutine
+        val activeConnection = AtomicReference<HttpURLConnection?>(null)
+        val cancelled = AtomicBoolean(false)
+        val workJob = ioScope.launch {
+            try {
+                val result = fetchBlocking(url, timeoutMs, wifi, activeConnection, cancelled)
+                if (cont.isActive) cont.resume(result)
+            } catch (e: CancellationException) {
+                if (cont.isActive) cont.cancel(e)
+            } catch (t: Throwable) {
+                if (cont.isActive) cont.resumeWithException(t)
+            }
+        }
+        cont.invokeOnCancellation {
+            cancelled.set(true)
+            workJob.cancel()
+            activeConnection.getAndSet(null)?.let(::disconnectAsync)
+        }
+    }
+
+    private fun fetchBlocking(
+        url: String,
+        timeoutMs: Int,
+        wifi: WifiRoute?,
+        activeConnection: AtomicReference<HttpURLConnection?>,
+        cancelled: AtomicBoolean,
+    ): ConsoleResult {
         try {
+            if (cancelled.get()) throw CancellationException("probe cancelled")
             val opened = if (wifi != null) {
-                wifi.open(url) ?: return@withContext ConsoleResult.Failed(
+                wifi.open(url) ?: return ConsoleResult.Failed(
                     // Named exactly, because it sends the operator somewhere
                     // different from a router that did not answer.
                     "no wifi network, so $url cannot be reached"
@@ -71,27 +131,41 @@ object BondStatusClient {
             } else {
                 URL(url).openConnection() as HttpURLConnection
             }
-            connection = opened.apply {
+            opened.apply {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
             }
-            val code = connection.responseCode
-            if (code != 200) return@withContext ConsoleResult.Failed("HTTP $code from $url")
-            val body = connection.inputStream.bufferedReader().use { it.readText() }
-            ConsoleResult.Ok(BondStatus.decode(body), fromLocal = false, rawPayload = body)
+            activeConnection.set(opened)
+            if (cancelled.get()) throw CancellationException("probe cancelled")
+            val code = opened.responseCode
+            if (code != 200) return ConsoleResult.Failed("HTTP $code from $url")
+            val body = opened.inputStream.bufferedReader().use { it.readText() }
+            return ConsoleResult.Ok(BondStatus.decode(body), fromLocal = false, rawPayload = body)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IOException) {
-            ConsoleResult.Failed(e.message ?: e.javaClass.simpleName)
+            if (cancelled.get()) throw CancellationException("probe cancelled", e)
+            return ConsoleResult.Failed(e.message ?: e.javaClass.simpleName)
         } catch (e: RuntimeException) {
             // Covers JSONException (a body that is not the console's) and the
             // SecurityException Android raises for blocked cleartext. Both are
             // reported rather than swallowed: a silent empty screen would look
             // exactly like a router that is switched off.
-            ConsoleResult.Failed(e.message ?: e.javaClass.simpleName)
+            return ConsoleResult.Failed(e.message ?: e.javaClass.simpleName)
         } finally {
-            connection?.disconnect()
+            activeConnection.getAndSet(null)?.disconnect()
+        }
+    }
+
+    private fun disconnectAsync(connection: HttpURLConnection) {
+        ioScope.launch {
+            runCatching { connection.disconnect() }.onFailure { error ->
+                if (error is CancellationException) throw error
+                onBackgroundFailure("disconnect failed after probe cancellation", error)
+            }
         }
     }
 
@@ -133,7 +207,7 @@ object BondStatusClient {
 
         val localResult = localJob.await()
         if (localResult is ConsoleResult.Ok) {
-            remoteJob.await()
+            remoteJob.cancel()
             return@coroutineScope localResult to RouterProximity.LOCAL
         }
         val remoteResult = remoteJob.await()
@@ -182,6 +256,7 @@ object BondStatusClient {
     ): ConsoleResult {
         var last: ConsoleResult = ConsoleResult.Failed("no address tried")
         for (c in candidates) {
+            currentCoroutineContext().ensureActive()
             when (val r = fetch(c.url, timeoutMs, wifi)) {
                 is ConsoleResult.Ok -> return r.copy(fromLocal = fromLocal)
                 is ConsoleResult.Failed -> last = r

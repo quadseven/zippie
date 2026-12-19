@@ -40,6 +40,9 @@ struct RelayScreen: View {
     @State private var homeHost = Settings.homeHost
     @State private var homePort = String(Settings.homePort)
     @State private var listenPort = String(Settings.listenPort)
+    @State private var consoleLANHost = Settings.consoleLANHost
+    @State private var consoleSaveError: String?
+    @State private var consoleSaved = false
     @State private var routerSSIDRows: [RouterSSIDRow] = {
         let configured = Settings.routerSSIDs
         return (configured.isEmpty ? [""] : configured).map(RouterSSIDRow.init(name:))
@@ -67,6 +70,7 @@ struct RelayScreen: View {
             control
             numbers
             endpoint
+            routerConsole
             routerNetworks
             advanced
         }
@@ -98,8 +102,9 @@ struct RelayScreen: View {
     // MARK: - state, first
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: Space.snug) {
-            Text(verdict.headline)
+        let currentVerdict = verdict
+        return VStack(alignment: .leading, spacing: Space.snug) {
+            Text(currentVerdict.headline)
                 .font(Kind.display())
                 .tracking(-0.8)
                 .foregroundStyle(Ink.primary)
@@ -107,7 +112,7 @@ struct RelayScreen: View {
             // Named when known, so "the router" is never left to be read as
             // the wifi router this phone is joined to (#44 operator
             // follow-up, 2026-08-08). See Settings.routerDisplayName.
-            Text(verdict.detail(router: Settings.routerDisplayName))
+            Text(currentVerdict.detail(router: Settings.routerDisplayName))
                 .font(Kind.body())
                 .foregroundStyle(Ink.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -290,6 +295,41 @@ struct RelayScreen: View {
         .opacity(editingLocked ? 0.5 : 1)
     }
 
+    private var routerConsole: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionHead(
+                title: "Router console",
+                note: "The travel router's LAN console (host:port) used for status "
+                    + "polling and leg announcements. Private IP literals or localhost only."
+            )
+            FieldRow(label: "Router console", text: $consoleLANHost)
+            if let error = consoleSaveError {
+                Note(text: error, tone: .warning)
+            } else if consoleSaved {
+                Note(text: "Router console saved. Polling updated.")
+            }
+            ActionButton(title: "Save router console", role: .quiet, enabled: !editingLocked) {
+                saveConsoleLANHost()
+            }
+            .padding(.top, Space.snug)
+        }
+        .disabled(editingLocked)
+        .opacity(editingLocked ? 0.5 : 1)
+    }
+
+    private func saveConsoleLANHost() {
+        guard let valid = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
+            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
+            consoleSaved = false
+            return
+        }
+        consoleSaveError = nil
+        consoleLANHost = valid
+        Settings.consoleLANHost = valid
+        consoleSaved = true
+        Task { await bond.refresh(forceBond: true) }
+    }
+
     private var routerNetworks: some View {
         let policy = OnDemandPolicy(routerSSIDs: formRouterSSIDs)
         return VStack(alignment: .leading, spacing: 0) {
@@ -418,8 +458,18 @@ struct RelayScreen: View {
             startError = "Check the host and ports below."
             return
         }
+        guard let validConsole = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
+            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
+            consoleSaved = false
+            startError = "Check the router console address below."
+            return
+        }
+        consoleSaveError = nil
+        consoleLANHost = validConsole
+        Settings.consoleLANHost = validConsole
         startError = nil
         persist(config)
+        Task { await bond.refresh(forceBond: true) }
         Task {
             // `client: nil` is the honest value, not a placeholder. Nothing can
             // mint a `ClientConfig` until the pairing ceremony exists (#31), so
@@ -467,7 +517,17 @@ struct RelayScreen: View {
             startError = "Check the host and ports below."
             return
         }
+        guard let validConsole = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
+            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
+            consoleSaved = false
+            startError = "Check the router console address below."
+            return
+        }
+        consoleSaveError = nil
+        consoleLANHost = validConsole
+        Settings.consoleLANHost = validConsole
         persist(config)
+        Task { await bond.refresh(forceBond: true) }
         startError = nil
 
         let r = CellularRelay(config: config.relayConfig)

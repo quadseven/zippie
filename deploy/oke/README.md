@@ -1,5 +1,11 @@
 # deploy/oke - how these manifests reach the cluster
 
+> **Scope note (maintainer reference estate):** These Kubernetes manifests,
+> private infrastructure repo workflows, cloud IAM/SSM prerequisites, and CNPG
+> Postgres setup reflect the maintainer's live cluster estate and are not a
+> prerequisite for self-hosting Zippie. Self-hosted users can run a standalone
+> Linux home exit with `scripts/install-home.sh` (see `README.md` Quick start).
+
 Everything here is applied to **k8s-oke** by
 [`.github/workflows/deploy.oke-manifests.yml`](../../.github/workflows/deploy.oke-manifests.yml)
 on push to `main`, **and re-applied every six hours whether anything changed or
@@ -47,7 +53,8 @@ skipped:
 `zippie-clienthome` runs beside `zippie-home` (#361). Its client list is the
 `zippie-clienthome-clients` Secret and its image pull secret is `ghcr`, both
 created out of band and never committed, so an apply cannot overwrite live
-pairing state. `.github/workflows/build.clienthome-image.yml` publishes
+pairing state. The client record shape is documented, with an example, in the
+manifest header. `.github/workflows/build.clienthome-image.yml` publishes
 `ghcr.io/quadseven/zippie-clienthome` with one immutable `sha-<12>` tag per
 commit, and the manifest pins a digest rather than a tag.
 

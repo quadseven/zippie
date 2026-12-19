@@ -101,6 +101,39 @@ final class DataBudgetTests: XCTestCase {
             BudgetLedger.self, from: JSONEncoder().encode(l))
         XCTAssertEqual(back, l)
     }
+
+    func testUnlimitedBudgetVerdictShortCircuitsWithoutBlocking() {
+        var l = BudgetLedger(budget: .unlimited, now: date(2026, 8, 5, 10), calendar: cal)
+        l.record(bytes: 1_000_000_000, now: date(2026, 8, 5, 10), calendar: cal)
+        // Even across a future date or different calendar, unlimited short-circuits to .allowed.
+        XCTAssertEqual(l.verdict(now: date(2026, 8, 5, 11), calendar: cal), .allowed)
+        XCTAssertEqual(l.verdict(now: date(2026, 9, 1, 0), calendar: cal), .allowed)
+    }
+
+    func testCachedDayAndMonthBoundariesStayStableSameDayAndAdvanceOnRollover() {
+        var l = BudgetLedger(budget: DataBudget(dailyBytes: 10_000, monthlyBytes: 50_000),
+                             now: date(2026, 8, 31, 8), calendar: cal)
+        let initialDayBound = l.cachedNextDayBoundary
+        let initialMonthBound = l.cachedNextMonthBoundary
+        XCTAssertNotNil(initialDayBound)
+        XCTAssertNotNil(initialMonthBound)
+
+        // Repeated calls on the same day keep the exact cached boundaries.
+        l.record(bytes: 1_000, now: date(2026, 8, 31, 12), calendar: cal)
+        l.record(bytes: 2_000, now: date(2026, 8, 31, 23), calendar: cal)
+        XCTAssertEqual(l.cachedNextDayBoundary, initialDayBound)
+        XCTAssertEqual(l.cachedNextMonthBoundary, initialMonthBound)
+        XCTAssertEqual(l.dayUsed, 3_000)
+        XCTAssertEqual(l.monthUsed, 3_000)
+
+        // Crossing midnight and month end resets both counters and advances cached boundaries.
+        l.record(bytes: 500, now: date(2026, 9, 1, 0), calendar: cal)
+        XCTAssertEqual(l.dayUsed, 500)
+        XCTAssertEqual(l.monthUsed, 500)
+        XCTAssertNotEqual(l.cachedNextDayBoundary, initialDayBound)
+        XCTAssertNotEqual(l.cachedNextMonthBoundary, initialMonthBound)
+        XCTAssertEqual(l.verdict(now: date(2026, 9, 1, 1), calendar: cal), .allowed)
+    }
 }
 
 extension DataBudgetTests {

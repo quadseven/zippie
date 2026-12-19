@@ -1,5 +1,5 @@
 """The console HTTPS fixture key is exempt from the detect-private-key hook
-by exact path (infra#995). A path exemption would also exempt a REAL key
+by exact path. A path exemption would also exempt a REAL key
 saved there later, so the fixture is pinned by content: replace either file
 and this fails, which forces the exemption to be re-argued.
 
@@ -21,7 +21,7 @@ def test_console_fixture_pair_is_the_known_test_pair():
     for name, digest in PINNED.items():
         got = hashlib.sha256((FIXTURES / name).read_bytes()).hexdigest()
         assert got == digest, (
-            f"{name} changed. It is exempt from detect-private-key by path "
-            "(infra#995); a changed file must be re-reviewed as a possible "
+            f"{name} changed. It is exempt from detect-private-key "
+            "by exact path; a changed file must be re-reviewed as a possible "
             "real key before this pin moves."
         )

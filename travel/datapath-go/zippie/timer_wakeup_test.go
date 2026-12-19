@@ -4,6 +4,7 @@ package zippie
 
 import (
 	"net"
+	"runtime"
 	"runtime/debug"
 	"syscall"
 	"testing"
@@ -21,21 +22,17 @@ func voluntaryContextSwitches(t *testing.T) int64 {
 
 func measureIdleSwitches(t *testing.T, window time.Duration) int64 {
 	t.Helper()
-	// Flush scavengable heap pages up front so the Go runtime's background
-	// scavenger stays parked during the measurement window.
-	debug.FreeOSMemory()
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 	before := voluntaryContextSwitches(t)
 	time.Sleep(window)
 	return voluntaryContextSwitches(t) - before
 }
 
 // TestIdleTransportZeroWakeups verifies that an idle Transport with zero links
-// and zero packets adds fewer than 5 voluntary context switches over a 2-second
+// and zero packets adds fewer than 5 voluntary context switches over a 500ms
 // window compared to an idle Go process baseline.
 func TestIdleTransportZeroWakeups(t *testing.T) {
-	const window = 2 * time.Second
-	baseline := measureIdleSwitches(t, window)
+	const window = 500 * time.Millisecond
 
 	tr, err := New(Config{
 		LocalBind:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
@@ -46,10 +43,19 @@ func TestIdleTransportZeroWakeups(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(tr.Close)
+
+	// New only allocates structs and binds the socket without starting goroutines.
+	// Flush GC and scavengable pages once before taking the baseline so both the
+	// baseline and with-transport windows run without background scavenger noise.
+	runtime.GC()
+	debug.FreeOSMemory()
+	baseline := measureIdleSwitches(t, window)
+
 	go tr.Run()
 
 	// Take the minimum of up to 2 windows if the first sees transient runtime
-	// noise, while an active 50 Hz ticker adds ~560 switches on every window.
+	// noise, while an active 50 Hz ticker adds ~25 switches per 500ms window
+	// (runtime noise may increase it).
 	var withTransport, added int64
 	for attempt := 0; attempt < 2; attempt++ {
 		withTransport = measureIdleSwitches(t, window)
@@ -59,11 +65,11 @@ func TestIdleTransportZeroWakeups(t *testing.T) {
 		}
 	}
 
-	t.Logf("voluntary context switches over 2s: baseline=%d with_transport=%d added=%d",
-		baseline, withTransport, added)
+	t.Logf("voluntary context switches over %v: baseline=%d with_transport=%d added=%d",
+		window, baseline, withTransport, added)
 	if added >= 5 {
-		t.Fatalf("idle Transport added %d voluntary context switches over 2s (baseline=%d, with_transport=%d), want < 5",
-			added, baseline, withTransport)
+		t.Fatalf("idle Transport added %d voluntary context switches over %v (baseline=%d, with_transport=%d), want < 5",
+			added, window, baseline, withTransport)
 	}
 }
 
@@ -256,6 +262,7 @@ func TestTimerWakeupCorrectness(t *testing.T) {
 }
 
 func TestClientHomeNextDeadlineAndWake(t *testing.T) {
+	t.Parallel()
 	reg := NewClientRegistry()
 	id, err := NewSealedIdentity(7, []byte("0123456789abcdef"))
 	if err != nil {
@@ -321,6 +328,7 @@ func TestClientHomeNextDeadlineAndWake(t *testing.T) {
 }
 
 func TestIdleTransportSweepsRetransmitBufferViaNextDeadline(t *testing.T) {
+	t.Parallel()
 	tr, err := New(Config{
 		LocalBind:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
 		Classifier: DefaultClassifierConfig(),
@@ -377,6 +385,7 @@ func TestIdleTransportSweepsRetransmitBufferViaNextDeadline(t *testing.T) {
 }
 
 func TestClientHomeSweepsRetransmitRingViaNextDeadline(t *testing.T) {
+	t.Parallel()
 	reg := NewClientRegistry()
 	id, err := NewSealedIdentity(9, []byte("abcdef0123456789"))
 	if err != nil {

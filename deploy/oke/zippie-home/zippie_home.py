@@ -26,6 +26,10 @@ from typing import Any
 DEFAULT_STATE = Path("/var/lib/zippie-home")
 DEFAULT_WG_DIR = Path("/etc/wireguard")
 DEFAULT_PATH_NAMES = ("starlink", "tmobile", "verizon", "spare")
+CLIENT_PROFILES: dict[str, tuple[str, ...]] = {
+    "gl-mt3000": ("ethernet", "hotspot", "hotspot-2ghz"),
+}
+TRANSPORT_ENV_FILENAME = "transport.env"
 
 
 def run(
@@ -343,6 +347,32 @@ def _write_redirect_script(
     return path
 
 
+def _sync_transport_env(
+    sd: Path, *, transport_port: int | None, wg_server_port: int
+) -> Path | None:
+    """Write or remove the systemd EnvironmentFile for zippie-home-transport.
+
+    zippie-home-transport.service uses ConditionPathExists on this file so
+    route-mode hosts (where transport_port is unset) skip the daemon cleanly.
+    """
+    env_path = sd / TRANSPORT_ENV_FILENAME
+    if not transport_port:
+        env_path.unlink(missing_ok=True)
+        return None
+    body = (
+        f"ZIPPIE_TRANSPORT_PORT={transport_port}\n"
+        f"ZIPPIE_WG_SERVER_PORT={wg_server_port}\n"
+    )
+    sd.mkdir(parents=True, exist_ok=True)
+    tmp = env_path.with_name(env_path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.chmod(tmp, 0o600)
+    os.replace(str(tmp), str(env_path))
+    return env_path
+
+
 # Everything the interface stanza is rendered from. Absent or empty means the
 # conf CANNOT be rendered, and a half-rendered conf is not a degraded tunnel,
 # it is no tunnel: `wan_iface` is in here because guessing it at `up` time
@@ -565,6 +595,14 @@ AllowedIPs = {allowed}
         )
 
 
+def _resolve_client_paths(paths_arg: str | None, profile: str | None) -> list[str]:
+    if profile:
+        return list(CLIENT_PROFILES[profile])
+    if paths_arg:
+        return [p.strip() for p in paths_arg.split(",") if p.strip()]
+    return list(DEFAULT_PATH_NAMES[:3])
+
+
 def cmd_add_client(args: argparse.Namespace) -> int:
     ensure_root()
     meta_path, meta = _load_meta()
@@ -572,7 +610,7 @@ def cmd_add_client(args: argparse.Namespace) -> int:
     if name in meta.get("clients", {}) and not args.force:
         sys.exit(f"client {name} exists (use --force)")
 
-    path_names = [p.strip() for p in args.paths.split(",") if p.strip()]
+    path_names = _resolve_client_paths(args.paths, args.profile)
     ports = list(meta["ports"])
     prefix = _network_prefix(meta["network"])
     octet = int(meta.get("next_host_octet", 2))
@@ -659,6 +697,139 @@ def cmd_add_client(args: argparse.Namespace) -> int:
     return 0
 
 
+def _peer_blocks(text: str) -> list[tuple[int, int, str | None, str | None]]:
+    """Each [Peer] block as (first line, end line, PublicKey, client name).
+
+    A block runs from its `# client:<name>/<path>` comment (when it has one) or
+    its `[Peer]` line to the line before the next block. The client name is
+    None for a block with no comment, such as a peer added by hand.
+    """
+    lines = text.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.lstrip().startswith("[Peer]")]
+    blocks = []
+    for n, start in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        if n + 1 < len(starts) and lines[end - 1].lstrip().startswith("# client:"):
+            end -= 1
+        head, name = start, None
+        if start > 0 and lines[start - 1].lstrip().startswith("# client:"):
+            head = start - 1
+            name = lines[head].strip().removeprefix("# client:").split("/", 1)[0]
+        key = None
+        for line in lines[start:end]:
+            field, _, value = line.partition("=")
+            if field.strip() == "PublicKey":
+                key = value.strip()
+        blocks.append((head, end, key, name))
+    return blocks
+
+
+def _drop_peers(text: str, public_keys: set[str]) -> tuple[str, int]:
+    """Remove every [Peer] block whose PublicKey is in public_keys."""
+    lines = text.splitlines(keepends=True)
+    drop: set[int] = set()
+    dropped = 0
+    for head, end, key, _ in _peer_blocks(text):
+        if key in public_keys:
+            dropped += 1
+            drop.update(range(head, end))
+    out = "".join(line for i, line in enumerate(lines) if i not in drop)
+    return out.rstrip("\n") + "\n", dropped
+
+
+def _iface_up() -> bool:
+    return Path("/sys/class/net/pb-home0").exists()
+
+
+def _live_peers() -> set[str]:
+    out = run(["wg", "show", "pb-home0", "peers"], check=True).stdout
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
+def _keys_to_revoke(
+    clients: dict[str, Any], names: list[str], conf_text: str
+) -> set[str]:
+    """server.json's path keys for the names, plus every key the conf files under them.
+
+    `add-client --force` overwrites the server.json entry while leaving the
+    earlier peers in the conf, so the conf's `# client:<name>/` comments are the
+    only record of those keys.
+    """
+    keys = {p["public_key"] for n in names for p in clients[n]["paths"]}
+    keys |= {k for _, _, k, name in _peer_blocks(conf_text) if name in names and k}
+    return keys
+
+
+def _write_conf_atomically(wg_path: Path, text: str) -> None:
+    tmp = wg_path.with_name(wg_path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, wg_path)
+
+
+def _remove_live_peers(keys: set[str]) -> None:
+    """Remove the keys from the running pb-home0 and read the peer list back."""
+    for key in sorted(keys):
+        run(["wg", "set", "pb-home0", "peer", key, "remove"], check=True)
+    still = keys & _live_peers()
+    if still:
+        sys.exit(f"{len(still)} revoked peer(s) are still on the running pb-home0")
+
+
+def _forget_clients(meta_path: Path, meta: dict[str, Any], names: list[str]) -> None:
+    for n in names:
+        del meta["clients"][n]
+        bundle = state_dir() / "clients" / f"{n}.client.json"
+        if bundle.is_file():
+            bundle.unlink()
+    save_json(meta_path, meta)
+
+
+def cmd_revoke_client(args: argparse.Namespace) -> int:
+    """Revoke clients: their peers stop being accepted, now and after a restart.
+
+    The keys revoked are every path key server.json lists for each name AND
+    every key in pb-home0.conf under a `# client:<name>/` comment. Each is
+    removed from pb-home0.conf and from the running interface, which is then
+    read back; only then does the client leave server.json and its saved bundle
+    get deleted. Keys are never printed. A revoked device can only come back
+    through a new add-client.
+    """
+    ensure_root()
+    meta_path, meta = _load_meta()
+    clients = meta.get("clients", {})
+    unknown = [n for n in args.names if n not in clients]
+    if unknown:
+        sys.exit(f"no such client: {', '.join(unknown)}. Nothing has been changed.")
+    live = _iface_up()
+    if live and not which("wg"):
+        sys.exit(
+            "pb-home0 is up but `wg` is missing, so the running peers cannot be "
+            "removed. Nothing has been changed."
+        )
+
+    wg_path = wg_dir() / "pb-home0.conf"
+    text = wg_path.read_text(encoding="utf-8") if wg_path.is_file() else ""
+    keys = _keys_to_revoke(clients, args.names, text)
+    new_text, dropped = _drop_peers(text, keys)
+    if wg_path.is_file():
+        _write_conf_atomically(wg_path, new_text)
+    if live:
+        _remove_live_peers(keys)
+    _forget_clients(meta_path, meta, args.names)
+
+    if wg_path.is_file() and _drop_peers(wg_path.read_text(encoding="utf-8"), keys)[1]:
+        sys.exit(f"revoked peer(s) are still in {wg_path}")
+    print(
+        f"revoked {', '.join(args.names)}: {len(keys)} key(s), "
+        f"{dropped} peer block(s) removed from {wg_path.name}, "
+        f"running interface {'checked clean' if live else 'not up'}; "
+        f"{len(meta['clients'])} client(s) remain"
+    )
+    return 0
+
+
 def cmd_add_path(args: argparse.Namespace) -> int:
     """Mint ONE new path (WG peer) for an EXISTING client.
 
@@ -727,6 +898,9 @@ def _default_match(name: str) -> dict[str, Any]:
         "starlink": {"type": "ssid", "ssid": "STARLINK"},
         "tmobile": {"type": "ssid", "ssid": "PHONE-TMO"},
         "verizon": {"type": "ssid", "ssid": "PHONE-VZ"},
+        "ethernet": {"type": "interface", "interface": "eth0"},
+        "hotspot": {"type": "interface", "interface": "apclix0"},
+        "hotspot-2ghz": {"type": "interface", "interface": "apcli0"},
         "spare": {"type": "any"},
     }
     return mapping.get(name, {"type": "any"})
@@ -787,6 +961,7 @@ def cmd_up(_args: argparse.Namespace) -> int:
     # every provisioned client is to drive it from the ConfigMap. meta stays
     # the fallback for bare-host installs, where init is how you configure.
     tport = os.environ.get("ZIPPIE_TRANSPORT_PORT") or meta.get("transport_port")
+    tport_int = int(tport) if tport else None
     tpublic_raw = os.environ.get("ZIPPIE_TRANSPORT_PUBLIC_PORTS")
     tpublic = (
         [p.strip() for p in tpublic_raw.split(",") if p.strip()]
@@ -796,14 +971,15 @@ def cmd_up(_args: argparse.Namespace) -> int:
     mapping = _redirect_mapping(
         ports,
         wg_port=ports[0],
-        transport_port=int(tport) if tport else None,
+        transport_port=tport_int,
         transport_public_ports=[int(p) for p in tpublic] if tpublic else None,
     )
     redirect = _write_redirect_script(
         state_dir(),
         mapping,
-        wan_scope=meta.get("wan_iface") if tport else None,
+        wan_scope=meta.get("wan_iface") if tport_int else None,
     )
+    _sync_transport_env(state_dir(), transport_port=tport_int, wg_server_port=ports[0])
     print(f"redirects: {mapping}")
     run(["bash", str(redirect)], check=False)
     if already_up:
@@ -879,10 +1055,17 @@ def build_parser() -> argparse.ArgumentParser:
         "add-client", help="provision a travel client bundle (one WG peer per path)"
     )
     add.add_argument("name")
-    add.add_argument(
+    path_group = add.add_mutually_exclusive_group()
+    path_group.add_argument(
         "--paths",
-        default=",".join(DEFAULT_PATH_NAMES[:3]),
+        default=None,
         help="comma-separated path names (default: starlink,tmobile,verizon)",
+    )
+    path_group.add_argument(
+        "--profile",
+        choices=sorted(CLIENT_PROFILES),
+        default=None,
+        help="device path preset (e.g. gl-mt3000 -> ethernet,hotspot,hotspot-2ghz)",
     )
     add.add_argument("--force", action="store_true")
     add.set_defaults(func=cmd_add_client)
@@ -900,6 +1083,13 @@ def build_parser() -> argparse.ArgumentParser:
         " pin to the one port your gateway actually forwards)",
     )
     addp.set_defaults(func=cmd_add_path)
+
+    rev = sub.add_parser(
+        "revoke-client",
+        help="stop accepting a client's keys: drop its peers, its entry and its bundle",
+    )
+    rev.add_argument("names", nargs="+")
+    rev.set_defaults(func=cmd_revoke_client)
 
     up = sub.add_parser("up", help="bring up WireGuard exit")
     up.set_defaults(func=cmd_up)
