@@ -5,6 +5,35 @@
 > record observations from the maintainer's own travel kit and cluster, not
 > prerequisites for self-hosting Zippie.
 
+## Signals to keep after Datadog
+
+The hub reads the travel router’s existing `/api/status` snapshot. These
+three observations go to the local hub log. Backend selection, forwarding
+and alert delivery remain open in #407. The alert rules below describe
+the intended behavior.
+
+| Signal | Source and reason | Alert policy |
+| --- | --- | --- |
+| Per-link health | `link_health` records each path’s `state` (up, degraded, probing or down). This shows which uplink needs attention even while another keeps clients online. | Investigate persistent degradation. Page only if an expected-online router reports all paths down for three consecutive polls. Missing data is unknown. |
+| Observed failover | `link_failover` counts one event when a previously carrying leg reports down and another carries traffic. This explains interruptions that aggregate availability hides. | Record for diagnosis. A successful handover alone needs no page. |
+| Hub availability | `hub_poll_complete` emits `up=1` after each completed poll cycle, even when routers are unreachable. A missing heartbeat means the observer or its reporting path may have failed. | Monitor absence externally for three full cycle budgets, allowing for router timeouts. Suppress dependent link pages during a gap and recover on the next heartbeat. |
+
+Only the configured router and a bounded link identifier distinguish
+link series. The packet transport uses IDs 0 through 255. A path without
+an ID uses its position (`slot0` through `slot255`). Slots can change on
+reconfiguration and IDs can be reused. State is the reading. Failover
+has only the router dimension and the heartbeat has none. Never attach
+connection, packet, client or endpoint tags.
+
+For packet mode the hub uses the agent’s `contributing` verdict, falling
+back to its existing weight and membership check for older agents.
+Route mode uses positive route weight because there is no packet bond.
+The hub compares path names locally across adjacent polls. A failed
+poll clears the baseline. Short transitions between polls can be missed.
+The count describes observed policy changes and cannot confirm packet
+delivery. The heartbeat measures poller progress, so an HTTP outage
+alone may leave it green.
+
 ## Current status (2026-12-13)
 
 - **Live router (`GL-MT3000`)**: runs `datapath = "packet"` (`pbz0` single

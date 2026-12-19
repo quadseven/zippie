@@ -655,3 +655,92 @@ def test_the_poller_still_works_with_no_sink_argument(
     url, _ = answering_router
     reg = run_poller([router("travel-router", url)], log_lines, expect_readings=1)
     assert reg.router_sample("travel-router")[0] is not None
+
+
+def test_kept_signal_fields_on_the_poll_loop(monkeypatch, log_lines):
+    stop = threading.Event()
+    routers = [router("travel", "https://example.com/api/status")]
+    first = {
+        "name": "private-leg",
+        "interface": "uplink",
+        "state": "up",
+        "effective_weight": 10,
+        "link_id": 0,
+        "connection_id": "secret-flow",
+        "packet_id": 1234,
+    }
+    second = dict(first, name="backup", link_id=255, state="degraded")
+    lost = dict(first, state="down", interface="", effective_weight=0)
+    samples = [[first, second], [lost, second], [lost, second]]
+
+    def fetch(name, url):
+        paths = samples.pop(0)
+        if not samples:
+            stop.set()
+        return {"paths": paths, "tags": ["flow:123", "packet:456"]}, True
+
+    monkeypatch.setattr(hub, "fetch_router_status", fetch)
+    monkeypatch.setattr(hub, "POLL_INTERVAL_S", 0)
+    hub.poll_routers(hub.Registry(routers), routers, stop)
+    assert [line for line in log_lines if not line.startswith("router_health ")] == [
+        "link_health router=travel link=0 state=up",
+        "link_health router=travel link=255 state=degraded",
+        "hub_poll_complete up=1",
+        "link_health router=travel link=0 state=down",
+        "link_health router=travel link=255 state=degraded",
+        "link_failover router=travel count=1",
+        "hub_poll_complete up=1",
+        "link_health router=travel link=0 state=down",
+        "link_health router=travel link=255 state=degraded",
+        "hub_poll_complete up=1",
+    ]
+
+
+def test_failover_needs_consecutive_readings_and_a_survivor(log_lines):
+    sink = hub.PathHealthLog()
+    leg = {"name": "one", "effective_weight": 1, "state": "up", "in_bond": True}
+    down = dict(leg, state="down", effective_weight=0)
+    backup = dict(leg, name="two")
+    sink.observe_router("travel", {"paths": [leg]}, True)
+    sink.observe_router("travel", None, False)
+    sink.observe_router("travel", {"paths": [down, backup]}, True)
+    sink.observe_router("travel", {"paths": [down, dict(backup, state="down")]}, True)
+    assert not any(line.startswith("link_failover ") for line in log_lines)
+    sink.observe_router("travel", {"paths": [leg]}, True)
+    sink.observe_router("travel", {"paths": [down, backup]}, True)
+    assert log_lines.count("link_failover router=travel count=1") == 1
+    assert "link_health router=travel link=slot0 state=up" in log_lines
+
+
+def test_untrusted_values_cannot_become_link_dimensions(log_lines):
+    paths = [
+        {"state": "up", "link_id": value}
+        for value in ("packet=1", 256, -1, True, [], {})
+    ]
+    paths.append({"state": "up connection=1", "link_id": 1})
+    hub.PathHealthLog().observe_router("travel", {"paths": paths}, True)
+    assert not any(line.startswith("link_") for line in log_lines)
+
+
+@pytest.mark.parametrize(
+    ("datapath", "contributing", "expected"),
+    [("route", False, 1), ("packet", False, 0), ("packet", True, 1)],
+)
+def test_failover_uses_the_datapath_verdict(
+    log_lines, datapath, contributing, expected
+):
+    sink = hub.PathHealthLog()
+    leg = {
+        "name": "one",
+        "state": "up",
+        "effective_weight": 1,
+        "in_bond": datapath == "packet",
+        "contributing": True,
+    }
+    sink.observe_router("travel", {"datapath": datapath, "paths": [leg]}, True)
+    survivor = dict(leg, name="two", contributing=contributing)
+    lost = dict(leg, state="down", contributing=False, effective_weight=0)
+    sink.observe_router(
+        "travel", {"datapath": datapath, "paths": [lost, survivor]}, True
+    )
+    assert log_lines.count("link_failover router=travel count=1") == expected

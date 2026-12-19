@@ -374,6 +374,16 @@ def log_router_health(reading: dict) -> None:
     )
 
 
+def _carrying_for_failover(leg: dict, datapath: str | None) -> bool:
+    if datapath == "route":
+        # Route mode has no transport membership, even on the active path.
+        weight = leg.get("effective_weight")
+        return type(weight) in (int, float) and weight > 0
+    if isinstance(leg.get("contributing"), bool):
+        return leg["contributing"]
+    return bool(carrying_legs([leg]))
+
+
 class PathHealthLog:
     """The poll loop's health sink: each cycle's readings, logged.
 
@@ -383,6 +393,46 @@ class PathHealthLog:
     a reading must never stop a router's state being refreshed, because
     that state is what /api/status and /api/nodes serve.
     """
+
+    def __init__(self) -> None:
+        # One poll per configured router at a time. Link IDs can be recycled,
+        # so compare names locally but never publish them as dimensions.
+        self._carrying: dict[str, set[str]] = {}
+
+    def _observe_links(self, name: str, status: dict | None) -> None:
+        previous = self._carrying.pop(name, set())
+        if not isinstance(status, dict):
+            return
+        carrying = set()
+        down = set()
+        router = log_value(name)
+        paths = status.get("paths")
+        if not isinstance(paths, list):
+            return
+        # A down path may already have lost its interface. Keep its slot
+        # visible even when it no longer qualifies for bond_legs().
+        for slot, leg in enumerate(paths[:256]):
+            if not isinstance(leg, dict):
+                continue
+            link = leg.get("link_id")
+            state = leg.get("state")
+            if link is None:
+                link = f"slot{slot}"
+            elif type(link) is not int or not 0 <= link <= 255:
+                continue
+            if state not in ("up", "degraded", "probing", "down"):
+                continue
+            log.info("link_health router=%s link=%s state=%s", router, link, state)
+            key = leg.get("name")
+            if not isinstance(key, str) or not key:
+                continue
+            if state == "down":
+                down.add(key)
+            elif _carrying_for_failover(leg, status.get("datapath")):
+                carrying.add(key)
+        self._carrying[name] = carrying
+        if carrying and previous.intersection(down):
+            log.info("link_failover router=%s count=1", router)
 
     def observe_router(
         self,
@@ -394,6 +444,7 @@ class PathHealthLog:
         """Log one poll cycle's reading for one router. ON THE POLL LOOP."""
         try:
             log_router_health(router_health(name, status, reachable, config_error))
+            self._observe_links(name, status)
         except Exception:  # noqa: BLE001 - a bug here must not stop the poller
             # A logging call does not raise: the logging module routes a
             # handler failure to Handler.handleError, so no inner guard is needed.
@@ -1066,6 +1117,7 @@ def poll_routers(
     try:
         while not stop.is_set():
             _run_poll_cycle(reg, routers, config_errors, health, pool)
+            log.info("hub_poll_complete up=1")
             stop.wait(POLL_INTERVAL_S)
     finally:
         if pool is not None:
