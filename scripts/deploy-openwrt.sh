@@ -964,6 +964,21 @@ if [[ -f "${REPO_ROOT}/travel/gl-mt3000/zippie.wrapper" ]]; then
   echo "  /usr/bin/zippie installed"
 fi
 
+# THE KEEP LIST. A firmware upgrade that keeps settings keeps only what
+# /etc/sysupgrade.conf and /lib/upgrade/keep.d/* name. Nothing named the agent,
+# so the 2026-12-19 upgrade on the travel router dropped all of it: package,
+# config, keys, runtime, boot service. The crontab survived and kept calling
+# scripts that were gone. Installed with the boot service because it is the
+# same promise: the agent comes back after the router restarts.
+KEEP_SRC="${REPO_ROOT}/travel/gl-mt3000/zippie.keep"
+[[ -f "${KEEP_SRC}" ]] || die "missing ${KEEP_SRC}"
+ssh_run "mkdir -p /lib/upgrade/keep.d && cat > /lib/upgrade/keep.d/zippie" < "${KEEP_SRC}" \
+  || die "could not write /lib/upgrade/keep.d/zippie"
+want=$(md5_of "${KEEP_SRC}")
+got=$(ssh_run "md5sum /lib/upgrade/keep.d/zippie 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] || die "/lib/upgrade/keep.d/zippie differs after copy"
+echo "  upgrade keep list: ${got}"
+
 # ------------------------------------------------------------ the config file
 # THE CONFIG IS PART OF THE DEPLOY. It was not until #228, and that cost was not
 # theoretical: on 2026-08-18 the router reported `matches_deploy: true` while
