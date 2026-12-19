@@ -114,10 +114,10 @@ class NearbyListTest {
         assertEquals("PUT", write.requestMethod)
         assertEquals("http://router.invalid:8787/api/legs/peer-1", write.url.toString())
         requests.forEach { assertEquals("Bearer test-token", it.getRequestProperty("Authorization")) }
-        assertEquals(
-            mapOf("label" to "Nearby peer 1", "enabled" to true),
-            JSONObject(write.sent.toString("UTF-8")).toMap(),
-        )
+        val body = JSONObject(write.sent.toString("UTF-8"))
+        assertEquals(2, body.length())
+        assertEquals("Nearby peer 1", body.get("label"))
+        assertEquals(true, body.get("enabled"))
     }
 
     @Test
