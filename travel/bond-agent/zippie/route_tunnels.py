@@ -32,15 +32,6 @@ class PinResult:
     gateway: str | None = None
 
 
-@dataclass(frozen=True)
-class UplinkLoss:
-    """Paths withdrawn after an uplink address or default-route loss."""
-
-    interface: str
-    route_lost: bool
-    paths: tuple[PathRuntime, ...]
-
-
 class RouteTunnelHost(Protocol):
     """Filesystem, WireGuard, routing, and recovery operations used by a tick."""
 
@@ -57,8 +48,6 @@ class RouteTunnelHost(Protocol):
     def has_default(self, iface: str) -> bool: ...
     def renew(self, iface: str) -> None: ...
     def bounce(self, iface: str) -> None: ...
-    def install_packet_route(self, tunnel_ip: str) -> None: ...
-    def pin_packet_endpoint(self, endpoint: str, iface: str, gateway: str | None) -> bool: ...
 
 
 class NetRouteTunnelHost:
@@ -102,12 +91,6 @@ class NetRouteTunnelHost:
 
     def bounce(self, iface: str) -> None:
         net.netifd_bounce(iface)
-
-    def install_packet_route(self, tunnel_ip: str) -> None:
-        net.run_or_dry(["ip", "route", "replace", f"{tunnel_ip}/32", "dev", "pbz0"], check=False)
-
-    def pin_packet_endpoint(self, endpoint: str, iface: str, gateway: str | None) -> bool:
-        return net.pin_host_route(endpoint, iface, gateway)
 
 
 class MemoryRouteTunnelHost:
@@ -171,13 +154,6 @@ class MemoryRouteTunnelHost:
     def bounce(self, iface: str) -> None:
         self.trace.append(("bounce", iface))
 
-    def install_packet_route(self, tunnel_ip: str) -> None:
-        self.trace.append(("packet-route", tunnel_ip))
-
-    def pin_packet_endpoint(self, endpoint: str, iface: str, gateway: str | None) -> bool:
-        self.trace.append(("packet-pin", endpoint, iface, gateway))
-        return iface in self.pinnable_links
-
 
 class RouteTunnels:
     """Own the route-mode tunnel lifecycle and the control tick's heal ladder."""
@@ -193,7 +169,6 @@ class RouteTunnels:
         self.heal_cooldown_s = heal_cooldown_s
         self.host: RouteTunnelHost = NetRouteTunnelHost() if host is None else host
         self.heal_state: dict[str, dict] = {}
-        self._route_renew_at: dict[str, float] = {}
 
     def ensure_leg(
         self,
@@ -273,6 +248,7 @@ class RouteTunnels:
             self.host.resolve_endpoint(endpoint)
         except net.NetError as exc:
             path.last_error = str(exc)
+            log.error("endpoint resolve failed for %s on %s: %s", endpoint, path.interface, exc)
             return PinResult(path.interface, False, gateway)
         return PinResult(path.interface, True, gateway)
 
@@ -295,68 +271,6 @@ class RouteTunnels:
         else:
             state["stage"] = 0
             self.host.bounce(iface)
-
-    def withdraw_uplink(
-        self,
-        paths: list[PathRuntime],
-        iface: str,
-        *,
-        route_lost: bool,
-        forget_activity: Callable[[str], None],
-    ) -> UplinkLoss:
-        """Withdraw paths bound to a lost uplink and return the affected set."""
-        affected = tuple(
-            path
-            for path in paths
-            if path.interface == iface and (not route_lost or path.state != PathState.DOWN)
-        )
-        reason = "default route" if route_lost else "address"
-        for path in affected:
-            path.interface = None
-            path.state = PathState.DOWN
-            path.effective_weight = 0
-            path.rtt_ms = None
-            path.loss_pct = 100.0
-            path.last_error = f"uplink {iface} lost its {reason}"
-            if route_lost and path.wg_iface:
-                forget_activity(path.wg_iface)
-        return UplinkLoss(iface, route_lost, affected)
-
-    def renew_lost_route(self, loss: UplinkLoss) -> bool:
-        """Request one cooldown-guarded renew for a route-loss event."""
-        if not loss.route_lost or not loss.paths:
-            return False
-        now = self.host.monotonic()
-        previous = self._route_renew_at.get(loss.interface, float("-inf"))
-        if now - previous < self.heal_cooldown_s:
-            return False
-        self._route_renew_at[loss.interface] = now
-        self.host.renew(loss.interface)
-        return True
-
-    def ensure_packet_tunnel(
-        self,
-        conf: Path,
-        *,
-        address: str,
-        mtu: int,
-        tunnel_ip: str,
-        settings: dict[str, Any],
-    ) -> bool:
-        """Create the virtual tunnel and its evidence route through the host seam."""
-        self.host.write_config(conf, **settings)
-        started = self.host.bring_up(conf, "pbz0", address=address, mtu=mtu)
-        self.host.install_packet_route(tunnel_ip)
-        return bool(started)
-
-    def pin_packet_endpoint(
-        self, endpoint: str, path: PathRuntime, gateway: str | None
-    ) -> PinResult:
-        """Pin packet-mode transport traffic to its selected physical uplink."""
-        if not path.interface:
-            return PinResult(None, False)
-        pinned = self.host.pin_packet_endpoint(endpoint, path.interface, gateway)
-        return PinResult(path.interface, pinned, gateway)
 
     def tear_down(self, conf: Path, iface: str | None) -> None:
         if self.host.config_exists(conf) or self.host.dry_run():
