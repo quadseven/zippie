@@ -28,6 +28,14 @@ import XCTest
 /// Written 2026-08-10 for #48.
 final class CallSiteWiringTests: XCTestCase {
 
+    func testNearbyRowCallsTheKitSelection() throws {
+        let screen = try source("ZippieCompanionApp/Design/BondScreen.swift")
+        let model = try source("ZippieCompanionApp/Design/BondModel.swift")
+        XCTAssertTrue(screen.contains("ForEach(model.nearbyPeers"))
+        XCTAssertTrue(screen.contains("Task { await model.chooseNearby(peer) }"))
+        XCTAssertTrue(model.contains("await NearbyLeg.choose(peer,"))
+    }
+
     func testRelayTunnelNeverCapturesPhoneTraffic() throws {
         let provider = try source("ZippieCompanionTunnel/PacketTunnelProvider.swift")
         let inert = provider.components(separatedBy: "static func inertNetworkSettings()").last?
@@ -538,4 +546,3 @@ final class CallSiteWiringTests: XCTestCase {
     }
 
 }
-

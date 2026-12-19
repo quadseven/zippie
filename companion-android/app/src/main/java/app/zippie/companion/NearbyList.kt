@@ -14,7 +14,7 @@ class NearbyList {
 
     /** The verified peers, ordered by client id so the list does not jump. */
     val peers: List<VerifiedPeer>
-        get() = synchronized(lock) { byService.values.sortedBy { it.clientId } }
+        get() = synchronized(lock) { byService.values.distinctBy { it.clientId }.sortedBy { it.clientId } }
 
     fun onVerified(serviceName: String, peer: VerifiedPeer) {
         synchronized(lock) { byService[serviceName] = peer }

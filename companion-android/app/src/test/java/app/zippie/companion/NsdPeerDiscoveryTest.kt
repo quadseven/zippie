@@ -167,6 +167,20 @@ class NsdPeerDiscoveryTest {
     }
 
     @Test
+    fun `loss during verification cannot resurrect the peer`() {
+        val losing = object : GoPeerCrypto by crypto {
+            override fun verifyPeer(rosterJson: String, txtJson: String): VerificationResult {
+                source.lost("peer-1")
+                return VerificationResult.Verified(peerOne)
+            }
+        }
+        discovery = NsdPeerDiscovery(source, losing)
+        start()
+        source.announce("peer-1", goodTxt)
+        assertTrue(verified.isEmpty())
+    }
+
+    @Test
     fun `a stop that lands while the Go core is verifying delivers nothing`() {
         val stopping = object : GoPeerCrypto {
             override fun peerTxt(credentialJson: String, endpoint: String): String? = null
