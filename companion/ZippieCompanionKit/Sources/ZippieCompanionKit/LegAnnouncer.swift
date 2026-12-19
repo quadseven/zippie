@@ -65,20 +65,31 @@ public actor LegAnnouncer {
 
     /// One announcement. `address` is this phone's own LAN address; nil means
     /// we are not on a local network and there is nothing to announce.
-    public func announce(_ config: Config, address: String?) async -> Outcome {
+    ///
+    /// `ispName` is the provider behind this phone's cellular uplink, when one
+    /// is known. It is optional on the wire and display-only on the router. It
+    /// is passed in rather than looked up here, so an announcement never waits
+    /// on DNS: the caller hands over whatever is cached at that moment.
+    public func announce(_ config: Config, address: String?, ispName: String? = nil) async -> Outcome {
         guard config.isUsable else { return .refused("announcer is not configured") }
         guard let address, !address.isEmpty else {
             // NOT AN ERROR. Off a local network there is no address the router
             // could dial, and announcing a wrong one is worse than silence.
             return .refused("no local address to announce")
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "name": config.name,
             "host": address,
             "port": Int(config.listenPort),
             "label": config.label,
             "lease_s": Self.leaseSeconds,
         ]
+        // A name the router would refuse is dropped, never sent: the router
+        // rejects the WHOLE announce for a bad `isp_name`, and losing a display
+        // label must not cost the lease.
+        if let name = IspDns.normalizedName(ispName) {
+            body["isp_name"] = name
+        }
         return await post("/api/legs/announce", body, config)
     }
 
@@ -125,13 +136,18 @@ public actor LegAnnouncer {
     // MARK: - keeping the lease alive
 
     /// Announce now, then keep renewing until stopped.
+    ///
+    /// `ispName` is read once per renewal and must return from memory: it is
+    /// called on the renewal path, so a closure that waited on DNS would delay
+    /// the 15 second cadence. `IspResolver.name()` is exactly that.
     public func start(_ config: Config, address: @escaping @Sendable () -> String?,
+                      ispName: @escaping @Sendable () -> String? = { nil },
                       report: (@Sendable (Outcome) -> Void)? = nil) {
         renewTask?.cancel()
         renewTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                let outcome = await self.announce(config, address: address())
+                let outcome = await self.announce(config, address: address(), ispName: ispName())
                 report?(outcome)
                 try? await Task.sleep(nanoseconds: UInt64(Self.renewInterval * 1_000_000_000))
             }
