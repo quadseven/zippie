@@ -39,12 +39,14 @@ class _Host:
         self,
         *,
         cake=True,
+        sqm_enabled=False,
         up_kbit=1200.0,
         down_kbit=5000.0,
         change_fails=False,
         change_silently_ignored=False,
     ):
         self.cake = cake
+        self.sqm_enabled = sqm_enabled
         self.up_kbit = up_kbit
         self.down_kbit = down_kbit
         self.change_fails = change_fails
@@ -58,6 +60,12 @@ class _Host:
 
     def run_or_dry(self, args, **kwargs):
         self.calls.append(list(args))
+        if args == ["uci", "-q", "get", "sqm.pbz0.enabled"]:
+            return subprocess.CompletedProcess(args, 0, stdout="1" if self.sqm_enabled else "0")
+        if args == ["/etc/init.d/sqm", "restart"]:
+            self.cake = True
+            self.down_kbit, self.up_kbit = 5000.0, 1200.0
+            return subprocess.CompletedProcess(args, 0, stdout="")
         if args[:3] == ["tc", "qdisc", "show"]:
             iface = args[-1]
             if iface == PACKET_IFACE:
@@ -248,6 +256,49 @@ def test_a_silent_leg_with_weight_does_not_count(tmp_path, monkeypatch):
     assert host.down_kbit == 8_000.0, "a silent leg's throughput leaked into the total"
 
 
+def test_external_flush_at_stable_rates_restores_cake_and_both_rates(tmp_path, monkeypatch):
+    host = _Host(sqm_enabled=True)
+    agent = _agent(tmp_path, monkeypatch, host, shaper_capacity_fraction=1.0)
+    now = 0.0
+    monkeypatch.setattr("zippie.agent.time.monotonic", lambda: now)
+    _make_carrying(agent, "leg0", rx_bps=8_000_000.0, tx_bps=2_000_000.0, link_id=0)
+    agent._update_bond_shaper_rate()
+    assert (host.down_kbit, host.up_kbit) == (8000, 2000)
+    host.calls.clear()
+
+    now = 30.0
+    agent._update_bond_shaper_rate()
+    assert host.calls == [["tc", "qdisc", "show", "dev", PACKET_IFACE]]
+    host.calls.clear()
+    host.cake = False  # External flush, with no change in traffic or membership.
+    now = 59.0
+    agent._update_bond_shaper_rate()
+    assert not host.calls
+
+    now = 60.0
+    agent._update_bond_shaper_rate()
+    assert host.calls.count(["/etc/init.d/sqm", "restart"]) == 1
+    assert host.cake
+    assert len(host.changes) == 2
+    assert (host.down_kbit, host.up_kbit) == (8000, 2000)
+
+
+def test_external_flush_respects_disabled_sqm(tmp_path, monkeypatch):
+    host = _Host(sqm_enabled=False)
+    agent = _agent(tmp_path, monkeypatch, host)
+    now = 0.0
+    monkeypatch.setattr("zippie.agent.time.monotonic", lambda: now)
+    agent._update_bond_shaper_rate()
+    host.calls.clear()
+    host.cake = False
+    now = 30.0
+    agent._update_bond_shaper_rate()
+    assert host.calls == [
+        ["tc", "qdisc", "show", "dev", PACKET_IFACE],
+        ["uci", "-q", "get", "sqm.pbz0.enabled"],
+    ]
+
+
 def test_second_pass_within_hysteresis_does_not_reapply(tmp_path, monkeypatch):
     host = _Host(cake=True)
     agent = _agent(
@@ -295,7 +346,7 @@ def test_never_writes_uci_or_restarts_sqm(tmp_path, monkeypatch):
     """#41's own care note: do not re-pin a rate an operator set by hand.
     This code path must never touch uci and never restart sqm - only
     `_ensure_bond_shaped` does either of those, and only when attaching cake
-    to a freshly created interface."""
+    after link creation or a flush."""
     host = _Host(cake=True)
     agent = _agent(
         tmp_path,
