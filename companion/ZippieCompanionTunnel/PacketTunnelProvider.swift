@@ -61,6 +61,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// because the lease must be renewed for as long as the RELAY runs, which
     /// outlives the app.
     private let announcer = LegAnnouncer()
+    /// Names the carrier behind THIS phone's cellular uplink, so the router can
+    /// show it on the leg. Its queries are pinned to the cellular interface and
+    /// it refreshes on its own task, so DNS never sits on the announce path:
+    /// the announcer only ever reads the cached name.
+    private let ispResolver = IspResolver(route: CellularDnsRoute())
 
     /// The last verdict this process logged. Touched only from the heartbeat
     /// Task, which is the single writer, so no lock: adding one here would
@@ -234,8 +239,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     // and answers nothing - the exact phantom announcing exists
                     // to remove.
                     if let announce = config.announceConfig {
+                        let resolver = self.ispResolver
+                        resolver.start()
                         await self.announcer.start(announce,
-                                                   address: { LocalAddress.wifiIPv4() }) { outcome in
+                                                   address: { LocalAddress.wifiIPv4() },
+                                                   ispName: { resolver.name() },
+                                                   report: { outcome in
                             switch outcome {
                             case let .announced(lease):
                                 Self.log.log("announced as a leg, lease \(lease, privacy: .public)s")
@@ -247,7 +256,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 // worth an error there.
                                 Self.log.debug("console unreachable: \(why, privacy: .public)")
                             }
-                        }
+                        })
                     }
                     Self.log.log("relay started")
                     completionHandler(nil)
@@ -372,6 +381,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
            let announce = config.announceConfig {
             Task { await announcer.stop(announce) }
         }
+        // Stopped whatever the mode: a resolver left running would keep
+        // querying over the radio for a relay that is gone.
+        ispResolver.stop()
         heartbeat?.cancel()
         heartbeat = nil
         let relay = self.relay

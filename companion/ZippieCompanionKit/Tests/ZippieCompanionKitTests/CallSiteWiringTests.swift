@@ -63,6 +63,35 @@ final class CallSiteWiringTests: XCTestCase {
         XCTAssertLessThan(failure.lowerBound, success.lowerBound)
     }
 
+    /// The provider name has to be CALLED, from the right place, or every test
+    /// of `IspResolver` keeps passing while no phone ever reports a name
+    /// (zippie#359). The tunnel owns the resolver for the same reason it owns
+    /// the announcer: the lease, and so the name, must outlive the app.
+    func testTheTunnelStartsTheResolverAndTheAnnouncerReadsItsCachedName() throws {
+        let provider = try source("ZippieCompanionTunnel/PacketTunnelProvider.swift")
+        assertCalls(provider, "IspResolver(route: CellularDnsRoute())",
+                    "the tunnel's resolver must run over the cellular route")
+        assertCalls(provider, "resolver.start()", "nothing starts discovery")
+        assertCalls(provider, "ispName: { resolver.name() }",
+                    "the announcer must read the cached name, never wait on DNS")
+        assertCalls(provider, "ispResolver.stop()", "a stopped relay must stop querying the radio")
+    }
+
+    /// Every query leaves over `CellularDnsRoute`, which pins the connection to
+    /// the cellular interface. A system resolver or URLSession here would
+    /// follow the default route and name the router's ISP instead of the
+    /// carrier, and the unit tests could not tell.
+    func testIspDiscoveryNeverUsesTheDefaultRoute() throws {
+        let resolver = try source("ZippieCompanionKit/Sources/ZippieCompanionKit/IspResolver.swift")
+        assertCalls(resolver, "params.requiredInterfaceType = .cellular", "the cellular pin is gone")
+        assertCalls(resolver, "using: Self.parameters()", "a query must use the pinned parameters")
+        assertDoesNotContain(resolver, "URLSession", "it follows the default route")
+        assertDoesNotContain(resolver, "getaddrinfo", "the system resolver follows the default route")
+        assertDoesNotContain(resolver, "requiredInterfaceType = .wifi", "it would name the router's ISP")
+        // One NWConnection, built with the pinned parameters, and no other.
+        XCTAssertEqual(resolver.components(separatedBy: "NWConnection(").count - 1, 1)
+    }
+
     /// `companion/`, found from this file rather than from the working
     /// directory - `swift test` is run from the package directory in CI and
     /// from anywhere at all locally.

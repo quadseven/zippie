@@ -109,6 +109,104 @@ final class LegAnnouncerTests: XCTestCase {
             if case .refused = outcome {} else { XCTFail("expected refused for \(c)") }
         }
     }
+
+    // MARK: - the provider name (zippie#359)
+
+    private func announcedBody(ispName: String?) async -> [String: Any] {
+        var seen: [String: Any] = [:]
+        let a = announcer { req in
+            if let b = req.httpBodyData,
+               let o = try? JSONSerialization.jsonObject(with: b) as? [String: Any] { seen = o }
+            return (200, Data(#"{"lease_s":45}"#.utf8))
+        }
+        _ = await a.announce(config(), address: "192.0.2.151", ispName: ispName)
+        return seen
+    }
+
+    func testAnAnnouncementCarriesTheProviderNameWhenOneIsKnown() async {
+        let seen = await announcedBody(ispName: "Example-Broadband")
+        XCTAssertEqual(seen["isp_name"] as? String, "Example-Broadband")
+        XCTAssertEqual(seen["name"] as? String, "operator-iphone", "the rest of the body is unchanged")
+        XCTAssertEqual(seen["host"] as? String, "192.0.2.151")
+    }
+
+    func testAnAnnouncementWithoutANameOmitsTheKeyEntirely() async {
+        let seen = await announcedBody(ispName: nil)
+        XCTAssertNil(seen["isp_name"], "an absent name must be absent, not null or empty")
+        XCTAssertNotNil(seen["lease_s"])
+    }
+
+    func testAProviderNameIsTrimmedBeforeItIsSent() async {
+        let seen = await announcedBody(ispName: "  Example Provider\n")
+        XCTAssertEqual(seen["isp_name"] as? String, "Example Provider")
+    }
+
+    /// The router refuses the WHOLE announce for a bad `isp_name`. Losing a
+    /// display label must never cost the lease, so a name it would refuse is
+    /// not sent at all, and the announcement still goes out.
+    func testANameTheRouterWouldRefuseIsDroppedAndTheLeaseStillRenews() async {
+        for bad in [String(repeating: "a", count: 65), "Réseau", "bad\u{7}name", "   ", ""] {
+            let seen = await announcedBody(ispName: bad)
+            XCTAssertNil(seen["isp_name"], "sent \(bad.debugDescription)")
+            XCTAssertEqual(seen["name"] as? String, "operator-iphone", "the announcement itself was lost")
+        }
+    }
+
+    /// ACCEPTANCE: a slow or dead resolver must not delay the announce
+    /// cadence. The resolver below never answers; the first announcement still
+    /// goes out at once, without a name, and the loop is not waiting on it.
+    func testAHungResolverDoesNotDelayTheAnnouncement() async {
+        let resolver = IspResolver(route: ScriptedRoute(hang: true), queryDeadline: 30, refreshInterval: 3600)
+        resolver.start()
+        defer { resolver.stop() }
+
+        let announced = expectation(description: "announced")
+        announced.assertForOverFulfill = false
+        let seen = Locked<[String: Any]>([:])
+        let a = announcer { req in
+            if let b = req.httpBodyData,
+               let o = try? JSONSerialization.jsonObject(with: b) as? [String: Any],
+               o["host"] != nil { _ = seen.exchange(o) }
+            announced.fulfill()
+            return (200, Data(#"{"lease_s":45}"#.utf8))
+        }
+        let began = Date()
+        await a.start(config(), address: { "192.0.2.151" }, ispName: { resolver.name() })
+        await fulfillment(of: [announced], timeout: 3)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 3, "the announcement waited on DNS")
+        await a.stop(config())
+
+        let body = seen.exchange([:])
+        XCTAssertEqual(body["host"] as? String, "192.0.2.151")
+        XCTAssertNil(body["isp_name"])
+    }
+
+    /// The renewal reads the cache at each announcement, so a name that arrives
+    /// after the first one rides the next renewal and no extra request.
+    func testARenewalCarriesTheNameTheResolverHasByThen() async {
+        let route = ScriptedRoute()
+        route.answer(IspDns.typeA, "myip.opendns.com", ["203.0.113.9"])
+        route.answer(IspDns.typePTR, IspDns.reversed("203.0.113.9", suffix: "in-addr.arpa"),
+                     ["cust-1.example-broadband.net"])
+        let resolver = IspResolver(route: route, queryDeadline: 2, refreshInterval: 3600)
+        await resolver.refresh()
+
+        let announced = expectation(description: "announced")
+        announced.assertForOverFulfill = false
+        let seen = Locked<[String: Any]>([:])
+        let a = announcer { req in
+            if let b = req.httpBodyData,
+               let o = try? JSONSerialization.jsonObject(with: b) as? [String: Any],
+               o["host"] != nil { _ = seen.exchange(o) }
+            announced.fulfill()
+            return (200, Data(#"{"lease_s":45}"#.utf8))
+        }
+        await a.start(config(), address: { "192.0.2.151" }, ispName: { resolver.name() })
+        await fulfillment(of: [announced], timeout: 3)
+        await a.stop(config())
+
+        XCTAssertEqual(seen.exchange([:])["isp_name"] as? String, "Example-Broadband")
+    }
 }
 
 /// Captures the body, which URLProtocol otherwise strips into a stream.
