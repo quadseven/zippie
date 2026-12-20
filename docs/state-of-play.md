@@ -556,3 +556,33 @@ which collided with an upstream GL router's identical `192.168.8.0/24`).
 7. Fleet view once a second edge router exists.
 
 Tracking: the umbrella tracker issue stays open until this runs unattended in the car.
+
+## Bearer rollback field verification
+
+**Not proven.** Keep the last production device in migration and retain the
+cleartext exemption until a successful field result is recorded here. A
+rollback flag or a passing automated suite does not establish field proof.
+
+Use an authorized test router with the verified deploy rollback timer armed.
+From a phone on the router's local network, use the HTTPS console directly
+with no laptop, bond or hub. Use a test roster with a working authorized
+certificate. For a harmless write, POST a verified unused leg name to
+`/api/legs/withdraw` and expect HTTP 200 with `withdrawn: false`.
+
+1. With one test device still `not_migrated`, verify the bearer write works.
+   With all test records migrated and rollback off, verify it returns 401
+   while the certificate write succeeds.
+2. POST `{"enable":true,"ttl_s":3600}` to `/api/console/bearer-rollback`
+   without credentials. Expect 401 and confirm `/api/status` still reports
+   `bearer_rollback.enabled` false.
+3. Repeat with the existing operator bearer credential on the recovery
+   route. Confirm status shows enabled with a future expiry. Verify separate
+   bearer-only and certificate-only writes both succeed.
+4. Restart the agent under the verified timer. Check the original expiry is
+   unchanged and repeat both writes before it expires.
+5. POST `{"enable":false}` with the authorized certificate to the same route.
+   Verify disabled status, bearer refusal and continued certificate access.
+6. Record the date, deployed revision and every outcome, including restart,
+   before declaring success. Leave production migration on hold on any failure.
+
+Result pending. No authorized field run has been recorded.

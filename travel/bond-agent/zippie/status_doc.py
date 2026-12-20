@@ -159,6 +159,7 @@ class StatusSnapshot:
     resolver_watchdog_consecutive_failures: int = 0
     resolver_watchdog_last_result: str | None = None
     resolver_watchdog_last_failure: str | None = None
+    bearer_rollback: dict[str, object] = field(default_factory=dict)
 
 
 def path_status(leg: LegFacts) -> dict[str, Any]:
@@ -425,6 +426,10 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "shaper_auto_rate": snap.shaper_auto_rate,
         "shaper_download_kbit": kbit[0] if kbit else None,
         "shaper_upload_kbit": kbit[1] if kbit else None,
+        # Bearer-token rollback state during certificate migration (#344).
+        # Published so an operator can see whether bearer acceptance has been
+        # re-enabled locally, and whether it has expired.
+        "bearer_rollback": snap.bearer_rollback,
         "pid": snap.pid,
         "config_path": snap.config_meta.get("path"),
         "config_sha256": snap.config_meta.get("sha256"),
