@@ -135,6 +135,23 @@ def fixed_agent(tmp_path, monkeypatch):
     return bond
 
 
+def test_active_paths_require_packet_membership_and_weight(fixed_agent):
+    from dataclasses import replace
+
+    from zippie import status_doc
+
+    cell = fixed_agent.paths[0]
+    cell.shed_for_latency = True
+    snap = fixed_agent.status_snapshot()
+    assert status_doc.build(snap)["active_paths"] == ["wan"]
+    assert status_doc.build(replace(snap, datapath="route"))["active_paths"] == ["cell", "wan"]
+    fixed_agent._transport_links.remove(1)
+    assert fixed_agent.status_dict()["active_paths"] == []
+    cell.shed_for_latency = False
+    cell.effective_weight = 0
+    assert fixed_agent.status_dict()["active_paths"] == []
+
+
 def test_status_document_matches_the_golden_key_for_key(fixed_agent):
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     doc = json.loads(json.dumps(_normalized(fixed_agent.status_dict())))
