@@ -58,6 +58,14 @@ What differs is density, and only density:
 The hub may show transport internals (NACKs, retransmits, reassembly) that
 would ruin the phone screen. That is a density decision, not a different design.
 
+## A silent leg is named in the headline (2026-12-20)
+
+Degraded-but-carrying still does not raise the headline: a wireless leg that drops a reply or two is normal, and a headline that always alarms stops being read. A leg that has not answered for two minutes is different. On 2026-12-20 the page said "All quiet" for two hours while a phone leg on the travel router had answered nothing, because the headline counted nodes and that router still carried on its other legs. The operator was travelling on that router and reading this page.
+
+So, below "needing attention", the headline names a silent leg by name and for how long ("Phone B silent for 2 h 8 min"), or counts them when there are several. The duration comes from the router's published `no_reply_elapsed_s`, never from parsing its error sentence. The leg's own row says "silent for ...", its bar segment is drawn as down, and its note says what silence on a phone leg usually means instead of the router's probe counter.
+
+Two more words changed for the same reason. A leg the bond holds out for latency, or on a later tier, reads "standby", because it is the bond's choice and not a fault. A router whose address answers while its agent does not reads "agent stopped", not "not answering", because the router is there.
+
 ## The rule that outranks the aesthetics, restated for the fleet
 
 A node that has not reported is NOT a node that is fine. Absence of bad news is
