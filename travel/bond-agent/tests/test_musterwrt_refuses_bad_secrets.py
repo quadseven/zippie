@@ -325,6 +325,65 @@ def test_an_unchanged_key_is_not_rewritten(tmp_path, monkeypatch):
     assert target.read_bytes() == before
 
 
+def test_console_token_heals_even_with_an_unchanged_bond(tmp_path, monkeypatch, caplog):
+    keys = tmp_path / "keys.json"
+    bond = tmp_path / "bond.key"
+    path = tmp_path / "state" / "console_token"
+    token = "example_" * 4
+    args = ("https://example.com", tmp_path / "k.pem", "cert", keys, bond)
+    current = datapath_line("key.current", GOOD)
+    _fake_muster(monkeypatch, app_config(current, datapath_line("console.token", token)))
+    caplog.set_level("DEBUG")
+    first = musterwrt.refresh(*args)
+    assert path.read_text() == token
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    record = keys.read_bytes()
+    stamp = bond.stat().st_mtime_ns
+
+    path.write_text("locally generated")
+    path.chmod(0o644)
+    repaired = musterwrt.refresh(*args)
+    assert repaired.startswith("unchanged")
+    assert path.read_text() == token
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.unlink()
+    musterwrt.refresh(*args)
+    assert path.read_text() == token
+    inode = path.stat().st_ino
+    musterwrt.refresh(*args)
+    assert path.stat().st_ino == inode
+    assert keys.read_bytes() == record
+    assert bond.stat().st_mtime_ns == stamp
+    public = first + repaired + keys.read_text() + caplog.text
+    assert token not in public and musterwrt._digest(token) not in public
+
+    explicit = tmp_path / "separate" / "console_token"
+    musterwrt.refresh(*args, state_dir=explicit.parent)
+    assert explicit.read_text() == token
+
+    _fake_muster(monkeypatch, app_config(current))
+    path.write_text("local only")
+    musterwrt.refresh(*args)
+    assert path.read_text() == "local only"
+
+
+@pytest.mark.parametrize("bad", ["short", "<placeholder-for-token>", "a b" * 8, GOOD])
+def test_bad_console_token_refuses_the_whole_answer(tmp_path, monkeypatch, bad):
+    path = tmp_path / "console_token"
+    path.write_text("local only")
+    keys = tmp_path / "keys.json"
+    bond = tmp_path / "bond.key"
+    files = app_config(datapath_line("key.current", GOOD), datapath_line("console.token", bad))
+    _fake_muster(monkeypatch, files)
+    with pytest.raises(musterwrt.Refused, match="console.token") as refused:
+        musterwrt.refresh(
+            "https://example.com", tmp_path / "k.pem", "cert", keys, bond, state_dir=tmp_path
+        )
+    assert bad not in str(refused.value)
+    assert path.read_text() == "local only"
+    assert not keys.exists() and not bond.exists()
+
+
 def test_a_good_answer_does_update_the_cache(tmp_path, monkeypatch):
     """The refusals are only trustworthy if the accept path demonstrably works;
     a module that refused everything would pass every test above."""

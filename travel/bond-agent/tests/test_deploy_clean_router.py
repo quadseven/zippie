@@ -190,11 +190,58 @@ def _write_vendor_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
         '  *"[ -x /usr/bin/zippie ]"*) exit 0 ;;\n'
         '  *"zippie import"*) cat > "' + str(stdin_capture) + '" ;;\n'
         '  *"keys.json"*) echo "  keys for: ethernet, hotspot" ;;\n'
+        '  *"/etc/zippie/env"*) target=/etc/zippie/env\n'
+        '    cd "${0%/*}" || exit 1\n'
+        '    exec sh -c "${cmd//$target/./env}" ;;\n'
         "  *) exit 0 ;;\n"
         "esac\n"
     )
     stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
     return bin_dir, argv_log, stdin_capture
+
+
+def test_first_boot_merges_refresh_and_telemetry(tmp_path: Path) -> None:
+    bin_dir, argv_log, _ = _write_vendor_ssh_stub(tmp_path)
+    target = bin_dir / "env"
+    base = "https://example.com/refresh"
+    key = "example_" * 3
+    tags = "role:router,group:it's $HOME"
+    telemetry = {"DD_API_KEY": key, "DD_SITE": "example.com", "ZIPPIE_TAGS": tags}
+
+    def install(**settings):
+        result = subprocess.run(
+            ["bash", str(FIRST_BOOT), "secrets", "192.0.2.1"],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}", **settings},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for value in (key, base, tags):
+            assert value not in argv_log.read_text() + result.stdout + result.stderr
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        output = subprocess.check_output(
+            ["sh", "-c", ". ./env && env"], cwd=bin_dir, env={}, text=True
+        )
+        return dict(line.split("=", 1) for line in output.splitlines())
+
+    assert install(MUSTER_BASE_URL=base)["MUSTER_BASE_URL"] == base
+    with target.open("a") as handle:
+        handle.write("export KEEP=present\n")
+    target.chmod(0o644)
+    assert install(**telemetry)["MUSTER_BASE_URL"] == base
+    changed = base + "/new"
+    values = install(MUSTER_BASE_URL=changed)
+    assert values["MUSTER_BASE_URL"] == changed
+    assert telemetry.items() <= values.items()
+    assert values["KEEP"] == "present"
+    values = install(MUSTER_BASE_URL=base, **telemetry)
+    assert values["MUSTER_BASE_URL"] == base
+    assert telemetry.items() <= values.items()
+    for name in (*telemetry, "MUSTER_BASE_URL"):
+        assert target.read_text().count(f"export {name}=") == 1
+    before = target.read_bytes()
+    install()
+    assert target.read_bytes() == before
 
 
 def test_first_boot_release_gate_allows_vendor_secrets_but_blocks_vendor_base(

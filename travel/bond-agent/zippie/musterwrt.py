@@ -100,6 +100,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import urllib.error
@@ -162,7 +163,8 @@ _PLACEHOLDER = re.compile(r"^<.*>$")
 # whatever else lives in keys.json.
 CURRENT = "key.current"
 PREVIOUS = "key.previous"
-_KNOWN_KEYS = (CURRENT, PREVIOUS)
+CONSOLE_TOKEN = "console.token"
+_KNOWN_KEYS = (CURRENT, PREVIOUS, CONSOLE_TOKEN)
 
 
 class Refused(Exception):
@@ -288,6 +290,13 @@ def datapath_keys(files: dict[str, str]) -> dict[str, str]:
                 "two ends disagree."
             )
         keys[PREVIOUS] = mine[PREVIOUS]
+
+    if CONSOLE_TOKEN in mine:
+        token = mine[CONSOLE_TOKEN]
+        # A bearer token has its own syntax and must never share a bond key.
+        if not re.fullmatch(r"[A-Za-z0-9._~+/-]{16,256}={0,2}", token) or token in keys.values():
+            raise Refused(f"Invalid {CONSOLE_TOKEN}. The cached credentials stay in force.")
+        keys[CONSOLE_TOKEN] = token
     return keys
 
 
@@ -390,6 +399,20 @@ def write_secret(path: Path, secret: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _repair_console_token(path: Path, token: str) -> None:
+    try:
+        mode = path.lstat().st_mode
+        if (
+            stat.S_ISREG(mode)
+            and stat.S_IMODE(mode) == 0o600
+            and path.read_bytes() == token.encode("ascii")
+        ):
+            return
+    except FileNotFoundError:
+        pass
+    write_secret(path, token)
 
 
 def write_keys(path: Path, document: dict) -> None:
@@ -645,16 +668,21 @@ def refresh(
     They are different credentials with different jobs and are deliberately not
     the same argument.
 
-    Returns a one-line human summary. Raises Refused or Unreachable, and in
-    EVERY failing case both files are exactly as they were - which is the whole
-    contract this module exists to keep.
+    Refused or Unreachable leaves the cache untouched. Each file is replaced
+    atomically. The summary reports only the status of the datapath keys.
     """
     files, revision = fetch_configuration(base_url, identity_key, certificate_pem)
     keys = datapath_keys(files)
     existing = read_keys(keys_path)
     # An unchanged transport key does not imply an unchanged phone roster.
-    _sync_bindings(files, state_dir or keys_path.parent / "state")
+    state = state_dir or keys_path.parent / "state"
+    _sync_bindings(files, state)
     held = existing.get(KEYS_SECTION, {})
+
+    # The console reads this on every request, even between key rotations.
+    token = keys.pop(CONSOLE_TOKEN, None)
+    if token is not None:
+        _repair_console_token(state / "console_token", token)
 
     # COMPARED BY DIGEST AGAINST THE RECORD, and then confirmed against the FILE.
     # The record alone would say "unchanged" for a key file somebody deleted or

@@ -26,7 +26,9 @@
 #                      name the device.
 #   NEXTDNS_PROFILE    resolver profile id (base). Unset: the resolver package
 #                      is left on its package default and the script says so.
-#   DD_API_KEY         telemetry key (secrets). Unset: telemetry stays off.
+#   MUSTER_BASE_URL    HTTPS base URL for device refresh (secrets). Unset or
+#                      empty leaves the current setting alone.
+#   DD_API_KEY         telemetry key (secrets). Unset keeps existing telemetry.
 #   DD_SITE            telemetry site, default datadoghq.com.
 #   ZIPPIE_TAGS        comma-separated telemetry tags (secrets).
 #   ZIPPIE_SSH_OPTS    extra ssh options, same meaning as for the deploy.
@@ -272,21 +274,67 @@ secrets() {
     echo "  wifi-secrets.json: $(ssh_run "ls -l /etc/zippie/wifi-secrets.json" | cut -c1-10) (mode)"
   fi
 
-  say "telemetry environment"
-  if [[ -n "${DD_API_KEY:-}" ]]; then
-    printf '%s\n%s\n%s\n' "${DD_API_KEY}" "${DD_SITE:-datadoghq.com}" "${ZIPPIE_TAGS:-}" \
-      | ssh_run "umask 077; read -r k; read -r s; read -r t; printf 'export DD_API_KEY=%s\nexport DD_SITE=%s\nexport ZIPPIE_TAGS=%s\n' \"\$k\" \"\$s\" \"\$t\" > /etc/zippie/env"
-    ssh_run "grep -c '^export DD_API_KEY=' /etc/zippie/env" >/dev/null \
-      || die "/etc/zippie/env did not read back"
-    echo "  /etc/zippie/env: $(ssh_run "ls -l /etc/zippie/env" | cut -c1-10) (mode), key not shown"
+  if [[ -n "${DD_API_KEY:-}" || -n "${MUSTER_BASE_URL:-}" ]]; then
+    say "router environment"
+    update_router_env
   else
-    echo "  DD_API_KEY is not set: telemetry stays off."
+    echo "  no environment updates requested"
   fi
 
   say "secrets are done"
   echo "  The agent reads keys at start. Restart it from the router's own cron,"
   echo "  never from this ssh session: the restart drops the route this session rides."
   echo "  /etc/zippie/restart-once.sh does that; the deploy script schedules it the same way."
+}
+
+env_values() {
+  if [[ -n "${DD_API_KEY:-}" ]]; then
+    printf '%s\n%s\n%s\n' "${DD_API_KEY}" "${DD_SITE:-datadoghq.com}" "${ZIPPIE_TAGS:-}" \
+      || return 1
+  else
+    printf '\n\n\n'
+  fi
+  printf '%s\n' "${MUSTER_BASE_URL:-}"
+}
+
+update_router_env() {
+  local merge
+  merge=$(cat <<'REMOTE'
+python3 -c '
+import re, shlex, sys, tempfile
+from pathlib import Path
+
+data = sys.stdin.buffer.read().decode("utf-8")
+if data.count("\n") != 4 or not data.endswith("\n") or "\r" in data:
+    sys.exit("Expected four complete single-line settings")
+key, site, tags, base = data[:-1].split("\n")
+updates = {}
+if key:
+    updates.update(DD_API_KEY=key, DD_SITE=site, ZIPPIE_TAGS=tags)
+if base:
+    updates["MUSTER_BASE_URL"] = base
+
+path = Path("/etc/zippie/env")
+old = path.read_text() if path.exists() else ""
+lines = []
+for line in old.splitlines():
+    match = re.match(r"^\s*(?:export\s+)?(\w+)=", line)
+    if not match or match[1] not in updates:
+        lines.append(line)
+for name, value in updates.items():
+    lines.append(f"export {name}={shlex.quote(value)}")
+content = "\n".join(lines) + "\n"
+with tempfile.TemporaryDirectory(dir=path.parent) as work:
+    tmp = Path(work) / "env"
+    tmp.write_text(content)
+    tmp.chmod(0o600)
+    tmp.replace(path)
+if path.read_text() != content:
+    sys.exit("Environment did not read back")
+'
+REMOTE
+  )
+  env_values | ssh_run "$merge" || die "could not update /etc/zippie/env"
 }
 
 case "${PHASE}" in

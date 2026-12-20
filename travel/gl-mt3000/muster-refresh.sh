@@ -211,6 +211,7 @@ if [ -z "$BASE" ]; then
     exit 0
 fi
 
+export ZIPPIE_STATE_DIR="$STATE"
 out=$(MUSTER_BASE_URL="$BASE" ZIPPIE_DEVICE_KEY="$IDENT/device.key" ZIPPIE_DEVICE_CRT="$IDENT/device.crt" ZIPPIE_KEYS_PATH="$KEYS" ZIPPIE_BOND_KEY_PATH="$BOND_KEY" PYTHONPATH="$(dirname "$PKG")" python3 -c "
 import os
 from pathlib import Path
@@ -222,6 +223,7 @@ try:
         Path(os.environ['ZIPPIE_DEVICE_CRT']).read_text(),
         Path(os.environ['ZIPPIE_KEYS_PATH']),
         Path(os.environ['ZIPPIE_BOND_KEY_PATH']),
+        state_dir=Path(os.environ['ZIPPIE_STATE_DIR']),
     ))
 except musterwrt.Unreachable as unreachable:
     print('soft|%s' % unreachable)
