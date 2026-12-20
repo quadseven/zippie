@@ -67,7 +67,11 @@ class BearerRollback:
         """
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            # First boot has no persisted decision.
+            return {"enabled": False, "expires_at": None, "expired": False}
+        except (OSError, ValueError, RecursionError) as exc:
+            log.warning("cannot read bearer rollback state at %s: %s", self.path, exc)
             return {"enabled": False, "expires_at": None, "expired": False}
         if not isinstance(raw, dict) or raw.get("enabled") is not True:
             return {"enabled": False, "expires_at": None, "expired": False}

@@ -194,7 +194,7 @@ def _fake_with_records(tmp_path, records_path):
     return seam, base, server
 
 
-def test_bearer_refused_when_migration_in_progress_and_no_rollback(tmp_path):
+def test_bearer_refused_when_migration_complete_and_no_rollback(tmp_path):
     """Device records, all migrated, no rollback: bearer token is refused."""
     records = tmp_path / "devices.json"
     records.write_text(
@@ -228,7 +228,7 @@ def test_bearer_refused_when_migration_in_progress_and_no_rollback(tmp_path):
         server.server_close()
 
 
-def test_bearer_accepted_when_migration_in_progress_and_rollback_enabled(tmp_path):
+def test_bearer_accepted_when_migration_complete_and_rollback_enabled(tmp_path):
     """Device records, all migrated, rollback enabled: bearer token works."""
     records = tmp_path / "devices.json"
     records.write_text(
@@ -376,7 +376,7 @@ def test_authenticated_operator_can_enable_rollback(fake):
     assert seam.bearer_rollback.is_enabled()
 
 
-def test_authenticated_operator_can_enable_rollback_after_migration_in_progress(tmp_path):
+def test_authenticated_operator_can_enable_rollback_after_migration_complete(tmp_path):
     records = tmp_path / "devices.json"
     records.write_text(
         json.dumps(
@@ -501,3 +501,14 @@ def test_rollback_state_in_status_document(served):
     agent._publish_status(body)
     assert _call(base, "POST", control, {"enable": False}, token=token)[0] == 200
     assert _call(base, "GET", "/api/status")[1]["bearer_rollback"]["enabled"] is False
+
+
+def test_status_warns_on_corrupt_rollback_state_but_not_first_boot(served, caplog):
+    agent, base = served
+    path = agent.bearer_rollback.path
+    assert _call(base, "GET", "/api/status")[1]["bearer_rollback"]["enabled"] is False
+    assert str(path) not in caplog.text
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{", encoding="utf-8")
+    assert _call(base, "GET", "/api/status")[1]["bearer_rollback"]["enabled"] is False
+    assert str(path) in caplog.text
