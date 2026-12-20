@@ -1,6 +1,9 @@
 package app.zippie.companion
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.PowerManager
 import android.util.Log
 import androidx.compose.ui.unit.DpSize
@@ -9,9 +12,14 @@ import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.LocalSize
+import androidx.glance.action.Action
+import androidx.glance.action.actionParametersOf
+import androidx.glance.action.actionStartActivity
+import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.SizeMode
+import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.appWidgetBackground
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.provideContent
@@ -34,6 +42,7 @@ import androidx.glance.color.ColorProvider as colorProvider
 import androidx.glance.unit.ColorProvider
 import app.zippie.companion.design.Space
 import app.zippie.companion.design.Tok
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -70,11 +79,13 @@ import kotlinx.coroutines.launch
  * rather than letting a themed scrim wash out a sentence that is read at a
  * glance in a car.
  *
- * ## NO CLICK TARGET
+ * ## ONE CLICK TARGET: THE CONTRIBUTE SWITCH
  *
- * Deliberately, and not only because interactivity is out of scope for #244: the
- * iOS widget has none either, and two surfaces behaving differently about the
- * same fact is the failure this whole feature is guarded against.
+ * The status itself is still not clickable, as on iOS: tapping a claim does
+ * nothing. The one exception is the owner's "Contribute to Zippie" line
+ * (#522), a switch rather than a claim. What it says and what a tap does
+ * come from [WidgetContribute], and the tap acts through [ContributeControl], the
+ * same path as the app's switch.
  */
 class RelayWidget : GlanceAppWidget() {
 
@@ -105,6 +116,11 @@ class RelayWidget : GlanceAppWidget() {
             nowMs = System.currentTimeMillis(),
             optOut = AndroidManagedConfig.optOut(context),
         )
+        val contribute = WidgetContribute.of(
+            optOut = AndroidManagedConfig.optOut(context),
+            notificationsAllowed = notificationsAllowed(context),
+        )
+        val contributeTap = contributeAction(contribute.tap)
         provideContent {
             val wide = LocalSize.current.width >= MEDIUM_MIN_WIDTH
 
@@ -169,6 +185,14 @@ class RelayWidget : GlanceAppWidget() {
                         }
                     }
                 }
+
+                Spacer(GlanceModifier.height(Space.hair))
+                Text(
+                    text = contribute.label,
+                    style = LABEL,
+                    maxLines = 1,
+                    modifier = contributeTap?.let { GlanceModifier.clickable(it) } ?: GlanceModifier,
+                )
             }
         }
     }
@@ -182,6 +206,26 @@ class RelayWidget : GlanceAppWidget() {
         val MEDIUM_MIN_WIDTH = 180.dp
     }
 }
+
+/**
+ * What a tap on the Contribute line does. Null draws the line with no click target,
+ * which is muster holding the switch.
+ */
+private fun contributeAction(tap: WidgetContribute.Tap): Action? = when (tap) {
+    WidgetContribute.Tap.SWITCH_OFF ->
+        actionRunCallback<ContributeToggleAction>(actionParametersOf(ContributeToggleAction.SWITCH_ON to false))
+    WidgetContribute.Tap.SWITCH_ON ->
+        actionRunCallback<ContributeToggleAction>(actionParametersOf(ContributeToggleAction.SWITCH_ON to true))
+    WidgetContribute.Tap.OPEN_APP -> actionStartActivity<MainActivity>()
+    WidgetContribute.Tap.NONE -> null
+}
+
+/** Whether a relay started from the widget can show its notification. Below
+ *  Android 13 there is no runtime permission to ask for. */
+private fun notificationsAllowed(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
 
 /**
  * The accent is spent on carrying and on nothing else; every other row's word is

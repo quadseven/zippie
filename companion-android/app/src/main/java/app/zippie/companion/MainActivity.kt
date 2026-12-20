@@ -377,15 +377,14 @@ class MainActivity : ComponentActivity() {
      * stays scheduled for a phone that was switched off.
      */
     private fun setContribute(on: Boolean) {
-        RelayConfiguration.setContributeSwitch(this, on)
         if (on) {
+            RelayConfiguration.setContributeSwitch(this, true)
             BootLog.record(this, TAG, "contribute: switched on")
             startContributing()
             return
         }
-        BootLog.record(this, TAG, "contribute: switched off")
-        BootReceiver.cancelRetry(this)
-        stopContributing()
+        // The same off path as the widget's switch: store, cancel retries, stop.
+        ContributeControl.switchOff(this)
     }
 
     private fun stopContributing() {

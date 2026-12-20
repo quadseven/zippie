@@ -66,9 +66,32 @@ class OptOutWiringTest {
         val act = source(main + "MainActivity.kt")
         assertBefore(act, "AndroidManagedConfig.optOut(this)?.let", "private fun startRelayService",
             "the start path must check the opt-out first")
-        assertBefore(act, "BootReceiver.cancelRetry(this)", "stopContributing()\n    }",
-            "switching off must cancel the retry chain, then stop")
+        assertTrue("the app switch goes through the shared off path",
+            act.contains("ContributeControl.switchOff(this)"))
         assertTrue(act.contains("optedOut = AndroidManagedConfig.optOut(context)"))
+    }
+
+    @Test
+    fun `switching off cancels the retry chain before it stops, on every surface`() {
+        val control = source(main + "ContributeControl.kt")
+        assertBefore(control, "BootReceiver.cancelRetry(context)", "RelayService.ACTION_STOP",
+            "switching off must cancel the retry chain, then stop")
+        assertBefore(control, "setContributeSwitch(context, false)", "BootReceiver.cancelRetry(context)",
+            "the switch is stored off before anything can restart the relay")
+        assertBefore(control, "AndroidManagedConfig.optOut(context)?.let", "startForegroundService(Intent(context, RelayService::class.java))",
+            "switching on from the widget still refuses while muster holds the phone off")
+    }
+
+    @Test
+    fun `the widget switch acts through the shared control and redraws`() {
+        val widget = source(main + "RelayWidget.kt")
+        assertTrue(widget.contains("WidgetContribute.of("))
+        assertTrue(widget.contains("actionRunCallback<ContributeToggleAction>("))
+        assertTrue(widget.contains("actionStartActivity<MainActivity>()"))
+        val action = source(main + "ContributeToggleAction.kt")
+        assertTrue(action.contains("ContributeControl.switchOff(context)"))
+        assertTrue(action.contains("ContributeControl.switchOn(context)"))
+        assertTrue(action.contains("RelayWidget().updateAll(context)"))
     }
 
     @Test
