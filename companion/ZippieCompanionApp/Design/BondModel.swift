@@ -313,11 +313,13 @@ final class BondModel: ObservableObject {
     /// leg, this phone sees only itself. So the bond's sentence wins, and the
     /// local relay report is what fills in the "is it me" detail underneath.
     var headline: String {
+        if Settings.consoleCandidates.isEmpty { return "Console not configured" }
         if let b = bond { return BondLegs.headline(for: b, rows: legs) }
         return localVerdict.headline
     }
 
     var subhead: String {
+        if Settings.consoleCandidates.isEmpty { return "Set the router console in Relay." }
         if let b = bond { return BondLegs.subhead(for: b, rows: legs) }
         // Named when known, so "the router" is never left to be read as the
         // wifi router this phone is joined to (#44 operator follow-up,

@@ -98,7 +98,7 @@ struct DefaultRosterClient: RosterClient {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await ConsoleTransport.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
             throw URLError(.badServerResponse)
         }

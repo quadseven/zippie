@@ -33,7 +33,7 @@ data class BondUiState(
     /** The router answered with a shape that carried no `paths` key at all -
      *  different from a bond with no links, and worth saying out loud. */
     val pathsMissing: Boolean = false,
-    /** Verbatim, because it is usually the only clue: a cleartext-policy refusal
+    /** Verbatim, because it is usually the only clue: a certificate error
      *  and a router that is switched off produce very different messages and the
      *  same blank screen. */
     val consoleError: String? = null,
@@ -156,7 +156,10 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
         ) return
         stopNearby()
         if (config.consoleLanHost.isBlank() || config.announceToken.isBlank()) return
-        val current = NearbyConsole(SystemWifiRoute(getApplication<Application>()), config.consoleLanHost, config.announceToken)
+        val current = NearbyConsole(
+            SystemWifiRoute(getApplication<Application>()), config.consoleLanHost,
+            config.announceToken, config.consoleSpkiSha256,
+        )
         console = current
         rosterJob = viewModelScope.launch {
             val roster = try {
@@ -215,7 +218,7 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
             }
             val (result, proximity) = BondStatusClient.probe(
                 config.consoleCandidates,
-                wifi = SystemWifiRoute(context),
+                wifi = ConsoleTlsPin.route(SystemWifiRoute(context)) { config.consoleSpkiSha256 },
             )
             val now = System.currentTimeMillis()
 
@@ -293,12 +296,16 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                     _state.value = _state.value.copy(
                         decision = decision,
                         legs = fallback,
-                        headline = if (decision.reason == UnreachableReason.NO_TAILNET_ROUTE) {
+                        headline = if (config.consoleCandidates.isEmpty()) {
+                            "Console not configured"
+                        } else if (decision.reason == UnreachableReason.NO_TAILNET_ROUTE) {
                             "Not on the tailnet"
                         } else {
                             "The router is not answering"
                         },
-                        subhead = "Nothing on this screen can be trusted to be current.",
+                        subhead = if (config.consoleCandidates.isEmpty()) {
+                            "Set the HTTPS console in Relay or through managed configuration."
+                        } else "Nothing on this screen can be trusted to be current.",
                         bondReachable = false,
                         legsHeading = BondLegs.legsHeading(fallback, bondReachable = false),
                         datapath = null,
@@ -437,7 +444,7 @@ internal sealed interface EndpointValidation {
  * Pure validator for in-app endpoint fields.
  *
  * Enforces [ManagedConfig.validConsoleLanHost] so phones never send the router
- * write token over cleartext HTTP to public IPs or hostnames.
+ * write token to public IPs or arbitrary hostnames.
  */
 internal fun validateEndpointSettings(
     homeHost: String,

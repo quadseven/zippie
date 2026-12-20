@@ -507,7 +507,7 @@ public enum BondSeriesClient {
         req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalCacheData
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await ConsoleTransport.data(for: req, session: session)
             if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                 return .failure(BondSeriesError("HTTP \(http.statusCode)"))
             }

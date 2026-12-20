@@ -157,7 +157,11 @@ class RelayService : Service() {
     // PINNED TO WIFI. This announcer is what puts the phone in the bond, and on
     // a cold boot the router's wifi is unvalidated so the default network is
     // cellular (#168). SystemWifiRoute needs a Context, which a Service is.
-    private val announcer = LegAnnouncer(HttpConsolePost(SystemWifiRoute(this)))
+    private val announcer = LegAnnouncer(HttpConsolePost(
+        ConsoleTlsPin.route(SystemWifiRoute(this)) {
+            AndroidManagedConfig.effectiveConfig(this).consoleSpkiSha256
+        },
+    ))
 
     /** True while the announcement renewal loop is actively running. */
     val isAnnouncing: Boolean get() = announcer.isRunning

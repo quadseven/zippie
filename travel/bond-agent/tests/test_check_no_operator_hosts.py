@@ -21,17 +21,6 @@ PERMITTED_TEN_IP = "10." + "99.0.151"
 PERMITTED_CGNAT_IP = "100." + "64.100.1"
 PERMITTED_CGNAT_CONST = "100." + "100.100.100"
 
-PINNED_FILES = {
-    "companion-android/app/src/main/java/app/zippie/companion/BondStatusClient.kt": PINNED_IP,
-    "companion-android/app/src/main/java/app/zippie/companion/LegAnnouncer.kt": PINNED_IP,
-    "companion-android/app/src/main/java/app/zippie/companion/WifiRoute.kt": PINNED_IP,
-    "companion-android/app/src/main/res/values/strings.xml": PINNED_IP,
-    "companion-android/app/src/main/res/xml/network_security_config.xml": PINNED_IP,
-    "companion/project.yml": PINNED_IP,
-    "companion/ZippieCompanionApp/Design/BondScreen.swift": PINNED_IP,
-    "companion/ZippieCompanionApp/Settings.swift": f"{PINNED_IP}\n{PINNED_HOST}",
-}
-
 
 def _write_files(root: Path, files: dict[str, str]) -> None:
     for rel, content in files.items():
@@ -43,7 +32,7 @@ def _write_files(root: Path, files: dict[str, str]) -> None:
 def _make_repo(
     tmp_path: Path,
     *,
-    shipped_filler: int = 45,
+    shipped_filler: int = 52,
     extra_tracked: int = 60,
     overrides: dict[str, str] | None = None,
 ) -> Path:
@@ -51,7 +40,7 @@ def _make_repo(
     script_dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(SCRIPT, script_dst)
 
-    files = dict(PINNED_FILES)
+    files = {"companion-android/app/src/main/AndroidManifest.xml": "<manifest/>"}
     for i in range(shipped_filler):
         files[f"companion/Filler{i:03d}.swift"] = f"let filler{i} = {i}"
     for i in range(extra_tracked):
@@ -84,8 +73,24 @@ def test_clean_synthetic_repo_passes(tmp_path: Path) -> None:
     script = _make_repo(tmp_path)
     result = _run_script(script)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "matches the pinned allowlist (9 entries)" in result.stdout
+    assert "no legacy console addresses" in result.stdout
     assert "clean - every private address is in a permitted range" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "companion/ZippieCompanionApp/Settings.swift",
+        "companion/Kit/Tests/Example.swift",
+        "companion-android/app/src/test/Example.kt",
+        "companion-android/README.md",
+    ],
+)
+def test_part_one_rejects_legacy_hosts_in_apps_and_examples(tmp_path: Path, target: str) -> None:
+    script = _make_repo(tmp_path, overrides={target: PINNED_HOST})
+    result = _run_script(script)
+    assert result.returncode == 1
+    assert f"{target}\t{PINNED_HOST}\t1" in result.stdout
 
 
 def test_part_one_counts_two_occurrences_on_one_line(tmp_path: Path) -> None:
@@ -136,7 +141,7 @@ def test_part_two_ignores_public_100_and_permits_allowed_ranges(tmp_path: Path) 
 
 
 def test_part_two_refuses_scan_below_100_tracked_files(tmp_path: Path) -> None:
-    script = _make_repo(tmp_path, shipped_filler=45, extra_tracked=10)
+    script = _make_repo(tmp_path, shipped_filler=52, extra_tracked=10)
     result = _run_script(script)
     assert result.returncode == 1
     assert "this scan did not see the tree" in result.stdout

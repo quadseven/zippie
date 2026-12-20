@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 class LegAnnouncerTest {
 
     private fun config(
-        host: String = "10.99.0.1:8787",
+        host: String = "192.0.2.7:8787",
         token: String = "tok",
         port: Int = 51999,
     ) = LegAnnouncer.Config(
@@ -67,7 +67,7 @@ class LegAnnouncerTest {
         LegAnnouncer(http).announce(config(), "10.99.0.151")
 
         val sent = http.sent!!
-        assertEquals("http://10.99.0.1:8787/api/legs/announce", http.url)
+        assertEquals("https://192.0.2.7:8787/api/legs/announce", http.url)
         assertEquals("pixel-8-3f9a", sent.getString("name"))
         assertEquals("10.99.0.151", sent.getString("host"))
         assertEquals(51999, sent.getInt("port"))
@@ -188,7 +188,7 @@ class LegAnnouncerTest {
     fun `withdraw names the leg`() {
         val http = Recorder(body = """{"withdrawn":true}""")
         LegAnnouncer(http).withdraw(config())
-        assertEquals("http://10.99.0.1:8787/api/legs/withdraw", http.url)
+        assertEquals("https://192.0.2.7:8787/api/legs/withdraw", http.url)
         assertEquals("pixel-8-3f9a", http.sent!!.getString("name"))
     }
 

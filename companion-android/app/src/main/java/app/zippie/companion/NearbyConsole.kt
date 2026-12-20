@@ -6,12 +6,15 @@ import java.io.IOException
 
 /** Blocking calls to the same LAN console for verification and selection. */
 class NearbyConsole(
-    private val wifi: WifiRoute,
+    wifi: WifiRoute,
     private val host: String,
     private val token: String,
+    private val pin: String = "",
 ) {
+    private val wifi = ConsoleTlsPin.route(wifi) { pin }
+
     fun matches(config: RelayConfiguration) =
-        host == config.consoleLanHost && token == config.announceToken
+        host == config.consoleLanHost && token == config.announceToken && pin == config.consoleSpkiSha256
 
     @Throws(IOException::class)
     fun roster(): String = request("/api/discovery/roster")
@@ -33,7 +36,7 @@ class NearbyConsole(
     }
 
     private fun request(path: String, edit: JSONObject? = null): String {
-        val connection = wifi.open("http://${host.trim()}$path")
+        val connection = wifi.open("https://${host.trim()}$path")
             ?: throw IOException("Connect to the router’s Wi-Fi to use Nearby.")
         try {
             connection.instanceFollowRedirects = false

@@ -281,7 +281,7 @@ class BootReceiver : BroadcastReceiver() {
         BootConfigStore.clearBudgetStandDown(context)
         val (_, proximity) = BondStatusClient.probe(
             snapshot.consoleCandidates,
-            wifi = SystemWifiRoute(context),
+            wifi = ConsoleTlsPin.route(SystemWifiRoute(context)) { snapshot.consoleSpkiSha256 },
         )
 
         when (val outcome = BootRelayDecision.decide(proximity, verdict.isAllowed, verdict.reason)) {

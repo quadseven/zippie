@@ -163,17 +163,13 @@ class LegAnnouncer(
     }
 
     private fun send(path: String, body: JSONObject, config: Config): Outcome {
-        val url = "http://${config.consoleHost}$path"
+        val url = "https://${config.consoleHost}$path"
         val reply = try {
             post.post(url, config.token, body.toString(), TIMEOUT_MS)
         } catch (e: IOException) {
             return Outcome.Unreachable(e.message ?: e.javaClass.simpleName)
         } catch (e: RuntimeException) {
-            // Covers the SecurityException Android raises for blocked cleartext
-            // and a malformed console host. Both are refusals of ours, not the
-            // router's, and both are worth reading verbatim: "Cleartext HTTP
-            // traffic to 10.20.0.1 not permitted" names a
-            // network-security-config mistake no generic message would.
+            // Preserve the platform error for the operator.
             return Outcome.Unreachable(e.message ?: e.javaClass.simpleName)
         }
         if (reply.code != 200) {
@@ -313,7 +309,7 @@ fun interface ConsolePost {
 class HttpConsolePost(private val wifi: WifiRoute? = null) : ConsolePost {
     override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
         // ALWAYS OVER WIFI IN PRODUCTION. An announcement goes to the LAN console
-        // (`http://<consoleHost>`), and on a cold boot that wifi is unvalidated, so
+        // (`https://<consoleHost>`), and on a cold boot that wifi is unvalidated, so
         // the default network is cellular and this request would leave through
         // clat and never arrive (#168). Announcing is also the step that BREAKS
         // the deadlock - it is what puts this phone in the bond and gives the
@@ -324,6 +320,7 @@ class HttpConsolePost(private val wifi: WifiRoute? = null) : ConsolePost {
             URL(url).openConnection() as HttpURLConnection
         }
         val connection = opened.apply {
+            instanceFollowRedirects = false
             requestMethod = "POST"
             connectTimeout = timeoutMs
             readTimeout = timeoutMs

@@ -1,5 +1,6 @@
 import NetworkExtension
 import SwiftUI
+import VisionKit
 import ZippieCompanionKit
 
 private struct RouterSSIDRow: Identifiable {
@@ -41,6 +42,9 @@ struct RelayScreen: View {
     @State private var homePort = String(Settings.homePort)
     @State private var listenPort = String(Settings.listenPort)
     @State private var consoleLANHost = Settings.consoleLANHost
+    @State private var remoteURL = Settings.consoleURL
+    @State private var pin = Settings.console.pin
+    @State private var scanning = false
     @State private var consoleSaveError: String?
     @State private var consoleSaved = false
     @State private var routerSSIDRows: [RouterSSIDRow] = {
@@ -73,6 +77,12 @@ struct RelayScreen: View {
             routerConsole
             routerNetworks
             advanced
+        }
+        .sheet(isPresented: $scanning) {
+            ConsoleSetupScanner(onPayload: loadSetup, onFailure: { message in
+                scanning = false
+                consoleSaveError = message
+            })
         }
         .task { await tunnel.refresh() }
         .task {
@@ -299,17 +309,27 @@ struct RelayScreen: View {
         VStack(alignment: .leading, spacing: 0) {
             SectionHead(
                 title: "Router console",
-                note: "The travel router's LAN console (host:port) used for status "
+                note: "The router's HTTPS LAN console (host:port) used for status "
                     + "polling and leg announcements. Private IP literals or localhost only."
             )
             FieldRow(label: "Router console", text: $consoleLANHost)
+            FieldRow(label: "LAN SPKI pin", text: $pin)
+            FieldRow(label: "Tailnet HTTPS URL", text: $remoteURL)
+            Note(text: "Use a pin for a self-signed LAN certificate. Leave the tailnet URL blank for LAN only.")
+            if DataScannerViewController.isSupported {
+                ActionButton(title: "Scan router QR code", role: .quiet, enabled: !editingLocked) {
+                    scanning = true
+                }
+            }
             if let error = consoleSaveError {
                 Note(text: error, tone: .warning)
             } else if consoleSaved {
                 Note(text: "Router console saved. Polling updated.")
             }
             ActionButton(title: "Save router console", role: .quiet, enabled: !editingLocked) {
-                saveConsoleLANHost()
+                if saveConsole() {
+                    Task { await bond.refresh(forceBond: true) }
+                }
             }
             .padding(.top, Space.snug)
         }
@@ -317,17 +337,45 @@ struct RelayScreen: View {
         .opacity(editingLocked ? 0.5 : 1)
     }
 
-    private func saveConsoleLANHost() {
-        guard let valid = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
-            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
-            consoleSaved = false
+    private func loadSetup(_ payload: String) {
+        scanning = false
+        consoleSaved = false
+        guard let setup = ConsoleSettings.Bootstrap(payload) else {
+            consoleSaveError = "Invalid router setup code. The form has not changed."
             return
         }
-        consoleSaveError = nil
-        consoleLANHost = valid
+        consoleLANHost = setup.consoleLanHost
+        remoteURL = setup.consoleUrl ?? ""
+        pin = setup.consoleSpkiSha256
+        homeHost = setup.homeHost
+        homePort = String(setup.homePort)
+        listenPort = String(setup.listenPort)
+        consoleSaveError = "Verify these addresses and the pin before saving. Starting Relay saves the home settings."
+    }
+
+    private func saveConsole() -> Bool {
+        consoleSaved = false
+        let remote = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fingerprint = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let valid = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
+            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
+            return false
+        }
+        guard remote.isEmpty || ConsoleSettings.validRemoteURL(remote) != nil else {
+            consoleSaveError = "Enter a full HTTPS status URL or leave it blank."
+            return false
+        }
+        guard fingerprint.isEmpty || ConsoleSettings.validPin(fingerprint) else {
+            consoleSaveError = "Enter a Base64 SHA-256 SPKI pin or leave it blank for system trust."
+            return false
+        }
+        Settings.console.pin = fingerprint
         Settings.consoleLANHost = valid
+        Settings.consoleURL = remote
+        consoleLANHost = valid
+        consoleSaveError = nil
         consoleSaved = true
-        Task { await bond.refresh(forceBond: true) }
+        return true
     }
 
     private var routerNetworks: some View {
@@ -458,15 +506,10 @@ struct RelayScreen: View {
             startError = "Check the host and ports below."
             return
         }
-        guard let validConsole = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
-            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
-            consoleSaved = false
+        guard saveConsole() else {
             startError = "Check the router console address below."
             return
         }
-        consoleSaveError = nil
-        consoleLANHost = validConsole
-        Settings.consoleLANHost = validConsole
         startError = nil
         persist(config)
         Task { await bond.refresh(forceBond: true) }
@@ -517,15 +560,10 @@ struct RelayScreen: View {
             startError = "Check the host and ports below."
             return
         }
-        guard let validConsole = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
-            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
-            consoleSaved = false
+        guard saveConsole() else {
             startError = "Check the router console address below."
             return
         }
-        consoleSaveError = nil
-        consoleLANHost = validConsole
-        Settings.consoleLANHost = validConsole
         persist(config)
         Task { await bond.refresh(forceBond: true) }
         startError = nil
