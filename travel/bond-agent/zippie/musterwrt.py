@@ -163,7 +163,7 @@ _PLACEHOLDER = re.compile(r"^<.*>$")
 # whatever else lives in keys.json.
 CURRENT = "key.current"
 PREVIOUS = "key.previous"
-CONSOLE_TOKEN = "console.token"
+CONSOLE_TOKEN = "console.token"  # noqa: S105 - a policy key name, not a credential
 _KNOWN_KEYS = (CURRENT, PREVIOUS, CONSOLE_TOKEN)
 
 
