@@ -43,6 +43,7 @@ final class CellularRelayListenerHealthTests: XCTestCase {
         XCTAssertEqual(after.listenerRetries, 0,
                        "a .failed listener was retried automatically - unbounded, this is "
                      + "the tight loop this test exists to catch")
+        XCTAssertEqual(after.listenerState, "failed")
         XCTAssertEqual(after.errors, before.errors + 1)
         XCTAssertTrue(after.lastError?.contains("wifi listener") == true,
                      "a failed listener left no trace an operator could query")
@@ -58,6 +59,7 @@ final class CellularRelayListenerHealthTests: XCTestCase {
         await relay.testListenerState(.waiting(.posix(.ENETDOWN)))
 
         let stats = await relay.currentStats()
+        XCTAssertEqual(stats.listenerState, "waiting")
         XCTAssertEqual(stats.listenerRetries, 0)
         XCTAssertTrue(stats.lastError?.contains("wifi listener") == true)
     }
@@ -67,10 +69,8 @@ final class CellularRelayListenerHealthTests: XCTestCase {
         await relay.testListenerState(.waiting(.posix(.ENETDOWN)))
         await relay.testListenerState(.ready)
 
-        // Nothing on Stats itself proves this directly - the assertion is
-        // that it does not throw and stats remain otherwise unchanged from
-        // whatever .waiting recorded, i.e. .ready does not itself error.
         let stats = await relay.currentStats()
+        XCTAssertEqual(stats.listenerState, "ready")
         XCTAssertEqual(stats.errors, 0)
     }
 

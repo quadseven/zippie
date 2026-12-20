@@ -655,3 +655,13 @@ def test_the_poller_still_works_with_no_sink_argument(
     url, _ = answering_router
     reg = run_poller([router("travel-router", url)], log_lines, expect_readings=1)
     assert reg.router_sample("travel-router")[0] is not None
+
+
+def test_nodes_preserve_phone_observations_without_inferring_membership():
+    reg = hub.Registry([router("travel-router", "http://router.invalid/api/status")])
+    stats = {"listener": "ready", "from_router": 0, "refused": 0, "errors": 0}
+    path = {"name": "phone", "relay_endpoint": "192.0.2.4:51999", "relay_stats": stats}
+    reg.note_router("travel-router", {"paths": [path]})
+    node = reg.snapshot()[0]
+    assert node["legs"][0]["relay_stats"] == stats
+    assert node["carrying"] == 0

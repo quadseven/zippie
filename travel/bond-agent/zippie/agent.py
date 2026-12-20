@@ -2851,19 +2851,22 @@ class BondAgent:
         else:
             has_gateway = False
         all_overrides = overrides_by_leg if overrides_by_leg is not None else self._leg_store.load()
+        endpoint = (path.config.relay_endpoint or "").strip()
+        lease_s, relay_stats = self.dynamic.lease_snapshot(path.name, endpoint)
         return status_doc.LegFacts(
             base=path.to_dict(),
             effective_weight=path.effective_weight,
             effective_cost_class=path.effective_cost_class,
             peer_endpoint=peer_endpoint,
             has_gateway=has_gateway,
-            relay_endpoint=(path.config.relay_endpoint or "").strip(),
+            relay_endpoint=endpoint,
             dialled=self._leg_remote(path, ("", 0)),
             lan_home_address=lan.address if lan else None,
             local_ip=path.local_ip or "",
             activity=self._leg_activity_facts(path, pid),
             overrides=dict(all_overrides.get(path.name) or {}),
-            lease_s=self.dynamic.remaining(path.name),
+            lease_s=lease_s,
+            relay_stats=relay_stats,
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
             linked=pid is not None and pid in self._transport_links,

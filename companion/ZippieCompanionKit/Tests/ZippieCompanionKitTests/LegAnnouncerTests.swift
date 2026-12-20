@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import ZippieCompanionKit
 
@@ -67,6 +68,36 @@ final class LegAnnouncerTests: XCTestCase {
         XCTAssertEqual(seen["port"] as? Int, 51999)
         XCTAssertEqual(seen["label"] as? String, "iPhone (Verizon)")
         XCTAssertNotNil(seen["lease_s"], "no lease requested, so the router would use its default")
+    }
+
+    func testAnnouncementReportsActualDatagramsWithoutPrivateDetails() async throws {
+        var stats = CellularRelay.Stats()
+        stats.listenerState = "ready"
+        stats.lastRouterInboundAt = Date(timeIntervalSince1970: 0)
+        XCTAssertNil(stats.relayFields["first_ms"])
+        XCTAssertEqual(stats.relayFields["from_router"] as? Int, 0)
+        stats.receivedRouterDatagram(at: Date(timeIntervalSince1970: 1))
+        stats.receivedRouterDatagram(at: Date(timeIntervalSince1970: 2))
+        stats.refusedRouter(.hostPort(host: .ipv6(IPv6Address("::ffff:192.0.2.8")!), port: 1234))
+        stats.errors = 1
+        stats.lastError = "up: private message"
+        let a = announcer { req in
+            let data = req.httpBodyData ?? Data()
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private message"))
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("192.0.2.8"))
+            let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let row = body?["relay_stats"] as? [String: Any]
+            XCTAssertEqual(row?["from_router"] as? Int, 2)
+            XCTAssertEqual(row?["listener"] as? String, "ready")
+            XCTAssertEqual(row?["first_ms"] as? Int, 1000)
+            XCTAssertEqual(row?["last_ms"] as? Int, 2000)
+            XCTAssertEqual(row?["refused"] as? Int, 1)
+            XCTAssertEqual(row?["refused_source"] as? String, "ipv6-mapped")
+            XCTAssertEqual(row?["errors"] as? Int, 1)
+            XCTAssertEqual(row?["last_error"] as? String, "up")
+            return (200, Data("{}".utf8))
+        }
+        _ = await a.announce(config(), address: "192.0.2.9", stats: stats)
     }
 
     func testTheBearerTokenIsSent() async {

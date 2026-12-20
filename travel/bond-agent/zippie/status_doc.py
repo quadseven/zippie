@@ -94,6 +94,7 @@ class LegFacts:
     link_id: int | None
     linked: bool
     link_bytes: tuple[int, int] | None
+    relay_stats: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -231,6 +232,8 @@ def path_status(leg: LegFacts) -> dict[str, Any]:
     d["dynamic"] = leg.lease_s is not None
     if leg.lease_s is not None:
         d["lease_s"] = round(leg.lease_s, 1)
+        if leg.relay_stats is not None:
+            d["relay_stats"] = leg.relay_stats
     # A usable uplink this leg's pattern matched and nobody took (#212).
     # Empty for every correctly-configured leg, so a non-empty list is
     # always a real finding.

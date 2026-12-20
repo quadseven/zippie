@@ -293,6 +293,16 @@ check('a node that cannot be seen outranks a silent leg', byId.headline.textCont
 check('a silent leg is drawn as down, not idle', legClass(fiSilent), 'down');
 check('a silent leg says so, with the duration',
       legRow(fiSilent).querySelector('.word').textContent, 'silent for 2 h 8 min');
+const silentStats = { listener: 'ready', from_router: 0, refused: 0, errors: 0 };
+check('legacy legs have no phone counters', !!legRow(fiSilent).querySelector('.relay-stats'), false);
+check('show zero without inventing a receive time',
+      legRow({ ...fiSilent, relay_stats: silentStats }).querySelector('.relay-stats')?.textContent,
+      'Listener ready · From router 0 · Refused senders 0 · Errors 0');
+const received = { ...silentStats, from_router: 3, first_ms: 1000, last_ms: 2000,
+  refused: 1, refused_source: 'ipv6-mapped', errors: 1, last_error: 'up' };
+check('phone counters remain distinct from router counters',
+      legRow({ ...fiSilent, relay_stats: received }).querySelector('.relay-stats')?.textContent,
+      'Listener ready · From router 3 · First 1970-01-01T00:00:01.000Z · Last 1970-01-01T00:00:02.000Z · Refused senders 1 (ipv6-mapped) · Errors 1 (up)');
 check('a leg held out for latency reads as standby, not a failure',
       legRow({ name: 'p', state: 'up', in_bond: false, effective_weight: 24, shed_for_latency: true, rtt_ms: 337,
         relay_endpoint: '192.0.2.8:51999', rx_bytes: 5 }).querySelector('.word').textContent,
