@@ -506,11 +506,15 @@ function checkLegTickAccessibility() {
 }
 
 const missing = { name: 'backup', missing: true, state: 'down', lastSeen: null, last_error: 'no signal' };
-render([node('partial', { legs: [missing], carrying: 1 })]);
+const sibling = { name: 'main', state: 'up', effective_weight: 1, in_bond: true };
+render([node('partial', { legs: [sibling, missing], carrying: 1 })]);
+check('working sibling still carries', summaryFor('partial').querySelector('.word').textContent, 'carrying · 1 DOWN');
 check('missing leg needs attention', document.getElementById('headline').textContent, '1 needing attention');
 check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
 check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
 check('missing leg keeps the reported reason', legRow(missing).querySelector('.note').textContent, 'no signal');
+check('blank reason on a missing leg', legRow({ ...missing, last_error: '' }).querySelector('.note').textContent,
+      'awaiting first report');
 check('unknown reason before first report', legRow({ ...missing, last_error: null }).querySelector('.note').textContent,
       'awaiting first report');
 check('unknown reason on previously reported leg',
@@ -519,6 +523,8 @@ check('unknown reason on previously reported leg',
 check('lost node is DOWN', stateWord({state: 'down', unreachable: true}), 'DOWN · not answering');
 render([node('cold', { state: 'down', reason: 'not answering', unreachable: true,
   lastSeen: null, staleMs: null, carrying: 0, legs: [missing] })]);
+check('leg reason stays visible under the router reason',
+      byId.nodes.children[0].querySelector('.detail').querySelector('.note').textContent, 'no signal');
 check('cold router has no observation', summaryFor('cold').querySelector('.age').textContent, 'never seen');
 check('cold router reason', summaryFor('cold').querySelector('.word').textContent, 'DOWN · not answering');
 render([node('first', { kind: 'client', state: 'reporting', reason: null,

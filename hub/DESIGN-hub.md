@@ -58,6 +58,14 @@ What differs is density, and only density:
 The hub may show transport internals (NACKs, retransmits, reassembly) that
 would ruin the phone screen. That is a density decision, not a different design.
 
+## Missing nodes and legs
+
+A missing leg stays in its own node's list as DOWN with zero weight, its last observation and any known reason. A failed poll marks the node DOWN without advancing its last observation. The node and its legs can have different reasons. A router can stop answering after a relay has already withdrawn. The router supplies withdrawal notices. A client reports its own current paths.
+
+Within a node, use the path name first, then `link-<link_id>`, then the interface, then the relay endpoint. An unnamed path with link ID 4 on interface A that moves to interface B still has one history row, `link-4`. Ignore entries without an interface or relay endpoint.
+
+The hub has no durable state. After a restart the declared paths and relay slots begin DOWN with no observation. A private relay pin must match the announcement name rules and occupy only its own slot. A blank, invalid or conflicting pin leaves the original slot visible.
+
 ## A silent leg is named in the headline (2026-12-20)
 
 Degraded-but-carrying still does not raise the headline: a wireless leg that drops a reply or two is normal, and a headline that always alarms stops being read. A leg that has not answered for two minutes is different. On 2026-12-20 the page said "All quiet" for two hours while a phone leg on the travel router had answered nothing, because the headline counted nodes and that router still carried on its other legs. The operator was travelling on that router and reading this page.

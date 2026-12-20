@@ -642,10 +642,17 @@ class FleetHistory:
         # Private names pin a slot to one installation. Otherwise the first
         # announcement with the matching model prefix fills it until restart.
         pins = os.environ.get("HUB_RELAY_NAMES", "").split(",")
+        slots = config.get("relay_slots", [])
         self.slots = []
-        for index, slot in enumerate(config.get("relay_slots", [])):
+        for index, slot in enumerate(slots):
             name = pins[index].strip() if index < len(pins) else ""
-            if name:
+            # Match the relay announcement grammar in zippie.dynamic.is_leg_name.
+            # A bad pin must never hide a static path or another relay slot.
+            if (
+                re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}[a-z0-9]", name)
+                and name not in self.legs
+                and (name == slot or name not in slots)
+            ):
                 self.legs[name] = {"name": name, "lastSeen": None}
             else:
                 self.slots.append(slot)

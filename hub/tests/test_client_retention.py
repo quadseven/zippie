@@ -1,8 +1,5 @@
 """Fleet membership survives report loss, including beyond the former day limit."""
 
-import json
-from pathlib import Path
-
 import hub
 import pytest
 
@@ -183,12 +180,8 @@ def test_client_silence_and_return(monkeypatch):
     assert reg.snapshot()[0]["carrying"] == 1
 
 
-def test_deployed_roster(monkeypatch):
-    manifest = Path(__file__).parents[2] / "deploy/oke/zippie-hub/zippie-hub.yaml"
-    routers = json.loads(manifest.read_text().split("hub.json: |")[1].split("---")[0])[
-        "routers"
-    ]
-    monkeypatch.delenv("HUB_RELAY_NAMES", raising=False)
+def test_deployed_roster(monkeypatch, deployed_routers):
+    routers = deployed_routers
     reg = hub.Registry(routers)
     (node,) = reg.snapshot()
     assert len(node["legs"]) == 6
@@ -332,3 +325,40 @@ def test_client_cap_still_applies_after_a_day(monkeypatch, advance):
         "a": "reporting",
         "b": "down",
     }
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["bad/name", "two words", "x", "-bad", "a" * 33, "wan", "fixed", "phone-3"],
+)
+def test_invalid_or_conflicting_pins_leave_the_slot_visible(monkeypatch, invalid):
+    monkeypatch.setenv("HUB_RELAY_NAMES", f"fixed,{invalid},")
+    reg = hub.Registry(
+        [
+            {
+                "name": "r",
+                "expected_legs": ["wan"],
+                "relay_slots": ["phone-1", "phone-2", "phone-3"],
+            }
+        ]
+    )
+    (node,) = reg.snapshot()
+    assert {p["name"] for p in node["legs"]} == {"wan", "fixed", "phone-2", "phone-3"}
+    assert all(p["state"] == "down" and p["lastSeen"] is None for p in node["legs"])
+
+
+def test_observed_leg_identities_follow_the_documented_priority():
+    reg = hub.Registry([{"name": "r"}])
+    paths = [
+        {"name": "main", "link_id": 1, "interface": "a"},
+        {"name": None, "link_id": 4, "interface": "b"},
+        {"interface": "c", "relay_endpoint": "other"},
+        {"interface": None, "relay_endpoint": "relay"},
+        {"name": None, "interface": None, "relay_endpoint": None},
+    ]
+    reg.note_router("r", {"paths": paths})
+    assert len(reg.snapshot()[0]["legs"]) == 4
+    reg.note_router("r", None)
+    (node,) = reg.snapshot()
+    assert [p["name"] for p in node["legs"]] == ["main", "link-4", "c", "relay"]
+    assert all(p["missing"] and p["state"] == "down" for p in node["legs"])
