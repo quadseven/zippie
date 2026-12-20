@@ -103,7 +103,7 @@ private fun RelaySection(
     onRequestExemption: () -> Unit,
 ) {
     val stats = state.relay?.stats
-    val verdict = state.relayVerdict(AndroidManagedConfig.optOut(LocalContext.current))
+    val verdict = state.relayVerdict(optOut = AndroidManagedConfig.optOut(LocalContext.current))
 
     // THE STATE COMES FIRST, matching RelayScreen.swift's `header`. This used
     // to be three sentences below the carrier and wifi-address readout that
