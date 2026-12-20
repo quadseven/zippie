@@ -271,7 +271,8 @@ def test_malformed_path_list_preserves_last_observation(advance):
 
 
 def test_returning_relay_reuses_its_slot_with_partial_pins(monkeypatch, advance):
-    """Renewals after an omission must not consume the other cold slots."""
+    """DESIGN-hub.md, first example. Only primary has a pin."""
+    # The blank second position and the omitted third one both stay available.
     monkeypatch.setenv("HUB_RELAY_NAMES", "fixed, ")
     reg = hub.Registry(
         [{"name": "r", "relay_slots": ["primary", "phone-1", "phone-2"]}]
@@ -329,9 +330,23 @@ def test_client_cap_still_applies_after_a_day(monkeypatch, advance):
 
 @pytest.mark.parametrize(
     "invalid",
-    ["bad/name", "two words", "x", "-bad", "a" * 33, "wan", "fixed", "phone-3"],
+    [
+        "bad/name",
+        "../bad",
+        r"bad\name",
+        "a.b",
+        "UPPER",
+        "two words",
+        "x",
+        "-bad",
+        "a" * 33,
+        "wan",
+        "fixed",
+        "phone-3",
+    ],
 )
 def test_invalid_or_conflicting_pins_leave_the_slot_visible(monkeypatch, invalid):
+    """DESIGN-hub.md, second example. The static path cannot be displaced."""
     monkeypatch.setenv("HUB_RELAY_NAMES", f"fixed,{invalid},")
     reg = hub.Registry(
         [
@@ -362,3 +377,15 @@ def test_observed_leg_identities_follow_the_documented_priority():
     (node,) = reg.snapshot()
     assert [p["name"] for p in node["legs"]] == ["main", "link-4", "c", "relay"]
     assert all(p["missing"] and p["state"] == "down" for p in node["legs"])
+
+
+def test_pin_matching_own_slot_reserves_it_for_that_relay(monkeypatch):
+    """A new relay takes the free slot even when the pinned name looks generic."""
+    monkeypatch.setenv("HUB_RELAY_NAMES", "phone-1,")
+    reg = hub.Registry([{"name": "r", "relay_slots": ["phone-1", "phone-2"]}])
+    reg.note_router("r", {"paths": [path("phone-new", relay_endpoint="relay")]})
+    (node,) = reg.snapshot()
+    assert node["carrying"] == 1
+    assert {p["name"] for p in node["legs"]} == {"phone-1", "phone-new"}
+    (reserved,) = [p for p in node["legs"] if p.get("missing")]
+    assert reserved["name"] == "phone-1" and reserved["lastSeen"] is None

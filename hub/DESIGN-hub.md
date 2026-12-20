@@ -66,6 +66,17 @@ Within a node, use the path name first, then `link-<link_id>`, then the interfac
 
 The hub has no durable state. After a restart the declared paths and relay slots begin DOWN with no observation. A private relay pin must match the announcement name rules and occupy only its own slot. A blank, invalid or conflicting pin leaves the original slot visible.
 
+### Roster examples
+
+A pin uses 2 to 32 lowercase ASCII letters or digits with hyphens allowed inside. Each comma-separated position belongs to the corresponding slot. An empty position leaves the slot available for a matching announcement.
+
+1. Start with slots `primary`, `phone-1`, `phone-2` and pins `fixed,`. Only the first name changes. The cold rows are `fixed`, `phone-1` and `phone-2`. A new phone takes the first free phone slot and retains it after an omission.
+2. Start with static path `wan` and slots `phone-1`, `phone-2`, `phone-3`. With `fixed` in position one, a malformed or conflicting pin in position two leaves `wan`, `fixed`, `phone-2` and `phone-3`. A pin may reserve its own slot by name. It cannot claim another position, a static path or an already pinned name.
+
+### Omission example
+
+Three relays report at 100 seconds after the Unix epoch. At 165 seconds only the first reports. The node and first relay advance to `1970-01-01T00:02:45+00:00`. The two omitted relays stay at `1970-01-01T00:01:40+00:00`. If a reporting node gives no reason for an omission and the leg has no recorded error, the leg reads `absent from report`. A leg with no observation reads `awaiting first report`.
+
 ## A silent leg is named in the headline (2026-12-20)
 
 Degraded-but-carrying still does not raise the headline: a wireless leg that drops a reply or two is normal, and a headline that always alarms stops being read. A leg that has not answered for two minutes is different. On 2026-12-20 the page said "All quiet" for two hours while a phone leg on the travel router had answered nothing, because the headline counted nodes and that router still carried on its other legs. The operator was travelling on that router and reading this page.
