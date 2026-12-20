@@ -399,7 +399,8 @@ function legRow(leg) {
     row.querySelector('.age').textContent = lastSeen(leg.lastSeen);
     const note = document.createElement('p');
     note.className = 'note bad';
-    note.textContent = leg.last_error;
+    note.textContent = leg.last_error
+      || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
     row.append(note);
     return row;
   }

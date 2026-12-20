@@ -510,6 +510,12 @@ render([node('partial', { legs: [missing], carrying: 1 })]);
 check('missing leg needs attention', document.getElementById('headline').textContent, '1 needing attention');
 check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
 check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
+check('missing leg keeps the reported reason', legRow(missing).querySelector('.note').textContent, 'no signal');
+check('unknown reason before first report', legRow({ ...missing, last_error: null }).querySelector('.note').textContent,
+      'awaiting first report');
+check('unknown reason on previously reported leg',
+      legRow({ ...missing, lastSeen: '2026-01-01T00:00:00Z', last_error: undefined }).querySelector('.note').textContent,
+      'absent from report');
 check('lost node is DOWN', stateWord({state: 'down', unreachable: true}), 'DOWN · not answering');
 render([node('cold', { state: 'down', reason: 'not answering', unreachable: true,
   lastSeen: null, staleMs: null, carrying: 0, legs: [missing] })]);

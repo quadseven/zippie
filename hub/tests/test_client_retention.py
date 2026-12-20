@@ -244,3 +244,34 @@ def test_leg_capacity_refuses_churn_without_losing_history(monkeypatch):
     assert not reg.note_client("c", {"paths": [path("b")]})
     assert reg.note_client("c", {"paths": []})
     assert reg.snapshot()[0]["legs"][0]["name"] == "a"
+
+
+def test_router_roster_does_not_consume_client_leg_capacity():
+    reg = hub.Registry(
+        [{"name": "r", "expected_legs": ["spare"], "relay_slots": ["relay"]}]
+    )
+    full = [path(f"wan-{i}") for i in range(hub.CLIENT_LEG_MAX)]
+    # A refused first report cannot leave a client without history.
+    assert not reg.note_client("c", {"paths": full + [path("extra")]})
+    assert _names(reg) == {"r"}
+    assert reg.note_client("c", {"paths": full})
+    assert not reg.note_client("c", {"paths": [path("extra")]})
+    assert reg.note_client("c", {"paths": [full[0]]})
+    router, client = reg.snapshot()
+    assert router["unreachable"] is True
+    assert client["unreachable"] is False
+    assert len(client["legs"]) == hub.CLIENT_LEG_MAX
+    assert client["carrying"] == 1
+    assert all(p["missing"] for p in client["legs"][1:])
+
+
+def test_malformed_path_list_preserves_last_observation(advance):
+    reg = hub.Registry([{"name": "r"}])
+    reg.note_router("r", {"paths": [path("a")]})
+    advance(5)
+    for paths in (None, "invalid", [None, 12, {}, "invalid"]):
+        reg.note_router("r", {"paths": paths})
+        (node,) = reg.snapshot()
+        (leg,) = node["legs"]
+        assert leg["state"] == "down" and leg["lastSeen"] == hub._iso(100)
+        assert node["carrying"] == 0
