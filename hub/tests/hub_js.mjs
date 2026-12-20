@@ -473,6 +473,37 @@ await checkHubLiveTransitions();
 await checkHubOutageAndRecovery();
 checkLegTickAccessibility();
 
+function phoneNote(changes) {
+  const leg = {
+    name: 'phone', relay_endpoint: '192.0.2.2:51999', effective_weight: 0,
+    last_error: 'no reply for 30s', ...changes,
+  };
+  render([node('router', { legs: [leg] })]);
+  return rows()[0].querySelector('.note')?.textContent;
+}
+
+check('the phone explains a missing cellular bind',
+      phoneNote({ withdraw_reason: 'cellular_unbound' }),
+      'The phone relay is waiting to bind its cellular socket.');
+check('a previously answering phone can run out of budget',
+      phoneNote({ withdraw_reason: 'budget_exhausted', link_rx_bytes: 123 }),
+      'The phone has used its relay data budget.');
+check('unknown reasons preserve the original error',
+      phoneNote({ withdraw_reason: 'unknown' }), 'no reply for 30s');
+check('a carrying leg keeps its own error',
+      phoneNote({ withdraw_reason: 'budget_exhausted', effective_weight: 5 }), 'no reply for 30s');
+check('a non-phone keeps its own error',
+      phoneNote({ withdraw_reason: 'cellular_unbound', relay_endpoint: '' }), 'no reply for 30s');
+
+render([node('router', {
+  carrying: 0, withdrawnLegs: [{ name: 'phone', withdraw_reason: 'budget_exhausted' }],
+})]);
+check('the reason survives removal from the bond',
+      rows()[0].querySelector('.note')?.textContent, 'The phone has used its relay data budget.');
+check('withdrawals add no ticks', rows()[0].querySelector('.legs').children.length, 0);
+render([node('router', { carrying: 0 })]);
+check('an expired reason leaves no row', rows()[0].querySelector('.leg'), null);
+
 for (const r of results) {
   console.log(`${r.ok ? 'pass' : 'FAIL'}  ${r.name}`
     + (r.ok ? '' : `\n        got ${JSON.stringify(r.got)}  want ${JSON.stringify(r.want)}`));

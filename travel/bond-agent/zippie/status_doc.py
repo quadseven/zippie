@@ -25,6 +25,7 @@ from typing import Any
 
 from zippie.datapath import HEADER_LEN
 from zippie.datapath_port import LINK_BYTES_DEFINITION
+from zippie.dynamic import Withdrawal
 from zippie.models import CostClass
 from zippie.net import is_private_v4
 from zippie.store import LegStore
@@ -94,6 +95,7 @@ class LegFacts:
     link_id: int | None
     linked: bool
     link_bytes: tuple[int, int] | None
+    withdraw_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +155,7 @@ class StatusSnapshot:
     shaper_auto_rate: bool
     shaper_applied_kbit: tuple[int, int] | None
     pid: int
+    withdrawn_legs: tuple[Withdrawal, ...] = ()
     config_meta: dict[str, Any] = field(default_factory=dict)
     resolver_watchdog_last_check: bool | None = None
     resolver_watchdog_restarts: int = 0
@@ -228,6 +231,7 @@ def path_status(leg: LegFacts) -> dict[str, Any]:
     # typed into a file, and the difference decides whether "it vanished"
     # is alarming or expected.
     d["dynamic"] = leg.lease_s is not None
+    d["withdraw_reason"] = leg.withdraw_reason
     if leg.lease_s is not None:
         d["lease_s"] = round(leg.lease_s, 1)
     # A usable uplink this leg's pattern matched and nobody took (#212).
@@ -356,6 +360,10 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "primary": snap.primary,
         "active_paths": [leg.base["name"] for leg in snap.legs if leg.effective_weight > 0],
         "paths": path_dicts,
+        "withdrawn_legs": [
+            {"name": w.name, "label": w.label, "withdraw_reason": w.reason}
+            for w in snap.withdrawn_legs
+        ],
         # THE DISCREPANCY, MADE LEGIBLE, NOT IMPLIED (#26's third
         # acceptance criterion). A reader was left to notice by hand
         # that a bond "2 of 4 carrying" also listed 4 legs as

@@ -574,6 +574,16 @@ def test_a_junk_status_document_counts_no_legs_and_raises_nothing(paths):
     assert hub.carrying_legs(legs) == 0
 
 
+def test_withdrawals_reach_details_without_counting_as_legs():
+    report = {"name": "phone", "withdraw_reason": "budget_exhausted"}
+    status = {"paths": [], "withdrawn_legs": [report]}
+    seen = {"at": 1, "status": status}
+    node = hub.Registry._node("router", "Router", "router", seen, 2)
+    assert node["withdrawnLegs"] == [report]
+    assert node["legs"] == []
+    assert node["carrying"] == 0
+
+
 def test_a_relay_leg_counts_even_with_no_interface():
     """A phone relaying over the tunnel has an endpoint rather than a device."""
     legs = hub.bond_legs(

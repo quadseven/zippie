@@ -291,7 +291,23 @@ function updateNodeRow(li, node) {
   updateTicks(s.querySelector('.legs'), node.legs || []);
 
   const detail = d.querySelector('.detail');
-  detail.replaceChildren(...(node.legs || []).map(legRow));
+  // Keep recent goodbyes in the details only. They have no live leg to count.
+  const withdrawn = (node.withdrawnLegs || [])
+    .filter((w) => w && typeof w.name === 'string' && withdrawalNote(w.withdraw_reason))
+    .map((w) => legRow({
+      name: w.name, label: w.label, withdraw_reason: w.withdraw_reason,
+      withdrawn: true, in_bond: false,
+    }));
+  detail.replaceChildren(...(node.legs || []).map(legRow), ...withdrawn);
+}
+
+function withdrawalNote(reason) {
+  switch (reason) {
+    case 'cellular_unbound': return 'The phone relay is waiting to bind its cellular socket.';
+    case 'budget_exhausted': return 'The phone has used its relay data budget.';
+    case 'off_by_choice': return 'The phone relay was switched off.';
+    default: return '';
+  }
 }
 
 function legRow(leg) {
@@ -318,10 +334,13 @@ function legRow(leg) {
   // ABSENT, not a dash. An unmeasured round trip is not a zero.
   row.querySelector('.age').textContent =
     leg.rtt_ms == null ? '' : `${Math.round(leg.rtt_ms)} ms`;
-  if (leg.last_error) {
+  const reason = !carrying && (leg.relay_endpoint || leg.withdrawn)
+    ? withdrawalNote(leg.withdraw_reason) : '';
+  const note = reason || leg.last_error;
+  if (note) {
     const n = document.createElement('p');
     n.className = 'note' + (leg.in_bond === false ? '' : ' bad');
-    n.textContent = leg.last_error;
+    n.textContent = note;
     row.append(n);
   }
   return row;

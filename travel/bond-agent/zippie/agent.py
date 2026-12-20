@@ -41,7 +41,7 @@ from zippie.counters import (
 )
 from zippie.console import encode_json_body as encode_json_body
 from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
-from zippie.dynamic import DynamicLegs
+from zippie.dynamic import DynamicLegs, DynamicStatus
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
     AgentConfig,
@@ -2818,6 +2818,7 @@ class BondAgent:
         gateways: dict[str, str] | None = None,
         overrides_by_leg: dict[str, dict[str, Any]] | None = None,
         peer_endpoints: dict[str, str | None] | None = None,
+        dynamic: DynamicStatus | None = None,
     ) -> status_doc.LegFacts:
         """One leg's row inputs, read now so the document build reads nothing.
 
@@ -2846,6 +2847,10 @@ class BondAgent:
         else:
             has_gateway = False
         all_overrides = overrides_by_leg if overrides_by_leg is not None else self._leg_store.load()
+        dynamic = dynamic or self.dynamic.status()
+        withdrawal = dynamic.withdrawals.get(path.name)
+        if self._dynamic_paths.get(path.name) is not path:
+            withdrawal = None
         return status_doc.LegFacts(
             base=path.to_dict(),
             effective_weight=path.effective_weight,
@@ -2858,7 +2863,8 @@ class BondAgent:
             local_ip=path.local_ip or "",
             activity=self._leg_activity_facts(path, pid),
             overrides=dict(all_overrides.get(path.name) or {}),
-            lease_s=self.dynamic.remaining(path.name),
+            lease_s=dynamic.leases.get(path.name),
+            withdraw_reason=withdrawal.reason if withdrawal else None,
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
             linked=pid is not None and pid in self._transport_links,
@@ -2968,6 +2974,7 @@ class BondAgent:
             transport = getattr(self, "_transport", None)
             stats = transport.stats_dict() if transport is not None else None
             totals = self._link_totals()
+            dynamic = self.dynamic.status()
             captured_legs = tuple(
                 (
                     p.name,
@@ -2979,12 +2986,19 @@ class BondAgent:
                         gateways={},
                         overrides_by_leg={},
                         peer_endpoints={},
+                        dynamic=dynamic,
                     ),
                 )
                 for p in self.paths
             )
+            # Once reconciliation removes a phone, keep its explanation
+            # visible without adding a path to the bond or its counts.
+            names = {p.name for p in self.paths}
             fields: dict[str, Any] = {
                 "mode": self.config.policy.mode.value,
+                "withdrawn_legs": tuple(
+                    w for name, w in dynamic.withdrawals.items() if name not in names
+                ),
                 "datapath": self.config.policy.datapath.value,
                 "transport_stats": stats,
                 "economy": self._economy_facts(stats),

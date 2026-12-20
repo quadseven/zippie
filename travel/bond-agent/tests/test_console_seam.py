@@ -401,6 +401,33 @@ def test_status_and_roster_compress_when_gzip_accepted(fake, monkeypatch):
         assert json.loads(plain_body) == expected
 
 
+@pytest.mark.parametrize("reason", ["cellular_unbound", "budget_exhausted"])
+def test_withdrawal_survives_reconciliation_until_a_good_announce(served, reason):
+    agent, base = served
+    token = agent.console_token()
+    phone = {"name": "phone", "host": PHONE_HOST, "port": 51999, "label": "Relay"}
+    announce = "/api/legs/announce"
+    assert _call(base, "POST", announce, phone, token)[0] == 200
+    agent.reconcile_dynamic_legs()
+    goodbye = {"name": "phone", "reason": reason}
+    status, body = _call(base, "POST", "/api/legs/withdraw", goodbye, token)
+    assert (status, body) == (200, {"leg": "phone", "withdrawn": True, "reason": reason})
+    doc = agent.status_dict()
+    assert next(p for p in doc["paths"] if p["name"] == "phone")["withdraw_reason"] == reason
+    assert doc["withdrawn_legs"] == []
+
+    agent.reconcile_dynamic_legs()
+    assert _call(base, "POST", announce, dict(phone, port=0), token)[0] == 400
+    doc = agent.status_dict()
+    assert all(p["name"] != "phone" for p in doc["paths"])
+    assert doc["withdrawn_legs"] == [{"name": "phone", "label": "Relay", "withdraw_reason": reason}]
+    assert _call(base, "POST", announce, phone, token)[0] == 200
+    assert agent.status_dict()["withdrawn_legs"] == []
+    agent.reconcile_dynamic_legs()
+    row = next(p for p in agent.status_dict()["paths"] if p["name"] == "phone")
+    assert row["withdraw_reason"] is None
+
+
 def test_a_withdraw_says_why_when_the_phone_knows(fake):
     seam, base = fake
     status, _ = _call(
@@ -441,6 +468,7 @@ def test_an_unknown_withdraw_reason_is_dropped_and_the_leg_still_leaves(fake):
     )
     assert (status, body) == (200, {"leg": "phone", "withdrawn": True})
     assert seam.dynamic.remaining("phone") is None
+    assert seam.dynamic.status().withdrawals == {}
 
 
 def test_encode_body_uses_level_one_gzip_and_zero_mtime():

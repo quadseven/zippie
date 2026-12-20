@@ -90,6 +90,7 @@
         "tier"
       ],
       "dynamic": false,
+      "withdraw_reason": null,
       "shadowed_interfaces": [],
       "link_id": 0,
       "link_tx_bytes": 700,
@@ -148,12 +149,14 @@
       "held_out_elapsed_s": null,
       "overridden": [],
       "dynamic": false,
+      "withdraw_reason": null,
       "shadowed_interfaces": [],
       "link_id": 1,
       "link_tx_bytes": 9000,
       "link_rx_bytes": 1000
     }
   ],
+  "withdrawn_legs": [],
   "legs_carrying": 2,
   "legs_in_bond": 2,
   "legs_total": 2,

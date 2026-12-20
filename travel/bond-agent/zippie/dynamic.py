@@ -47,16 +47,28 @@ def is_leg_name(name: str) -> bool:
     return bool(_NAME_RE.match(name or ""))
 
 
-# WHY A LEG LEFT, when the phone says so (zippie#522). A phone switched off by its
-# owner or by muster says goodbye with reason "off_by_choice". This is an allow-list:
-# the reason is only ever logged and echoed back, so an unknown one is dropped rather
-# than trusted. A leg that left by choice is not a failed path, and nothing here wakes it.
-WITHDRAW_REASONS = frozenset({"off_by_choice"})
+# Only these codes may reach logs, replies or the public status document.
+WITHDRAW_REASONS = frozenset({"off_by_choice", "cellular_unbound", "budget_exhausted"})
+MAX_WITHDRAWALS = 64
 
 
 def withdraw_reason(value: object) -> str | None:
     """The reason a phone gave for its goodbye, or None when it gave none this router knows."""
     return value if isinstance(value, str) and value in WITHDRAW_REASONS else None
+
+
+@dataclass(frozen=True)
+class Withdrawal:
+    name: str
+    label: str
+    reason: str
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class DynamicStatus:
+    leases: dict[str, float]
+    withdrawals: dict[str, Withdrawal]
 
 
 @dataclass
@@ -130,6 +142,7 @@ class DynamicLegs:
     def __init__(self, clock=time.monotonic) -> None:
         self._lock = threading.Lock()
         self._legs: dict[str, DynamicLeg] = {}
+        self._withdrawals: dict[str, Withdrawal] = {}
         self._clock = clock
 
     def announce(
@@ -180,13 +193,34 @@ class DynamicLegs:
         )
         with self._lock:
             self._legs[name] = leg
+            self._withdrawals.pop(name, None)
         return leg
 
-    def withdraw(self, name: str) -> bool:
-        """An explicit goodbye, so a phone that stops relaying on purpose does
-        not linger for a whole lease."""
+    def withdraw(self, name: str, reason: str | None = None) -> bool:
+        """Drop the lease immediately. A reason alone never creates a route."""
+        reason = withdraw_reason(reason)
         with self._lock:
-            return self._legs.pop(name, None) is not None
+            leg = self._legs.pop(name, None)
+            if reason is not None and _NAME_RE.fullmatch(name):
+                now = self._clock()
+                previous = self._withdrawals.pop(name, None)
+                label = leg.label if leg else name
+                if previous and previous.expires_at > now:
+                    label = previous.label
+                # A phone can report before its first bind. Bound the number
+                # of names as well as their lifetime, evicting the oldest first.
+                if len(self._withdrawals) >= MAX_WITHDRAWALS:
+                    del self._withdrawals[next(iter(self._withdrawals))]
+                self._withdrawals[name] = Withdrawal(name, label, reason, now + DEFAULT_LEASE_S)
+            return leg is not None
+
+    def status(self) -> DynamicStatus:
+        """Capture leases and goodbyes together so a renewal cannot split a read."""
+        with self._lock:
+            now = self._clock()
+            self._withdrawals = {n: w for n, w in self._withdrawals.items() if w.expires_at > now}
+            leases = {n: max(0.0, leg.expires_at - now) for n, leg in self._legs.items()}
+            return DynamicStatus(leases, self._withdrawals.copy())
 
     def live(self) -> list[DynamicLeg]:
         """Unexpired legs. Expiry happens HERE rather than on a timer, so there

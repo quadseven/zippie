@@ -807,12 +807,14 @@ class Registry:
         # is online and the graph is the one everybody believes.
         legs = bond_legs(status)
         carrying = carrying_legs(legs)
+        withdrawn = status.get("withdrawn_legs")
         return {
             "name": name,
             "label": label,
             "kind": kind,
             "unreachable": False,
             "legs": legs,
+            "withdrawnLegs": withdrawn if isinstance(withdrawn, list) else [],
             "carrying": carrying,
             "degraded": any(p.get("state") == "degraded" for p in legs),
             "staleMs": int((now - seen["at"]) * 1000),
