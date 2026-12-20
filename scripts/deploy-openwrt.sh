@@ -254,15 +254,18 @@ PY
 # the transport. docs/adr/0023-muster-delivered-router-secrets.md records it.
 RENDERED_CONFIG="$(mktemp)"
 LIVE_CONFIG="$(mktemp)"
+INSTALLED_CONFIG="$(mktemp)"
 # The stamp is composed locally too, so its bytes can be hashed before and
 # after the trip over the pipe - see "record what we did" at the bottom.
 STAMP_LOCAL="$(mktemp)"
-trap 'rm -f "${RENDERED_CONFIG}" "${LIVE_CONFIG}" "${STAMP_LOCAL}"' EXIT
+trap 'rm -f "${RENDERED_CONFIG}" "${LIVE_CONFIG}" "${INSTALLED_CONFIG}" "${STAMP_LOCAL}"' EXIT
 
 # What the router is running now, which is the only place the real values exist.
 # An empty file is legitimate - a router that has never had a config - and the
 # renderer below says so per field rather than guessing.
-ssh_run "cat ${REMOTE_CONFIG} 2>/dev/null" > "${LIVE_CONFIG}" || true
+ssh_run "if test -e ${REMOTE_CONFIG}; then cat ${REMOTE_CONFIG}; fi" > "${LIVE_CONFIG}" \
+  || die "cannot read the installed console settings. NOTHING was sent."
+cp "${LIVE_CONFIG}" "${INSTALLED_CONFIG}"
 # A clean router has nothing to preserve, so the operator supplies the values
 # from their own secret store. An explicit file wins over the router's copy:
 # naming it is a deliberate act, and a router that already has real values does
@@ -305,8 +308,10 @@ say "rendering the router's own identity into the config"
 # `set -e` would exit on a failing renderer BEFORE the die below could say
 # that nothing was sent, so the status is captured and judged explicitly.
 set +e
+ZIPPIE_INSTALLED_CONFIG="${INSTALLED_CONFIG}" \
 python3 - "${CONFIG_SRC}" "${LIVE_CONFIG}" "${RENDERED_CONFIG}" <<'RENDER'
 import json
+import os
 import re
 import sys
 
@@ -500,6 +505,47 @@ if theirs_home_port is not None and mine_home_port:
         if count != 1:
             sys.exit("could not substitute home_port")
         print("  home_port: preserved the router's value")
+
+# A home identity refresh must not drop the phone console or its client policy.
+agent = live_parsed.get("agent", {})
+tls_fields = ("dashboard_tls_port", "dashboard_tls_cert", "dashboard_tls_key")
+client_fields = ("dashboard_client_ca", "dashboard_device_records")
+installed = os.environ.get("ZIPPIE_INSTALLED_CONFIG")
+if installed:
+    with open(installed, "rb") as fh:
+        current = tomllib.load(fh).get("agent", {})
+    if any(field in current for field in tls_fields + client_fields):
+        # Explicit home bundles have no agent section. An existing console
+        # identity and its client trust policy take precedence on refresh.
+        agent = current
+if any(field in agent for field in tls_fields + client_fields):
+    fields = ("dashboard_host", "dashboard_port") + tls_fields + client_fields
+    settings = {field: agent[field] for field in fields if field in agent}
+    # An omitted host means loopback in the agent, even when the template
+    # has a wider bind address.
+    settings.setdefault("dashboard_host", "127.0.0.1")
+    required = set(tls_fields)
+    if any(field in settings for field in client_fields):
+        required.update(client_fields)
+    if not required.issubset(settings):
+        sys.exit("incomplete secure console settings in [agent]")
+    http_port = settings.get("dashboard_port", 8787)
+    _valid_port(http_port, "dashboard_port")
+    _valid_port(settings["dashboard_tls_port"], "dashboard_tls_port")
+    if settings["dashboard_tls_port"] == http_port:
+        sys.exit("dashboard_tls_port and dashboard_port must differ")
+    for field, value in settings.items():
+        if not field.endswith("_port") and (not isinstance(value, str) or not value.strip()):
+            sys.exit(f"missing or invalid {field} in [agent]")
+        line = f"{field} = {json.dumps(value)}"
+        pattern = rf"^[ \t]*{field}[ \t]*=.*$"
+        if re.search(pattern, repo, re.M):
+            repo = re.sub(pattern, lambda _: line, repo, count=1, flags=re.M)
+        else:
+            repo, count = re.subn(r"^\[agent\][ \t]*$", lambda m: m[0] + "\n" + line,
+                                  repo, count=1, flags=re.M)
+            if not count:
+                sys.exit("missing [agent] in the router template")
 
 open(out_path, "w").write(repo)
 

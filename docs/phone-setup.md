@@ -59,6 +59,12 @@ rebinds:
 ssh root@<router-lan-ip> '/etc/init.d/zippie restart || systemctl restart zippie'
 ```
 
+### Keeping the listener during a router update
+
+On first install, supply the same `[agent]` settings in the private `--identity` file alongside the home settings. Install the certificate and key on the router before deployment. Only their paths belong in the configuration. Set the bind address explicitly. Omitting it retains the agent's loopback default for this secure listener. Check that authorized management clients can still reach that address.
+
+On subsequent deployments the installed secure console settings take precedence even with a new home identity or client bundle. Change the installed settings directly to rotate the console identity. Keep the client CA and device records together if client authentication is configured. A router without secure settings retains the legacy default and cannot take HTTPS phone announcements.
+
 ## 2. Read `<state_dir>/console_token` from the router
 
 Console reads (`GET /api/status`) are open, while writes
