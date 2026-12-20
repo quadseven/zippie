@@ -153,6 +153,21 @@ def _positive_int(raw: Any, key: str) -> int:
     return value
 
 
+def _management_uplinks(agent_raw: dict) -> tuple[str, ...]:
+    management = agent_raw.get("management_uplinks", [])
+    if not isinstance(management, list) or any(
+        not isinstance(dev, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}", dev)
+        or dev == "lo"
+        or dev.startswith(
+            ("pb", "br", "tun", "tap", "wg", str(agent_raw.get("interface_prefix", "pb")))
+        )
+        for dev in management
+    ):
+        raise ValueError("management_uplinks must list physical interfaces")
+    return tuple(management)
+
+
 def parse_config(
     data: dict[str, Any], *, private_key: str = "", public_key: str = ""
 ) -> AgentConfig:
@@ -350,18 +365,6 @@ def parse_config(
         device_records=dashboard_device_records,
     )
 
-    management = agent_raw.get("management_uplinks", [])
-    if not isinstance(management, list) or any(
-        not isinstance(dev, str)
-        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}", dev)
-        or dev == "lo"
-        or dev.startswith(
-            ("pb", "br", "tun", "tap", "wg", str(agent_raw.get("interface_prefix", "pb")))
-        )
-        for dev in management
-    ):
-        raise ValueError("management_uplinks must list physical interfaces")
-
     return AgentConfig(
         home=home,
         policy=policy,
@@ -380,7 +383,7 @@ def parse_config(
         table_base=int(agent_raw.get("table_base", 100)),
         fwmark_base=int(agent_raw.get("fwmark_base", 0x6400)),
         interface_prefix=str(agent_raw.get("interface_prefix", "pb")),
-        management_uplinks=tuple(management),
+        management_uplinks=_management_uplinks(agent_raw),
     )
 
 

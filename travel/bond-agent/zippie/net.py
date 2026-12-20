@@ -188,20 +188,27 @@ def _management_rows(command: list[str]) -> list[dict]:
     return [r for r in rows if str(r.get("table")) == _MGMT_TABLE]
 
 
+def _management_rule_matches(row: dict) -> bool:
+    # Some rule dumps omit the protocol even though the kernel accepts it
+    # on add and delete. Match the full selector and reject an explicit
+    # foreign protocol. Route ownership always requires the protocol tag.
+    return (
+        row.get("priority") == 0
+        and row.get("iif") == "lo"
+        and row.get("fwmark") == "0x80000"
+        and row.get("fwmask") == "0xff0000"
+        and str(row.get("protocol", _MGMT_PROTOCOL)) == _MGMT_PROTOCOL
+    )
+
+
 def _management_state() -> tuple[bool, list[dict]]:
-    # Never overwrite an existing user's table or remove a system mark rule.
     rules = _management_rows(["rule", "list"])
     routes = _management_rows(["route", "show", "table", "all"])
-    if (
-        any(str(row.get("protocol")) != _MGMT_PROTOCOL for row in [*rules, *routes])
-        or any(
-            row.get("priority") != 0
-            or row.get("iif") != "lo"
-            or row.get("fwmark") != "0x80000"
-            or row.get("fwmask") != "0xff0000"
-            for row in rules
-        )
-        or any(row.get("dst") != "default" or row.get("metric") not in (1, 32767) for row in routes)
+    if any(not _management_rule_matches(row) for row in rules) or any(
+        str(row.get("protocol")) != _MGMT_PROTOCOL
+        or row.get("dst") != "default"
+        or row.get("metric") not in (1, 32767)
+        for row in routes
     ):
         raise NetError("management table already in use")
     return bool(rules), routes

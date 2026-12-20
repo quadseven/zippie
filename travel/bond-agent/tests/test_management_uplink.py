@@ -105,7 +105,8 @@ def test_management_rejects_non_uplinks(host, monkeypatch):
     assert any("0x80000/0xff0000" in argv for argv in commands)
 
 
-def test_rule_is_idempotent_and_foreign_tables_are_untouched(host, monkeypatch):
+@pytest.mark.parametrize("tagged", [False, True])
+def test_rule_is_idempotent_and_foreign_tables_are_untouched(host, monkeypatch, tagged):
     import json
 
     commands, _ = host
@@ -120,6 +121,8 @@ def test_rule_is_idempotent_and_foreign_tables_are_untouched(host, monkeypatch):
             "protocol": 242,
         },
     ]
+    if not tagged:
+        rules[1].pop("protocol")
     other = []
 
     def read(argv, **kwargs):
@@ -178,6 +181,7 @@ def test_removal_only_deletes_the_owned_routes_and_rule(host, monkeypatch):
             "protocol": 242,
         },
     ]
+    rules[1].pop("protocol")
     routes = [{"table": 16801, "dst": "default", "metric": n, "protocol": 242} for n in (1, 32767)]
 
     def read(argv, **kwargs):
