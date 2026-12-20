@@ -677,6 +677,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 # a silent announce evict every demoted leg (#67).
                 tier=(None if body.get("tier") is None else int(body["tier"])),
                 isp_name=body.get("isp_name"),
+                relay_stats=body.get("relay_stats"),
                 lease_s=float(body.get("lease_s", 45)),
             )
         except (ValueError, TypeError, OverflowError) as exc:

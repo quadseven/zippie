@@ -75,32 +75,13 @@ ROUTER_POLL_TIMEOUT_S = 4.0
 STATUS_STALE_CYCLES = 3
 # A client that has not pushed in this long is reported stale rather than
 # dropped. Disappearing from the list would read as "not a problem".
-CLIENT_STALE_S = 120.0
-# ...but it is not remembered FOREVER, which is what it used to be (#85).
-#
-# STALE AND RETAINED ARE DIFFERENT IDEAS and the gap between them is the design.
-# Stale is a STATE the reader should see: a phone that went quiet an hour into a
-# drive is exactly what the fleet page exists to show. Retention is membership:
-# a phone that relayed once in April is not news, it is history, and it was a
-# permanent row on a page whose job is "what is carrying right now".
-#
-# 24 hours because the unit of use is a trip or a day - a phone that relayed
-# this morning is worth a row this evening; one from last week is not. Kept far
-# above CLIENT_STALE_S on purpose, and asserted to be: bringing them together
-# would turn every brief silence into a disappearance, which is the failure
-# CLIENT_STALE_S exists to prevent.
-#
-# Why this matters beyond tidiness: /api/nodes is polled every 5 s by every open
-# console and by the Companion app, and #43 was an entire issue about an
-# endpoint too large to fetch over the tailnet. Unbounded growth here is that
-# same failure arriving slowly. It was masked only by pod restarts clearing the
-# in-memory registry, which is an accident rather than a policy.
-CLIENT_RETAIN_S = 86400.0
+CLIENT_STALE_S = 30.0
 # A report name longer than this is refused, and so is a new name once this many
 # distinct clients are retained. Without both, one token holder could grow the
 # registry by name alone (#392). A household's phones number in single digits.
 CLIENT_NAME_MAX = 64
 CLIENT_MAX = 256
+CLIENT_LEG_MAX = 64
 # An unauthenticated request that makes the hub fetch from the router (/api/series,
 # or /api/status?live=1) is let through at most once per this many seconds, hub
 # wide. Each one spends the bond's data (a bare series is about 366 KB), and the
@@ -639,12 +620,141 @@ class SeriesCache:
         return flight.status_code, flight.snapshot, flight.error_body
 
 
+def _leg_name(path: dict) -> str:
+    name = path.get("name")
+    if isinstance(name, str) and name:
+        return name
+    link = path.get("link_id")
+    if isinstance(link, (int, str)):
+        return f"link-{link}"
+    return str(path.get("interface") or path.get("relay_endpoint") or "")
+
+
+class FleetHistory:
+    """Keep only display fields from old reports. Called under the registry lock."""
+
+    def __init__(self, config: dict):
+        self.last_seen = None
+        self.reason = None
+        self.legs = {}
+        for name in config.get("expected_legs", []):
+            self.legs[name] = {"name": name, "lastSeen": None}
+        # Private names pin a slot to one installation. Otherwise the first
+        # announcement with the matching model prefix fills it until restart.
+        pins = os.environ.get("HUB_RELAY_NAMES", "").split(",")
+        slots = config.get("relay_slots", [])
+        self.slots = []
+        for index, slot in enumerate(slots):
+            name = pins[index].strip() if index < len(pins) else ""
+            # Match the relay announcement grammar in zippie.dynamic.is_leg_name.
+            # A bad pin must never hide a static path or another relay slot.
+            if (
+                re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}[a-z0-9]", name)
+                and name not in self.legs
+                and (name == slot or name not in slots)
+            ):
+                self.legs[name] = {"name": name, "lastSeen": None}
+            else:
+                self.slots.append(slot)
+
+    def bind_relay(self, name: str):
+        """Replace one matching cold-start slot with the observed identity."""
+        if name in self.legs:
+            return
+        if name in self.slots:
+            self.slots.remove(name)
+            return
+        for slot in self.slots:
+            family = slot.split("-")[0]
+            if name == family or name.startswith(family + "-"):
+                self.slots.remove(slot)
+                return
+
+    def observe(self, status: dict, now: float, *, router: bool = True):
+        """Advance observation times only for paths in this report."""
+        self.last_seen = _iso(now)
+        self.reason = status.get("last_error") or status.get("reason")
+        for path in bond_legs(status):
+            name = _leg_name(path)
+            if path.get("relay_endpoint"):
+                self.bind_relay(name)
+            reason = (
+                path.get("withdraw_reason")
+                or path.get("last_error")
+                or path.get("reason")
+            )
+            self.legs[name] = {
+                "name": name,
+                "label": str(path.get("label") or name)[:128],
+                "lastSeen": self.last_seen,
+                "last_error": str(reason)[:512] if reason else None,
+            }
+        if router:
+            self._observe_withdrawals(status.get("withdrawn_legs"))
+
+    def _observe_withdrawals(self, withdrawn):
+        """A withdrawal supplies a reason without advancing lastSeen."""
+        if isinstance(withdrawn, dict):
+            withdrawn = [{"name": k, "reason": v} for k, v in withdrawn.items()]
+        if isinstance(withdrawn, list):
+            for entry in withdrawn:
+                if isinstance(entry, dict) and (name := _leg_name(entry)):
+                    self.bind_relay(name)
+                    record = self.legs.setdefault(
+                        name, {"name": name, "lastSeen": None}
+                    )
+                    if isinstance(entry.get("reason"), str):
+                        record["last_error"] = entry["reason"]
+
+    def _down_reason(self, node: dict) -> str:
+        if node["configError"]:
+            return node["configError"]
+        if self.reason:
+            return self.reason
+        if node["kind"] == "client":
+            return "stopped reporting"
+        return "agent stopped" if node["reachable"] else "not answering"
+
+    def complete(self, node: dict) -> dict:
+        """Keep the node's poll age separate from successful observations."""
+        node["lastSeen"] = self.last_seen
+        node["state"] = "down" if node["unreachable"] else "reporting"
+        node["reason"] = self._down_reason(node) if node["unreachable"] else None
+        node["legs"] = [dict(p, lastSeen=self.last_seen) for p in node["legs"]]
+        present = {_leg_name(p) for p in node["legs"]}
+        records = {slot: {"name": slot, "lastSeen": None} for slot in self.slots}
+        records.update(self.legs)
+        for name, record in records.items():
+            if name in present:
+                continue
+            # A failed poll describes the node, not a leg it has never reported.
+            fallback = (
+                "awaiting first report"
+                if record["lastSeen"] is None
+                else node["reason"] or "absent from report"
+            )
+            node["legs"].append(
+                {
+                    **record,
+                    "state": "down",
+                    "missing": True,
+                    "in_bond": False,
+                    "effective_weight": 0,
+                    "last_error": record.get("last_error") or fallback,
+                }
+            )
+        return node
+
+
 class Registry:
     """Every node the hub knows about, and when it last spoke."""
 
     def __init__(self, routers: list[dict]) -> None:
         self._lock = threading.Lock()
         self._routers = {r["name"]: r for r in routers}
+        self._history = {
+            ("router", name): FleetHistory(cfg) for name, cfg in self._routers.items()
+        }
         self._router_state: dict[str, dict] = {}
         self._clients: dict[str, dict] = {}
         self._live_at = float("-inf")
@@ -680,9 +790,12 @@ class Registry:
         if reachable is None:
             reachable = status is not None
         with self._lock:
+            now = time.time()
+            if status is not None and name in self._routers:
+                self._history["router", name].observe(status, now)
             self._router_state[name] = {
                 "status": status,
-                "at": time.time(),
+                "at": now,
                 "reachable": reachable,
                 "config_error": config_error,
             }
@@ -720,53 +833,47 @@ class Registry:
         )
 
     def note_client(self, name: str, payload: dict) -> bool:
-        """Record a report. False when a new name would exceed CLIENT_MAX."""
+        """Record a report. False when client or leg capacity would be exceeded."""
         now = time.time()
         with self._lock:
             if name not in self._clients and len(self._clients) >= CLIENT_MAX:
-                self._evict_forgotten_clients(now)
-                if len(self._clients) >= CLIENT_MAX:
-                    return False
-            self._clients[name] = {"status": payload, "at": now}
+                return False
+            history = self._history.get(("client", name)) or FleetHistory({})
+            # An authenticated client can rotate names across many small
+            # reports. Bound retained identities as well as each HTTP body.
+            names = {_leg_name(path) for path in bond_legs(payload)}
+            if (
+                any(len(n) > 128 for n in names)
+                or len(names | history.legs.keys()) > CLIENT_LEG_MAX
+            ):
+                return False
+            history.observe(payload, now, router=False)
+            self._history["client", name] = history
+            self._clients[name] = {
+                "status": payload,
+                "at": now,
+                "label": payload.get("label") or name,
+            }
             return True
 
-    def _evict_forgotten_clients(self, now: float) -> None:
-        """Drop clients nobody has heard from in CLIENT_RETAIN_S. Lock held.
-
-        Done on the READ path rather than in the poller so the response can
-        never contain an entry the policy says is gone, whatever the poller is
-        doing. The set is small enough - a household's phones - that walking it
-        per request costs nothing worth measuring.
-
-        Routers are untouched: they come from config, and omitting a dead one
-        would make it look like a router nobody added.
-        """
-        gone = [
-            name
-            for name, seen in self._clients.items()
-            if now - seen["at"] > CLIENT_RETAIN_S
-        ]
-        for name in gone:
-            log.info(
-                "forgetting client %s, silent for over %.0f h",
-                name,
-                CLIENT_RETAIN_S / 3600,
-            )
-            del self._clients[name]
-
     def snapshot(self) -> list[dict]:
-        now = time.time()
-        out: list[dict] = []
+        out = []
         with self._lock:
-            self._evict_forgotten_clients(now)
+            now = time.time()
             for name, cfg in self._routers.items():
-                seen = self._router_state.get(name)
-                out.append(
-                    self._node(name, cfg.get("label") or name, "router", seen, now)
+                node = self._node(
+                    name,
+                    cfg.get("label") or name,
+                    "router",
+                    self._router_state.get(name),
+                    now,
                 )
+                out.append(self._history["router", name].complete(node))
             for name, seen in self._clients.items():
-                label = (seen.get("status") or {}).get("label") or name
-                out.append(self._node(name, label, "client", seen, now))
+                if now - seen["at"] > CLIENT_STALE_S:
+                    seen["status"] = None
+                node = self._node(name, seen["label"], "client", seen, now)
+                out.append(self._history["client", name].complete(node))
         return out
 
     @staticmethod

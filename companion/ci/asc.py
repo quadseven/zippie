@@ -52,10 +52,53 @@ def _headers() -> dict:
     return {"Authorization": f"Bearer {_token()}", "Content-Type": "application/json"}
 
 
+def _request(method: str, path: str, **kwargs) -> requests.Response:
+    headers = _headers()
+    response = requests.request(
+        method, BASE + path, headers=headers, timeout=60, **kwargs
+    )
+    if 200 <= response.status_code < 300:
+        return response
+
+    # The server can echo credentials even in response fields. Redact before
+    # truncating so a token at the preview boundary cannot be partially logged.
+    authorization = headers["Authorization"]
+    credentials = [
+        authorization,
+        authorization.removeprefix("Bearer "),
+        os.environ.get("ASC_KEY_ID", "").strip(),
+        os.environ.get("ASC_ISSUER_ID", "").strip(),
+        *os.environ.get("ASC_KEY_P8", "").splitlines(),
+    ]
+
+    def redact(value: str) -> str:
+        for credential in credentials:
+            if credential.strip():
+                value = value.replace(credential.strip(), "[redacted]")
+        return r"\n".join(value.splitlines())
+
+    message = redact(f"App Store Connect HTTP {response.status_code} {method} {path}")
+    print(message, file=sys.stderr)
+    try:
+        payload = response.json()
+    except requests.exceptions.JSONDecodeError:
+        print(f"  body={redact(response.text)[:500]}", file=sys.stderr)
+    else:
+        errors = payload.get("errors") if isinstance(payload, dict) else None
+        if isinstance(errors, list):
+            for error in errors:
+                if isinstance(error, dict):
+                    fields = (
+                        f"{key}={error.get(key, '')}"
+                        for key in ("code", "title", "detail")
+                    )
+                    print(f"  {redact(' '.join(fields))}", file=sys.stderr)
+
+    raise requests.HTTPError(message, response=response)
+
+
 def _get(path: str, **params) -> dict:
-    r = requests.get(BASE + path, headers=_headers(), params=params, timeout=60)
-    r.raise_for_status()
-    return r.json()
+    return _request("GET", path, params=params).json()
 
 
 def next_build_number() -> int:
@@ -123,37 +166,27 @@ def distribute(version: str, timeout_s: int = 1800) -> None:
         )
         return
 
-    r = requests.post(
-        BASE + f"/v1/betaGroups/{GROUP_ID}/relationships/builds",
-        headers=_headers(),
-        json={"data": [{"type": "builds", "id": build_id}]},
-        timeout=60,
-    )
-    if r.status_code in (200, 201, 204):
-        # Verified, not assumed. A 204 says the relationship was created, which
-        # is NOT the same as the build being released - a build missing its
-        # export-compliance declaration accepts the group assignment and still
-        # reaches nobody.
-        _require_distributed(build_id, version)
-        return
-    # A 422 "Cannot add internal group to a build" IS success for an all-builds
-    # internal group (hasAccessToAllBuilds=true): the VALID build auto-distributes
-    # to internal testers and cannot be explicitly group-assigned. The
-    # `internalBuildState` flip to IN_BETA_TESTING lags VALID by ~a minute, so do
-    # NOT require it to have flipped already -- the specific 422 is itself the
-    # auto-distribution signal (this is exactly why build 113 false-failed).
-    if r.status_code == 422 and (
-        "internal group" in r.text.lower() or internal_state() == "IN_BETA_TESTING"
-    ):
-        # NOT trusted on the strength of the message alone. A 422 whose text
-        # merely MENTIONS an internal group was read as success and printed a
-        # cheerful line while the build reached nobody: zippie build 4 was being
-        # POSTed to a MACCHINA group (ASC_BETA_GROUP_ID unset, see the workflow),
-        # so of course it was refused. The step went green and the build sat
-        # undistributed. Confirm reality instead of parsing the excuse.
-        _require_distributed(build_id, version)
-        return
-    sys.exit(f"add-to-group failed: {r.status_code} {r.text[:300]}")
+    try:
+        _request(
+            "POST",
+            f"/v1/betaGroups/{GROUP_ID}/relationships/builds",
+            json={"data": [{"type": "builds", "id": build_id}]},
+        )
+    except requests.HTTPError as error:
+        # The all-builds group can refuse assignment while auto-distribution
+        # is still processing. Verify the live state after a matching 422.
+        response = error.response
+        if response is None or response.status_code != 422:
+            raise
+        if (
+            "internal group" not in response.text.lower()
+            and internal_state() != "IN_BETA_TESTING"
+        ):
+            raise
+
+    # A successful assignment also needs verification. Export compliance can
+    # still prevent a build from reaching testers after Apple accepts it.
+    _require_distributed(build_id, version)
 
 
 def _require_distributed(build_id: str, version: str) -> None:
@@ -312,9 +345,9 @@ def set_notes(version: str) -> None:
         None,
     )
     if loc_id:
-        r = requests.patch(
-            BASE + f"/v1/betaBuildLocalizations/{loc_id}",
-            headers=_headers(),
+        _request(
+            "PATCH",
+            f"/v1/betaBuildLocalizations/{loc_id}",
             json={
                 "data": {
                     "type": "betaBuildLocalizations",
@@ -322,12 +355,11 @@ def set_notes(version: str) -> None:
                     "attributes": {"whatsNew": notes},
                 }
             },
-            timeout=60,
         )
     else:
-        r = requests.post(
-            BASE + "/v1/betaBuildLocalizations",
-            headers=_headers(),
+        _request(
+            "POST",
+            "/v1/betaBuildLocalizations",
             json={
                 "data": {
                     "type": "betaBuildLocalizations",
@@ -337,12 +369,8 @@ def set_notes(version: str) -> None:
                     },
                 }
             },
-            timeout=60,
         )
-    if r.status_code in (200, 201):
-        print(f"set-notes: wrote {len(notes)} chars to build {version}", flush=True)
-        return
-    sys.exit(f"set-notes failed: {r.status_code} {r.text[:300]}")
+    print(f"set-notes: wrote {len(notes)} chars to build {version}", flush=True)
 
 
 def main() -> None:

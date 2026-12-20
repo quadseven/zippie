@@ -70,7 +70,8 @@ public actor LegAnnouncer {
     /// is known. It is optional on the wire and display-only on the router. It
     /// is passed in rather than looked up here, so an announcement never waits
     /// on DNS: the caller hands over whatever is cached at that moment.
-    public func announce(_ config: Config, address: String?, ispName: String? = nil) async -> Outcome {
+    public func announce(_ config: Config, address: String?, ispName: String? = nil,
+                         stats: CellularRelay.Stats? = nil) async -> Outcome {
         guard config.isUsable else { return .refused("announcer is not configured") }
         guard let address, !address.isEmpty else {
             // NOT AN ERROR. Off a local network there is no address the router
@@ -90,6 +91,7 @@ public actor LegAnnouncer {
         if let name = IspDns.normalizedName(ispName) {
             body["isp_name"] = name
         }
+        body["relay_stats"] = stats?.relayFields
         return await post("/api/legs/announce", body, config)
     }
 
@@ -142,12 +144,14 @@ public actor LegAnnouncer {
     /// the 15 second cadence. `IspResolver.name()` is exactly that.
     public func start(_ config: Config, address: @escaping @Sendable () -> String?,
                       ispName: @escaping @Sendable () -> String? = { nil },
+                      stats: @escaping @Sendable () async -> CellularRelay.Stats? = { nil },
                       report: (@Sendable (Outcome) -> Void)? = nil) {
         renewTask?.cancel()
         renewTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                let outcome = await self.announce(config, address: address(), ispName: ispName())
+                let outcome = await self.announce(config, address: address(), ispName: ispName(),
+                                                  stats: await stats())
                 report?(outcome)
                 try? await Task.sleep(nanoseconds: UInt64(Self.renewInterval * 1_000_000_000))
             }

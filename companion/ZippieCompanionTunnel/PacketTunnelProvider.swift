@@ -233,17 +233,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     await reporter.record(initialStats)
                     await reporter.flush()
 
-                    // ANNOUNCE ONLY ONCE THE RELAY IS ACTUALLY LISTENING. The
-                    // router dials the port we are about to name, and naming it
-                    // before the listener binds invites a leg that is dialled
-                    // and answers nothing - the exact phantom announcing exists
-                    // to remove.
+                    // Listener readiness is asynchronous. Include its current
+                    // state with each lease, even while waiting or failed.
                     if let announce = config.announceConfig {
                         let resolver = self.ispResolver
                         resolver.start()
                         await self.announcer.start(announce,
                                                    address: { LocalAddress.wifiIPv4() },
                                                    ispName: { resolver.name() },
+                                                   stats: { await relay.currentStats() },
                                                    report: { outcome in
                             switch outcome {
                             case let .announced(lease):
