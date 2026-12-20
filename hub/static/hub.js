@@ -7,6 +7,21 @@
 
 const STALE_AFTER_MS = 30_000;
 
+// A LEG THAT HAS STOPPED ANSWERING IS NEWS, even when the node still carries.
+//
+// On 2026-12-20 the page read "All quiet" for two hours while a phone leg had
+// not answered a single probe, because the headline counted only nodes and a
+// router with one dead leg still carries on the others. The reader looking at
+// the page was the operator, travelling on that router, and the one thing he
+// wanted to know was the thing the headline left out.
+//
+// Two minutes, not the first missed probe: a wireless leg drops a reply or two
+// routinely, and naming that in the headline is the crying-wolf failure the
+// degraded rule below exists to avoid. The router publishes how long a leg has
+// gone without a reply (`no_reply_elapsed_s`); the page reads that number and
+// never parses the router's error sentence.
+const SILENT_AFTER_S = 120;
+
 // WHICH NODES THE READER HAS OPENED, kept OUTSIDE the DOM on purpose.
 //
 // render() reconciles rows in place keyed on node.name so existing <details>
@@ -78,11 +93,43 @@ const NEEDS_ATTENTION = 3;
 
 function node_bad(n) { return worry(n) < NEEDS_ATTENTION; }
 
+/** Seconds a leg has gone without a reply, or null while it is answering. */
+function legSilentS(leg) {
+  const s = leg && leg.no_reply_elapsed_s;
+  return typeof s === 'number' && Number.isFinite(s) && s >= SILENT_AFTER_S ? s : null;
+}
+
+/** "2 h 8 min", "14 min", "95 s": a person's duration, not a probe count. */
+function duration(s) {
+  if (s < 90) return `${Math.round(s)} s`;
+  const m = Math.round(s / 60);
+  if (m < 90) return `${m} min`;
+  const h = Math.floor(m / 60);
+  const rest = m % 60;
+  return rest ? `${h} h ${rest} min` : `${h} h`;
+}
+
+/** Every silent leg in the fleet, longest silence first. */
+function silentLegs(nodes) {
+  const out = [];
+  for (const node of nodes) {
+    for (const leg of node.legs || []) {
+      const s = legSilentS(leg);
+      if (s != null) out.push({ node, leg, s });
+    }
+  }
+  return out.sort((a, b) => b.s - a.s);
+}
+
 function stateWord(node) {
   // #17: a bad hub config and a genuinely dead router used to read as the
   // identical "not answering" banner. This is a claim about THE HUB, not the
   // router, so it gets its own word rather than borrowing the router's.
   if (node.configError) return 'hub misconfigured';
+  // SOMETHING ANSWERED, the agent did not. The router is on the network and
+  // its agent is stopped: parked at home, or put in safe mode on purpose.
+  // "Not answering" said the router was gone when it was sitting right there.
+  if (node.unreachable && node.reachable) return 'agent stopped';
   if (node.unreachable) return 'not answering';
   if (node.staleMs > STALE_AFTER_MS) return 'stopped reporting';
   if (node.carrying === 0) return 'carrying nothing';
@@ -93,6 +140,9 @@ function stateWord(node) {
 /** A leg's tick class. Weight alone is NOT membership - a tier-gated leg keeps
  *  whatever weight it last had and carries nothing. */
 function legClass(leg) {
+  // A silent leg is drawn as down: dashed reads as "idle by choice", and a leg
+  // that has not answered for minutes did not choose anything.
+  if (legSilentS(leg) != null) return 'down';
   const carrying = (leg.effective_weight || 0) > 0 && (leg.in_bond !== false);
   if (carrying) return leg.state === 'degraded' ? 'degraded' : 'carrying';
   if (leg.state === 'down') return 'down';
@@ -111,18 +161,52 @@ function render(nodes) {
   const ordered = [...nodes].sort((a, b) => worry(a) - worry(b) || a.name.localeCompare(b.name));
   const needing = ordered.filter((n) => worry(n) < NEEDS_ATTENTION).length;
 
-  const headlineText = needing === 0 ? 'All quiet' : `${needing} needing attention`;
+  const silent = silentLegs(ordered);
+  const legName = (x) => x.leg.label || x.leg.name;
+
+  // A node that cannot be seen outranks a leg that cannot be heard. Below
+  // that, a silent leg is named in the headline, by name and for how long:
+  // "All quiet" over a leg that has not answered for two hours is the page
+  // telling the reader the one thing that is not true.
+  let headlineText;
+  let stateKey;
+  if (needing > 0) {
+    headlineText = `${needing} needing attention`;
+    stateKey = `needing:${needing}`;
+  } else if (silent.length === 1) {
+    headlineText = `${legName(silent[0])} silent for ${duration(silent[0].s)}`;
+    stateKey = `silent:${silent[0].node.name}/${silent[0].leg.name}`;
+  } else if (silent.length > 1) {
+    headlineText = `${silent.length} legs silent`;
+    stateKey = `silent:${silent.map((x) => `${x.node.name}/${x.leg.name}`).join(',')}`;
+  } else {
+    headlineText = 'All quiet';
+    stateKey = 'quiet';
+  }
   document.getElementById('headline').textContent = headlineText;
-  const stateKey = needing === 0 ? 'quiet' : `needing:${needing}`;
+  // The key names WHICH legs are silent, never for how long: the duration
+  // changes on every poll, and re-announcing it every five seconds would turn
+  // a screen reader into a ticking clock.
   announceStatus(stateKey, headlineText, 'polite');
-  const degraded = ordered.filter((n) => !node_bad(n) && n.degraded).length;
-  document.getElementById('subhead').textContent =
-    needing > 0
-      ? 'Sorted by how much attention each one needs.'
-      : degraded > 0
-        ? `${ordered.length} node${ordered.length === 1 ? '' : 's'} carrying. `
-          + `${degraded} holding on, which is normal for a wireless uplink.`
-        : `${ordered.length} node${ordered.length === 1 ? '' : 's'} carrying.`;
+
+  const carryingNodes = ordered.filter((n) => !node_bad(n)).length;
+  const nodesWord = `${carryingNodes} node${carryingNodes === 1 ? '' : 's'} carrying`;
+  let subhead;
+  if (needing > 0) {
+    subhead = 'Sorted by how much attention each one needs.';
+  } else if (silent.length === 1) {
+    subhead = `${nodesWord} on its other legs. The router keeps sending to `
+      + `${legName(silent[0])} and nothing comes back.`;
+  } else if (silent.length > 1) {
+    subhead = `${nodesWord} on the other legs. Not answering: `
+      + `${silent.map((x) => `${legName(x)} (${duration(x.s)})`).join(', ')}.`;
+  } else {
+    const degraded = ordered.filter((n) => !node_bad(n) && n.degraded).length;
+    subhead = degraded > 0
+      ? `${nodesWord}. ${degraded} holding on, which is normal for a wireless uplink.`
+      : `${nodesWord}.`;
+  }
+  document.getElementById('subhead').textContent = subhead;
 
   // Forget nodes that have left the fleet, or the set grows forever on a box
   // that has been up for months and has seen phones come and go.
@@ -310,16 +394,45 @@ function legRow(leg) {
   const neverAnswered = !!leg.relay_endpoint
     && (leg.link_rx_bytes ?? leg.rx_bytes ?? 0) === 0
     && leg.rtt_ms == null;
+  // SILENCE FIRST, because it is the most specific thing the router knows: it
+  // has been sending to this leg and counting the seconds. A leg that is
+  // silent also has no round trip, and "not connected" beside the router's
+  // own "not answering" was two names for one fact.
+  //
+  // STANDBY IS A CHOICE, NOT A FAULT. A leg held out for latency, or placed
+  // on a later tier, is the bond deciding not to use it while something
+  // better carries. "Not in the bond" read as a failure on a leg that was
+  // passing traffic at 0% loss.
+  const silentS = legSilentS(leg);
+  const tier = typeof leg.tier === 'number' ? leg.tier : 1;
   row.querySelector('.word').textContent =
-    carrying ? (leg.state === 'degraded' ? 'carrying, degraded' : 'carrying')
+    silentS != null ? `silent for ${duration(silentS)}`
+    : carrying ? (leg.state === 'degraded' ? 'carrying, degraded' : 'carrying')
     : neverAnswered ? 'not connected'
+    : leg.shed_for_latency ? 'standby, slower than the others'
+    : leg.in_bond === false && tier > 1 ? 'standby, used if the others fail'
     : leg.in_bond === false ? 'not in the bond'
     : leg.state === 'down' ? 'down' : 'up, not carrying';
   // ABSENT, not a dash. An unmeasured round trip is not a zero.
   row.querySelector('.age').textContent =
     leg.rtt_ms == null ? '' : `${Math.round(leg.rtt_ms)} ms`;
-  if (leg.last_error) {
-    const n = document.createElement('p');
+  const n = document.createElement('p');
+  if (silentS != null) {
+    // The router's own sentence counts probes and checks ("6060 probes;
+    // still waiting, not dropped (3/8)"). That is for the router's log; the
+    // reader needs what it means.
+    n.className = 'note bad';
+    // The phone sentence only where it is true: a relay leg's phone drops
+    // what it cannot send upstream without saying so (RelayService pumpUp),
+    // so silence there is the phone's mobile side, not the Wi-Fi to it.
+    n.textContent = `No reply for ${duration(silentS)}. The router is still `
+      + 'trying and has not dropped the leg.'
+      + (leg.relay_endpoint
+        ? ' The phone is on the router\'s Wi-Fi but nothing gets through its '
+          + 'mobile data: no signal, data off, or its relay allowance used up.'
+        : '');
+    row.append(n);
+  } else if (leg.last_error) {
     n.className = 'note' + (leg.in_bond === false ? '' : ' bad');
     n.textContent = leg.last_error;
     row.append(n);
