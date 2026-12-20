@@ -148,7 +148,7 @@ final class DiagnosticsTests: XCTestCase {
 
     func testEachFailureKindSaysSomethingDifferent() {
         let kinds: [DiagnosticFailure] = [
-            .noResolverOffered, .nameNotResolved("mdm.ts.example-home.invalid"),
+            .noResolverOffered, .nameNotResolved("mdm.invalid"),
             .timedOut(seconds: 12), .tls("bad cert"), .http(status: 401),
             .refused(reason: "nope"), .noRoute,
         ]

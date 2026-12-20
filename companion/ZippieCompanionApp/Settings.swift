@@ -40,7 +40,7 @@ enum Settings {
                     RelayConfiguration.Key.listenPort,
                     RelayConfiguration.Key.routerSSIDs,
                     RelayConfiguration.Key.routerSSID,
-                    "consoleURL"] where shared.object(forKey: key) == nil {
+                    "consoleURL", "consoleLANHost"] where shared.object(forKey: key) == nil {
             if let value = legacy.object(forKey: key) { shared.set(value, forKey: key) }
         }
     }
@@ -57,61 +57,16 @@ enum Settings {
         get { store.object(forKey: RelayConfiguration.Key.listenPort) as? Int ?? Int(RelayConfiguration.fallback.listenPort) }
         set { store.set(newValue, forKey: RelayConfiguration.Key.listenPort) }
     }
-    /// The console over the tailnet: the ONLY off-LAN path to the router.
-    ///
-    /// DECIDED (#154): off the router's LAN this app requires the tailnet. The
-    /// name resolves publicly to a CGNAT tailnet address that only Tailscale
-    /// routes, so a phone without it gets a timeout rather than an error.
-    /// `BondModel` checks this phone's own tailnet address when every address
-    /// fails and says "not on the tailnet" instead of "not answering". A public
-    /// console endpoint was rejected because it adds an authenticated public
-    /// surface to a device that has none; routing console traffic through the
-    /// relay's home transport remains a candidate for later.
-    static var consoleURL: String {
-        get { store.string(forKey: "consoleURL") ?? "https://zippie.ts.example-home.invalid/api/status" }
-        set { store.set(newValue, forKey: "consoleURL") }
-    }
-
-    /// The router's console on its own LAN.
-    ///
-    /// CONFIGURATION, NOT INFERENCE. The phone could guess the router's address
-    /// from its own (take the wifi IP, replace the last octet with .1) and that
-    /// guess would be right on this network and wrong on a hotel's. A wrong
-    /// guess here means polling a stranger's device, so the address is stated
-    /// rather than derived.
+    static let console = ConsoleSettings(store: store)
+    typealias ConsoleCandidate = ConsoleSettings.Candidate
+    static var consoleCandidates: [ConsoleCandidate] { console.candidates }
     static var consoleLANHost: String {
-        get { store.string(forKey: "consoleLANHost") ?? "10.20.0.1:8787" }
-        set { store.set(newValue, forKey: "consoleLANHost") }
+        get { console.lanHost }
+        set { console.lanHost = newValue }
     }
-
-    /// Where to look for the console, best-first.
-    ///
-    /// BOTH ADDRESSES ARE NEEDED, and neither is a fallback for the other.
-    /// iOS runs one packet-tunnel provider at a time, so whenever this app's
-    /// tunnel is up Tailscale's is down and the tailnet name cannot resolve -
-    /// on the router's own wifi the LAN address is the only one that answers.
-    /// Away from it, only the tailnet name does. The caller RACES them rather
-    /// than trying them in order, so neither one's timeout delays the other.
-    /// A console address and whether reaching it proves we are ON the router's
-    /// network. The flag is not decoration: it is the entire basis for choosing
-    /// contribute over client mode (`RouterProximity`), because the tailnet
-    /// address answers from anywhere on earth.
-    struct ConsoleCandidate {
-        let url: String
-        let isLocal: Bool
-    }
-
-    static var consoleCandidates: [ConsoleCandidate] {
-        var out: [ConsoleCandidate] = []
-        let lan = consoleLANHost.trimmingCharacters(in: .whitespaces)
-        if !lan.isEmpty {
-            out.append(.init(url: "http://\(lan)/api/status", isLocal: true))
-        }
-        let configured = consoleURL.trimmingCharacters(in: .whitespaces)
-        if !configured.isEmpty, !out.contains(where: { $0.url == configured }) {
-            out.append(.init(url: configured, isLocal: false))
-        }
-        return out
+    static var consoleURL: String {
+        get { console.remoteURL }
+        set { console.remoteURL = newValue }
     }
 
     /// The three relay values as one object, which is the form both the tunnel

@@ -31,8 +31,7 @@ import android.content.SharedPreferences
  * That means the mirror is only ever as fresh as the last time the app was
  * opened. Stated plainly rather than left implicit: it is the one soft edge
  * in an otherwise hard boundary, and it is why [read] falls back to
- * RelayConfiguration's own field defaults - this deployment's real router and
- * home addresses, not placeholders - when nothing has been synced yet.
+ * empty endpoints when nothing has been synced yet.
  */
 object BootConfigStore {
     private const val STORE_NAME = "zippie_boot"
@@ -72,6 +71,7 @@ object BootConfigStore {
         val listenPort: Int,
         val budget: DataBudget,
         val ledgerRaw: String?,
+        val consoleSpkiSha256: String = "",
     ) {
         /**
          * Mirrors RelayConfiguration.consoleCandidates exactly, by running
@@ -156,6 +156,7 @@ object BootConfigStore {
         val editor = store(context).edit()
             .putString(KEY_CONSOLE_LAN, config.consoleLanHost)
             .putString(KEY_CONSOLE_URL, config.consoleUrl)
+            .putString(ManagedConfig.KEY_CONSOLE_PIN, config.consoleSpkiSha256)
             .putInt(KEY_LISTEN_PORT, config.listenPort)
             .putLong(KEY_DAILY_BUDGET, config.dailyBudgetBytes)
             .putLong(KEY_MONTHLY_BUDGET, config.monthlyBudgetBytes)
@@ -194,6 +195,7 @@ object BootConfigStore {
                 dailyBytes = prefs.getLong(KEY_DAILY_BUDGET, defaults.dailyBudgetBytes),
                 monthlyBytes = prefs.getLong(KEY_MONTHLY_BUDGET, defaults.monthlyBudgetBytes),
             ),
+            consoleSpkiSha256 = prefs.getString(ManagedConfig.KEY_CONSOLE_PIN, null).orEmpty(),
             ledgerRaw = prefs.getString(KEY_LEDGER_MIRROR, null),
         )
     }

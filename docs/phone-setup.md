@@ -37,6 +37,8 @@ Instead, find the travel router's LAN bridge IP (on OpenWrt this is `br-lan`):
 ssh root@<router-lan-ip> 'uci get network.lan.ipaddr || ip -4 addr show br-lan'
 ```
 
+Both apps require the HTTPS listener. The example assumes an existing certificate and key, with a certificate valid for the router LAN IP. Confirm the paths and HTTPS port before changing the configuration. The HTTP port remains separate for legacy clients.
+
 Edit `/etc/zippie/zippie.toml` on the router and set `dashboard_host` under
 `[agent]` to that LAN bridge IP (`<router-lan-ip>`):
 
@@ -44,6 +46,9 @@ Edit `/etc/zippie/zippie.toml` on the router and set `dashboard_host` under
 [agent]
 dashboard_host = "<router-lan-ip>"
 dashboard_port = 8787
+dashboard_tls_port = 8788
+dashboard_tls_cert = "/etc/zippie/tls/console.crt"
+dashboard_tls_key = "/etc/zippie/tls/console.key"
 ```
 
 `dashboard_host` **must** be under `[agent]`; a top-level `dashboard_host` key
@@ -87,7 +92,9 @@ ssh root@<router-lan-ip> 'cat /var/lib/zippie/console_token'
 ## 3. Configure the Companion app on your phone
 
 Join the travel router's LAN Wi-Fi AP (or attach via USB-C Ethernet) so the
-phone can reach `http://<router-lan-ip>:8787`.
+phone can reach `https://<router-lan-ip>:8788`.
+
+For a self-signed P-256 certificate, get the Base64 SHA-256 digest of the certificate’s SubjectPublicKeyInfo from the trusted deployment record. Enter it in **LAN SPKI pin** on iOS or provision `consoleSpkiSha256` through Android managed configuration alongside `consoleLanHost`. Without a pin the device must trust the certificate. Use the HTTPS port configured above. The optional tailnet setting (`consoleUrl` on Android) takes a full HTTPS status URL and uses platform trust.
 
 ### iOS
 
@@ -99,7 +106,7 @@ phone can reach `http://<router-lan-ip>:8787`.
    the **Token** field and tap **Store token**. The token is saved in the
    phone's Keychain (`On this phone: stored`) and is never displayed again.
 3. Switch to the **Relay** tab, set **Router console** (`consoleLANHost`) to
-   `<router-lan-ip>:8787` and tap **Save router console** (private IP literals
+   `<router-lan-ip>:8788` and tap **Save router console** (private IP literals
    or `localhost` with a valid port only), confirm the home host and ports are
    configured, and start the relay. The phone will begin announcing itself to
    the router every 15 seconds (45-second lease).
@@ -111,7 +118,7 @@ phone can reach `http://<router-lan-ip>:8787`.
 2. Switch to the **Relay** tab
    ([MainActivity.kt](../companion-android/app/src/main/java/app/zippie/companion/MainActivity.kt)).
 3. Under **Endpoint settings** in **This phone**, enter **Home host**, **Home
-   port**, and **Router console (host:port)** (`<router-lan-ip>:8787`, private
+   port**, and **Router console (host:port)** (`<router-lan-ip>:8788`, private
    IP literal or `localhost` only), then tap **Save endpoint settings**. (On
    MDM-managed handsets, fields controlled by `app_restrictions` show as
    **Controlled by MDM** and take precedence over local values.)
@@ -127,7 +134,7 @@ phone can reach `http://<router-lan-ip>:8787`.
 Check `/api/status` on the router LAN address (or run `zippie status` over SSH):
 
 ```bash
-curl -s http://<router-lan-ip>:8787/api/status
+curl --cacert console.crt -s https://<router-lan-ip>:8788/api/status
 ```
 
 Or on the router:

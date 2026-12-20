@@ -168,13 +168,4 @@ ignores both. Boot and announce diagnostics remain available in logcat.
 
 Fleet uses the same Android managed configuration mechanism as Headwind.
 
-**One thing managed configuration cannot reach**, and it is worth knowing before
-somebody loses an afternoon to it:
-`companion-android/app/src/main/res/xml/network_security_config.xml` compiles a
-literal router LAN IP as its cleartext exemption rather than a generic example
-address, and it is a compiled resource. Self-builders must update `<router-lan-ip>`
-in `companion-android/app/src/main/res/xml/network_security_config.xml` before
-building. Push a console at any other private address and the app stores it,
-displays it, and then cannot talk to it - failing with "Cleartext HTTP traffic
-not permitted", which reads like a console bug and is not. That is #156, and the
-clean fix is the console speaking HTTPS so the exemption disappears.
+Self-builders must update `consoleLanHost` to `<router-lan-ip>:<https-port>` in managed configuration or Relay. The app enforces HTTPS in `companion-android/app/src/main/res/xml/network_security_config.xml` without address exceptions. Provision `consoleSpkiSha256` for a self-signed LAN console and use `consoleUrl` for the remote HTTPS status URL.

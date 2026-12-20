@@ -5,7 +5,7 @@ import XCTest
 /// that can silently not happen.
 final class LegAnnouncerTests: XCTestCase {
 
-    private func config(host: String = "10.99.0.1:8787",
+    private func config(host: String = "192.0.2.7:8787",
                         token: String = "tok",
                         port: UInt16 = 51999) -> LegAnnouncer.Config {
         .init(consoleHost: host, token: token, name: "operator-iphone",
@@ -17,6 +17,29 @@ final class LegAnnouncerTests: XCTestCase {
         cfg.protocolClasses = [StubProtocol.self]
         StubProtocol.handler = handler
         return LegAnnouncer(session: URLSession(configuration: cfg))
+    }
+
+    func testStatusClientUsesSavedLANEndpoint() async throws {
+        let name = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { store.removePersistentDomain(forName: name) }
+        let settings = ConsoleSettings(store: store)
+        settings.lanHost = "10.99.42.17:9443" // leak-guard-allow: synthetic private endpoint for LAN validation
+        let saved = ConsoleSettings(store: store)
+        let endpoint = try XCTUnwrap(saved.candidates.first.flatMap { URL(string: $0.url) })
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer {
+            session.invalidateAndCancel()
+            StubProtocol.handler = nil
+        }
+        StubProtocol.handler = { request in
+            XCTAssertEqual(request.url?.absoluteString, "https://10.99.42.17:9443/api/status") // leak-guard-allow: synthetic private endpoint for LAN validation
+            return (200, Data("{}".utf8))
+        }
+        let result = await BondStatusClient.fetch(url: endpoint, session: session)
+        _ = try result.get()
     }
 
     /// NO ADDRESS IS NOT AN ERROR, and it must not announce a wrong one. Off a
@@ -32,6 +55,7 @@ final class LegAnnouncerTests: XCTestCase {
     func testAnAnnouncementCarriesEverythingTheRouterNeeds() async throws {
         var seen: [String: Any] = [:]
         let a = announcer { req in
+            XCTAssertEqual(req.url?.absoluteString, "https://192.0.2.7:8787/api/legs/announce")
             if let b = req.httpBodyData,
                let o = try? JSONSerialization.jsonObject(with: b) as? [String: Any] { seen = o }
             return (200, Data(#"{"lease_s":45}"#.utf8))

@@ -110,9 +110,9 @@ class NearbyListTest {
         assertEquals(2, requests.size)
         val (read, write) = requests
         assertEquals("GET", read.requestMethod)
-        assertEquals("http://router.invalid:8787/api/discovery/roster", read.url.toString())
+        assertEquals("https://router.invalid:8787/api/discovery/roster", read.url.toString())
         assertEquals("PUT", write.requestMethod)
-        assertEquals("http://router.invalid:8787/api/legs/peer-1", write.url.toString())
+        assertEquals("https://router.invalid:8787/api/legs/peer-1", write.url.toString())
         requests.forEach { assertEquals("Bearer test-token", it.getRequestProperty("Authorization")) }
         val body = JSONObject(write.sent.toString("UTF-8"))
         assertEquals(2, body.length())

@@ -207,7 +207,7 @@ class ManagedConfigTest {
             val out = ManagedConfig.merge(stored, mapOf(ManagedConfig.KEY_CONSOLE_LAN_HOST to bad))
             assertEquals(
                 "$bad must be refused - accepting it posts the router write token in " +
-                    "cleartext to a host the operator does not control",
+                    "a request to a host the operator does not control",
                 stored.consoleLanHost, out.consoleLanHost,
             )
         }

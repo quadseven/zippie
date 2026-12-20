@@ -314,13 +314,14 @@ final class TunnelProfileTests: XCTestCase {
 
     func testTheProbeURLIsBuiltFromTheConfiguredConsole() {
         XCTAssertEqual(TunnelProfile.consoleProbeURL("192.0.2.7:8787")?.absoluteString,
-                       "http://192.0.2.7:8787/api/status")
+                       "https://192.0.2.7:8787/api/status")
         XCTAssertEqual(TunnelProfile.consoleProbeURL("  192.0.2.7:8787  ")?.absoluteString,
-                       "http://192.0.2.7:8787/api/status",
+                       "https://192.0.2.7:8787/api/status",
                        "a stray space in a settings field is not a missing console")
-        XCTAssertEqual(TunnelProfile.consoleProbeURL("http://192.0.2.7:8787")?.absoluteString,
-                       "http://192.0.2.7:8787/api/status",
+        XCTAssertEqual(TunnelProfile.consoleProbeURL("https://192.0.2.7:8787")?.absoluteString,
+                       "https://192.0.2.7:8787/api/status",
                        "a scheme the operator typed is honoured, not doubled")
+        XCTAssertNil(TunnelProfile.consoleProbeURL("http://192.0.2.7:8787"))
         XCTAssertNil(TunnelProfile.consoleProbeURL(""))
         XCTAssertNil(TunnelProfile.consoleProbeURL("   "))
     }

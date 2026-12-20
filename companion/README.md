@@ -10,6 +10,12 @@ If you only need a cellular phone leg right away without installing or building
 an iOS app, connect your phone to the travel router via Wi-Fi hotspot or USB
 tethering (`RNDIS/NCM`) using [travel/gl-mt3000/README.md](../travel/gl-mt3000/README.md).
 
+## Console setup
+
+A fresh install waits for configuration. In Relay, enter the private LAN address and HTTPS port. For a self-signed P-256 listener, also enter its Base64 SHA-256 SPKI pin. The optional tailnet field accepts the full HTTPS status URL.
+
+On devices with camera scanning support, **Scan router QR code** fills the form from a version 1 JSON object with `consoleLanHost`, `consoleSpkiSha256`, `homeHost`, numeric `homePort` and `listenPort`, and optional `consoleUrl`. Use a trusted setup code. Review the fields before saving. Starting the relay saves the home settings. Store the write token separately in Diagnostics.
+
 ## Building and installing from source
 
 Operator TestFlight builds are private. External users build and install the

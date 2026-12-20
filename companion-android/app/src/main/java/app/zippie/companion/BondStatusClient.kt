@@ -46,9 +46,7 @@ sealed class ConsoleResult {
 
     /**
      * The message is shown to the operator verbatim. It is often the only clue
-     * available - "Cleartext HTTP traffic to 10.20.0.1 not permitted" names a
-     * network-security-config mistake that no generic "could not connect" ever
-     * would.
+     * available when a connection fails.
      */
     data class Failed(val message: String) : ConsoleResult()
 }
@@ -132,6 +130,7 @@ object BondStatusClient {
                 URL(url).openConnection() as HttpURLConnection
             }
             opened.apply {
+                instanceFollowRedirects = false
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
