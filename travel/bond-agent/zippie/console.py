@@ -395,6 +395,17 @@ def _announce_host_for(body: dict, source: str, warned: dict, name: str) -> str:
     return host
 
 
+def _within_binding(binding: tuple[str, int], path: str, body: dict) -> bool:
+    """A managed credential cannot edit priority or another phone's endpoint."""
+    name, port = binding
+    return (
+        body.get("name") == name
+        and (path == "/api/legs/withdraw" or body.get("port") == port)
+        and "tier" not in body
+        and "weight" not in body
+    )
+
+
 def _token_matches(authorization: str | None, token: str) -> bool:
     """Whether a request's Authorization header carries the write token.
 
@@ -663,12 +674,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._reject(400, "body must be a JSON object, 1..16384 bytes")
             return
 
-        if binding and (
-            body.get("name") != binding[0]
-            or (parsed.path.endswith("announce") and body.get("port") != binding[1])
-            or "tier" in body
-            or "weight" in body
-        ):
+        if binding and not _within_binding(binding, parsed.path, body):
             self._reject(403, "request outside the managed relay binding")
             return
 
