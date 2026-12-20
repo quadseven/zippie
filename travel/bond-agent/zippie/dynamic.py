@@ -76,6 +76,7 @@ class DynamicLeg:
     # Reported by the phone after a lookup bound to its own cellular path.
     # The router cannot infer this from br-lan without naming its own egress.
     isp_name: str | None = None
+    relay_stats: dict | None = None
 
     @property
     def relay_endpoint(self) -> str:
@@ -107,6 +108,49 @@ def announce_host(claimed: str, observed: str) -> str:
     only ever exercise the one source address the loopback interface gives it.
     """
     return observed if is_private_v4(observed) else claimed
+
+
+# Only bounded, known values may leave the router. Treat malformed diagnostics
+# as missing so a reporting bug can never cost a phone its lease.
+_RELAY_LABELS = {
+    "listener": ("starting", "ready", "waiting", "failed", "cancelled", "unknown"),
+    "refused_source": ("ipv4", "ipv6", "ipv6-mapped", "name", "other"),
+    "last_error": (
+        "wifi listener restart failed",
+        "wifi listener not usable yet",
+        "wifi listener",
+        "cellular retry failed",
+        "cellular not usable yet",
+        "cellular",
+        "dropped upstream",
+        "up",
+        "down",
+        "router receive",
+        "refused a non-local source",
+        "other",
+    ),
+}
+
+
+def _relay_stats(value: object) -> dict | None:
+    if not isinstance(value, dict) or "listener" not in value:
+        return None
+    result = {}
+    for field, choices in _RELAY_LABELS.items():
+        if field in value:
+            if value[field] not in choices:
+                return None
+            result[field] = value[field]
+    for field in ("from_router", "refused", "errors", "first_ms", "last_ms"):
+        if field.endswith("_ms") and result["from_router"] == 0:
+            if field in value:
+                return None
+            continue
+        number = value.get(field)
+        if type(number) is not int or not 0 <= number <= 2**53 - 1:
+            return None
+        result[field] = number
+    return result
 
 
 def _normalize_isp_name(value: str | None) -> str | None:
@@ -143,6 +187,7 @@ class DynamicLegs:
         tier: int | None = None,
         isp_name: str | None = None,
         lease_s: float = DEFAULT_LEASE_S,
+        relay_stats: object = None,
     ) -> DynamicLeg:
         """Accept or renew a leg. Raises TypeError for wrong types and ValueError for unusable values.
 
@@ -176,6 +221,7 @@ class DynamicLegs:
             weight=int(weight),
             tier=(None if tier is None else int(tier)),
             isp_name=isp_name,
+            relay_stats=_relay_stats(relay_stats),
             expires_at=self._clock() + lease,
         )
         with self._lock:
@@ -199,10 +245,18 @@ class DynamicLegs:
             return list(self._legs.values())
 
     def remaining(self, name: str) -> float | None:
-        now = self._clock()
+        return self.lease_snapshot(name)[0]
+
+    def lease_snapshot(self, name: str, endpoint: str = "") -> tuple[float | None, dict | None]:
+        """Read time and observations from the same lease, even during a move."""
         with self._lock:
             leg = self._legs.get(name)
-            return None if leg is None else max(0.0, leg.expires_at - now)
+            if leg is None:
+                return None, None
+            remaining = max(0.0, leg.expires_at - self._clock())
+            if remaining and leg.relay_endpoint == endpoint and leg.relay_stats:
+                return remaining, leg.relay_stats.copy()
+            return remaining, None
 
 
 def is_private_v4(host: str) -> bool:

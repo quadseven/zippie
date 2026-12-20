@@ -422,20 +422,28 @@ function legRow(leg) {
     // still waiting, not dropped (3/8)"). That is for the router's log; the
     // reader needs what it means.
     n.className = 'note bad';
-    // The phone sentence only where it is true: a relay leg's phone drops
-    // what it cannot send upstream without saying so (RelayService pumpUp),
-    // so silence there is the phone's mobile side, not the Wi-Fi to it.
     n.textContent = `No reply for ${duration(silentS)}. The router is still `
-      + 'trying and has not dropped the leg.'
-      + (leg.relay_endpoint
-        ? ' The phone is on the router\'s Wi-Fi but nothing gets through its '
-          + 'mobile data: no signal, data off, or its relay allowance used up.'
-        : '');
+      + 'trying and has not dropped the leg.';
     row.append(n);
   } else if (leg.last_error) {
     n.className = 'note' + (leg.in_bond === false ? '' : ' bad');
     n.textContent = leg.last_error;
     row.append(n);
+  }
+  const stats = leg.relay_stats;
+  if (stats && typeof stats.listener === 'string' && Number.isSafeInteger(stats.from_router)) {
+    const note = document.createElement('p');
+    note.className = 'note relay-stats';
+    const fields = [`Listener ${stats.listener}`, `From router ${stats.from_router}`];
+    for (const [label, ms] of [['First', stats.first_ms], ['Last', stats.last_ms]]) {
+      if (Number.isSafeInteger(ms) && ms >= 0 && ms <= 8640000000000000) {
+        fields.push(`${label} ${new Date(ms).toISOString()}`);
+      }
+    }
+    fields.push(`Refused senders ${stats.refused}` + (stats.refused_source ? ` (${stats.refused_source})` : ''));
+    fields.push(`Errors ${stats.errors}` + (stats.last_error ? ` (${stats.last_error})` : ''));
+    note.textContent = fields.join(' · ');
+    row.append(note);
   }
   return row;
 }
