@@ -7,7 +7,7 @@ import Security
 public enum ConsoleTransport {
     public static func data(for request: URLRequest, session: URLSession = .shared) async throws -> (Data, URLResponse) {
         guard let store = UserDefaults(suiteName: RelayConfiguration.appGroupIdentifier) else {
-            throw URLError(.cannotReadFromFile)
+            throw CocoaError(.fileReadUnknown)
         }
         let settings = ConsoleSettings(store: store)
         guard let url = request.url, let host = url.host,
