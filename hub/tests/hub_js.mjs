@@ -511,6 +511,14 @@ check('missing leg needs attention', document.getElementById('headline').textCon
 check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
 check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
 check('lost node is DOWN', stateWord({state: 'down', unreachable: true}), 'DOWN · not answering');
+render([node('cold', { state: 'down', reason: 'not answering', unreachable: true,
+  lastSeen: null, staleMs: null, carrying: 0, legs: [missing] })]);
+check('cold router has no observation', summaryFor('cold').querySelector('.age').textContent, 'never seen');
+check('cold router reason', summaryFor('cold').querySelector('.word').textContent, 'DOWN · not answering');
+render([node('first', { kind: 'client', state: 'reporting', reason: null,
+  staleMs: 0, carrying: 0, legs: [] })]);
+check('first client report has an age', summaryFor('first').querySelector('.age').textContent, 'just now');
+check('first report can have no paths', summaryFor('first').querySelector('.word').textContent, 'carrying nothing');
 await checkHubLiveTransitions();
 await checkHubOutageAndRecovery();
 checkLegTickAccessibility();

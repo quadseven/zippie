@@ -651,6 +651,7 @@ class FleetHistory:
                 self.slots.append(slot)
 
     def bind_relay(self, name: str):
+        """Replace one matching cold-start slot with the observed identity."""
         if name in self.legs:
             return
         if name in self.slots:
@@ -663,6 +664,7 @@ class FleetHistory:
                 return
 
     def observe(self, status: dict, now: float, *, router: bool = True):
+        """Advance observation times only for paths in this report."""
         self.last_seen = _iso(now)
         self.reason = status.get("last_error") or status.get("reason")
         for path in bond_legs(status):
@@ -680,9 +682,11 @@ class FleetHistory:
                 "lastSeen": self.last_seen,
                 "last_error": str(reason)[:512] if reason else None,
             }
-        if not router:
-            return
-        withdrawn = status.get("withdrawn_legs")
+        if router:
+            self._observe_withdrawals(status.get("withdrawn_legs"))
+
+    def _observe_withdrawals(self, withdrawn):
+        """A withdrawal supplies a reason without advancing lastSeen."""
         if isinstance(withdrawn, dict):
             withdrawn = [{"name": k, "reason": v} for k, v in withdrawn.items()]
         if isinstance(withdrawn, list):
@@ -695,43 +699,43 @@ class FleetHistory:
                     if isinstance(entry.get("reason"), str):
                         record["last_error"] = entry["reason"]
 
-    def complete(self, node: dict):
+    def _down_reason(self, node: dict) -> str:
+        if node["configError"]:
+            return node["configError"]
+        if self.reason:
+            return self.reason
+        if node["kind"] == "client":
+            return "stopped reporting"
+        return "agent stopped" if node["reachable"] else "not answering"
+
+    def complete(self, node: dict) -> dict:
+        """Keep the node's poll age separate from successful observations."""
         node["lastSeen"] = self.last_seen
+        node["state"] = "down" if node["unreachable"] else "reporting"
+        node["reason"] = self._down_reason(node) if node["unreachable"] else None
         node["legs"] = [dict(p, lastSeen=self.last_seen) for p in node["legs"]]
-        if node["unreachable"]:
-            node["state"] = "down"
-            node["reason"] = (
-                node["configError"]
-                or self.reason
-                or (
-                    "stopped reporting"
-                    if node["kind"] == "client"
-                    else "agent stopped"
-                    if node["reachable"]
-                    else "not answering"
-                )
-            )
         present = {_leg_name(p) for p in node["legs"]}
         records = {slot: {"name": slot, "lastSeen": None} for slot in self.slots}
         records.update(self.legs)
         for name, record in records.items():
-            if name not in present:
-                node["legs"].append(
-                    {
-                        **record,
-                        "state": "down",
-                        "missing": True,
-                        "in_bond": False,
-                        "effective_weight": 0,
-                        "last_error": record.get("last_error")
-                        or node.get("reason")
-                        or (
-                            "absent from report"
-                            if record["lastSeen"]
-                            else "awaiting first report"
-                        ),
-                    }
-                )
+            if name in present:
+                continue
+            # A failed poll describes the node, not a leg it has never reported.
+            fallback = (
+                "awaiting first report"
+                if record["lastSeen"] is None
+                else node["reason"] or "absent from report"
+            )
+            node["legs"].append(
+                {
+                    **record,
+                    "state": "down",
+                    "missing": True,
+                    "in_bond": False,
+                    "effective_weight": 0,
+                    "last_error": record.get("last_error") or fallback,
+                }
+            )
         return node
 
 

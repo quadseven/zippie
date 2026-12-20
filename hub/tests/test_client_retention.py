@@ -4,10 +4,149 @@ import json
 from pathlib import Path
 
 import hub
+import pytest
 
 
 def path(name, **extra):
     return dict(name=name, interface="wan", effective_weight=2, **extra)
+
+
+# The old expiry boundary remains a regression case even though it is no
+# longer a configuration knob. Only the last sample may expire.
+DAY = 24 * 60 * 60
+
+
+@pytest.fixture()
+def reg():
+    return hub.Registry([{"name": "travel-router"}])
+
+
+@pytest.fixture()
+def advance(monkeypatch):
+    now = 100
+    monkeypatch.setattr(hub.time, "time", lambda: now)
+
+    def elapse(seconds):
+        nonlocal now
+        now += seconds
+
+    return elapse
+
+
+def _names(registry) -> set[str]:
+    return {n["name"] for n in registry.snapshot()}
+
+
+def test_a_client_past_the_retention_window_stays_in_the_fleet(reg, advance):
+    reg.note_client("old-phone", {"paths": [path("wan")]})
+    assert "old-phone" in _names(reg)
+    advance(DAY + 60)
+    assert "old-phone" in _names(reg)
+    node = next(n for n in reg.snapshot() if n["name"] == "old-phone")
+    assert node["state"] == "down"
+    assert node["reason"] == "stopped reporting"
+    assert node["lastSeen"] == hub._iso(100)
+    assert node["legs"][0]["lastSeen"] == node["lastSeen"]
+
+
+def test_eviction_is_permanent_not_just_hidden(reg, advance):
+    """Evict bulky stale samples, keeping only the fleet identity and history."""
+    reg.note_client("old-phone", {"paths": [path("wan")], "samples": [1, 2]})
+    advance(DAY + 60)
+    reg.snapshot()
+    with reg._lock:
+        assert reg._clients["old-phone"]["status"] is None
+    assert "old-phone" in _names(reg)
+
+
+def test_a_merely_stale_client_is_still_listed(reg, advance):
+    reg.note_client("phone", {"name": "phone"})
+    advance(hub.CLIENT_STALE_S * 2)
+    assert "phone" in _names(reg), "a stale client was dropped instead of shown"
+
+
+def test_staleness_changes_state_without_expiring_membership(reg, advance):
+    reg.note_client("phone", {"paths": [path("a")]})
+    advance(hub.CLIENT_STALE_S)
+    assert reg.snapshot()[-1]["state"] == "reporting"
+    advance(1)
+    stale = reg.snapshot()[-1]
+    assert stale["name"] == "phone"
+    assert stale["state"] == "down"
+    assert stale["carrying"] == 0
+
+
+def test_a_client_just_inside_the_window_stays(reg, advance):
+    reg.note_client("phone", {"name": "phone"})
+    advance(DAY - 60)
+    assert "phone" in _names(reg)
+
+
+def test_reporting_again_renews_a_client(reg, advance):
+    reg.note_client("phone", {"name": "phone"})
+    advance(DAY - 60)
+    reg.note_client("phone", {"name": "phone"})
+    assert reg.snapshot()[-1]["lastSeen"] == hub._iso(100 + DAY - 60)
+    advance(DAY - 60)
+    assert "phone" in _names(reg), "a regularly-reporting client aged out"
+
+
+def test_a_router_is_never_evicted(reg) -> None:
+    """Routers come from config and are always listed, unreachable or not -
+    "omitting the node would make a dead router look like a router nobody
+    added". Eviction must not touch them however long they have been silent."""
+    assert "travel-router" in _names(reg)
+    for _ in range(3):
+        assert "travel-router" in _names(reg)
+    node = next(n for n in reg.snapshot() if n["name"] == "travel-router")
+    assert node["unreachable"] is True, (
+        "a router that has never answered must be listed AS unreachable"
+    )
+
+
+def test_evicting_one_client_leaves_the_others(reg, advance):
+    reg.note_client("old", {"paths": [path("a")]})
+    advance(DAY + 60)
+    reg.note_client("current", {"paths": [path("a")]})
+    names = _names(reg)
+    assert "old" in names
+    assert {"current", "travel-router"} <= names
+    nodes = {n["name"]: n for n in reg.snapshot()}
+    assert nodes["old"]["state"] == "down"
+    assert nodes["current"]["carrying"] == 1
+    assert nodes["current"]["state"] == "reporting"
+    assert nodes["travel-router"]["unreachable"]
+
+
+def test_first_client_report_has_complete_node_fields(advance):
+    reg = hub.Registry([])
+    assert reg.snapshot() == []
+    assert reg.note_client("new", {"paths": []})
+    (node,) = reg.snapshot()
+    assert node["staleMs"] == 0
+    assert node["lastSeen"] == hub._iso(100)
+    assert node["state"] == "reporting"
+    assert node["reason"] is None
+    assert node["legs"] == []
+
+
+def test_never_seen_and_omitted_legs_have_distinct_reasons(advance):
+    reg = hub.Registry([{"name": "r", "expected_legs": ["spare"]}])
+    (cold,) = reg.snapshot()
+    assert cold["lastSeen"] is None and cold["staleMs"] is None
+    assert cold["state"] == "down" and cold["reason"] == "not answering"
+    assert cold["legs"][0]["last_error"] == "awaiting first report"
+    reg.note_router("r", {"paths": [path("a")]})
+    advance(5)
+    reg.note_router("r", {"paths": []})
+    (node,) = reg.snapshot()
+    assert node["state"] == "reporting" and node["reason"] is None
+    assert node["staleMs"] == 0 and node["lastSeen"] == hub._iso(105)
+    legs = {p["name"]: p for p in node["legs"]}
+    assert legs["spare"]["lastSeen"] is None
+    assert legs["spare"]["last_error"] == "awaiting first report"
+    assert legs["a"]["lastSeen"] == hub._iso(100)
+    assert legs["a"]["last_error"] == "absent from report"
 
 
 def test_partial_failure_and_recovery(monkeypatch):
