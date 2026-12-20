@@ -557,34 +557,32 @@ which collided with an upstream GL router's identical `192.168.8.0/24`).
 
 Tracking: the umbrella tracker issue stays open until this runs unattended in the car.
 
-## Bearer rollback field verification (2026-11-30)
+## Bearer rollback field verification
 
-**NOT PROVEN.** The local rollback has not been exercised on a running router.
-Automated tests do not establish that the router's local console, persisted
-state, and restart path work together in the field.
+**Not proven.** Keep the last production device in migration and retain the
+cleartext exemption until a successful field result is recorded here. A
+rollback flag or a passing automated suite does not establish field proof.
 
-Procedure for the next authorized field verification:
+Use an authorized test router with the verified deploy rollback timer armed.
+From a phone on the router's local network, use the HTTPS console directly
+with no laptop, bond or hub. Use a test roster with a working authorized
+certificate. For a harmless write, POST a verified unused leg name to
+`/api/legs/withdraw` and expect HTTP 200 with `withdrawn: false`.
 
-1. While at least one device record is still `not_migrated`, connect to the
-   router's local console without using the bond or home hub. Confirm
-   `/api/status` reports `bearer_rollback.enabled` as false.
-2. Authenticate with the existing operator bearer credential and POST
-   `{"enable":true,"ttl_s":3600}` to `/api/console/bearer-rollback`. Confirm
-   the response reports enabled and `/api/status` includes a future expiry.
-3. Use the bearer credential for a harmless write, such as withdrawing a
-   nonexistent leg, and confirm that it is accepted. Confirm an authorized
-   client certificate still authenticates while rollback is enabled.
-4. Before the expiry, restart the agent under the router's verified rollback
-   timer. Reconnect to the local console and confirm status still reports the
-   rollback enabled with its original expiry; repeat the harmless bearer write.
-5. Record the date, deployed revision, restart outcome, and each check's
-   result here. Mark the rollback proven only after every check succeeds; do
-   not complete the device migration records before this result is recorded.
-6. After proof is recorded and the device records show migration complete,
-   disable rollback and confirm the bearer write is refused. Then use the
-   existing operator bearer credential on the rollback route and confirm the
-   state is enabled again and the harmless bearer write succeeds.
-7. Disable rollback using the authorized client certificate. Confirm the
-   bearer write is refused again and certificate authentication still works.
+1. With one test device still `not_migrated`, verify the bearer write works.
+   With all test records migrated and rollback off, verify it returns 401
+   while the certificate write succeeds.
+2. POST `{"enable":true,"ttl_s":3600}` to `/api/console/bearer-rollback`
+   without credentials. Expect 401 and confirm `/api/status` still reports
+   `bearer_rollback.enabled` false.
+3. Repeat with the existing operator bearer credential on the recovery
+   route. Confirm status shows enabled with a future expiry. Verify separate
+   bearer-only and certificate-only writes both succeed.
+4. Restart the agent under the verified timer. Check the original expiry is
+   unchanged and repeat both writes before it expires.
+5. POST `{"enable":false}` with the authorized certificate to the same route.
+   Verify disabled status, bearer refusal and continued certificate access.
+6. Record the date, deployed revision and every outcome, including restart,
+   before declaring success. Leave production migration on hold on any failure.
 
-Result: not run; field proof is pending.
+Result pending. No authorized field run has been recorded.

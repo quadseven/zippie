@@ -162,26 +162,26 @@ def _device_id(records_path: str, certificate: bytes) -> str | None:
     return identity
 
 
-def _migration_complete(records_path: str) -> bool:
-    """True when every device in the records has migration_status == "migrated"
-    and there is at least one device. An empty record set, or any device still
-    at "not_migrated", means migration is in flight and bearer tokens remain
-    accepted. This is the gate on the final bearer-token refusal: it can only
-    flip to refuse once the records show every device migrated, and only while
-    the rollback path is proven (bearer_rollback enabled).
-    """
+def _migration_in_progress(records_path: str) -> bool:
+    """Allow legacy writes only when a readable snapshot shows migration is pending."""
     try:
         snapshot = json.loads(Path(records_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError) as exc:
+        log.warning("cannot read migration records at %s: %s", records_path, exc)
         return False
-    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+    devices = snapshot.get("devices") if isinstance(snapshot, dict) else None
+    if (
+        not isinstance(devices, list)
+        or snapshot.get("version") != 1
+        or any(
+            not isinstance(device, dict)
+            or device.get("migration_status") not in ("migrated", "not_migrated")
+            for device in devices
+        )
+    ):
+        log.warning("invalid migration records at %s", records_path)
         return False
-    devices = snapshot.get("devices")
-    if not isinstance(devices, list) or not devices:
-        return False
-    if any(not isinstance(device, dict) for device in devices):
-        return False
-    return all(device.get("migration_status") == "migrated" for device in devices)
+    return not devices or any(device["migration_status"] == "not_migrated" for device in devices)
 
 
 # A TLS handshake must not run in the accept loop. Wrapping the LISTENING
@@ -536,7 +536,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         ):
             # When certificate migration is complete, bearer tokens are refused
             # unless the rollback path is enabled. During the migration itself
-            # (records absent, empty, or any device not_migrated) bearer tokens
+            # (records unconfigured, empty, or any device not_migrated) bearer tokens
             # remain accepted so a device that has not yet migrated can still
             # reach the console. The rollback re-enables bearer acceptance after
             # completion, bounded by a TTL and reported on /api/status.
@@ -544,12 +544,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self.device_records
                 and not legacy_pairing
                 and not allow_migration_bearer
-                and _migration_complete(self.device_records)
+                and not _migration_in_progress(self.device_records)
                 and not self.seam.bearer_rollback.is_enabled()
             ):
                 self._reject(
                     401,
-                    "bearer tokens are refused: certificate migration is complete and no bearer rollback is active",
+                    "bearer tokens are refused outside migration or active rollback",
                 )
                 return None
             return self.client_address[0]
@@ -604,6 +604,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self.seam.bearer_rollback.enable(ttl_s=ttl_s)
         else:
             self.seam.bearer_rollback.disable()
+        self._invalidate_status_cache()
         self._ok_json({"enabled": self.seam.bearer_rollback.is_enabled()})
 
     def do_POST(self) -> None:  # noqa: N802

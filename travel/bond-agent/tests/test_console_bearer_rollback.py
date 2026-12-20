@@ -174,7 +174,7 @@ def test_bearer_accepted_when_migration_not_complete(fake):
         "POST",
         "/api/legs/announce",
         {"name": LEG_NAME, "host": PHONE_HOST, "port": 51999},
-        token="fake-token",
+        token=seam.console_token(),
     )
     assert status == 200
 
@@ -182,7 +182,7 @@ def test_bearer_accepted_when_migration_not_complete(fake):
 def _fake_with_records(tmp_path, records_path):
     """Fake seam whose handler has device_records set. Runs over plain HTTP;
     no TLS, so no client certificate is ever presented and _device_id is not
-    reached - only _migration_complete reads the records file."""
+    reached - only _migration_in_progress reads the records file."""
     seam = FakeSeam(tmp_path)
     server = ThreadingHTTPServer(
         ("127.0.0.1", 0),
@@ -194,7 +194,7 @@ def _fake_with_records(tmp_path, records_path):
     return seam, base, server
 
 
-def test_bearer_refused_when_migration_complete_and_no_rollback(tmp_path):
+def test_bearer_refused_when_migration_in_progress_and_no_rollback(tmp_path):
     """Device records, all migrated, no rollback: bearer token is refused."""
     records = tmp_path / "devices.json"
     records.write_text(
@@ -228,7 +228,7 @@ def test_bearer_refused_when_migration_complete_and_no_rollback(tmp_path):
         server.server_close()
 
 
-def test_bearer_accepted_when_migration_complete_and_rollback_enabled(tmp_path):
+def test_bearer_accepted_when_migration_in_progress_and_rollback_enabled(tmp_path):
     """Device records, all migrated, rollback enabled: bearer token works."""
     records = tmp_path / "devices.json"
     records.write_text(
@@ -271,11 +271,17 @@ def test_unmigrated_device_means_bearer_still_accepted(tmp_path):
                 "version": 1,
                 "devices": [
                     {
+                        "device_id": "phone-b",
+                        "fingerprint_sha256": "1" * 64,
+                        "status": "active",
+                        "migration_status": "migrated",
+                    },
+                    {
                         "device_id": "phone-a",
                         "fingerprint_sha256": "0" * 64,
                         "status": "active",
                         "migration_status": "not_migrated",
-                    }
+                    },
                 ],
             }
         )
@@ -314,20 +320,31 @@ def test_empty_device_records_means_bearer_still_accepted(tmp_path):
         server.server_close()
 
 
-def test_invalid_device_record_does_not_complete_migration(tmp_path):
+@pytest.mark.parametrize(
+    "snapshot",
+    [None, "{", '{"version":1,"devices":[null]}', '{"version":1,"devices":[{}]}'],
+)
+def test_unreadable_records_refuse_bearer_and_warn(tmp_path, caplog, snapshot):
     records = tmp_path / "devices.json"
-    records.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "devices": [
-                    {"device_id": "phone-a", "migration_status": "migrated"},
-                    None,
-                ],
-            }
+    if snapshot is not None:
+        records.write_text(snapshot)
+    seam, base, server = _fake_with_records(tmp_path, records)
+    try:
+        status, _ = _call(
+            base,
+            "POST",
+            "/api/legs/announce",
+            {"name": LEG_NAME, "host": PHONE_HOST, "port": 51999},
+            token=seam.console_token(),
         )
-    )
-    assert not console._migration_complete(str(records))
+        assert status == 401
+        assert any(
+            "migration records" in message and str(records) in message
+            for message in caplog.messages
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # ---- rollback control route -------------------------------------------------
@@ -359,7 +376,7 @@ def test_authenticated_operator_can_enable_rollback(fake):
     assert seam.bearer_rollback.is_enabled()
 
 
-def test_authenticated_operator_can_enable_rollback_after_migration_complete(tmp_path):
+def test_authenticated_operator_can_enable_rollback_after_migration_in_progress(tmp_path):
     records = tmp_path / "devices.json"
     records.write_text(
         json.dumps(
@@ -436,15 +453,16 @@ def test_invalid_rollback_request_preserves_state(fake, payload, was_enabled):
 
 
 def test_wrong_token_cannot_enable_rollback(fake):
-    _, base = fake
+    seam, base = fake
     status, _ = _call(
         base,
         "POST",
         "/api/console/bearer-rollback",
         {"enable": True, "ttl_s": 3600},
-        token="wrong-token",
+        token=seam.console_token() + "-wrong",
     )
     assert status == 401
+    assert not seam.bearer_rollback.is_enabled()
 
 
 # ---- bearer auth during rollback -------------------------------------------
@@ -468,7 +486,11 @@ def test_agent_accepts_bearer_during_rollback(served):
 
 def test_rollback_state_in_status_document(served):
     agent, base = served
-    agent.bearer_rollback.enable(ttl_s=3600, reason="field rollback test")
+    control = "/api/console/bearer-rollback"
+    token = agent.console_token()
+    agent._publish_status(agent.status_dict())
+    assert _call(base, "GET", "/api/status")[1]["bearer_rollback"]["enabled"] is False
+    assert _call(base, "POST", control, {"enable": True}, token=token)[0] == 200
     status, body = _call(base, "GET", "/api/status")
     assert status == 200
     br = body.get("bearer_rollback")
@@ -476,3 +498,6 @@ def test_rollback_state_in_status_document(served):
     assert br["enabled"] is True
     assert br["expires_at"] is not None
     assert br["expired"] is False
+    agent._publish_status(body)
+    assert _call(base, "POST", control, {"enable": False}, token=token)[0] == 200
+    assert _call(base, "GET", "/api/status")[1]["bearer_rollback"]["enabled"] is False

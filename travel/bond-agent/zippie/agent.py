@@ -3011,7 +3011,6 @@ class BondAgent:
                 "shaper_auto_rate": self.config.policy.shaper_auto_rate,
                 "shaper_applied_kbit": self._shaper_applied_kbit,
                 "config_meta": dict(self.config_meta),
-                "bearer_rollback": self.bearer_rollback.state(),
             }
             return fields, captured_legs
 
@@ -3026,6 +3025,7 @@ class BondAgent:
         """
         build_data = build.build_info(config_sha256=self.config_meta.get("sha256"))
         fields, captured_legs = self._capture_status_memory()
+        fields["bearer_rollback"] = self.bearer_rollback.state()
         watchdog = self._watchdog_facts()
         overrides_by_leg = self._leg_store.load() if captured_legs else {}
         gateways = net.wan_gateways() if any(iface for _, iface, _, _ in captured_legs) else {}

@@ -92,7 +92,7 @@ def test_enabled_state_without_expiry_fails_closed(tmp_path):
     assert rollback.state() == {"enabled": False, "expires_at": None, "expired": False}
 
 
-def test_reason_is_stored_and_published(tmp_path):
+def test_reason_is_stored(tmp_path):
     r = _rollback(tmp_path)
     r.enable(ttl_s=3600, reason="cert path broken on leg 3")
     assert r.state()["expires_at"] == 1000.0 + 3600

@@ -237,16 +237,17 @@ def test_console_authorizes_only_active_home_certificates(tmp_path, openssl_p256
     )
     agent = _device_agent(tmp_path, ca, records)
     agent.start_dashboard()
-    # Certificate migration is complete (all records migrated), so bearer tokens
-    # are refused unless the bearer rollback is enabled. Enable it here so the
-    # bearer assertions below still hold - this is the field rollback the ticket
-    # provides (#344).
-    agent.bearer_rollback.enable(ttl_s=3600)
     try:
         https = f"https://127.0.0.1:{agent._https.server_address[1]}"
         http = f"http://127.0.0.1:{agent._http.server_address[1]}"
         no_cert = _client_context()
         bearer = agent.console_token()
+        control = "/api/console/bearer-rollback"
+        operator = _client_context(active)
+        assert _announce(https, token=bearer, context=no_cert) == 401
+        assert _write(https, control, {"enable": True}, context=no_cert) == 401
+        assert _announce(https, token=bearer, context=no_cert) == 401
+        assert _write(https, control, {"enable": True}, context=operator) == 200
 
         assert _get_json(https + "/api/status", no_cert)[0] == 200
         assert _get_json(http + "/api/status")[0] == 200
@@ -266,6 +267,9 @@ def test_console_authorizes_only_active_home_certificates(tmp_path, openssl_p256
         https_bearer = _announce(https, token=bearer, context=no_cert)
         http_bearer = _announce(http, token=bearer)
         assert https_bearer == http_bearer == 200
+        assert _write(https, control, {"enable": False}, context=operator) == 200
+        assert _announce(https, token=bearer, context=no_cert) == 401
+        assert _announce(https, context=operator) == 200
     finally:
         agent.stop_dashboard()
 

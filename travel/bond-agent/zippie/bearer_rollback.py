@@ -21,7 +21,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-MAX_REASON_LEN = 256  # the reason is persisted and published; keep it bounded
+MAX_REASON_LEN = 256  # the reason is persisted; keep it bounded
 DEFAULT_TTL_S = 3600.0  # one hour: bounded, not permanent
 MAX_TTL_S = 86400.0  # one day: an operator cannot make rollback effectively permanent
 
@@ -92,7 +92,7 @@ class BearerRollback:
 
         The TTL is bounded so the rollback cannot be left on forever and
         forgotten. `reason` is free text the operator supplies; it is not
-        interpreted, only stored and published, truncated to MAX_REASON_LEN.
+        interpreted, only stored and logged, truncated to MAX_REASON_LEN.
         """
         if isinstance(ttl_s, bool):
             raise ValueError(f"ttl_s must be between 0 and {MAX_TTL_S} seconds")
