@@ -25,6 +25,10 @@ set -u
 
 PERSIST="${ZIPPIE_PERSIST_DIR:-/etc/zippie}"
 STATE="$PERSIST/state"
+REQUEST="$STATE/relay-refresh.request"
+if [ "${1:-}" = --if-requested ]; then
+    [ -f "$REQUEST" ] && [ ! -e "$PERSIST/safe-mode" ] || exit 0
+fi
 PKG="${ZIPPIE_PKG:-/opt/zippie-agent/zippie}"
 IDENT="${MUSTER_IDENTITY_DIR:-$PERSIST/muster}"
 KEYS="${ZIPPIE_KEYS:-$PERSIST/keys.json}"
@@ -231,6 +235,7 @@ result=${out%%|*}
 detail=${out#*|}
 case "$result" in
     ok)
+        rm -f "$REQUEST"
         case "$detail" in
             unchanged*) echo "$(date -u +%FT%TZ) $detail" >> "$LOG" ;;
             *)          log "$detail"

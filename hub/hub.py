@@ -259,11 +259,56 @@ def bond_legs(status: dict) -> list[dict]:
     paths = status.get("paths")
     if not isinstance(paths, list):
         return []
-    return [
+    legs = [
         p
         for p in paths
         if isinstance(p, dict) and (p.get("interface") or p.get("relay_endpoint"))
     ]
+    declared = status.get("declared_relays")
+    if not isinstance(declared, list):
+        return legs
+    names = {
+        name
+        for name in declared[:64]
+        if isinstance(name, str)
+        and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}[a-z0-9]", name)
+    }
+    held = status.get("bond_standdown") is True
+    result = []
+    for leg in legs:
+        name = _leg_name(leg)
+        if name not in names:
+            result.append(leg)
+            continue
+        names.remove(name)
+        result.append(_relay_status(leg, held))
+    for name in sorted(names):
+        result.append(_relay_status({"name": name, "missing": True}, held))
+    return result
+
+
+def _relay_status(leg: dict, held: bool) -> dict:
+    """A lease proves proximity. Require a measured reply to count a relay."""
+    rtt = leg.get("rtt_ms")
+    if held:
+        verdict = "bypassed"
+    elif leg.get("missing"):
+        verdict = "silent"
+    elif type(rtt) not in (float, int) or not 0 < rtt < float("inf"):
+        verdict = "heartbeat_only"
+    elif leg.get("contributing") is True:
+        return dict(leg, relay_state="carrying")
+    else:
+        return dict(leg, relay_state="idle")
+    return dict(
+        leg,
+        relay_state=verdict,
+        state="down",
+        in_bond=False,
+        contributing=False,
+        effective_weight=0,
+        activity="out",
+    )
 
 
 def carrying_legs(legs: list[dict]) -> int:
@@ -676,6 +721,9 @@ class FleetHistory:
         self.reason = status.get("last_error") or status.get("reason")
         for path in bond_legs(status):
             name = _leg_name(path)
+            if path.get("missing"):
+                self.legs.setdefault(name, {"name": name, "lastSeen": None})
+                continue
             if path.get("relay_endpoint"):
                 self.bind_relay(name)
             reason = (
@@ -720,7 +768,15 @@ class FleetHistory:
         node["lastSeen"] = self.last_seen
         node["state"] = "down" if node["unreachable"] else "reporting"
         node["reason"] = self._down_reason(node) if node["unreachable"] else None
-        node["legs"] = [dict(p, lastSeen=self.last_seen) for p in node["legs"]]
+        node["legs"] = [
+            dict(
+                p,
+                lastSeen=self.legs.get(_leg_name(p), {}).get("lastSeen")
+                if p.get("missing")
+                else self.last_seen,
+            )
+            for p in node["legs"]
+        ]
         present = {_leg_name(p) for p in node["legs"]}
         records = {slot: {"name": slot, "lastSeen": None} for slot in self.slots}
         records.update(self.legs)

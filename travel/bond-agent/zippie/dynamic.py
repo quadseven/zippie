@@ -28,6 +28,7 @@ its phone did not.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -40,6 +41,39 @@ DEFAULT_LEASE_S = 45.0
 # Deliberately strict. This name becomes a path name, a metric tag, and a
 # dict key, and it arrives over the network.
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$")
+
+
+RELAY_FILE = "relay-roster.json"
+
+
+def relay_bindings(raw: str) -> dict[str, tuple[int, str]]:
+    """Validate the complete authenticated roster before changing any binding."""
+    try:
+        rows = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid managed relay roster") from exc
+    if not isinstance(rows, list) or len(rows) > 64:
+        raise ValueError("invalid managed relay count")
+    result: dict[str, tuple[int, str]] = {}
+    used = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"name", "listen_port", "announce_token"}:
+            raise ValueError("invalid managed relay fields")
+        name, port, token = row["name"], row["listen_port"], row["announce_token"]
+        if (
+            not isinstance(name, str)
+            or not _NAME_RE.fullmatch(name)
+            or name in result
+            or type(port) is not int
+            or port != 51999
+            or not isinstance(token, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", token)
+            or token in used
+        ):
+            raise ValueError("invalid or duplicate managed relay binding")
+        used.add(token)
+        result[name] = (port, token)
+    return result
 
 
 def is_leg_name(name: str) -> bool:
@@ -77,6 +111,8 @@ class DynamicLeg:
     # The router cannot infer this from br-lan without naming its own egress.
     isp_name: str | None = None
     relay_stats: dict | None = None
+    managed: bool = False
+    announced_at: float = 0.0
 
     @property
     def relay_endpoint(self) -> str:
@@ -175,6 +211,8 @@ class DynamicLegs:
         self._lock = threading.Lock()
         self._legs: dict[str, DynamicLeg] = {}
         self._clock = clock
+        self._waiting: dict[str, float] = {}
+        self._retry_after: dict[str, float] = {}
 
     def announce(
         self,
@@ -188,6 +226,7 @@ class DynamicLegs:
         isp_name: str | None = None,
         lease_s: float = DEFAULT_LEASE_S,
         relay_stats: object = None,
+        managed: bool = False,
     ) -> DynamicLeg:
         """Accept or renew a leg. Raises TypeError for wrong types and ValueError for unusable values.
 
@@ -223,15 +262,41 @@ class DynamicLegs:
             isp_name=isp_name,
             relay_stats=_relay_stats(relay_stats),
             expires_at=self._clock() + lease,
+            managed=managed,
+            announced_at=self._clock(),
         )
         with self._lock:
             self._legs[name] = leg
         return leg
 
+    def require_rejoin(self, answered: set[str], *, paused: bool) -> list[str]:
+        """Expire only a managed leg renewed through a full unanswered lease.
+
+        A control tick is not a heartbeat. Measure the separation between
+        actual renewals. A retry budget survives the forced withdrawal.
+        """
+        with self._lock:
+            now = self._clock()
+            retry = []
+            self._retry_after = {k: v for k, v in self._retry_after.items() if v > now}
+            for name, leg in self._legs.items():
+                if paused or not leg.managed or name in answered or leg.expires_at <= now:
+                    self._waiting.pop(name, None)
+                    continue
+                since = self._waiting.setdefault(name, leg.announced_at)
+                if leg.announced_at - since >= DEFAULT_LEASE_S and name not in self._retry_after:
+                    retry.append(name)
+            for name in retry:
+                del self._legs[name]
+                self._waiting.pop(name, None)
+                self._retry_after[name] = now + 300
+            return retry
+
     def withdraw(self, name: str) -> bool:
         """An explicit goodbye, so a phone that stops relaying on purpose does
         not linger for a whole lease."""
         with self._lock:
+            self._waiting.pop(name, None)
             return self._legs.pop(name, None) is not None
 
     def live(self) -> list[DynamicLeg]:
@@ -242,6 +307,7 @@ class DynamicLegs:
             gone = [n for n, leg in self._legs.items() if leg.expires_at <= now]
             for n in gone:
                 del self._legs[n]
+                self._waiting.pop(n, None)
             return list(self._legs.values())
 
     def remaining(self, name: str) -> float | None:

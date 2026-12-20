@@ -611,12 +611,32 @@ def fetch_configuration(
     return files, str(answer.get("revision", ""))
 
 
+def _sync_bindings(files: dict[str, str], state_dir: Path) -> None:
+    from zippie.dynamic import RELAY_FILE, relay_bindings
+
+    path = state_dir / RELAY_FILE
+    raw = files.get("relay-roster", "[]")
+    try:
+        relay_bindings(raw)
+    except ValueError as exc:
+        raise Refused("invalid managed relay roster") from exc
+    try:
+        if path.read_text(encoding="utf-8") == raw and path.stat().st_mode & 0o777 == 0o600:
+            return
+    except FileNotFoundError:
+        if "relay-roster" not in files:
+            return
+    write_secret(path, raw)
+
+
 def refresh(
     base_url: str,
     identity_key: Path,
     certificate_pem: str,
     keys_path: Path,
     bond_key_path: Path,
+    *,
+    state_dir: Path | None = None,
 ) -> str:
     """Ask muster, validate, and write only if all of that worked.
 
@@ -632,6 +652,8 @@ def refresh(
     files, revision = fetch_configuration(base_url, identity_key, certificate_pem)
     keys = datapath_keys(files)
     existing = read_keys(keys_path)
+    # An unchanged transport key does not imply an unchanged phone roster.
+    _sync_bindings(files, state_dir or keys_path.parent / "state")
     held = existing.get(KEYS_SECTION, {})
 
     # COMPARED BY DIGEST AGAINST THE RECORD, and then confirmed against the FILE.

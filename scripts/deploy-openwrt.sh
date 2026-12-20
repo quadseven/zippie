@@ -1357,6 +1357,7 @@ ssh_run "crontab -l 2>/dev/null | grep -vE 'zippie/(watchdog|lan-guard|drift-che
          { cat /tmp/ct.base; echo '* * * * * /etc/zippie/watchdog.sh >/dev/null 2>&1 # zippie-watchdog'
            echo '*/2 * * * * /etc/zippie/lan-guard.sh'
            echo '17 4 * * * /etc/zippie/drift-check.sh >/dev/null 2>&1 # zippie-drift'
+           echo '1,6,11,16,21,26,31,36,41,46,51,56 * * * * /etc/zippie/muster-refresh.sh --if-requested >/dev/null 2>&1 # relay-repair'
            echo '23 * * * * /etc/zippie/muster-refresh.sh >/dev/null 2>&1 # zippie-muster'; } | grep -v '^\$' > /tmp/ct.new
          crontab /tmp/ct.new; rm -f /tmp/ct.base /tmp/ct.new"
 for entry in watchdog lan-guard drift-check muster-refresh; do

@@ -390,3 +390,42 @@ def test_clearing_a_rename_gives_back_the_ANNOUNCED_label(tmp_path):
     assert leg.config.label == "iPhone", (
         "clearing the rename left the override in place; removal is a no-op"
     )
+
+
+def test_unanswered_managed_lease_requires_a_fresh_authenticated_join(tmp_path, monkeypatch):
+    monkeypatch.setattr("zippie.dynamic.is_private_v4", lambda host: host == "192.0.2.2")
+    clock = Clock()
+    clock.t = 0
+    agent = _agent(tmp_path)
+    agent.dynamic = DynamicLegs(clock=clock)
+
+    def renew():
+        for name in ("phone-a", "phone-b"):
+            agent.dynamic.announce(
+                name=name,
+                host="192.0.2.2",
+                port=51999,
+                managed=True,
+            )
+        agent.reconcile_dynamic_legs()
+
+    renew()
+    healthy = agent._dynamic_paths["phone-b"]
+    healthy.rtt_ms = 80.0
+    for now in (15, 30):
+        clock.t = now
+        renew()
+        assert agent.dynamic.remaining("phone-a") is not None
+    clock.t = 45
+    renew()
+    assert agent.dynamic.remaining("phone-a") is None
+    assert "phone-a" not in agent._dynamic_paths
+    assert agent._dynamic_paths["phone-b"] is healthy
+    assert (tmp_path / "relay-refresh.request").is_file()
+    clock.t = 60
+    renew()
+    assert agent.dynamic.remaining("phone-a") == 45
+    for now in (75, 90, 105, 120):
+        clock.t = now
+        renew()
+        assert agent.dynamic.remaining("phone-a") == 45
