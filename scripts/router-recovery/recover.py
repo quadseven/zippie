@@ -75,6 +75,10 @@ def converge(root, service, healthy):
         raise muster.Refused("undeclared release")
     config = base64.b64decode(desired["config"], validate=True)
     parsed = tomllib.loads(config.decode())
+    # The firmware default under /var disappears on reboot. The installer
+    # protects the enrollment records at the configured persistent path.
+    if parsed.get("agent", {}).get("state_dir") != "/etc/zippie/state":
+        raise muster.Refused("the agent must use the retained enrollment directory")
     if (
         not parsed["home"]["endpoint"]
         or not parsed["home"]["server_public_key"]

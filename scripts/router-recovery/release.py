@@ -63,6 +63,12 @@ def prepare(root):
     for path in (
         "/etc/sysupgrade.conf",
         "/etc/zippie/muster/",
+        # A returning phone renews with the original console token and keeps
+        # its stable discovery identity. Never persist dynamic addresses or leases.
+        "/etc/zippie/state/console_token",
+        "/etc/zippie/state/device_keys.json",
+        "/etc/zippie/state/legs.json",
+        "/etc/zippie/state/usage.json",
         "/etc/zippie-boot/",
         "/etc/init.d/zippie-recover",
         "/etc/rc.d/S98zippie-recover",

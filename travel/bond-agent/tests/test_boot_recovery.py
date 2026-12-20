@@ -13,6 +13,10 @@ def test_upgrade_inventory(tmp_path):
     paths = [
         "etc/zippie/muster/device.crt",
         "etc/zippie/muster/device.key",
+        "etc/zippie/state/console_token",
+        "etc/zippie/state/device_keys.json",
+        "etc/zippie/state/legs.json",
+        "etc/zippie/state/usage.json",
         "etc/init.d/zippie-recover",
         "etc/rc.d/S98zippie-recover",
         "etc/zippie-boot/recover.py",
@@ -28,7 +32,7 @@ def test_upgrade_inventory(tmp_path):
     for name in paths:
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
+        path.write_text("present")
     for missing in [None, *paths]:
         inventory.write_text("".join(f"/{p}\n" for p in paths if p != missing))
         result = subprocess.run(
@@ -59,7 +63,7 @@ def boot(tmp_path, monkeypatch):
     identity = root / "etc/zippie/muster"
     identity.mkdir(parents=True)
     identity.joinpath("device.crt").write_text("fixture")
-    config = b'[home]\nendpoint="home.internal"\nserver_public_key="fixture"\n[policy]\ndatapath="packet"\n[[paths]]\nname="one"\n'
+    config = b'[agent]\nstate_dir="/etc/zippie/state"\n[home]\nendpoint="home.internal"\nserver_public_key="fixture"\n[policy]\ndatapath="packet"\n[[paths]]\nname="one"\n'
     release = (directory / "release.sha256").read_text().strip()
     paths = {
         "one": {
@@ -368,3 +372,89 @@ def test_wiped_client_and_missing_release(boot):
     assert bool(config.paths[0].private_key)
     assert config.paths[0].address_cidr == "192.0.2.10/32"
     assert events[-1] == "ready"
+
+
+def test_every_enrolled_phone_rejoins_after_upgrade_without_approval(boot):
+    """Only the first boot gets a pairing ceremony. Returning phones renew leases."""
+    import sys
+    from test_device_discovery_keys import PHONE_ONE, PHONE_TWO, _agent, _call, _pair
+    from zippie.agent import BondAgent
+    from zippie.config import load_config
+    from zippie.pairing import PairingRequests
+
+    recover, root, _, _ = boot
+    subprocess.run([sys.executable, str(SOURCE / "release.py"), str(root), "--prepare"], check=True)
+    state = root / "etc/zippie/state"
+    state.mkdir()
+    original = _agent(state)
+    original.pairing = PairingRequests(host_ok=lambda _: True)
+    original.start_dashboard()
+    try:
+        before = f"http://127.0.0.1:{original._http.server_address[1]}"
+        phones = {name: _pair(original, before, name) for name in ("relay-one", "relay-two")}
+        code, roster = _call(before, "GET", "/api/discovery/roster", token=original.console_token())
+        assert code == 200 and len(roster) == len(phones)
+    finally:
+        original._http.shutdown()
+        original._http.server_close()
+
+    # Emulate a settings-preserving flash. Delete every unlisted state file.
+    retain = (root / "etc/sysupgrade.conf").read_text().splitlines()
+    for path in state.iterdir():
+        if not any(
+            path == root / entry.lstrip("/") or root / entry.lstrip("/") in path.parents
+            for entry in retain
+        ):
+            path.unlink()
+    recover.converge(root, lambda _: True, lambda _: True)
+    # Bind the restored configuration to this disposable root and loopback only.
+    config = load_config(root / "etc/zippie/zippie.toml")
+    config.state_dir = str(root / config.state_dir.lstrip("/"))
+    config.run_dir = str(root / "run")
+    config.dashboard_host = "127.0.0.1"
+    config.dashboard_port = 0
+    restored = BondAgent(config)
+    restored.start_dashboard()
+    try:
+        after = f"http://127.0.0.1:{restored._http.server_address[1]}"
+        assert not restored.dynamic.live()
+        for (name, credential), host in zip(phones.items(), (PHONE_TWO, PHONE_ONE)):
+            body = {"name": name, "host": host, "port": 51831}
+            code, _ = _call(after, "POST", "/api/legs/announce", body)
+            assert code == 401
+            code, result = _call(after, "POST", "/api/legs/announce", body, credential["token"])
+            assert code == 200, name
+            assert result["leg"] == name and result["lease_s"] > 0
+            code, current = _call(after, "GET", "/api/discovery/roster", token=credential["token"])
+            assert code == 200
+            assert bool(current == roster), "device identity changed across the flash"
+        assert {leg.name for leg in restored.dynamic.live()} == set(phones)
+        restored.reconcile_dynamic_legs()
+        code, status = _call(after, "GET", "/api/status")
+        assert code == 200
+        assert status["pairing_requests"] == []
+        for name in phones:
+            assert sum(p["name"] == name for p in status["paths"]) == 1
+    finally:
+        restored._http.shutdown()
+        restored._http.server_close()
+
+
+def test_existing_enrollment_cannot_be_orphaned_by_a_different_state_directory(boot):
+    import base64
+
+    recover, root, policy, events = boot
+    state = root / "etc/zippie/state"
+    state.mkdir()
+    (state / "console_token").touch()
+    config = next(
+        line.split()[-1]
+        for line in policy["app-config"].splitlines()
+        if line.startswith("set zippie.boot config ")
+    )
+    changed = base64.b64decode(config).replace(b"/etc/zippie/state", b"/var/lib/zippie")
+    policy["app-config"] = policy["app-config"].replace(config, base64.b64encode(changed).decode())
+    with pytest.raises(recover.muster.Refused):
+        recover.converge(root, events.append, lambda _: True)
+    assert events == ["fetch"]
+    assert not (root / "etc/init.d/zippie").exists()

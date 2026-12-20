@@ -12,6 +12,16 @@ for path in etc/zippie/muster/device.crt etc/zippie/muster/device.key \
     [ -e "$path" ] || exit 1
     grep -Fxq "/$path" "$inventory" || exit 1
 done
+# New installations may have no paired phones. Once a device store exists,
+# losing the original write credential strands every returning companion.
+state=etc/zippie/state
+if [ -e "$state/device_keys.json" ]; then
+    [ -s "$state/console_token" ] && [ -s "$state/device_keys.json" ] || exit 1
+fi
+for name in console_token device_keys.json legs.json usage.json; do
+    [ -e "$state/$name" ] || continue
+    grep -Fxq "/$state/$name" "$inventory" || exit 1
+done
 files=$(mktemp)
 trap 'rm -f "$files"' EXIT
 find opt/python etc/zippie-boot etc/zippie/muster \( -type f -o -type l \) > "$files"

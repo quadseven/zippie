@@ -17,3 +17,11 @@ At boot the recovery service requests device configuration using a signed nonce.
 ## Field acceptance
 
 Wait for recovery clearance. Establish independent management access and a rollback path. Preserve enrollment, bootstrap, interpreter, safe-mode controls, pairing state and uplink settings. Remove only the approved replaceable files in a controlled rehearsal. Reboot once and observe without intervening. Require a new accepted report, an answering router, at least one carrying leg and phone telemetry. Record failures without credentials. Do not declare success from inventory or local status alone.
+
+## Automatic leg re-pairing
+
+Use the persistent agent state directory `/etc/zippie/state` in device policy. A settings-preserving upgrade retains the console write credential, stable per-device discovery records, leg overrides and usage counters. The preflight checks every existing file in this group. A paired store without its write credential blocks the upgrade check. Keep this directory and the Muster identity outside any deliberate agent and config removal.
+
+Returning companions renew their leases with their existing enrollment. No new approval, code or address pin is needed. A disconnected phone stays absent until its next authenticated announcement. A new device still needs approval. Losing the retained enrollment itself requires provisioning again. Never grant access based on a matching name or a previous IP address.
+
+Before a field rehearsal record each enrolled leg by its stable identifier, without tokens or discovery material. Compare every returning identity and fresh lease, including standby legs, to that baseline. Confirm that the hub shows the router answering and that at least one leg carries traffic. A single carrying leg cannot demonstrate that every companion returned.
