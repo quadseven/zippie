@@ -27,9 +27,16 @@ final class RelayVerdictTests: XCTestCase {
 
     func testUnreachableBeforeFirstPacket() {
         let v = RelayVerdict.evaluate(run: .running, report: report { _ in }, now: now,
-                                      routerReachable: false)
+                                      hasToken: true, routerReachable: false)
         XCTAssertEqual(v, .routerUnreachable)
         XCTAssertEqual(v.headline, "Router not reachable")
+    }
+
+    func testMissingTokenPrecedesFailedCheckBeforeFirstPacket() {
+        let v = RelayVerdict.evaluate(run: .running, report: report { _ in }, now: now,
+                                      hasToken: false, routerReachable: false)
+        XCTAssertEqual(v, .noToken)
+        XCTAssertFalse(v.isCarryingLeg)
     }
 
     func testWaitingBeyondQuietWindow() {

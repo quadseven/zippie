@@ -102,29 +102,8 @@ private fun RelaySection(
     onSaveToken: (String) -> Unit,
     onRequestExemption: () -> Unit,
 ) {
-    val report = state.relay
-    val stats = report?.stats
-    // THE ONE SENTENCE, evidence-gated (RelayVerdict.kt, ported from
-    // ZippieCompanionKit/RelayVerdict.swift and quadseven/zippie#44): a claim
-    // about the ROUTER is made only once something has actually arrived from
-    // it, decided from a TIMESTAMP rather than a datagram count.
-    // upDatagrams/downDatagrams never go down, so a count-based rule reads
-    // "Carrying" forever after a single packet, including long after the
-    // router stopped dialling this phone - that was the defect here.
-    // AND the router's half, when this screen already holds it. The leg the
-    // console publishes for THIS phone carries `never_handshaked`, and until
-    // #281 that fact was rendered in the leg row below while the headline above
-    // it said "Carrying" - the same screen contradicting itself for hours
-    // during an outage. `isYou` is matched by relay endpoint, not by name, so a
-    // relabelled leg still resolves.
-    val routerSeesNothing = state.legs.any { it.isYou && it.neverAnswered }
-    val verdict = RelayVerdict.evaluate(
-        report,
-        state.nowMs,
-        routerSeesNothing = routerSeesNothing,
-        routerReachable = state.bondReachable,
-        optOut = AndroidManagedConfig.optOut(LocalContext.current),
-    )
+    val stats = state.relay?.stats
+    val verdict = state.relayVerdict(AndroidManagedConfig.optOut(LocalContext.current))
 
     // THE STATE COMES FIRST, matching RelayScreen.swift's `header`. This used
     // to be three sentences below the carrier and wifi-address readout that

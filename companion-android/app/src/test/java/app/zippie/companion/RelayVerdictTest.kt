@@ -44,6 +44,18 @@ class RelayVerdictTest {
     }
 
     @Test
+    fun `relay verdict waits until a configured status check fails`() {
+        val initial = BondUiState(relay = report(), nowMs = now)
+        assertEquals(RelayVerdict.Listening, initial.relayVerdict(optOut = null))
+        val unconfigured = initial.copy(consoleError = "no console address configured")
+        assertEquals(RelayVerdict.Listening, unconfigured.relayVerdict(optOut = null))
+        val failed = initial.copy(consoleUrl = "https://example.com/status", consoleError = "timeout")
+        assertEquals(RelayVerdict.RouterUnreachable, failed.relayVerdict(optOut = null))
+        val recovered = failed.copy(consoleError = null, bondReachable = true)
+        assertEquals(RelayVerdict.Listening, recovered.relayVerdict(optOut = null))
+    }
+
+    @Test
     fun testWaitingBeyondQuietWindow() {
         val initial = report()
         val later = now + RelayVerdict.ROUTER_QUIET_AFTER_MS + 1
