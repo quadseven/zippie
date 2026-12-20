@@ -275,3 +275,60 @@ def test_malformed_path_list_preserves_last_observation(advance):
         (leg,) = node["legs"]
         assert leg["state"] == "down" and leg["lastSeen"] == hub._iso(100)
         assert node["carrying"] == 0
+
+
+def test_returning_relay_reuses_its_slot_with_partial_pins(monkeypatch, advance):
+    """Renewals after an omission must not consume the other cold slots."""
+    monkeypatch.setenv("HUB_RELAY_NAMES", "fixed, ")
+    reg = hub.Registry(
+        [{"name": "r", "relay_slots": ["primary", "phone-1", "phone-2"]}]
+    )
+    (cold,) = reg.snapshot()
+    assert {p["name"] for p in cold["legs"]} == {"fixed", "phone-1", "phone-2"}
+
+    relay = path("phone-demo", relay_endpoint="relay")
+    for _ in range(3):
+        advance(5)
+        reg.note_router("r", {"paths": [relay]})
+        (live,) = reg.snapshot()
+        assert live["carrying"] == 1
+        assert len(live["legs"]) == 3
+        assert {p["name"] for p in live["legs"] if p.get("missing")} == {
+            "fixed",
+            "phone-2",
+        }
+        advance(5)
+        reg.note_router("r", {"paths": []})
+        (quiet,) = reg.snapshot()
+        assert len(quiet["legs"]) == 3
+        (missing,) = [p for p in quiet["legs"] if p["name"] == "phone-demo"]
+        assert missing["state"] == "down"
+        assert missing["lastSeen"] == live["lastSeen"]
+
+
+def test_down_reason_survives_all_router_poll_outcomes(reg):
+    (cold,) = reg.snapshot()
+    assert cold["reachable"] is False and cold["configError"] is None
+    assert cold["reason"] == "not answering"
+    reg.note_router("travel-router", None, reachable=True)
+    (stopped,) = reg.snapshot()
+    assert stopped["reason"] == "agent stopped"
+    reg.note_router("travel-router", None, config_error="invalid address")
+    (invalid,) = reg.snapshot()
+    assert invalid["reason"] == "invalid address"
+    assert invalid["lastSeen"] is None
+
+
+def test_client_cap_still_applies_after_a_day(monkeypatch, advance):
+    monkeypatch.setattr(hub, "CLIENT_MAX", 2)
+    reg = hub.Registry([])
+    assert reg.note_client("a", {})
+    assert reg.note_client("b", {})
+    advance(DAY + 1)
+    assert all(n["state"] == "down" for n in reg.snapshot())
+    assert not reg.note_client("c", {})
+    assert reg.note_client("a", {})
+    assert {n["name"]: n["state"] for n in reg.snapshot()} == {
+        "a": "reporting",
+        "b": "down",
+    }
