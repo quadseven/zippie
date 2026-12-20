@@ -188,6 +188,11 @@
   "shaper_auto_rate": true,
   "shaper_download_kbit": 50000,
   "shaper_upload_kbit": 10000,
+  "bearer_rollback": {
+    "enabled": false,
+    "expires_at": null,
+    "expired": false
+  },
   "pid": "<pid>",
   "config_path": null,
   "config_sha256": null,
