@@ -653,3 +653,54 @@ def test_nonsense_values_hold_a_leg_out_less_never_more(tmp_path, clock, knobs):
         f"{knobs} let the leg carry on fewer passes than the defaults do; an "
         f"out-of-range value damped MORE rather than less"
     )
+
+
+def test_a_proven_uplink_can_earn_a_small_share_on_sustained_packet_progress(tmp_path, clock):
+    agent = _agent(tmp_path)
+    _steady(agent)
+    leg = _proven(agent)
+    leg.rtt_ms = None
+    leg.state = PathState.DEGRADED
+    for sample in range(3):
+        leg.effective_weight = 40
+        leg.tx_bytes += 90
+        leg.rx_bytes += 80_000
+        agent._gate_flapped_paths()
+        if sample < 2:
+            assert leg.effective_weight == 0
+        clock(2500)
+    assert leg.on_probation
+    assert 0 < leg.effective_weight <= agent.config.policy.weight_floor
+    assert "packet progress" in leg.last_error
+    assert leg.name in agent._flapped
+    assert agent._join_streak[leg.name] == 1.5
+
+
+@pytest.mark.parametrize(
+    "fault", ["stale", "burst", "probes", "reset", "no-send", "never", "relay", "down"]
+)
+def test_limited_share_requires_two_live_physical_intervals(tmp_path, clock, fault):
+    agent = _agent(tmp_path)
+    _steady(agent)
+    leg = _proven(agent)
+    if fault == "never":
+        leg.has_ever_answered = False
+        leg.rtt_ms = None
+    if fault == "relay":
+        leg.config.relay_endpoint = "192.0.2.9:51999"
+    for sample in range(3):
+        leg.state = PathState.DEGRADED
+        leg.effective_weight = 40
+        if fault != "no-send":
+            leg.tx_bytes += 90
+        if fault != "stale" and not (sample == 2 and fault == "burst"):
+            leg.rx_bytes += 90 if fault == "probes" else 80_000
+        if fault == "reset" and sample == 2:
+            leg.rx_bytes = 1
+        if fault == "down" and sample == 1:
+            leg.state = PathState.DOWN
+            leg.effective_weight = 0
+        agent._gate_flapped_paths()
+        assert not leg.on_probation
+        assert leg.effective_weight == 0
+        clock(2500)
