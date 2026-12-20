@@ -36,6 +36,33 @@ class RelayVerdictTest {
         return RelayReport(stats, now - ageMs)
     }
 
+    @Test
+    fun testUnreachableBeforeFirstPacket() {
+        val v = RelayVerdict.evaluate(report(), now, routerReachable = false)
+        assertEquals(RelayVerdict.RouterUnreachable, v)
+        assertEquals("Router not reachable", v.headline)
+    }
+
+    @Test
+    fun testWaitingBeyondQuietWindow() {
+        val initial = report()
+        val later = now + RelayVerdict.ROUTER_QUIET_AFTER_MS + 1
+        val fresh = initial.copy(updatedAtMs = later)
+        val v = RelayVerdict.evaluate(fresh, later)
+        assertEquals("Waiting for router", v.headline)
+        assertEquals("Your zippie router has not sent anything to this phone yet.", v.detail())
+    }
+
+    @Test
+    fun testInboundVerdicts() {
+        val recent = report { copy(lastRouterInboundAtMs = now) }
+        assertEquals(RelayVerdict.NotForwarding(null), RelayVerdict.evaluate(recent, now, routerReachable = false))
+        val quiet = report { copy(lastRouterInboundAtMs = now - 40_000) }
+        assertEquals(RelayVerdict.RouterQuiet(40_000), RelayVerdict.evaluate(quiet, now, routerReachable = false))
+        val oldBinary = report { copy(upDatagrams = 1) }
+        assertEquals(RelayVerdict.Carrying, RelayVerdict.evaluate(oldBinary, now))
+    }
+
     // ---- the fabricated claim (quadseven/zippie#44's Android shape) ----
 
     @Test
@@ -43,7 +70,7 @@ class RelayVerdictTest {
         val v = RelayVerdict.evaluate(report(), now)
 
         assertEquals(RelayVerdict.Listening, v)
-        assertEquals("Ready", v.headline)
+        assertEquals("Waiting for router", v.headline)
         assertEquals("Your zippie router has not sent anything to this phone yet.", v.detail())
     }
 
@@ -250,7 +277,7 @@ class RelayVerdictTest {
             now,
             routerReachable = false,
         )
-        assertEquals("Sending, router not reachable", v.headline)
+        assertEquals("Router not reachable", v.headline)
     }
 
     // ---- local faults outrank router talk ----
