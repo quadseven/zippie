@@ -81,14 +81,15 @@ protocol RosterClient: Sendable {
 }
 
 struct DefaultRosterClient: RosterClient {
+    static var console: URL? {
+        Settings.consoleCandidates.compactMap { URL(string: $0.url) }.first
+    }
+
     func fetch() async throws -> String {
-        let consoleURL = Settings.consoleURL
-        guard let url = URL(string: consoleURL) else {
+        guard let console = Self.console,
+              let rosterURL = NearbyLeg.rosterURL(console: console) else {
             throw URLError(.badURL)
         }
-        // The roster endpoint returns the discovery keys for all paired devices.
-        // Format: [{"client_id": 1, "key_hex": "..."}, ...]
-        let rosterURL = url.appendingPathComponent("/api/discovery/roster")
         var req = URLRequest(url: rosterURL)
         req.timeoutInterval = 8
         req.cachePolicy = .reloadIgnoringLocalCacheData

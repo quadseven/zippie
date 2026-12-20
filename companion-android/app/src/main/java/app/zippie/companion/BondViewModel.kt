@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 /**
  * What the status screen renders.
@@ -76,6 +77,9 @@ data class BondUiState(
      *  count while showing a single fallback row would be wrong in the
      *  flattering direction. */
     val bondReachable: Boolean = false,
+    val nearbyPeers: List<VerifiedPeer> = emptyList(),
+    val nearbyNote: String? = null,
+    val addingPeer: Boolean = false,
     /** The heading above the connection rows, pre-computed by [BondLegs] so
      *  the screen never has to guess at scope on its own. */
     val legsHeading: String = "What this phone carried",
@@ -126,7 +130,68 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
      * triggers an immediate [refresh].
      */
     fun setForeground(foreground: Boolean) {
+        browsing = foreground
+        if (!foreground) stopNearby()
         poller.setForeground(foreground)
+    }
+
+    private var browsing = false
+    private var console: NearbyConsole? = null
+    private var rosterJob: Job? = null
+    private val discovery = NsdPeerDiscovery(AndroidNsdSource(app), GoPeerCryptoImpl())
+
+    private fun stopNearby() {
+        rosterJob?.cancel()
+        console = null
+        discovery.stop()
+        _state.value = _state.value.copy(nearbyPeers = emptyList())
+    }
+
+    // Refresh already reads managed settings on each foreground poll. Retry a
+    // failed roster read there, and retire the old browse if settings change.
+    private fun browseNearby(config: RelayConfiguration) {
+        if (!browsing) return
+        if (console?.matches(config) == true &&
+            (discovery.isRunning || rosterJob?.isActive == true)
+        ) return
+        stopNearby()
+        if (config.consoleLanHost.isBlank() || config.announceToken.isBlank()) return
+        val current = NearbyConsole(SystemWifiRoute(getApplication<Application>()), config.consoleLanHost, config.announceToken)
+        console = current
+        rosterJob = viewModelScope.launch {
+            val roster = try {
+                withContext(Dispatchers.IO) { current.roster() }
+            } catch (e: IOException) {
+                Log.w("Nearby", "Could not read the discovery roster", e)
+                return@launch
+            }
+            val list = NearbyList()
+            fun publish() {
+                viewModelScope.launch {
+                    if (console === current) _state.value = _state.value.copy(nearbyPeers = list.peers)
+                }
+            }
+            discovery.start(
+                roster,
+                onVerified = { name, peer -> list.onVerified(name, peer); publish() },
+                onRefused = { _, reason -> Log.i("Nearby", "Peer refused: $reason") },
+                onLost = { name -> list.onLost(name); publish() },
+            )
+        }
+    }
+
+    fun chooseNearby(peer: VerifiedPeer) {
+        val current = console ?: return
+        if (_state.value.addingPeer || peer !in _state.value.nearbyPeers) return
+        _state.value = _state.value.copy(addingPeer = true, nearbyNote = "Adding peer ${peer.clientId}…")
+        viewModelScope.launch {
+            val note = try {
+                withContext(Dispatchers.IO) { current.choose(peer) }
+            } catch (e: IOException) {
+                e.message ?: "Could not confirm the leg edit."
+            }
+            _state.value = _state.value.copy(addingPeer = false, nearbyNote = note)
+        }
     }
 
     fun refresh() {
@@ -138,6 +203,7 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
             val config = withContext(Dispatchers.IO) {
                 ManagedConfig.merge(RelayConfiguration.load(context), managed)
             }
+            browseNearby(config)
             val managedKeys = ManagedConfig.managedKeys(managed).toSet()
             val localIp = withContext(Dispatchers.IO) { LocalAddress.wifiIPv4(context) }
             val carrier = withContext(Dispatchers.IO) { CarrierInfo.read(context) }

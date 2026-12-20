@@ -57,6 +57,7 @@ class NsdPeerDiscovery(
 
         private var live = true
         private val resolving = mutableSetOf<String>()
+        private val verifying = mutableMapOf<String, Any>()
         private val verified = mutableMapOf<String, VerifiedPeer>()
 
         /** Marks the run dead and returns the resolves it still had open. */
@@ -74,19 +75,25 @@ class NsdPeerDiscovery(
         }
 
         override fun onServiceResolved(serviceName: String, txt: Map<String, ByteArray>) {
+            val ticket = Any()
             synchronized(lock) {
                 if (!live || !resolving.remove(serviceName)) return
+                verifying[serviceName] = ticket
             }
             val txtJson = txtRecordJson(txt)
-            if (txtJson == null) {
-                deliver { onRefused(serviceName, REASON_MALFORMED_TXT) }
-                return
-            }
-            // The Go call runs outside the lock; its answer is delivered under it.
-            when (val result = crypto.verifyPeer(rosterJson, txtJson)) {
-                is VerificationResult.Refused -> deliver { onRefused(serviceName, result.reason) }
-                is VerificationResult.Verified -> deliver {
-                    if (verified.putIfAbsent(serviceName, result.peer) == null) onVerified(serviceName, result.peer)
+            val result = if (txtJson == null) VerificationResult.Refused(REASON_MALFORMED_TXT)
+                else crypto.verifyPeer(rosterJson, txtJson)
+            deliver {
+                // A loss or newer resolve during verification retires this result.
+                if (!verifying.remove(serviceName, ticket)) return@deliver
+                when (result) {
+                    is VerificationResult.Refused -> {
+                        if (verified.remove(serviceName) != null) onLost(serviceName)
+                        onRefused(serviceName, result.reason)
+                    }
+                    is VerificationResult.Verified -> {
+                        if (verified.put(serviceName, result.peer) != result.peer) onVerified(serviceName, result.peer)
+                    }
                 }
             }
         }
@@ -100,6 +107,7 @@ class NsdPeerDiscovery(
         override fun onServiceLost(serviceName: String) {
             val wasResolving = synchronized(lock) {
                 if (!live) return
+                verifying.remove(serviceName)
                 // The app only ever saw verified peers, so only those can be lost.
                 if (verified.remove(serviceName) != null) onLost(serviceName)
                 resolving.remove(serviceName)
@@ -111,6 +119,7 @@ class NsdPeerDiscovery(
             val open = synchronized(lock) {
                 if (!live || run !== this) return
                 run = null
+                verified.keys.toList().forEach(onLost)
                 retire()
             }
             open.forEach(source::cancelResolve)

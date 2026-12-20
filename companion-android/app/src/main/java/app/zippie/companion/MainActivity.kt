@@ -248,6 +248,7 @@ class MainActivity : ComponentActivity() {
                             Box(Modifier.padding(padding)) {
                                 when (destination) {
                                     Destination.STATUS -> StatusScreen(
+                                        onAddNearby = model::chooseNearby,
                                         state = state,
                                         onRefresh = model::refresh,
                                         onOpenDiagnostics = { showDiagnostics = true },

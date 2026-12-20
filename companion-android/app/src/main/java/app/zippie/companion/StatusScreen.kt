@@ -65,6 +65,7 @@ private val SplitGap = 2.dp
  */
 @Composable
 fun StatusScreen(
+    onAddNearby: (VerifiedPeer) -> Unit,
     state: BondUiState,
     onRefresh: () -> Unit,
     onOpenDiagnostics: () -> Unit = {},
@@ -143,6 +144,26 @@ fun StatusScreen(
                 LegRow(leg)
             }
         }
+
+        if (state.nearbyPeers.isNotEmpty()) {
+            Spacer(Modifier.height(Space.section))
+            SectionTitle("Nearby", "Add a verified device on this network as a leg.")
+            state.nearbyPeers.forEach { peer ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = Space.snug),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Peer ${peer.clientId}", style = Kind.label, color = Ink.primary)
+                        Text(peer.endpoint, style = Kind.figure(13), color = Ink.tertiary)
+                    }
+                    OutlinedButton(enabled = !state.addingPeer, onClick = { onAddNearby(peer) }) {
+                        Text("Add")
+                    }
+                }
+            }
+        }
+        state.nearbyNote?.let { Footnote(it) }
 
         // WHAT IT COST. A distinct headline stat, matching BondScreen.swift's
         // "Session total" - not folded into the byte counts on the Relay tab,

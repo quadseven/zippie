@@ -89,7 +89,7 @@ public final class NWBrowserAdapter: PeerBrowsing {
     public init() {
         let params = NWParameters()
         params.includePeerToPeer = true
-        self.browser = NWBrowser(for: .bonjour(type: "_zippie._tcp", domain: "local"),
+        self.browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_zippie._tcp", domain: "local"),
                                   using: params)
     }
 
