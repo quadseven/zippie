@@ -104,18 +104,11 @@ For a self-signed P-256 certificate, get the Base64 SHA-256 digest of the certif
 
 ### iOS
 
-1. Open **Zippie Companion**. On the **Status** tab, tap the **Diagnostics**
-   stethoscope button in the top-right toolbar
-   ([BondScreen.swift](../companion/ZippieCompanionApp/Design/BondScreen.swift)
-   -> [DiagnosticsScreen.swift](../companion/ZippieCompanionApp/Design/DiagnosticsScreen.swift)).
-2. Under **Write token**, paste the value of `<state_dir>/console_token` into
-   the **Token** field and tap **Store token**. The token is saved in the
-   phone's Keychain (`On this phone: stored`) and is never displayed again.
-3. Switch to the **Relay** tab, set **Router console** (`consoleLANHost`) to
-   `<router-lan-ip>:8788` and tap **Save router console** (private IP literals
-   or `localhost` with a valid port only), confirm the home host and ports are
-   configured, and start the relay. The phone will begin announcing itself to
-   the router every 15 seconds (45-second lease).
+Open **Relay** on the router’s Wi-Fi. Under **Pair this phone**, scan the administrator’s setup code or enter **Router console** (`<router-lan-ip>:8788`), the LAN pin, home host and ports by hand. Check the address and pin against the trusted setup record. The optional remote status URL can stay blank.
+
+Paste the separate **Router write token** from the previous section and tap **Pair and start**. Allow local network access, cellular data and the tunnel when prompted. The phone stores the token in Keychain before the tunnel takes its settings. It renews its 45-second lease every 15 seconds. The code alone never authorizes a write. A different console or pin requires a fresh token entry.
+
+On an older build, open the **Status** tab and tap the **Diagnostics** stethoscope ([BondScreen.swift](../companion/ZippieCompanionApp/Design/BondScreen.swift) and [DiagnosticsScreen.swift](../companion/ZippieCompanionApp/Design/DiagnosticsScreen.swift)). Use **Write token** and **Store token**, then save the router console in **Relay** and start.
 
 ### Android
 
