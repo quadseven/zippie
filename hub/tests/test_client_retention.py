@@ -1,146 +1,107 @@
-"""A client the fleet has not heard from in a day stops being fleet.
+"""Fleet membership survives report loss, including beyond the former day limit."""
 
-FOUND 2026-08-09 (#85), while trying to verify #56's last acceptance criterion
-and discovering it could not happen: `Registry.note_client` writes
-`self._clients[name]` and NOTHING ever removes an entry. No pop, no del, no
-prune, no sweep. So every client that has ever POSTed /api/report is in
-/api/nodes for the lifetime of the process.
-
-TWO DIFFERENT IDEAS, AND THE FIRST ONE MUST SURVIVE THIS CHANGE.
-
-  STALE      - heard from recently enough to still be the fleet, but not just
-               now. CLIENT_STALE_S, 120 s. Deliberately NOT removal: a phone
-               that stopped reporting an hour into a drive is exactly what the
-               page exists to show, and "disappearing would read as not a
-               problem".
-  RETAINED   - remembered at all. CLIENT_RETAIN_S. A phone that relayed once in
-               April is not news, it is history, and it is a permanent row on a
-               page whose job is "what is carrying right now".
-
-The gap between them is the whole design: stale is a STATE the reader should
-see, retention is about when a thing stops being a member of the fleet. Setting
-them close together would turn every brief silence into a disappearance, which
-is the failure CLIENT_STALE_S was written to avoid.
-
-WHY IT IS WORTH FIXING RATHER THAN SHRUGGING AT. /api/nodes is polled every 5 s
-by every open console and by the Companion app, and #43 was an entire issue
-about an endpoint too large to fetch over the tailnet. This is the same failure
-arriving slowly. It is currently masked by pod restarts clearing the in-memory
-registry, which is an accident, not a retention policy.
-"""
-
-from __future__ import annotations
-
-import time
+import json
+from pathlib import Path
 
 import hub
-import pytest
 
 
-@pytest.fixture()
-def reg():
-    """A registry with one configured router and no clients yet."""
-    return hub.Registry([{"name": "travel-router", "url": "http://10.99.0.1:8787"}])
+def path(name, **extra):
+    return dict(name=name, interface="wan", effective_weight=2, **extra)
 
 
-def _names(registry) -> set[str]:
-    return {n["name"] for n in registry.snapshot()}
+def test_partial_failure_and_recovery(monkeypatch):
+    monkeypatch.setattr(hub.time, "time", lambda: 100)
+    reg = hub.Registry([{"name": "r"}])
+    reg.note_router("r", {"paths": [path("a"), path("b", last_error="no signal")]})
+    monkeypatch.setattr(hub.time, "time", lambda: 105)
+    reg.note_router("r", {"paths": [path("a")]})
+    (node,) = reg.snapshot()
+    assert node["carrying"] == 1
+    missing = node["legs"][1]
+    assert missing["state"] == "down" and missing["lastSeen"] == hub._iso(100)
+    assert missing["last_error"] == "no signal"
+    reg.note_router("r", None)
+    (node,) = reg.snapshot()
+    assert node["lastSeen"] == hub._iso(105)
+    assert node["state"] == "down" and node["carrying"] == 0
+    assert [leg["state"] for leg in node["legs"]] == ["down", "down"]
+    reg.note_router("r", {"paths": [path("b"), path("a")]})
+    (node,) = reg.snapshot()
+    assert node["carrying"] == 2 and len(node["legs"]) == 2
+    assert not any(leg.get("missing") for leg in node["legs"])
 
 
-def _age_client(registry, name: str, seconds: float) -> None:
-    """Backdate a client's last report by `seconds`.
+def test_client_silence_and_return(monkeypatch):
+    reg = hub.Registry([])
+    monkeypatch.setattr(hub.time, "time", lambda: 100)
+    reg.note_client("c", {"paths": [path("a")]})
+    monkeypatch.setattr(hub.time, "time", lambda: 100000)
+    (node,) = reg.snapshot()
+    assert node["unreachable"] and node["carrying"] == 0
+    assert node["legs"][0]["state"] == "down"
+    assert reg.note_client("c", {"paths": [path("a")]})
+    assert reg.snapshot()[0]["carrying"] == 1
 
-    Reaches into the registry deliberately: the alternative is sleeping for a
-    day, and monkeypatching time.time would also move `now` inside snapshot,
-    which is the very comparison under test.
-    """
-    with registry._lock:
-        registry._clients[name]["at"] = time.time() - seconds
 
-
-# ----------------------------------------------------------------- the defect
-def test_a_client_past_the_retention_window_leaves_the_fleet(reg) -> None:
-    """THE ONE THAT MATTERS. Fails against the code as it stood on 2026-08-09,
-    where nothing was ever removed."""
-    reg.note_client("old-phone", {"name": "old-phone"})
-    assert "old-phone" in _names(reg)
-
-    _age_client(reg, "old-phone", hub.CLIENT_RETAIN_S + 60)
-    assert "old-phone" not in _names(reg), (
-        "a client silent for longer than the retention window is still listed; "
-        "every phone that ever reported is a permanent row"
+def test_deployed_roster(monkeypatch):
+    manifest = Path(__file__).parents[2] / "deploy/oke/zippie-hub/zippie-hub.yaml"
+    routers = json.loads(manifest.read_text().split("hub.json: |")[1].split("---")[0])[
+        "routers"
+    ]
+    monkeypatch.delenv("HUB_RELAY_NAMES", raising=False)
+    reg = hub.Registry(routers)
+    (node,) = reg.snapshot()
+    assert len(node["legs"]) == 6
+    assert all(p["state"] == "down" and p["lastSeen"] is None for p in node["legs"])
+    reg.note_router(
+        node["name"], {"paths": [path("iphone-demo", relay_endpoint="relay")]}
     )
+    assert len(reg.snapshot()[0]["legs"]) == 6
+    assert {
+        p["name"]
+        for p in reg.snapshot()[0]["legs"]
+        if p.get("missing") and p["name"].startswith("pixel")
+    } == {"pixel-1", "pixel-2"}
+    monkeypatch.setenv("HUB_RELAY_NAMES", "mobile,backup,spare")
+    reg = hub.Registry(routers)
+    assert {p["name"] for p in reg.snapshot()[0]["legs"]} == {
+        "ethernet",
+        "hotspot",
+        "hotspot-2ghz",
+        "mobile",
+        "backup",
+        "spare",
+    }
 
 
-def test_eviction_is_permanent_not_just_hidden(reg) -> None:
-    """The point is UNBOUNDED GROWTH, so the entry has to actually go. A
-    snapshot that merely filters would leave the dict growing forever and the
-    page would still be fine, which is how this would get missed."""
-    reg.note_client("old-phone", {"name": "old-phone"})
-    _age_client(reg, "old-phone", hub.CLIENT_RETAIN_S + 60)
-    reg.snapshot()
-    with reg._lock:
-        assert "old-phone" not in reg._clients, (
-            "the client was filtered out of the response but kept in memory, so "
-            "the registry still grows without bound"
-        )
-
-
-# ------------------------------------------- and STALE must keep its meaning
-def test_a_merely_stale_client_is_still_listed(reg) -> None:
-    """THE REGRESSION GUARD. CLIENT_STALE_S must keep meaning "shown, and shown
-    as stale". If eviction creeps down to the stale threshold, a phone that goes
-    quiet for three minutes vanishes - which is the exact thing the stale state
-    was invented to prevent."""
-    reg.note_client("phone", {"name": "phone"})
-    _age_client(reg, "phone", hub.CLIENT_STALE_S * 2)
-    assert "phone" in _names(reg), "a stale client was dropped instead of shown"
-
-
-def test_the_two_windows_are_far_apart(reg) -> None:
-    """Asserted rather than left to a reader's judgement. They are different
-    ideas and a future edit that brings them together silently changes what
-    'stale' means on the page."""
-    assert hub.CLIENT_RETAIN_S > hub.CLIENT_STALE_S * 10, (
-        f"retention {hub.CLIENT_RETAIN_S}s is too close to stale "
-        f"{hub.CLIENT_STALE_S}s; brief silences would become disappearances"
+def test_withdrawal_survives_an_empty_report_and_clears_on_return():
+    reg = hub.Registry([{"name": "r"}])
+    leg = path("mobile", relay_endpoint="relay")
+    reg.note_router("r", {"paths": [leg]})
+    reg.note_router(
+        "r", {"withdrawn_legs": [{"name": "mobile", "reason": "budget_exhausted"}]}
     )
+    reg.note_router("r", {"paths": []})
+    (missing,) = reg.snapshot()[0]["legs"]
+    assert missing["last_error"] == "budget_exhausted"
+    reg.note_router("r", {"paths": [leg]})
+    assert "last_error" not in reg.snapshot()[0]["legs"][0]
 
 
-def test_a_client_just_inside_the_window_stays(reg) -> None:
-    reg.note_client("phone", {"name": "phone"})
-    _age_client(reg, "phone", hub.CLIENT_RETAIN_S - 60)
-    assert "phone" in _names(reg)
+def test_link_id_without_name_survives_interface_change():
+    reg = hub.Registry([{"name": "r"}])
+    for interface in ["a", "b"]:
+        reg.note_router("r", {"paths": [{"link_id": 4, "interface": interface}]})
+    reg.note_router("r", None)
+    (leg,) = reg.snapshot()[0]["legs"]
+    assert leg["name"] == "link-4"
 
 
-def test_reporting_again_renews_a_client(reg) -> None:
-    """Retention is measured from the LAST report, not the first sighting - a
-    phone that relays every day must never age out."""
-    reg.note_client("phone", {"name": "phone"})
-    _age_client(reg, "phone", hub.CLIENT_RETAIN_S - 60)
-    reg.note_client("phone", {"name": "phone"})
-    _age_client(reg, "phone", hub.CLIENT_RETAIN_S - 60)
-    assert "phone" in _names(reg), "a regularly-reporting client aged out"
-
-
-# --------------------------------------------------------- routers are not this
-def test_a_router_is_never_evicted(reg) -> None:
-    """Routers come from config and are always listed, unreachable or not -
-    "omitting the node would make a dead router look like a router nobody
-    added". Eviction must not touch them however long they have been silent."""
-    assert "travel-router" in _names(reg)
-    for _ in range(3):
-        assert "travel-router" in _names(reg)
-    node = next(n for n in reg.snapshot() if n["name"] == "travel-router")
-    assert node["unreachable"] is True, (
-        "a router that has never answered must be listed AS unreachable"
-    )
-
-
-def test_evicting_one_client_leaves_the_others(reg) -> None:
-    reg.note_client("old", {"name": "old"})
-    reg.note_client("current", {"name": "current"})
-    _age_client(reg, "old", hub.CLIENT_RETAIN_S + 60)
-    names = _names(reg)
-    assert "old" not in names
-    assert {"current", "travel-router"} <= names
+def test_leg_capacity_refuses_churn_without_losing_history(monkeypatch):
+    monkeypatch.setattr(hub, "CLIENT_LEG_MAX", 1)
+    reg = hub.Registry([])
+    assert reg.note_client("c", {"paths": [path("a")]})
+    assert not reg.note_client("c", {"paths": [path("b")]})
+    assert reg.note_client("c", {"paths": []})
+    assert reg.snapshot()[0]["legs"][0]["name"] == "a"

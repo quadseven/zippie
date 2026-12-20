@@ -51,6 +51,8 @@ data:
         {
           "name": "travel-router",
           "label": "the travel router (GL-MT3000)",
+          "expected_legs": ["ethernet", "hotspot", "hotspot-2ghz"],
+          "relay_slots": ["iphone", "pixel-1", "pixel-2"],
           "status_url": "http://${TRAVEL_ROUTER_HOST}:8787/api/status"
         }
       ]
@@ -151,6 +153,10 @@ spec:
             # config_error rather than crash-looping the pod, and the hub -
             # whose entire design point is staying up while everything it
             # monitors is broken - keeps doing exactly that.
+            # Comma-separated stable relay names, in installation order.
+            - name: HUB_RELAY_NAMES
+              valueFrom:
+                secretKeyRef: {name: zippie-hub-router, key: relay-names, optional: true}
             - name: TRAVEL_ROUTER_HOST
               valueFrom:
                 secretKeyRef: {name: zippie-hub-router, key: host, optional: true}

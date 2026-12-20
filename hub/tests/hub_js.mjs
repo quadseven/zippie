@@ -505,6 +505,12 @@ function checkLegTickAccessibility() {
         legsEmpty.getAttribute('aria-label'), 'No legs');
 }
 
+const missing = { name: 'backup', missing: true, state: 'down', lastSeen: null, last_error: 'no signal' };
+render([node('partial', { legs: [missing], carrying: 1 })]);
+check('missing leg needs attention', document.getElementById('headline').textContent, '1 needing attention');
+check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
+check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
+check('lost node is DOWN', stateWord({state: 'down', unreachable: true}), 'DOWN · not answering');
 await checkHubLiveTransitions();
 await checkHubOutageAndRecovery();
 checkLegTickAccessibility();
