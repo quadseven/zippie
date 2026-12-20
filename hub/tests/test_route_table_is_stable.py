@@ -47,9 +47,10 @@ def hub_at(tmp_path, monkeypatch):
 
     started = {}
 
-    def start(routers=None):
+    def start(routers=None, *, reg=None):
         routers = routers if routers is not None else []
-        reg = hub.Registry(routers)
+        if reg is None:
+            reg = hub.Registry(routers)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, routers))
         srv.daemon_threads = True
         threading.Thread(
@@ -221,12 +222,12 @@ def test_post_report_rejects_json_scalars_and_arrays(hub_at, monkeypatch, payloa
     assert json.loads(_req(at, "GET", "/api/nodes")[2]) == {"nodes": []}
 
 
-def _report(at, name):
+def _report(at, name, **fields):
     return _req(
         at,
         "POST",
         "/api/report",
-        body=json.dumps({"name": name}),
+        body=json.dumps({"name": name, **fields}),
         headers={
             "Authorization": "Bearer test-report-token",
             "Content-Type": "application/json",
@@ -254,3 +255,47 @@ def test_post_report_refuses_a_new_client_past_the_cap(hub_at, monkeypatch):
     assert code == 400
     assert json.loads(body) == {"error": "too many clients"}
     assert _report(at, "a")[0] == 200
+
+
+def test_report_refuses_leg_churn_over_http(hub_at, monkeypatch):
+    monkeypatch.setenv("ZIPPIE_HUB_TOKEN", "test-report-token")
+    monkeypatch.setattr(hub, "CLIENT_LEG_MAX", 1)
+    at = hub_at()
+    assert _report(at, "client", paths=[{"interface": "wan"}])[0] == 200
+    code, _, body = _report(at, "client", paths=[{"interface": "extra"}])
+    assert code == 400 and json.loads(body)["error"]
+    (client,) = json.loads(_req(at, "GET", "/api/nodes")[2])["nodes"]
+    (leg,) = client["legs"]
+    assert leg["interface"] == "wan" and not leg.get("missing")
+
+
+def test_deployed_roster_keeps_both_silent_relays_in_nodes(
+    hub_at, deployed_routers, monkeypatch
+):
+    (router,) = deployed_routers
+    reg = hub.Registry(deployed_routers)
+    at = hub_at(deployed_routers, reg=reg)
+    first, second = router["relay_slots"][1:]
+    paths = [
+        {"name": name, "relay_endpoint": "relay", "effective_weight": 1}
+        for name in router["relay_slots"]
+    ]
+    # DESIGN-hub.md, omission example. Epoch + 100 s is 1 min 40 s UTC.
+    first_seen = "1970-01-01T00:01:40+00:00"
+    monkeypatch.setattr(hub.time, "time", lambda: 100)
+    reg.note_router(router["name"], {"paths": paths})
+    (live,) = json.loads(_req(at, "GET", "/api/nodes")[2])["nodes"]
+    assert live["carrying"] == 3 and live["lastSeen"] == first_seen
+    monkeypatch.setattr(hub.time, "time", lambda: 165)
+    reg.note_router(router["name"], {"paths": paths[:1]})
+    code, _, body = _req(at, "GET", "/api/nodes")
+    assert code == 200
+    (partial,) = json.loads(body)["nodes"]
+    assert partial["carrying"] == 1 and len(partial["legs"]) == 6
+    assert partial["lastSeen"] == "1970-01-01T00:02:45+00:00"
+    missing = {p["name"]: p for p in partial["legs"] if p.get("missing")}
+    for name in first, second:
+        leg = missing[name]
+        assert leg["state"] == "down" and leg["effective_weight"] == 0
+        assert leg["lastSeen"] == first_seen
+        assert leg["last_error"] == "absent from report"

@@ -83,6 +83,7 @@ function worry(node) {
   if (node.configError) return 0;               // the hub never asked - its own bug
   if (node.unreachable) return 0;               // cannot be seen at all
   if (node.staleMs > STALE_AFTER_MS) return 1;  // reporting stopped
+  if ((node.legs || []).some((leg) => leg.missing)) return 2;
   if (node.carrying === 0) return 2;            // present and carrying nothing
   if (node.degraded) return 8;                  // holding on - notable, not urgent
   return 9;                                     // fine, and quiet about it
@@ -121,7 +122,14 @@ function silentLegs(nodes) {
   return out.sort((a, b) => b.s - a.s);
 }
 
+function lastSeen(value) {
+  return value ? 'last seen ' + age(Date.now() - Date.parse(value)) : 'never seen';
+}
+
 function stateWord(node) {
+  if (node.state === 'down') return 'DOWN · ' + (node.reason || 'not answering');
+  const missing = (node.legs || []).filter((leg) => leg.missing).length;
+  if (missing) return (node.carrying ? 'carrying' : 'carrying nothing') + ' · ' + missing + ' DOWN';
   // #17: a bad hub config and a genuinely dead router used to read as the
   // identical "not answering" banner. This is a claim about THE HUB, not the
   // router, so it gets its own word rather than borrowing the router's.
@@ -193,7 +201,9 @@ function render(nodes) {
   const nodesWord = `${carryingNodes} node${carryingNodes === 1 ? '' : 's'} carrying`;
   let subhead;
   if (needing > 0) {
-    subhead = 'Sorted by how much attention each one needs.';
+    const missing = ordered.flatMap((n) => (n.legs || []).filter((leg) => leg.missing));
+    subhead = missing.length ? 'DOWN · ' + missing.map((leg) => leg.label || leg.name).join(', ')
+      : 'Sorted by how much attention each one needs.';
   } else if (silent.length === 1) {
     subhead = `${nodesWord} on its other legs. The router keeps sending to `
       + `${legName(silent[0])} and nothing comes back.`;
@@ -371,7 +381,7 @@ function updateNodeRow(li, node) {
   const wordEl = s.querySelector('.word');
   wordEl.className = word === 'carrying' ? 'word carrying' : 'word';
   wordEl.textContent = word;
-  s.querySelector('.age').textContent = age(node.staleMs);
+  s.querySelector('.age').textContent = node.state === 'down' ? lastSeen(node.lastSeen) : age(node.staleMs);
   updateTicks(s.querySelector('.legs'), node.legs || []);
 
   const detail = d.querySelector('.detail');
@@ -384,6 +394,16 @@ function legRow(leg) {
   const carrying = (leg.effective_weight || 0) > 0 && (leg.in_bond !== false);
   row.innerHTML = `<span class="name"></span><span class="word"></span><span class="age"></span>`;
   row.querySelector('.name').textContent = leg.label || leg.name;
+  if (leg.missing) {
+    row.querySelector('.word').textContent = 'DOWN';
+    row.querySelector('.age').textContent = lastSeen(leg.lastSeen);
+    const note = document.createElement('p');
+    note.className = 'note bad';
+    note.textContent = leg.last_error
+      || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
+    row.append(note);
+    return row;
+  }
   // A LEG WITH NOTHING AT ITS ADDRESS IS NOT "UP". A companion leg whose
   // phone has left still has an interface and still passes the shallow state
   // check, so the page read "up, not carrying" directly above the router's own
