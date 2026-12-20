@@ -633,6 +633,7 @@ class BondAgent:
         # an empty list of hops and is what _install_default_route compares
         # against to decide whether the route really moved.
         self._last_hops: list | None = None
+        self._management_gateway: tuple[str, str] | None = None
         # Router DNS must survive a route flip (#21). See
         # _install_default_route for where this fires and net.ResolverKicker
         # for the 2026-08-02 incident it exists for.
@@ -2229,6 +2230,17 @@ class BondAgent:
         # them distinct would make every all-paths-down pass look like a flip.
         target: list | None = list(hops) or None
         changed = target != previous
+        if self.config.management_uplinks:
+            try:
+                self._management_gateway = net.sync_management_route(
+                    self.config.management_uplinks,
+                    previous=self._management_gateway,
+                    force=force,
+                )
+            except net.NetError as exc:
+                # Never let a failure here prevent withdrawal of a dead bond.
+                self._management_gateway = None
+                log.warning("management uplink reconciliation failed: %s", exc)
         if hops:
             if changed or force:
                 net.ip_route_replace_multipath(hops)

@@ -65,6 +65,11 @@ def cmd_down(args: argparse.Namespace) -> int:
         cfg = load_config(args.config)
         prefix = cfg.interface_prefix
         endpoint = cfg.home.endpoint
+        if cfg.management_uplinks:
+            try:
+                net.clear_management_route()
+            except net.NetError as exc:
+                failures.append(f"management route: {exc}")
     except Exception:
         prefix = "pb"
         endpoint = None

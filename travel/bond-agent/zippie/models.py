@@ -672,6 +672,7 @@ class AgentConfig:
     table_base: int = 100
     fwmark_base: int = 0x6400
     interface_prefix: str = "pb"
+    management_uplinks: tuple[str, ...] = ()
 
 
 @dataclass
