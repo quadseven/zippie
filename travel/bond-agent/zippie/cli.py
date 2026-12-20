@@ -34,6 +34,15 @@ def cmd_once(args: argparse.Namespace) -> int:
     return 0
 
 
+def _clear_management(uplinks: tuple[str, ...], failures: list[str]) -> None:
+    if not uplinks:
+        return
+    try:
+        net.clear_management_route()
+    except net.NetError as exc:
+        failures.append(f"management route: {exc}")
+
+
 def cmd_down(args: argparse.Namespace) -> int:
     """Tear zippie down and leave the router in a state that ROUTES.
 
@@ -65,6 +74,7 @@ def cmd_down(args: argparse.Namespace) -> int:
         cfg = load_config(args.config)
         prefix = cfg.interface_prefix
         endpoint = cfg.home.endpoint
+        _clear_management(cfg.management_uplinks, failures)
     except Exception:
         prefix = "pb"
         endpoint = None

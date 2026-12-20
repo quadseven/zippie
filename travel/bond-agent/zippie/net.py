@@ -137,6 +137,143 @@ def default_routes() -> list[dict] | None:
     return _read_default_routes()
 
 
+_MGMT_TABLE = "16801"
+_MGMT_PROTOCOL = "242"
+_MGMT_RULE = [
+    "priority",
+    "0",
+    "protocol",
+    _MGMT_PROTOCOL,
+    "iif",
+    "lo",
+    "fwmark",
+    "0x80000/0xff0000",
+    "lookup",
+    _MGMT_TABLE,
+]
+
+
+def _physical_gateway(routes: list[dict], uplinks: tuple[str, ...]) -> tuple[str, str] | None:
+    choices = []
+    for route in routes:
+        if not isinstance(route, dict):
+            continue
+        dev = route.get("dev")
+        if (
+            dev not in uplinks
+            or dev == "lo"
+            or dev.startswith(("pb", "br", "tun", "wg", "tap"))
+            or route.get("type", "unicast") != "unicast"
+            or {"linkdown", "dead"}.intersection(route.get("flags") or ())
+        ):
+            continue
+        try:
+            gw = ipaddress.IPv4Address(route["gateway"])
+            metric = int(route.get("metric", 0))
+        except (KeyError, ValueError, TypeError):
+            continue
+        if not (gw.is_multicast or gw.is_loopback or gw.is_unspecified or gw.is_reserved):
+            choices.append((metric, dev, str(gw)))
+    return min(choices)[1:] if choices else None
+
+
+def _management_rows(command: list[str]) -> list[dict]:
+    result = run(["ip", "-j", "-4", *command], timeout=5)
+    try:
+        rows = json.loads(result.stdout)
+    except (TypeError, ValueError) as exc:
+        raise NetError("cannot inspect management routing") from exc
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise NetError("cannot inspect management routing")
+    return [r for r in rows if str(r.get("table")) == _MGMT_TABLE]
+
+
+def _management_rule_matches(row: dict) -> bool:
+    # Some rule dumps omit the protocol even though the kernel accepts it
+    # on add and delete. Match the full selector and reject an explicit
+    # foreign protocol. Route ownership always requires the protocol tag.
+    return (
+        row.get("priority") == 0
+        and row.get("iif") == "lo"
+        and row.get("fwmark") == "0x80000"
+        and row.get("fwmask") == "0xff0000"
+        and str(row.get("protocol", _MGMT_PROTOCOL)) == _MGMT_PROTOCOL
+    )
+
+
+def _management_state() -> tuple[bool, list[dict]]:
+    rules = _management_rows(["rule", "list"])
+    routes = _management_rows(["route", "show", "table", "all"])
+    if any(not _management_rule_matches(row) for row in rules) or any(
+        str(row.get("protocol")) != _MGMT_PROTOCOL
+        or row.get("dst") != "default"
+        or row.get("metric") not in (1, 32767)
+        for row in routes
+    ):
+        raise NetError("management table already in use")
+    return bool(rules), routes
+
+
+def _management_route(action: str, spec: list[str], metric: int) -> None:
+    run_or_dry(
+        [
+            "ip",
+            "-4",
+            "route",
+            action,
+            *spec,
+            "table",
+            _MGMT_TABLE,
+            "proto",
+            _MGMT_PROTOCOL,
+            "metric",
+            str(metric),
+        ],
+        timeout=5,
+    )
+
+
+def sync_management_route(
+    uplinks: tuple[str, ...], *, previous=None, force=False
+) -> tuple[str, str] | None:
+    """Keep marked local IPv4 control traffic off the bond.
+
+    Reuse the tick route snapshot. A gateway change matters even when the
+    bonded default did not move. Periodic forced checks repair lost rules.
+    """
+    if not uplinks:
+        return None
+    routes = default_routes()
+    if routes is None:
+        return previous
+    gateway = _physical_gateway(routes, uplinks)
+    target = gateway or ("", "")
+    if not force and previous == target:
+        return previous
+    installed, existing = _management_state()
+    # Keep a terminal route in case the kernel drops the physical route before
+    # the next tick. Falling through to main would select the broken bond.
+    _management_route("replace", ["unreachable", "default"], 32767)
+    if gateway:
+        dev, gw = gateway
+        _management_route("replace", ["default", "via", gw, "dev", dev], 1)
+    elif any(row["metric"] == 1 for row in existing):
+        _management_route("del", ["default"], 1)
+    if not installed:
+        run_or_dry(["ip", "-4", "rule", "add", *_MGMT_RULE], timeout=5)
+    return target
+
+
+def clear_management_route() -> None:
+    """Release only our own local mark rule and protocol-tagged defaults."""
+    installed, routes = _management_state()
+    if installed:
+        run_or_dry(["ip", "-4", "rule", "del", *_MGMT_RULE], timeout=5)
+    for row in routes:
+        spec = ["unreachable", "default"] if row["metric"] == 32767 else ["default"]
+        _management_route("del", spec, row["metric"])
+
+
 def _invalidate_default_route_snapshot() -> None:
     if getattr(_default_routes_tls, "active", False):
         _default_routes_tls.loaded = False
@@ -408,7 +545,7 @@ def list_links(*, include_ssid: Optional[bool] = None) -> list[LinkInfo]:
         # appeared as one on the live GL-MT3000 2026-07-27. Bonding over it
         # would be a routing loop: its own packets exit via the very WANs the
         # agent is trying to balance.
-        if ifname == "lo" or ifname.startswith(("pb", "wg", "tailscale", "tun", "utun")):
+        if ifname == "lo" or ifname.startswith(("pb", "wg", "tap", "tun", "utun")):
             continue
         wireless = os.path.isdir(f"/sys/class/net/{ifname}/wireless") or os.path.exists(
             f"/sys/class/net/{ifname}/phy80211"
