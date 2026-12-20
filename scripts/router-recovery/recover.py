@@ -48,23 +48,7 @@ def put(path, data, mode):
             tmp.unlink(missing_ok=True)
 
 
-def converge(root, service, healthy):
-    boot = root / "etc/zippie-boot"
-    state = root / "etc/zippie"
-    if (state / "safe-mode").exists():
-        raise muster.Refused("safe mode")
-    identity = state / "muster"
-    key = identity / "device.key"
-    certificate = (identity / "device.crt").read_text()
-    base = (boot / "base").read_text().strip().rstrip("/")
-    if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?", base):
-        raise muster.Refused("invalid policy origin")
-    files, revision = muster.fetch_configuration(base, key, certificate)
-    desired = muster.parse_app_config(files["app-config"])["zippie.boot"]
-    if set(desired) != {"release", "service", "config", "paths", "archive"}:
-        raise muster.Refused("invalid boot policy")
-    keys = muster.datapath_keys(files)
-    archive_path = boot / "release.zip"
+def _release(boot, desired):
     raw = base64.b64decode(desired["archive"], validate=True)
     pin = (boot / "release.sha256").read_text().strip()
     if (
@@ -73,6 +57,10 @@ def converge(root, service, healthy):
         or hashlib.sha256(raw).hexdigest() != pin
     ):
         raise muster.Refused("undeclared release")
+    return raw, pin
+
+
+def _configuration(desired):
     config = base64.b64decode(desired["config"], validate=True)
     parsed = tomllib.loads(config.decode())
     # The firmware default under /var disappears on reboot. The installer
@@ -91,6 +79,10 @@ def converge(root, service, healthy):
         re.I,
     ):
         raise muster.Refused("unrendered configuration")
+    return config, parsed
+
+
+def _packet_paths(desired, parsed):
     paths = json.loads(base64.b64decode(desired["paths"], validate=True))
     if (
         not isinstance(paths, dict)
@@ -106,6 +98,11 @@ def converge(root, service, healthy):
         ):
             raise muster.Refused("invalid packet identity")
         ipaddress.ip_interface(value["address_cidr"])
+    return paths
+
+
+def _validate_build(boot, raw, parsed):
+    archive_path = boot / "release.zip"
     if not matches(archive_path, raw, 0o600):
         put(archive_path, raw, 0o600)
     # Parse with the requested build, even when no agent is installed.
@@ -125,6 +122,9 @@ def converge(root, service, healthy):
     )
     if check.returncode or parsed.get("policy", {}).get("datapath") != "packet":
         raise muster.Refused("invalid packet configuration")
+
+
+def _release_plan(root, raw):
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         expected = archive.comment.decode("ascii")
         if len(expected) != 16 or any(
@@ -135,6 +135,31 @@ def converge(root, service, healthy):
             root / name: (archive.read(name), 0o644 if name.endswith(".py") else 0o755)
             for name in archive.namelist()
         }
+    return plan, expected
+
+
+def converge(root, service, healthy):
+    """Validate device policy, repair the installation and report its health."""
+    boot = root / "etc/zippie-boot"
+    state = root / "etc/zippie"
+    if (state / "safe-mode").exists():
+        raise muster.Refused("safe mode")
+    identity = state / "muster"
+    key = identity / "device.key"
+    certificate = (identity / "device.crt").read_text()
+    base = (boot / "base").read_text().strip().rstrip("/")
+    if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?", base):
+        raise muster.Refused("invalid policy origin")
+    files, revision = muster.fetch_configuration(base, key, certificate)
+    desired = muster.parse_app_config(files["app-config"])["zippie.boot"]
+    if set(desired) != {"release", "service", "config", "paths", "archive"}:
+        raise muster.Refused("invalid boot policy")
+    keys = muster.datapath_keys(files)
+    raw, pin = _release(boot, desired)
+    config, parsed = _configuration(desired)
+    paths = _packet_paths(desired, parsed)
+    _validate_build(boot, raw, parsed)
+    plan, expected = _release_plan(root, raw)
     bond = state / "bond.key"
     record = state / "keys.json"
     merged = muster.merge_into_keys(
@@ -157,7 +182,19 @@ def converge(root, service, healthy):
     report(base, certificate, key, ready, pin)
 
 
+def _rollback(previous, service, healthy, pending):
+    for path, old in previous.items():
+        if old.exists():
+            os.replace(old, path)
+        else:
+            path.unlink(missing_ok=True)
+    service("restart")
+    if healthy(None):
+        pending.unlink(missing_ok=True)
+
+
 def install(plan, boot, service, healthy, expected):
+    """Stage changed files and roll back a running installation on startup failure."""
     pending = boot / "restart.pending"
     changed = [
         (p, data, mode)
@@ -187,14 +224,7 @@ def install(plan, boot, service, healthy, expected):
                 raise muster.Unreachable("change failed")
         except (OSError, subprocess.SubprocessError, muster.Unreachable):
             if running:
-                for path, old in previous.items():
-                    if old.exists():
-                        os.replace(old, path)
-                    else:
-                        path.unlink(missing_ok=True)
-                service("restart")
-                if healthy(None):
-                    pending.unlink(missing_ok=True)
+                _rollback(previous, service, healthy, pending)
             raise
 
 

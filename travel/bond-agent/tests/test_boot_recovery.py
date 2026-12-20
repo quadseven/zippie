@@ -390,31 +390,25 @@ def test_wiped_client_and_missing_release(boot):
     assert events[-1] == "ready"
 
 
-def test_every_enrolled_phone_rejoins_after_upgrade_without_approval(boot):
-    """Only the first boot gets a pairing ceremony. Returning phones renew leases."""
-    import sys
-    from test_device_discovery_keys import PHONE_ONE, PHONE_TWO, _agent, _call, _pair
-    from zippie.agent import BondAgent
-    from zippie.config import load_config
+def _enroll_phones(state, names):
+    from test_device_discovery_keys import _agent, _call, _pair
     from zippie.pairing import PairingRequests
-    from zippie.device_keys import peer_discovery_key
 
-    recover, root, _, _ = boot
-    subprocess.run([sys.executable, str(SOURCE / "release.py"), str(root), "--prepare"], check=True)
-    state = root / "etc/zippie/state"
-    state.mkdir()
     original = _agent(state)
     original.pairing = PairingRequests(host_ok=lambda _: True)
     original.start_dashboard()
     try:
         before = f"http://127.0.0.1:{original._http.server_address[1]}"
-        phones = {name: _pair(original, before, name) for name in ("relay-one", "relay-two")}
+        phones = {name: _pair(original, before, name) for name in names}
         code, roster = _call(before, "GET", "/api/discovery/roster", token=original.console_token())
         assert code == 200 and len(roster) == len(phones)
+        return phones, roster
     finally:
         original._http.shutdown()
         original._http.server_close()
 
+
+def _simulate_upgrade(root, state):
     # Emulate a settings-preserving flash. Delete every unlisted state file.
     retain = (root / "etc/sysupgrade.conf").read_text().splitlines()
     for path in state.iterdir():
@@ -423,6 +417,42 @@ def test_every_enrolled_phone_rejoins_after_upgrade_without_approval(boot):
             for entry in retain
         ):
             path.unlink()
+
+
+def _assert_renewal(after, name, host, credential, roster):
+    from test_device_discovery_keys import _call
+    from zippie.device_keys import peer_discovery_key
+
+    body = {"name": name, "host": host, "port": 51831}
+    code, _ = _call(after, "POST", "/api/legs/announce", body)
+    assert code == 401
+    code, result = _call(after, "POST", "/api/legs/announce", body, credential["token"])
+    assert code == 200, name
+    assert result["leg"] == name and result["lease_s"] > 0
+    code, current = _call(after, "GET", "/api/discovery/roster", token=credential["token"])
+    assert code == 200
+    assert bool(current == roster), "device identity changed across the flash"
+    device = credential["device"]
+    proof = peer_discovery_key(bytes.fromhex(device["key_hex"])).hex()
+    assert any(
+        row["client_id"] == device["client_id"] and row["key_hex"] == proof for row in current
+    ), name
+
+
+def test_every_enrolled_phone_rejoins_after_upgrade_without_approval(boot):
+    """Only the first boot gets a pairing ceremony. Returning phones renew leases."""
+    import sys
+    from test_device_discovery_keys import PHONE_ONE, PHONE_TWO, _call
+    from zippie.agent import BondAgent
+    from zippie.config import load_config
+
+    recover, root, _, _ = boot
+    subprocess.run([sys.executable, str(SOURCE / "release.py"), str(root), "--prepare"], check=True)
+    state = root / "etc/zippie/state"
+    state.mkdir()
+    hosts = {"relay-one": PHONE_TWO, "relay-two": PHONE_ONE}
+    phones, roster = _enroll_phones(state, hosts)
+    _simulate_upgrade(root, state)
     recover.converge(root, lambda _: True, lambda _: True)
     # Bind the restored configuration to this disposable root and loopback only.
     config = load_config(root / "etc/zippie/zippie.toml")
@@ -435,22 +465,8 @@ def test_every_enrolled_phone_rejoins_after_upgrade_without_approval(boot):
     try:
         after = f"http://127.0.0.1:{restored._http.server_address[1]}"
         assert not restored.dynamic.live()
-        for (name, credential), host in zip(phones.items(), (PHONE_TWO, PHONE_ONE)):
-            body = {"name": name, "host": host, "port": 51831}
-            code, _ = _call(after, "POST", "/api/legs/announce", body)
-            assert code == 401
-            code, result = _call(after, "POST", "/api/legs/announce", body, credential["token"])
-            assert code == 200, name
-            assert result["leg"] == name and result["lease_s"] > 0
-            code, current = _call(after, "GET", "/api/discovery/roster", token=credential["token"])
-            assert code == 200
-            assert bool(current == roster), "device identity changed across the flash"
-            device = credential["device"]
-            proof = peer_discovery_key(bytes.fromhex(device["key_hex"])).hex()
-            assert any(
-                row["client_id"] == device["client_id"] and row["key_hex"] == proof
-                for row in current
-            ), name
+        for name, host in hosts.items():
+            _assert_renewal(after, name, host, phones[name], roster)
         assert {leg.name for leg in restored.dynamic.live()} == set(phones)
         restored.reconcile_dynamic_legs()
         code, status = _call(after, "GET", "/api/status")
