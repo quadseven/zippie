@@ -53,7 +53,7 @@ def resolver(tmp_path, monkeypatch):
         "_resolve_home_ip",
         "_sync_bootstrap_probe",
     ):
-        monkeypatch.setattr(agent, name, lambda: None)
+        monkeypatch.setattr(agent, name, lambda *_args: None)
     agent.telemetry = Mock()
 
     def tick(now):

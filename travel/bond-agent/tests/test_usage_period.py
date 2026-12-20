@@ -380,9 +380,9 @@ def test_the_control_loop_rolls_a_boundary_crossed_while_running(tmp_path):
     with (
         mock.patch.object(type(a), "match_interfaces", lambda self: None),
         mock.patch.object(type(a), "ensure_tunnels", lambda self: None),
-        mock.patch.object(type(a), "probe_paths", lambda self: None),
-        mock.patch.object(type(a), "sample_counters", lambda self: None),
-        mock.patch.object(type(a), "apply_policy", lambda self: None),
+        mock.patch.object(type(a), "probe_paths", lambda self, *_tunnels: None),
+        mock.patch.object(type(a), "sample_counters", lambda self, *_tunnels: None),
+        mock.patch.object(type(a), "apply_policy", lambda self, *_tunnels: None),
     ):
         a.loop_once()
         assert a.paths[0].usage_gb == pytest.approx(9.5), "a tick inside the period reset usage"
