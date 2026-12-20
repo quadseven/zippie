@@ -3152,6 +3152,7 @@ class BondAgent:
             self.config.policy.datapath_impl,
             ("127.0.0.1", self.config.policy.transport_port),
             reorder_deadline_ms=self.config.policy.reorder_deadline_ms,
+            single_path_unordered=self.config.policy.single_path_unordered,
             max_reorder_deadline_ms=self.config.policy.max_reorder_deadline_ms,
             roam=self.config.policy.transport_roam,
             classifier=ClassifierConfig(

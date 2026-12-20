@@ -93,6 +93,7 @@ class HomeTransportConfig:
     # leg. Home learns one remote per path id on first frame; this map lets
     # the egress check attribute each flow to a named client.
     path_identities: dict[int, str] = field(default_factory=dict)
+    single_path_unordered: bool = False
 
 
 def build_home_transport(
@@ -108,6 +109,7 @@ def build_home_transport(
     """
     kwargs = {
         "reorder_deadline_ms": cfg.reorder_deadline_ms,
+        "single_path_unordered": cfg.single_path_unordered,
         "max_reorder_deadline_ms": cfg.max_reorder_deadline_ms,
         "roam": True,
         "home_downstream": True,
@@ -257,6 +259,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--reorder-deadline-ms", type=int, default=250)
     ap.add_argument(
+        "--single-path-unordered",
+        action="store_true",
+        help="deliver across gaps when exactly one path carries traffic",
+    )
+    ap.add_argument(
         "--max-reorder-deadline-ms",
         type=int,
         default=None,
@@ -295,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         wg_server=("127.0.0.1", args.wg_server_port),
         wan_device=args.wan_device,
         reorder_deadline_ms=args.reorder_deadline_ms,
+        single_path_unordered=args.single_path_unordered,
         max_reorder_deadline_ms=args.max_reorder_deadline_ms,
         # parse_auth_level refuses an unrecognised value rather than
         # defaulting, because a typo that silently meant "off" would look

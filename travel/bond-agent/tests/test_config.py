@@ -25,6 +25,16 @@ def test_parse_minimal():
     assert cfg.policy.mode.value == "aggregate"
 
 
+def test_single_path_unordered_requires_explicit_boolean_opt_in():
+    data = {"home": {"endpoint": "home.example.com"}, "paths": []}
+    assert parse_config(data).policy.single_path_unordered is False
+    data["policy"] = {"single_path_unordered": True}
+    assert parse_config(data).policy.single_path_unordered is True
+    data["policy"] = {"single_path_unordered": "false"}
+    with pytest.raises(ValueError, match="single_path_unordered"):
+        parse_config(data)
+
+
 def test_max_reorder_deadline_ms_absent_stays_none():
     """Absent means Transport computes its own default (#62) - parse_config
     must not invent a number the operator never wrote."""

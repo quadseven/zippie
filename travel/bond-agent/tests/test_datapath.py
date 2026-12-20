@@ -225,6 +225,31 @@ class TestHotPathChanges:
 
 
 class TestReassembler:
+    def test_early_delivery_keeps_bounded_markers_until_expiry(self):
+        clock = _Clock()
+        r = Reassembler(max_buffered=2, dedupe_window=1, _clock=clock)
+        assert r.push(Frame(0, 0, b"a")) == [b"a"]
+        for seq in (2, 3):
+            out = r.push(Frame(seq, 0, b"x"))
+            r.release_unordered(out)
+            assert out == [b"x"]
+            assert not r._pending_payloads
+        assert r.push(Frame(2, 0, b"x")) == []  # Already evicted from _seen.
+        assert r.stats.duplicates_dropped == 1
+        assert r.push(Frame(5, 0, b"")) == []
+        out = []
+        r.release_unordered(out)
+        assert out == [b""]
+        assert len(r._buffer) <= 2
+        assert r.stats.lost_estimate == 1
+        clock.advance(1)
+        assert r.tick() == []
+        assert not r._buffer
+        assert r.stats.lost_estimate == 2
+        assert r.stats.delivered == 4
+        assert r.stats.delivered_bytes == 3
+        assert r.push(Frame(4, 0, b"late")) == []
+
     def test_delivers_in_order_when_already_ordered(self):
         r = Reassembler()
         out = []

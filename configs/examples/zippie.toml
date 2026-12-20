@@ -34,6 +34,9 @@ persistent_keepalive = 15
 #              Set datapath = "packet" for single-tunnel (pbz0) per-packet spraying
 #              as used on the live travel router (travel/gl-mt3000/zippie.toml).
 datapath = "route"
+# Packet receive only. Allow out-of-order delivery across gaps on one
+# carrying leg. Test bulk throughput before enabling on a router.
+single_path_unordered = false
 # `mode` applies in route mode (datapath = "route") only; in packet mode
 # (`datapath = "packet"`), [policy] mode is not consulted because weighting
 # happens per packet inside the transport.

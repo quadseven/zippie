@@ -653,6 +653,7 @@ class Transport:
         duplicate_fanout: int = DEFAULT_DUPLICATE_FANOUT,
         adaptive_duplicate_loss_pct: float = 10.0,
         reorder_deadline_ms: int = 150,
+        single_path_unordered: bool = False,
         nack_delay_ms: int = 60,
         # THE EXPLICIT UPPER BOUND adaptive recovery may widen the reorder
         # deadline to (#62). None computes the default from
@@ -732,6 +733,7 @@ class Transport:
         self._adaptive_duplicate_loss_pct = adaptive_duplicate_loss_pct
         self._last_duplicate_loss_sample = self._clock()
         self.reassembler = Reassembler(reorder_deadline_ms=reorder_deadline_ms, _clock=_clock)
+        self._single_path_unordered = single_path_unordered
         self.retransmit = RetransmitBuffer(retransmit, _clock=_clock)
         self.nacks = NackTracker(
             nack_delay_ms,
@@ -1369,6 +1371,8 @@ class Transport:
         reanchors_before = self.reassembler.stats.reanchors
         implausible_before = self.reassembler.stats.implausible_seq
         delivered = self.reassembler.push(frame)
+        if self._single_path_unordered:
+            self._release_single_path(delivered)
         if self.reassembler.stats.reanchors != reanchors_before:
             self._reset_gap_tracking()
         if self.reassembler.stats.implausible_seq == implausible_before:
@@ -1853,6 +1857,14 @@ class Transport:
             if not self._heard_recently(path_id) or self._home_probe_overdue(path_id):
                 self.set_link_health(path_id, False)
 
+    def _release_single_path(self, ready: list[bytes]) -> None:
+        if not self.reassembler._pending_payloads:
+            return
+        with self._adaptive_lock:
+            single = len(self.scheduler.carrying_paths) == 1
+        if single:
+            self.reassembler.release_unordered(ready)
+
     def tick(self) -> None:
         """Time-driven work: release stalled reorder gaps, send due NACKs."""
         if self._home_downstream:
@@ -1866,7 +1878,11 @@ class Transport:
                     for path in self.scheduler.healthy_paths
                 }
                 self.scheduler.update_duplicate_loss(losses, self._adaptive_duplicate_loss_pct)
-        self._deliver_to_wireguard(self.reassembler.tick())
+        ready = self.reassembler.tick()
+        if self._single_path_unordered:
+            # Losing a leg can release a backlog even without another arrival.
+            self._release_single_path(ready)
+        self._deliver_to_wireguard(ready)
         due = self.nacks.due()
         if due:
             healthy_paths = self._healthy_path_ids()

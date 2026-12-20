@@ -571,7 +571,10 @@ class Reassembler:
         self._origin_committed = False
         self._origin_deadline = 0.0
         self._next_seq: int | None = None
-        self._buffer: dict[int, tuple[bytes, float]] = {}
+        # A received sequence stays indexed until the gap closes or expires.
+        # Its payload can leave earlier, without retaining a second copy.
+        self._buffer: dict[int, float] = {}
+        self._pending_payloads: dict[int, bytes] = {}
         self._seen: OrderedDict[int, None] = OrderedDict()
         # ARRIVAL ORDER, so `tick` can find the oldest buffered packet without
         # looking at all of them. See `_sweep` for why this is not a
@@ -605,6 +608,7 @@ class Reassembler:
         Called when the peer's epoch changes, i.e. the sender restarted.
         """
         self._buffer.clear()
+        self._pending_payloads.clear()
         self._seen.clear()
         self._arrivals.clear()
         del self._seq_heap[:]
@@ -617,6 +621,7 @@ class Reassembler:
     def _reanchor_to(self, seq: int) -> None:
         """Move a mis-anchored stream onto the sequence the peer is actually sending."""
         self._buffer.clear()
+        self._pending_payloads.clear()
         self._arrivals.clear()
         del self._seq_heap[:]
         self._next_seq = seq
@@ -661,7 +666,7 @@ class Reassembler:
         """Feed one received frame; returns payloads ready to deliver, in order."""
         if frame.is_keepalive:
             return []
-        if frame.seq in self._seen:
+        if frame.seq in self._seen or frame.seq in self._buffer:
             self.stats.duplicates_dropped += 1
             return []
         if not self._accept_sequence(frame.seq):
@@ -681,7 +686,8 @@ class Reassembler:
             return out
 
         arrived = self._clock()
-        self._buffer[frame.seq] = (frame.payload, arrived)
+        self._buffer[frame.seq] = arrived
+        self._pending_payloads[frame.seq] = frame.payload
         self._arrivals.append((frame.seq, arrived))
         heappush(self._seq_heap, frame.seq)
         if not self._origin_committed:
@@ -696,14 +702,28 @@ class Reassembler:
             self._force_skip()
         return self._drain()
 
+    def _deliver_pending(self, seq: int, out: list[bytes]) -> None:
+        payload = self._pending_payloads.pop(seq, None)
+        if payload is not None:
+            out.append(payload)
+            self.stats.delivered += 1
+            self.stats.delivered_bytes += len(payload)
+
+    def release_unordered(self, out: list[bytes]) -> None:
+        """Deliver once, keeping bounded sequence markers for NACK and dedupe."""
+        if not self._origin_committed:
+            return
+        # Usually one payload. A switch from multipath can free a whole
+        # backlog. Never scan markers already delivered on earlier calls.
+        for seq in sorted(self._pending_payloads):
+            self._deliver_pending(seq, out)
+
     def _drain(self) -> list[bytes]:
         out: list[bytes] = []
         while self._next_seq is not None and self._next_seq in self._buffer:
-            payload, _ = self._buffer.pop(self._next_seq)
-            out.append(payload)
+            del self._buffer[self._next_seq]
+            self._deliver_pending(self._next_seq, out)
             self._next_seq += 1
-            self.stats.delivered += 1
-            self.stats.delivered_bytes += len(payload)
         return out
 
     def _force_skip(self) -> None:
@@ -729,7 +749,7 @@ class Reassembler:
         loop meant once per DATAGRAM -- and it used to find this by scanning
         every buffered arrival:
 
-            oldest_arrival = min(ts for _, ts in self._buffer.values())
+            oldest_arrival = min(self._buffer.values())
 
         So the cost of handling one packet grew with how many packets were
         already waiting, and on this bond something is ALWAYS waiting: the legs

@@ -171,6 +171,10 @@ def parse_config(
         lan_endpoints=_lan_endpoints(home_raw.get("lan_endpoints") or []),
     )
 
+    single_path_unordered = policy_raw.get("single_path_unordered", False)
+    if not isinstance(single_path_unordered, bool):
+        raise ValueError("policy.single_path_unordered must be a boolean")
+
     policy = PolicyConfig(
         mode=_mode(str(policy_raw.get("mode", "prefer"))),
         min_paths=int(policy_raw.get("min_paths", 1)),
@@ -245,6 +249,7 @@ def parse_config(
         transport_port=int(policy_raw.get("transport_port", 51830)),
         home_port=(int(policy_raw["home_port"]) if policy_raw.get("home_port") else None),
         reorder_deadline_ms=int(policy_raw.get("reorder_deadline_ms", 250)),
+        single_path_unordered=single_path_unordered,
         # None (KEY ABSENT) keeps Transport's own computed default (#62).
         # Checked with `in`, not a truthy `.get()`, because a truthy check
         # reads an explicit `max_reorder_deadline_ms = 0` as "not set" and

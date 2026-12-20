@@ -605,6 +605,8 @@ class PolicyConfig:
     # marking the SSID NO_INTERNET and dropping Wi-Fi before the companion app
     # can announce its leg. Disarms automatically once any leg carries.
     bootstrap_connectivity_probe: bool = True
+    # Opt into out-of-order delivery on a single carrying path.
+    single_path_unordered: bool = False
 
 
 @dataclass(frozen=True)

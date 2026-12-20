@@ -236,6 +236,66 @@ class TestSending:
 
 
 class TestReceiving:
+    def test_single_path_stays_ordered_by_default(self):
+        t, _ = _transport()
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.1", 40000)))
+        assert t._on_link_data(Frame(0, 0, b"a").pack(), 0) == [b"a"]
+        assert t._on_link_data(Frame(2, 0, b"c").pack(), 0) == []
+        assert t._on_link_data(Frame(1, 0, b"b").pack(), 0) == [b"b", b"c"]
+        t.close()
+
+    @pytest.mark.parametrize("home", [False, True])
+    def test_single_path_delivers_across_loss_and_rejoins_ordered(self, home):
+        from zippie.transport import FLAG_RETRANSMIT
+
+        clock = _Clock()
+        t, _ = _transport(
+            _clock=clock,
+            single_path_unordered=True,
+            home_downstream=home,
+            roam=home,
+        )
+        for pid in (0, 1):
+            t.add_link(LinkEndpoint(pid, str(pid), None, ("192.0.2.1", 40000 + pid)))
+        t.set_link_weight(1, 0)
+
+        def receive(seq, flags=0):
+            return t._on_link_data(Frame(seq, 0, str(seq).encode(), flags).pack(), 0)
+
+        assert receive(100) == [b"100"]
+        assert receive(102) == [b"102"]
+        assert receive(103) == [b"103"]
+        assert receive(102) == []
+        clock.advance(0.07)
+        t.tick()
+        assert t.nacks.stats.nacks_sent == 1
+        t.set_link_weight(1, 100)
+        assert receive(104) == []
+        assert receive(101, FLAG_RETRANSMIT) == [b"101", b"104"]
+        assert receive(101) == []
+        assert t.nacks.stats.recovery_count == 1
+        assert t.reassembler.stats.delivered == 5
+        assert t.reassembler.stats.delivered_bytes == 15
+        assert not t.reassembler._buffer
+        t.close()
+
+    def test_losing_a_leg_releases_held_data_on_tick_once(self):
+        t, sockets = _transport(
+            single_path_unordered=True,
+            wg_peer=("192.0.2.2", 50000),
+            _clock=_Clock(),
+        )
+        for pid in (0, 1):
+            t.add_link(LinkEndpoint(pid, str(pid), None, ("192.0.2.1", 40000 + pid)))
+        assert t._on_link_data(Frame(0, 0, b"a").pack(), 0) == [b"a"]
+        assert t._on_link_data(Frame(2, 0, b"c").pack(), 0) == []
+        t.set_link_health(1, False)
+        t.tick()
+        t.tick()
+        assert [payload for payload, _ in sockets[0].sent] == [b"c"]
+        assert t._on_link_data(Frame(1, 0, b"b").pack(), 0) == [b"b"]
+        t.close()
+
     def test_malformed_input_is_dropped_not_delivered(self):
         """Bytes straight off the internet. Garbage must never reach WireGuard."""
         t, _ = _transport()
