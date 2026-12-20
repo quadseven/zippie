@@ -8,7 +8,11 @@ import pytest
 SOURCE = Path(__file__).resolve().parents[3] / "scripts/router-recovery"
 
 
-def test_upgrade_inventory(tmp_path):
+@pytest.mark.parametrize("fault", [None, "blank", "legacy-blank", "damaged"])
+def test_upgrade_inventory(tmp_path, fault):
+    import sys
+    from zippie.device_keys import DeviceKeys
+
     inventory = tmp_path / "inventory"
     paths = [
         "etc/zippie/muster/device.crt",
@@ -33,13 +37,25 @@ def test_upgrade_inventory(tmp_path):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("present")
-    for missing in [None, *paths]:
+    directory = tmp_path / "etc/zippie-boot"
+    subprocess.run([sys.executable, str(SOURCE / "release.py"), str(directory)], check=True)
+    state = tmp_path / "etc/zippie/state"
+    store = state / "device_keys.json"
+    store.unlink()
+    if fault != "legacy-blank":
+        DeviceKeys(state).issue("relay-one")
+    if fault == "damaged":
+        store.write_text("{")
+    if fault in ("blank", "legacy-blank"):
+        (state / "console_token").write_text("  \n")
+    for missing in [None] if fault else [None, *paths]:
         inventory.write_text("".join(f"/{p}\n" for p in paths if p != missing))
         result = subprocess.run(
             ["sh", str(SOURCE / "inventory.sh"), str(tmp_path), str(inventory)],
             capture_output=True,
         )
-        assert (result.returncode == 0) == (missing is None), missing
+        assert (result.returncode == 0) == (missing is None and fault is None), missing
+        assert not result.stdout and not result.stderr
 
 
 @pytest.fixture
@@ -381,6 +397,7 @@ def test_every_enrolled_phone_rejoins_after_upgrade_without_approval(boot):
     from zippie.agent import BondAgent
     from zippie.config import load_config
     from zippie.pairing import PairingRequests
+    from zippie.device_keys import peer_discovery_key
 
     recover, root, _, _ = boot
     subprocess.run([sys.executable, str(SOURCE / "release.py"), str(root), "--prepare"], check=True)
@@ -428,6 +445,12 @@ def test_every_enrolled_phone_rejoins_after_upgrade_without_approval(boot):
             code, current = _call(after, "GET", "/api/discovery/roster", token=credential["token"])
             assert code == 200
             assert bool(current == roster), "device identity changed across the flash"
+            device = credential["device"]
+            proof = peer_discovery_key(bytes.fromhex(device["key_hex"])).hex()
+            assert any(
+                row["client_id"] == device["client_id"] and row["key_hex"] == proof
+                for row in current
+            ), name
         assert {leg.name for leg in restored.dynamic.live()} == set(phones)
         restored.reconcile_dynamic_legs()
         code, status = _call(after, "GET", "/api/status")

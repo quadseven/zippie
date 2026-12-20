@@ -20,7 +20,7 @@ Wait for recovery clearance. Establish independent management access and a rollb
 
 ## Automatic leg re-pairing
 
-Use the persistent agent state directory `/etc/zippie/state` in device policy. A settings-preserving upgrade retains the console write credential, stable per-device discovery records, leg overrides and usage counters. The preflight checks every existing file in this group. A paired store without its write credential blocks the upgrade check. Keep this directory and the Muster identity outside any deliberate agent and config removal.
+Use the persistent agent state directory `/etc/zippie/state` in device policy. A settings-preserving upgrade retains the console write credential, stable per-device discovery records, leg overrides and usage counters. The preflight checks every existing file in this group. The upgrade check refuses blank credentials, an unreadable or empty device store, or a paired store without its write credential. Keep this directory and the Muster identity outside any deliberate agent and config removal.
 
 Returning companions renew their leases with their existing enrollment. No new approval, code or address pin is needed. A disconnected phone stays absent until its next authenticated announcement. A new device still needs approval. Losing the retained enrollment itself requires provisioning again. Never grant access based on a matching name or a previous IP address.
 
