@@ -105,6 +105,7 @@ SQM_UCI_ENABLED = f"sqm.{PACKET_IFACE}.enabled"
 # same reason RESOLVER_KICK_TIMEOUT_S exists in net.py. On expiry the bond is
 # left up and unshaped, which is the state it was in before this ran.
 SQM_RESTART_TIMEOUT_S = 15.0
+SHAPER_CHECK_INTERVAL_S = 30.0
 # sqm-scripts' OWN naming convention for the ingress redirect - confirmed live
 # on the travel router (2026-09-12, `ip -o link show`), not assumed: `tc`
 # cannot shape ingress on a real interface directly, so sqm mirrors PACKET_
@@ -521,6 +522,7 @@ class BondAgent:
             hysteresis_pct=self.config.policy.shaper_reapply_hysteresis_pct,
             decay_s=self.config.policy.shaper_capacity_decay_s,
         )
+        self._next_shaper_check: float | None = None
         # Last rate this agent actually applied via `tc`, published in status
         # so "what did the shaper pick" is answerable without SSHing in and
         # running `tc qdisc show` by hand - the same reason path.weight and
@@ -1077,7 +1079,7 @@ class BondAgent:
             self._packet_nexthop = nexthop
 
     def _ensure_bond_shaped(self) -> None:
-        """Put the operator's cake qdisc back on pbz0 after creating it.
+        """Put the operator's cake qdisc back on pbz0 after creation or a flush.
 
         WHY THIS LIVES HERE AND NOT IN THE BOOT ORDER. Read on the travel
         router 2026-09-01, 9h33m after a cold boot: `uci` said
@@ -1092,8 +1094,8 @@ class BondAgent:
         created by a long-running process, not at a point in the boot
         sequence, and it is re-created every time a wrecked tunnel is
         rebuilt. A qdisc is attached to the link, so every re-creation loses
-        it. The only place that knows the link is new is the code that made
-        it, which is where this is called from.
+        it. Check at creation and periodically while adapting the rate, since
+        an external flush also removes the qdisc without rebuilding the link.
 
         THREE RULES, all from #41:
 
@@ -1145,6 +1147,8 @@ class BondAgent:
             # Read the qdisc back. A restart that exits 0 and applies nothing
             # is exactly the failure that was found on the router.
             if self._bond_qdisc_is_cake():
+                # SQM restored its configured rates, even if traffic is unchanged.
+                self._shaper.force_reapply()
                 log.info("%s shaped: cake re-applied by %s restart", PACKET_IFACE, SQM_INIT_SCRIPT)
             else:
                 log.warning(
@@ -1215,21 +1219,10 @@ class BondAgent:
         scope" note: route mode has no single interface both the flows and
         the whole bond are visible on for cake to shape.
 
-        GATED ON CAKE ALREADY BEING THE ROOT QDISC. `_ensure_bond_shaped`
-        attaches it when `pbz0` first comes up; this runs every tick
-        regardless, so a bond that has not been shaped yet - or was never
-        enabled in uci - is silently skipped rather than logged as a
-        failure. `_ensure_bond_shaped` already owns announcing that state.
-
-        `tc qdisc change`, NOT `uci set` + a restart. This never writes uci,
-        so `sqm.pbz0.download`/`.upload` stay exactly what the operator (or
-        the deploy script, once) put there - the value a reboot falls back
-        to - and a live change here does not race `_ensure_bond_shaped`'s own
-        restart-based re-attachment, which only ever runs right after the
-        interface is (re)created, never on a steady tick. Confirmed live on
-        the travel router (2026-09-12): `change` updates the running qdisc's
-        `bandwidth` in place - same handle, every other cake parameter
-        untouched, no gap in an already-carrying tunnel.
+        Only change rates on an existing root CAKE qdisc. Once shaping
+        starts, periodically let `_ensure_bond_shaped` check for a flush
+        and restore CAKE if SQM is enabled. Rate changes themselves use
+        `tc qdisc change` in place and never write the operator's uci rates.
 
         BEST-EFFORT, LIKE `_ensure_bond_shaped`. A failed `tc` call leaves
         the rate exactly where it was, which is always a previously-applied
@@ -1248,12 +1241,20 @@ class BondAgent:
             if self._leg_activity_facts(path, pid)["contributing"]:
                 carrying[path.name] = (path.rx_bps, path.tx_bps)
 
-        result = self._shaper.update(carrying)
+        # Rate hysteresis can suppress updates indefinitely. Check independently
+        # on a slow cadence so ordinary steady ticks still spawn no tc process.
+        now = time.monotonic()
+        if self._next_shaper_check is not None and now >= self._next_shaper_check:
+            self._next_shaper_check = now + SHAPER_CHECK_INTERVAL_S
+            self._ensure_bond_shaped()
+
+        result = self._shaper.update(carrying, now=now)
         if result is None:
             return
         if not self._bond_qdisc_is_cake():
             self._shaper.force_reapply()
             return
+        self._next_shaper_check = now + SHAPER_CHECK_INTERVAL_S
         download_kbit, upload_kbit = result
         self._apply_shaper_rate(download_kbit, upload_kbit)
 
