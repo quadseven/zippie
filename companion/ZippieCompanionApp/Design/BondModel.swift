@@ -47,6 +47,10 @@ final class BondModel: ObservableObject {
     @Published private(set) var nearbyOutcome: String?
     @Published private(set) var addingPeer = false
 
+    // Status opens first. Both tabs must see the profile installed at
+    // startup, even if the user never visits Relay.
+    let tunnel = TunnelController()
+
     private let defaults: UserDefaults
     private var ticker: AnyCancellable?
     /// The console is polled far more slowly than the local report. It is a
@@ -92,6 +96,7 @@ final class BondModel: ObservableObject {
         case .resume:
             localAddressCache.invalidate()
             ConsoleWriteToken.shared.invalidateCache()
+            Task { await tunnel.refresh() }
             startPolling()
             startPeerDiscovery()
             startPathMonitor()
@@ -345,13 +350,12 @@ final class BondModel: ObservableObject {
 
     /// Both screens use the last console probe. An unconfigured console or
     /// a pending first probe supplies no evidence that the router failed.
-    /// The relay screen can also inspect the running profile. Its token
-    /// takes precedence over any changes saved since the tunnel started.
-    func relayVerdict(run: RelayRun, report: RelayStatus?, profileHasToken: Bool? = nil,
-                      now: Date = Date()) -> RelayVerdict {
+    /// Only the active profile can establish that this relay has a token.
+    /// A credential saved in the app takes effect on the next start.
+    func relayVerdict(run: RelayRun, report: RelayStatus?, now: Date = Date()) -> RelayVerdict {
         let checkFailed = decision.unreachableReason != nil && !Settings.consoleCandidates.isEmpty
         return RelayVerdict.evaluate(run: run, report: report, now: now,
-                                     hasToken: profileHasToken ?? (ConsoleWriteToken.shared.read() != nil),
+                                     hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? false,
                                      routerReachable: !checkFailed)
     }
 

@@ -133,6 +133,8 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
     public var legName: String = ""
     public var legLabel: String = ""
 
+    public var hasAnnouncementToken: Bool { !announceToken.trimmed().isEmpty }
+
     private var announcement: LegAnnouncer.Config {
         LegAnnouncer.Config(consoleHost: consoleHost, token: announceToken,
                             name: legName, label: legLabel, listenPort: listenPort)

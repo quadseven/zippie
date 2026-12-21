@@ -20,7 +20,7 @@ struct RelayScreen: View {
     /// start button below could only ever install a contributor profile.
     @ObservedObject var bond: BondModel
 
-    @StateObject private var tunnel = TunnelController()
+    @ObservedObject var tunnel: TunnelController
 
     @State private var homeHost = Settings.homeHost
     @State private var homePort = String(Settings.homePort)
@@ -96,7 +96,6 @@ struct RelayScreen: View {
         }
         .onAppear { hasStoredToken = ConsoleWriteToken.shared.read() != nil }
         .onDisappear { tokenEntry = "" }
-        .task { await tunnel.refresh() }
         .task {
             while !Task.isCancelled {
                 currentSSID = await NetworkFacts.current().ssid
@@ -176,8 +175,7 @@ struct RelayScreen: View {
         case .disconnecting:            run = .stopping
         default:                        run = .off
         }
-        let profileHasToken = tunnel.activeRelay.map { !$0.announceToken.isEmpty }
-        return bond.relayVerdict(run: run, report: tunnel.report, profileHasToken: profileHasToken)
+        return bond.relayVerdict(run: run, report: tunnel.report)
     }
 
     // MARK: - the one control

@@ -47,7 +47,22 @@ def test_profile_token_and_router_reachability_both_inform_the_relay_verdict():
     screen = (APP / "Design" / "RelayScreen.swift").read_text()
     model = (APP / "Design" / "BondModel.swift").read_text()
     verdict = model.split("func relayVerdict(", 1)[1].split("\n    }", 1)[0]
-    assert "profileHasToken ?? (ConsoleWriteToken.shared.read() != nil)" in verdict
+    assert "ConsoleWriteToken" not in verdict
+    assert "hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? false" in verdict
     assert "routerReachable: !checkFailed" in verdict
-    assert "profileHasToken: profileHasToken" in screen
+    assert "return bond.relayVerdict(run: run, report: tunnel.report)" in screen
     assert "return RelayVerdict.evaluate(" not in screen
+
+
+def test_status_and_relay_consult_the_same_profile_even_before_opening_relay():
+    model = (APP / "Design" / "BondModel.swift").read_text()
+    screen = (APP / "Design" / "RelayScreen.swift").read_text()
+    entry = (APP / "ZippieCompanionApp.swift").read_text()
+    assert "let tunnel = TunnelController()" in model
+    resume = model.split("case .resume:", 1)[1].split("case .pause:", 1)[0]
+    assert "await tunnel.refresh()" in resume
+    assert "RelayScreen(bond: bond, tunnel: bond.tunnel)" in entry
+    assert "@ObservedObject var tunnel: TunnelController" in screen
+    assert "TunnelController()" not in screen
+    local = model.split("private var localVerdict:", 1)[1].split("\n    }", 1)[0]
+    assert "relayVerdict(" in local

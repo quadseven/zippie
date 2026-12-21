@@ -51,4 +51,17 @@ final class RelayAnnouncementIssueTests: XCTestCase {
         XCTAssertEqual(config.announcementIssue, .missingPort)
         XCTAssertNil(config.announceConfig)
     }
+
+    func testAnAbsentOrBlankProfileNeverBorrowsTheNextStartsToken() {
+        var installed: RelayConfiguration?
+        var next = profile
+        next.announceToken = UUID().uuidString
+        XCTAssertFalse(installed?.hasAnnouncementToken ?? false)
+        installed = profile
+        XCTAssertFalse(installed?.hasAnnouncementToken ?? false)
+        installed?.announceToken = "  \n"
+        XCTAssertFalse(installed?.hasAnnouncementToken ?? false)
+        installed = next
+        XCTAssertTrue(installed?.hasAnnouncementToken ?? false)
+    }
 }

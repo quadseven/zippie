@@ -56,7 +56,7 @@ struct ZippieCompanionApp: App {
                 // and the profile the Relay tab installs come from it - a
                 // second probe here would let the two screens disagree about
                 // which network this phone is on (#48).
-                RelayScreen(bond: bond)
+                RelayScreen(bond: bond, tunnel: bond.tunnel)
                     .tabItem { Label("Relay", systemImage: "arrow.left.arrow.right") }
                     .tag(Tab.relay)
                 ProbeScreen()
