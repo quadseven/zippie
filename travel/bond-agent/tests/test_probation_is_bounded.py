@@ -707,7 +707,7 @@ def test_limited_share_requires_two_live_physical_intervals(tmp_path, clock, fau
 
 
 @pytest.fixture
-def active_phone(tmp_path, monkeypatch):
+def active_phone(tmp_path, monkeypatch, clock):
     """Use a real expiring lease with documentation addresses and a fake clock."""
     from zippie import dynamic
 
@@ -765,8 +765,11 @@ def test_phone_does_not_borrow_old_traffic(active_phone, clock, fault):
     leg.rx_bytes = 270_000_000
     if fault == "expired":
         agent.dynamic.announce(name=leg.name, host="192.0.2.7", port=51999, lease_s=5)
+        assert agent.dynamic.active_at(leg.name, leg.config.relay_endpoint)
     _reply_pass(agent, leg, clock)
     _reply_pass(agent, leg, clock)
+    if fault == "expired":
+        assert not agent.dynamic.active_at(leg.name, leg.config.relay_endpoint)
     if fault == "withdrawn":
         agent.dynamic.withdraw(leg.name)
     if fault in {"moved", "rebound"}:
