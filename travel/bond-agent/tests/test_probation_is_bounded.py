@@ -720,11 +720,23 @@ def active_phone(tmp_path, monkeypatch):
     leg.config.relay_endpoint = agent.dynamic.announce(
         name=leg.name, host="192.0.2.7", port=51999
     ).relay_endpoint
+
+    class Replies:
+        last = 0
+
+        def link_reply_id(self, pid):
+            assert pid == 1
+            return self.last
+
+    agent._transport = Replies()
+    agent._transport_ids[leg.name] = 1
     return agent, leg
 
 
 def _reply_pass(agent, leg, clock, *, reply=True, payload=True):
     leg.state = PathState.DEGRADED
+    if reply:
+        agent._transport.last += 1
     leg.rtt_ms = 80 if reply else None
     leg.effective_weight = 40
     leg.tx_bytes += 90
@@ -773,7 +785,24 @@ def test_a_reply_between_samples_counts_only_in_its_own_interval(active_phone, c
         leg.effective_weight = 40
         leg.tx_bytes += 45
         leg.rx_bytes += 2048
+        if sample in (2, 6):
+            agent._transport.last += 1
         leg.rtt_ms = 90 if sample in (2, 6) else None
         agent._gate_flapped_paths()
         assert leg.on_probation == (8 <= sample < 12)
         clock()
+
+
+def test_a_cached_round_trip_cannot_count_again_for_new_payload(active_phone, clock):
+    agent, leg = active_phone
+    _reply_pass(agent, leg, clock)
+    for _ in range(2):
+        leg.state = PathState.DEGRADED
+        leg.effective_weight = 40
+        leg.tx_bytes += 90
+        leg.rx_bytes += 8000
+        assert leg.rtt_ms == 80
+        agent._gate_flapped_paths()
+        clock(2500)
+    assert not leg.on_probation
+    assert leg.effective_weight == 0

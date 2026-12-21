@@ -389,3 +389,21 @@ def test_link_loss_pct_itself_is_unchanged_by_this():
         t.send_keepalives()
         clock.advance(0.5)
     assert t.link_loss_pct(0) == 100.0
+
+
+def test_last_matched_probe_changes_even_for_identical_round_trip_times():
+    transport, sock, clock = _one_leg()
+    assert transport.link_reply_id(0) is None
+    for _ in range(2):
+        transport.send_keepalives()
+        probe = _probe_seq(sock)
+        clock.advance(0.125)
+        _reply(transport, probe)
+        assert transport.link_reply_id(0) == probe
+        assert transport.link_rtt_ms(0) == 125
+        _reply(transport, probe + 1)
+        assert transport.link_reply_id(0) == probe
+    transport.send_keepalives()
+    assert transport.link_reply_id(0) == probe
+    transport.remove_link(0)
+    assert transport.link_reply_id(0) is None

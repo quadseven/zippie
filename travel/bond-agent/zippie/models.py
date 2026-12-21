@@ -793,7 +793,7 @@ class PathRuntime:
     on_probation: bool = False
     # Wall clock and transport totals for this hold only.
     hold_sample: tuple[int, int, int, str] | None = None
-    hold_reply: bool = False
+    hold_reply: int | None = None
     hold_progress: int = 0
     # HOW MANY PASSES AGO each recent weight RISE happened, one entry per rise,
     # dropped once it ages past policy.weight_rise_window_passes. The list IS the
