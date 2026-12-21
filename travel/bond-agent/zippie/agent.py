@@ -2570,6 +2570,7 @@ class BondAgent:
         p.on_probation = False
         p.hold_sample = None
         p.hold_progress = 0
+        p.hold_reply = False
 
     def _end_hold(self, p: PathRuntime) -> None:
         """This leg is no longer being held out by the gate (#61).
@@ -2584,39 +2585,52 @@ class BondAgent:
         p.held_out_since_ms = None
         p.hold_sample = None
         p.hold_progress = 0
+        p.hold_reply = False
         p.on_probation = False
         self._probation_logged.discard(p.name)
 
-    def _sustained_progress(self, p: PathRuntime, now: int) -> bool:
-        """Two independent intervals of returned data can earn the floor.
-
-        With outbound weight zero, only probes may leave while the peer
-        continues sending payload. Require new sends and more than a full
-        packet back in each interval. Never count a pre-hold total.
-        """
+    def _progress_source(self, p: PathRuntime) -> str | None:
         if (
             self.config.policy.datapath is not Datapath.PACKET
-            or not p.has_ever_answered
             or not p.interface
-            or p.config.relay_endpoint
+            or not p.has_ever_answered
         ):
-            p.hold_sample = None
+            return None
+        endpoint = p.config.relay_endpoint
+        if endpoint and not self.dynamic.active_at(p.name, endpoint):
+            return None
+        return endpoint or p.interface
+
+    def _sustained_progress(self, p: PathRuntime, now: int) -> bool:
+        """Earn only the floor after two intervals of sustained packet progress.
+
+        A phone can keep renewing a lease even if forwarding is broken. In
+        addition to fresh sends and payload, require one measured reply in
+        each interval on the same leased endpoint. A single missed probe
+        at the end of an interval need not erase a reply inside it.
+        """
+        source = self._progress_source(p)
+        sample = p.hold_sample
+        if source is None or sample is None or sample[3] != source:
+            p.hold_sample = (now, p.tx_bytes, p.rx_bytes, source) if source else None
             p.hold_progress = 0
+            p.hold_reply = False
             return False
+        previous, tx, rx, _ = sample
         span = max(2000, 2 * self.config.policy.probe_interval_ms)
-        if p.hold_sample is not None:
-            previous, tx, rx = p.hold_sample
-            if 0 <= now - previous < span and p.tx_bytes >= tx and p.rx_bytes >= rx:
-                return p.hold_progress >= 2
-            if (
-                span <= now - previous <= 2 * span
-                and p.tx_bytes > tx
-                and p.rx_bytes - rx > p.config.mtu
-            ):
-                p.hold_progress = min(2, p.hold_progress + 1)
-            else:
-                p.hold_progress = 0
-        p.hold_sample = (now, p.tx_bytes, p.rx_bytes)
+        elapsed = now - previous
+        if p.rtt_ms is not None and p.rtt_ms > 0:
+            p.hold_reply = True
+        if 0 <= elapsed < span and p.tx_bytes >= tx and p.rx_bytes >= rx:
+            return p.hold_progress >= 2
+        advanced = p.tx_bytes > tx and p.rx_bytes - rx > p.config.mtu
+        answered = not p.config.relay_endpoint or p.hold_reply
+        if span <= elapsed <= 2 * span and advanced and answered:
+            p.hold_progress = min(2, p.hold_progress + 1)
+        else:
+            p.hold_progress = 0
+        p.hold_sample = (now, p.tx_bytes, p.rx_bytes, source)
+        p.hold_reply = False
         return p.hold_progress >= 2
 
     def _hold_out(self, p: PathRuntime, streak: float, threshold: float) -> None:
