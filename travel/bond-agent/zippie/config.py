@@ -234,6 +234,10 @@ def parse_config(
         # a car must not stop the agent booting.
         join_streak_miss_penalty=float(policy_raw.get("join_streak_miss_penalty", 1.0)),
         probation_after_ms=int(policy_raw.get("probation_after_ms", 30_000)),
+        # Dead-leg eviction. Unvalidated here like the rest of the block; the
+        # policy helpers clamp toward evicting sooner.
+        evict_after_ms=int(policy_raw.get("evict_after_ms", 120_000)),
+        evict_loss_pct=float(policy_raw.get("evict_loss_pct", 100.0)),
         # Adaptive cake rate (#41). Not validated here, same reasoning as the
         # rest of this block: a bad value degrades toward less shaping or no
         # auto-adjustment at all, never toward a wrong rate silently applied,
