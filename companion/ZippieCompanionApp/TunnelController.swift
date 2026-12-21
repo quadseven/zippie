@@ -85,6 +85,21 @@ final class TunnelController: ObservableObject {
     /// a tunnel the first tick had just started.
     private var restarting = false
 
+    /// Read the same profile as the extension. Saving a token in the app
+    /// cannot retroactively add it to a running tunnel.
+    var activeRelay: RelayConfiguration? {
+        guard status == .connected || status == .connecting || status == .reasserting,
+              let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol else {
+            return nil
+        }
+        let installed = TunnelPlan.installed(
+            providerConfiguration: proto.providerConfiguration,
+            appGroupRelay: RelayConfiguration.sharedDefaults
+                .flatMap { RelayConfiguration.stored(in: $0) })
+        guard case let .contribute(config, _) = installed else { return nil }
+        return config
+    }
+
     // MARK: - discovery
 
     func refresh() async {
@@ -345,7 +360,7 @@ final class TunnelController: ObservableObject {
     /// A missing token is NOT an error. The phone can still relay, and its leg
     /// can still exist as a static entry in the router's config; announcing is
     /// the thing that makes the static entry unnecessary. `announceConfig`
-    /// returns nil and the extension simply does not announce.
+    /// returns nil and the relay screen explains which setting is missing.
     private func announceSettings(into config: inout RelayConfiguration) {
         config.consoleHost = Settings.consoleLANHost
         config.announceToken = ConsoleWriteToken.shared.read() ?? ""

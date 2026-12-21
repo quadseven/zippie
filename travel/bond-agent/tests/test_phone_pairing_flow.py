@@ -25,3 +25,29 @@ def test_first_run_shows_the_router_form_before_start_and_uses_one_confirmation(
     scan = screen.split("private func loadSetup(", 1)[1].split("\n    }", 1)[0]
     assert 'tokenEntry = ""' in scan
     assert "save(" not in scan and "startBackground()" not in scan
+
+
+def test_running_profile_explains_a_skipped_announcement_even_after_saving_a_token():
+    controller = (APP / "TunnelController.swift").read_text()
+    profile = controller.split("var activeRelay:", 1)[1].split("\n    }", 1)[0]
+    assert "status == .connected" in profile and "status == .connecting" in profile
+    assert "status == .reasserting" in profile
+    assert "TunnelPlan.installed(" in profile and "case let .contribute(" in profile
+    assert "ConsoleWriteToken" not in profile
+    screen = (APP / "Design" / "RelayScreen.swift").read_text()
+    header = screen.split("private var header:", 1)[1].split("\n    }", 1)[0]
+    assert "tunnel.activeRelay?.announcementIssue" in header
+    assert "issue?.headline" in header and "issue?.detail" in header
+    extension = (APP.parent / "ZippieCompanionTunnel" / "PacketTunnelProvider.swift").read_text()
+    skipped = extension.split("else if let issue = config.announcementIssue", 1)[1].split("}", 1)[0]
+    assert "issue.headline" in skipped and "config.announceToken" not in skipped
+
+
+def test_profile_token_and_router_reachability_both_inform_the_relay_verdict():
+    screen = (APP / "Design" / "RelayScreen.swift").read_text()
+    model = (APP / "Design" / "BondModel.swift").read_text()
+    verdict = model.split("func relayVerdict(", 1)[1].split("\n    }", 1)[0]
+    assert "profileHasToken ?? (ConsoleWriteToken.shared.read() != nil)" in verdict
+    assert "routerReachable: !checkFailed" in verdict
+    assert "profileHasToken: profileHasToken" in screen
+    assert "return RelayVerdict.evaluate(" not in screen

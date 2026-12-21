@@ -133,14 +133,17 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
     public var legName: String = ""
     public var legLabel: String = ""
 
-    /// Everything the announcer needs, or nil when this build is not
-    /// configured to announce. Nil is normal today: the leg can still exist as
-    /// a static entry.
+    private var announcement: LegAnnouncer.Config {
+        LegAnnouncer.Config(consoleHost: consoleHost, token: announceToken,
+                            name: legName, label: legLabel, listenPort: listenPort)
+    }
+
+    /// A static relay may forward while its announcement is disabled.
+    public var announcementIssue: RelayAnnouncementIssue? { announcement.issue }
+
     public var announceConfig: LegAnnouncer.Config? {
-        let c = LegAnnouncer.Config(consoleHost: consoleHost, token: announceToken,
-                                    name: legName, label: legLabel,
-                                    listenPort: listenPort)
-        return c.isUsable ? c : nil
+        let config = announcement
+        return config.isUsable ? config : nil
     }
 
     public init(homeHost: String, homePort: UInt16 = 51902, listenPort: UInt16 = 51999,

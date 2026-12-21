@@ -39,9 +39,15 @@ public actor LegAnnouncer {
             self.listenPort = listenPort
         }
 
-        public var isUsable: Bool {
-            !consoleHost.isEmpty && !token.isEmpty && !name.isEmpty && listenPort > 0
+        public var issue: RelayAnnouncementIssue? {
+            if token.trimmed().isEmpty { return .missingToken }
+            if consoleHost.trimmed().isEmpty { return .missingConsole }
+            if name.trimmed().isEmpty { return .missingIdentity }
+            if listenPort == 0 { return .missingPort }
+            return nil
         }
+
+        public var isUsable: Bool { issue == nil }
     }
 
     /// The router caps a lease at 300s and defaults to 45s. Renewing at a third

@@ -125,8 +125,9 @@ struct RelayScreen: View {
 
     private var header: some View {
         let currentVerdict = verdict
+        let issue = tunnel.activeRelay?.announcementIssue
         return VStack(alignment: .leading, spacing: Space.snug) {
-            Text(currentVerdict.headline)
+            Text(issue?.headline ?? currentVerdict.headline)
                 .font(Kind.display())
                 .tracking(-0.8)
                 .foregroundStyle(Ink.primary)
@@ -134,7 +135,7 @@ struct RelayScreen: View {
             // Named when known, so "the router" is never left to be read as
             // the wifi router this phone is joined to (#44 operator
             // follow-up, 2026-08-08). See Settings.routerDisplayName.
-            Text(currentVerdict.detail(router: Settings.routerDisplayName))
+            Text(issue?.detail ?? currentVerdict.detail(router: Settings.routerDisplayName))
                 .font(Kind.body())
                 .foregroundStyle(Ink.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -175,7 +176,8 @@ struct RelayScreen: View {
         case .disconnecting:            run = .stopping
         default:                        run = .off
         }
-        return bond.relayVerdict(run: run, report: tunnel.report)
+        let profileHasToken = tunnel.activeRelay.map { !$0.announceToken.isEmpty }
+        return bond.relayVerdict(run: run, report: tunnel.report, profileHasToken: profileHasToken)
     }
 
     // MARK: - the one control

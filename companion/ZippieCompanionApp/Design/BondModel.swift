@@ -345,10 +345,13 @@ final class BondModel: ObservableObject {
 
     /// Both screens use the last console probe. An unconfigured console or
     /// a pending first probe supplies no evidence that the router failed.
-    func relayVerdict(run: RelayRun, report: RelayStatus?, now: Date = Date()) -> RelayVerdict {
+    /// The relay screen can also inspect the running profile. Its token
+    /// takes precedence over any changes saved since the tunnel started.
+    func relayVerdict(run: RelayRun, report: RelayStatus?, profileHasToken: Bool? = nil,
+                      now: Date = Date()) -> RelayVerdict {
         let checkFailed = decision.unreachableReason != nil && !Settings.consoleCandidates.isEmpty
         return RelayVerdict.evaluate(run: run, report: report, now: now,
-                                     hasToken: ConsoleWriteToken.shared.read() != nil,
+                                     hasToken: profileHasToken ?? (ConsoleWriteToken.shared.read() != nil),
                                      routerReachable: !checkFailed)
     }
 
