@@ -303,6 +303,48 @@ const received = { ...silentStats, from_router: 3, first_ms: 1000, last_ms: 2000
 check('phone counters remain distinct from router counters',
       legRow({ ...fiSilent, relay_stats: received }).querySelector('.relay-stats')?.textContent,
       'Listener ready · From router 3 · First 1970-01-01T00:00:01.000Z · Last 1970-01-01T00:00:02.000Z · Refused senders 1 (ipv6-mapped) · Errors 1 (up)');
+// THE RELAY'S OWN ACCOUNT, from the shared vocabulary in docs/leg-report/. The
+// words and the fixtures are read from the same files the router, the hub's
+// Python and both apps test against.
+const SHARED = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'docs', 'leg-report');
+const reportSchema = JSON.parse(fs.readFileSync(path.join(SHARED, 'schema.json'), 'utf8'));
+const reportFixtures = JSON.parse(fs.readFileSync(path.join(SHARED, 'fixtures.json'), 'utf8'));
+const wordOf = (leg) => legRow(leg).querySelector('.word').textContent;
+const reportNote = (leg) => legRow(leg).querySelector('.relay-report')?.textContent;
+const unanswered = { ...fiSilent, no_reply_elapsed_s: 30 };
+for (const { name, report } of reportFixtures.valid) {
+  const leg = { ...unanswered, leg_report: { ...report, age_s: 12 } };
+  const word = reportSchema['x-hub-words'][report.state];
+  const faulty = !['carrying', 'ready_idle'].includes(report.state);
+  check(`fixture ${name}: the leg row says what the relay says`,
+        wordOf(leg), faulty ? word : wordOf(unanswered));
+  check(`fixture ${name}: the report and its age are shown`,
+        reportNote(leg)?.startsWith(`Relay reports: ${word}`) && reportNote(leg)?.endsWith('12 s ago'), true);
+}
+for (const { name, report } of reportFixtures.invalid) {
+  check(`fixture ${name}: an unusable report is not shown`,
+        reportNote({ ...unanswered, leg_report: typeof report === 'object' ? { ...report, age_s: 1 } : report }), undefined);
+}
+const cellularDown = { v: 1, state: 'cellular_not_ready', reason: 'cellular_lost', age_s: 5 };
+check('silence is replaced by the relay\'s reason when it has told us',
+      wordOf({ ...fiSilent, leg_report: cellularDown }), 'cellular not ready');
+check('the reason is shown beside the state',
+      reportNote({ ...fiSilent, leg_report: cellularDown }), 'Relay reports: cellular not ready (cellular lost) · 5 s ago');
+check('a leg with no report at all still reads silent',
+      wordOf(fiSilent), 'silent for 2 h 8 min');
+check('a stale report is shown with its age but does not replace the router\'s word',
+      [wordOf({ ...fiSilent, leg_report: { ...cellularDown, age_s: 300 } }),
+       reportNote({ ...fiSilent, leg_report: { ...cellularDown, age_s: 300 } })],
+      ['silent for 2 h 8 min', 'Relay reports: cellular not ready (cellular lost) · 5 min ago']);
+check('a measured reply is not overridden by the relay\'s account',
+      wordOf({ name: 'p', state: 'up', in_bond: true, effective_weight: 60, rtt_ms: 30,
+        relay_endpoint: '192.0.2.8:51999', rx_bytes: 5, leg_report: cellularDown }), 'carrying');
+check('a relay claiming to carry does not hide router silence',
+      wordOf({ ...fiSilent, leg_report: { v: 1, state: 'carrying', age_s: 2 } }), 'silent for 2 h 8 min');
+render([node('travel-router', { degraded: true, legs: [starlink, { ...fiSilent, leg_report: cellularDown }] })]);
+await settle();
+check('the headline names the relay\'s reason instead of silence',
+      byId.headline.textContent, 'Phone B cellular not ready');
 check('a leg held out for latency reads as standby, not a failure',
       legRow({ name: 'p', state: 'up', in_bond: false, effective_weight: 24, shed_for_latency: true, rtt_ms: 337,
         relay_endpoint: '192.0.2.8:51999', rx_bytes: 5 }).querySelector('.word').textContent,

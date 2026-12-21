@@ -245,6 +245,64 @@ def host_answered(exc: BaseException) -> bool:
     return isinstance(err, OSError) and err.errno in _HOST_ANSWERED_ERRNOS
 
 
+# THE LEG-REPORT VOCABULARY, version 1, as the hub accepts it. The router has
+# already validated it; the hub checks again because the status document is read
+# off the network and the page renders what comes out of here. The words are
+# defined once in docs/leg-report/schema.json and tests/test_hub_leg_report.py
+# fails if this copy drifts from it.
+LEG_REPORT_VERSION = 1
+LEG_REPORT_STATES = (
+    "carrying",
+    "ready_idle",
+    "cellular_not_ready",
+    "dropped_upstream",
+    "listener_not_ready",
+    "paused",
+)
+LEG_REPORT_REASONS = (
+    "cellular_unusable",
+    "cellular_lost",
+    "dropped_upstream",
+    "listener_failed",
+    "budget_spent",
+    "other",
+)
+# A relay renews every 15 s. Four missed renewals is a stale report: shown with
+# its age, never allowed to override what the router measured.
+LEG_REPORT_FRESH_S = 60.0
+
+
+def _leg_report(leg: dict) -> dict | None:
+    """The leg's relay report if it is wholly in the vocabulary, else None."""
+    report = leg.get("leg_report")
+    if not isinstance(report, dict) or set(report) - {"v", "state", "reason", "age_s"}:
+        return None
+    if type(report.get("v")) is not int or report["v"] != LEG_REPORT_VERSION:
+        return None
+    state = report.get("state")
+    if not isinstance(state, str) or state not in LEG_REPORT_STATES:
+        return None
+    age = report.get("age_s")
+    if type(age) not in (int, float) or not 0 <= age < float("inf"):
+        return None
+    if "reason" in report:
+        reason = report["reason"]
+        if (
+            not isinstance(reason, str)
+            or reason not in LEG_REPORT_REASONS
+            or state in ("carrying", "ready_idle")
+        ):
+            return None
+    return report
+
+
+def _with_clean_report(leg: dict) -> dict:
+    """The leg with an out-of-vocabulary report removed, never the leg itself."""
+    if "leg_report" not in leg or _leg_report(leg) is not None:
+        return leg
+    return {k: v for k, v in leg.items() if k != "leg_report"}
+
+
 def bond_legs(status: dict) -> list[dict]:
     """The legs a router's status document describes, ignoring malformed ones.
 
@@ -260,7 +318,7 @@ def bond_legs(status: dict) -> list[dict]:
     if not isinstance(paths, list):
         return []
     legs = [
-        p
+        _with_clean_report(p)
         for p in paths
         if isinstance(p, dict) and (p.get("interface") or p.get("relay_endpoint"))
     ]
@@ -295,7 +353,19 @@ def _relay_status(leg: dict, held: bool) -> dict:
     elif leg.get("missing"):
         verdict = "silent"
     elif type(rtt) not in (float, int) or not 0 < rtt < float("inf"):
-        verdict = "heartbeat_only"
+        # THE ROUTER MEASURED NO REPLY. If the relay has said, freshly, why it
+        # is not carrying, say that instead of the bare heartbeat: the phone
+        # knows what the router can only guess. A report of "carrying" is not
+        # believed over a silent link, and a stale one is not believed at all.
+        report = _leg_report(leg)
+        if (
+            report is not None
+            and report["age_s"] <= LEG_REPORT_FRESH_S
+            and report["state"] not in ("carrying", "ready_idle")
+        ):
+            verdict = report["state"]
+        else:
+            verdict = "heartbeat_only"
     elif leg.get("contributing") is True:
         return dict(leg, relay_state="carrying")
     else:

@@ -22,6 +22,46 @@ const STALE_AFTER_MS = 30_000;
 // never parses the router's error sentence.
 const SILENT_AFTER_S = 120;
 
+// WHAT A RELAY SAYS ABOUT ITS OWN LEG. The phone knows why it is not carrying;
+// the router can only count missed replies. The words are defined once in
+// docs/leg-report/schema.json (x-hub-words) and hub_js.mjs tests this table
+// against that file, so the hub cannot drift from the apps.
+const REPORT_WORDS = {
+  carrying: 'carrying',
+  ready_idle: 'ready, nothing to carry',
+  cellular_not_ready: 'cellular not ready',
+  dropped_upstream: 'dropped upstream',
+  listener_not_ready: 'listener not ready',
+  paused: 'paused',
+};
+// Four missed 15 s renewals: older than this, the report is shown with its age
+// and never allowed to replace what the router measured.
+const REPORT_FRESH_S = 60;
+
+/** The leg's relay report if its state is a word we know, else null. The hub
+ *  server already validates it; this only refuses to print what it cannot name. */
+const REPORT_REASONS = ['cellular_unusable', 'cellular_lost', 'dropped_upstream',
+  'listener_failed', 'budget_spent', 'other'];
+
+function legReport(leg) {
+  const r = leg && leg.leg_report;
+  if (!r || typeof r !== 'object' || Array.isArray(r) || r.v !== 1) return null;
+  if (Object.keys(r).some((k) => !['v', 'state', 'reason', 'age_s'].includes(k))) return null;
+  if (typeof r.state !== 'string' || !Object.hasOwn(REPORT_WORDS, r.state)) return null;
+  if ('reason' in r && (!REPORT_REASONS.includes(r.reason)
+      || r.state === 'carrying' || r.state === 'ready_idle')) return null;
+  if (typeof r.age_s !== 'number' || !Number.isFinite(r.age_s) || r.age_s < 0) return null;
+  return r;
+}
+
+/** The relay's own fault word, only when it is fresh, names a fault, and the
+ *  router measured no reply. Otherwise null and the router's word stands. */
+function reportedFault(leg) {
+  const r = legReport(leg);
+  if (!r || r.age_s > REPORT_FRESH_S || leg.rtt_ms != null) return null;
+  return r.state === 'carrying' || r.state === 'ready_idle' ? null : REPORT_WORDS[r.state];
+}
+
 // WHICH NODES THE READER HAS OPENED, kept OUTSIDE the DOM on purpose.
 //
 // render() reconciles rows in place keyed on node.name so existing <details>
@@ -182,7 +222,10 @@ function render(nodes) {
     headlineText = `${needing} needing attention`;
     stateKey = `needing:${needing}`;
   } else if (silent.length === 1) {
-    headlineText = `${legName(silent[0])} silent for ${duration(silent[0].s)}`;
+    // The relay's own reason replaces "silent" when it has told us (freshly).
+    const why = reportedFault(silent[0].leg);
+    headlineText = why ? `${legName(silent[0])} ${why}`
+      : `${legName(silent[0])} silent for ${duration(silent[0].s)}`;
     stateKey = `silent:${silent[0].node.name}/${silent[0].leg.name}`;
   } else if (silent.length > 1) {
     headlineText = `${silent.length} legs silent`;
@@ -425,8 +468,10 @@ function legRow(leg) {
   // passing traffic at 0% loss.
   const silentS = legSilentS(leg);
   const tier = typeof leg.tier === 'number' ? leg.tier : 1;
+  const fault = reportedFault(leg);
   row.querySelector('.word').textContent =
-    silentS != null ? `silent for ${duration(silentS)}`
+    fault ? fault
+    : silentS != null ? `silent for ${duration(silentS)}`
     : carrying ? (leg.state === 'degraded' ? 'carrying, degraded' : 'carrying')
     : neverAnswered ? 'not connected'
     : leg.shed_for_latency ? 'standby, slower than the others'
@@ -449,6 +494,15 @@ function legRow(leg) {
     n.className = 'note' + (leg.in_bond === false ? '' : ' bad');
     n.textContent = leg.last_error;
     row.append(n);
+  }
+  const report = legReport(leg);
+  if (report) {
+    const note = document.createElement('p');
+    note.className = 'note relay-report';
+    const reason = typeof report.reason === 'string'
+      ? ` (${report.reason.replaceAll('_', ' ')})` : '';
+    note.textContent = `Relay reports: ${REPORT_WORDS[report.state]}${reason} · ${duration(report.age_s)} ago`;
+    row.append(note);
   }
   const stats = leg.relay_stats;
   if (stats && typeof stats.listener === 'string' && Number.isSafeInteger(stats.from_router)) {

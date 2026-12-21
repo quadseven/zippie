@@ -1,0 +1,124 @@
+"""The hub shows what a relay says about its own leg, next to the router's verdict.
+
+The vocabulary is read from docs/leg-report/, the same files the router and both
+apps test against, so a rename breaks this file too.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+import hub
+
+SHARED = Path(__file__).resolve().parents[2] / "docs" / "leg-report"
+SCHEMA = json.loads((SHARED / "schema.json").read_text())
+FIXTURES = json.loads((SHARED / "fixtures.json").read_text())
+VALID = [(c["name"], c["report"]) for c in FIXTURES["valid"]]
+INVALID = [(c["name"], c["report"]) for c in FIXTURES["invalid"]]
+
+
+def _leg(name="phone", **extra):
+    return {
+        "name": name,
+        "interface": "br-lan",
+        "rtt_ms": None,
+        "in_bond": True,
+        "contributing": False,
+        "link_rx_bytes": 0,
+        "state": "degraded",
+        **extra,
+    }
+
+
+def _verdict(leg, declared=("phone",)):
+    legs = hub.bond_legs({"declared_relays": list(declared), "paths": [leg]})
+    return next(p for p in legs if p["name"] == "phone")
+
+
+def test_the_hub_vocabulary_is_the_shared_schema():
+    assert hub.LEG_REPORT_VERSION == SCHEMA["version"]
+    assert set(hub.LEG_REPORT_STATES) == set(SCHEMA["properties"]["state"]["enum"])
+    assert set(hub.LEG_REPORT_REASONS) == set(SCHEMA["properties"]["reason"]["enum"])
+
+
+@pytest.mark.parametrize("name,report", VALID, ids=[n for n, _ in VALID])
+def test_a_valid_report_reaches_the_leg_row(name, report):
+    sent = dict(report, age_s=3.0)
+    assert hub.bond_legs({"paths": [_leg(leg_report=sent)]})[0]["leg_report"] == sent
+
+
+@pytest.mark.parametrize("name,report", INVALID, ids=[n for n, _ in INVALID])
+def test_an_invalid_report_never_reaches_the_page(name, report):
+    leg = _leg(
+        leg_report=dict(report, age_s=1.0) if isinstance(report, dict) else report
+    )
+    assert "leg_report" not in hub.bond_legs({"paths": [leg]})[0]
+
+
+@pytest.mark.parametrize("age", [-1, True, "3", None, float("nan"), float("inf")])
+def test_a_report_with_no_usable_age_is_dropped(age):
+    leg = _leg(leg_report={"v": 1, "state": "carrying", "age_s": age})
+    assert "leg_report" not in hub.bond_legs({"paths": [leg]})[0]
+
+
+@pytest.mark.parametrize(
+    "state,reason",
+    [
+        ("cellular_not_ready", "cellular_unusable"),
+        ("dropped_upstream", "dropped_upstream"),
+        ("listener_not_ready", "listener_failed"),
+        ("paused", "budget_spent"),
+    ],
+)
+def test_a_fresh_report_names_the_fault_when_the_router_measured_no_reply(
+    state, reason
+):
+    report = {"v": 1, "state": state, "age_s": 5.0}
+    if reason:
+        report["reason"] = reason
+    row = _verdict(_leg(leg_report=report))
+    assert row["relay_state"] == state
+    assert row["state"] == "down" and row["in_bond"] is False
+
+
+def test_silent_is_kept_only_for_a_leg_with_no_report():
+    assert (
+        _verdict(_leg(), declared=["phone", "ghost"])["relay_state"] == "heartbeat_only"
+    )
+    legs = hub.bond_legs({"declared_relays": ["ghost"], "paths": []})
+    assert legs[0]["relay_state"] == "silent"
+
+
+def test_a_stale_report_does_not_override_the_router():
+    report = {
+        "v": 1,
+        "state": "cellular_not_ready",
+        "age_s": hub.LEG_REPORT_FRESH_S + 1,
+    }
+    assert _verdict(_leg(leg_report=report))["relay_state"] == "heartbeat_only"
+
+
+def test_a_measured_reply_outranks_the_relays_own_account():
+    report = {"v": 1, "state": "cellular_not_ready", "age_s": 1.0}
+    row = _verdict(
+        _leg(rtt_ms=21, contributing=True, link_rx_bytes=9, leg_report=report)
+    )
+    assert row["relay_state"] == "carrying"
+
+
+def test_a_relay_saying_it_carries_does_not_hide_a_silent_heartbeat():
+    report = {"v": 1, "state": "carrying", "age_s": 1.0}
+    assert _verdict(_leg(leg_report=report))["relay_state"] == "heartbeat_only"
+
+
+def test_a_held_bond_stays_bypassed_whatever_the_relay_says():
+    report = {"v": 1, "state": "dropped_upstream", "age_s": 1.0}
+    status = {
+        "declared_relays": ["phone"],
+        "bond_standdown": True,
+        "paths": [_leg(leg_report=report)],
+    }
+    assert hub.bond_legs(status)[0]["relay_state"] == "bypassed"
