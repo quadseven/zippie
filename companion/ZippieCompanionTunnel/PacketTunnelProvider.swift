@@ -255,6 +255,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 Self.log.debug("console unreachable: \(why, privacy: .public)")
                             }
                         })
+                    } else if let issue = config.announcementIssue {
+                        Self.log.notice("\(issue.headline, privacy: .public)")
                     }
                     Self.log.log("relay started")
                     completionHandler(nil)
