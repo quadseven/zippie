@@ -2568,6 +2568,9 @@ class BondAgent:
         # held out DESPITE looking usable; a leg that just read DOWN is not
         # looking usable, and a timer must not outvote a measurement.
         p.on_probation = False
+        p.hold_sample = None
+        p.hold_progress = 0
+        p.hold_reply = None
 
     def _end_hold(self, p: PathRuntime) -> None:
         """This leg is no longer being held out by the gate (#61).
@@ -2580,8 +2583,61 @@ class BondAgent:
         moment it failed again, skipping the anti-flap wait entirely.
         """
         p.held_out_since_ms = None
+        p.hold_sample = None
+        p.hold_progress = 0
+        p.hold_reply = None
         p.on_probation = False
         self._probation_logged.discard(p.name)
+
+    def _progress_source(self, p: PathRuntime) -> str | None:
+        if (
+            self.config.policy.datapath is not Datapath.PACKET
+            or not p.interface
+            or not p.has_ever_answered
+        ):
+            return None
+        endpoint = p.config.relay_endpoint
+        if endpoint and not self.dynamic.active_at(p.name, endpoint):
+            return None
+        return endpoint or p.interface
+
+    def _matched_probe(self, p: PathRuntime) -> int | None:
+        # link_rtt_ms caches the last answer. Seeing that number again
+        # cannot establish a second successful round trip.
+        pid = self._transport_ids.get(p.name)
+        read = getattr(self._transport, "link_reply_id", None)
+        return read(pid) if pid is not None and read is not None else None
+
+    def _sustained_progress(self, p: PathRuntime, now: int) -> bool:
+        """Earn only the floor after two intervals of sustained packet progress.
+
+        A phone can keep renewing a lease even if forwarding is broken. In
+        addition to fresh sends and payload, require one measured reply in
+        each interval on the same leased endpoint. A single missed probe
+        at the end of an interval need not erase a reply inside it.
+        """
+        source = self._progress_source(p)
+        sample = p.hold_sample
+        reply = self._matched_probe(p) if p.config.relay_endpoint else None
+        if source is None or sample is None or sample[3] != source:
+            p.hold_sample = (now, p.tx_bytes, p.rx_bytes, source) if source else None
+            p.hold_progress = 0
+            p.hold_reply = reply
+            return False
+        previous, tx, rx, _ = sample
+        span = max(2000, 2 * self.config.policy.probe_interval_ms)
+        elapsed = now - previous
+        if 0 <= elapsed < span and p.tx_bytes >= tx and p.rx_bytes >= rx:
+            return p.hold_progress >= 2
+        advanced = p.tx_bytes > tx and p.rx_bytes - rx > p.config.mtu
+        answered = not p.config.relay_endpoint or (reply is not None and reply != p.hold_reply)
+        if span <= elapsed <= 2 * span and advanced and answered:
+            p.hold_progress = min(2, p.hold_progress + 1)
+        else:
+            p.hold_progress = 0
+        p.hold_sample = (now, p.tx_bytes, p.rx_bytes, source)
+        p.hold_reply = reply
+        return p.hold_progress >= 2
 
     def _hold_out(self, p: PathRuntime, streak: float, threshold: float) -> None:
         """Hold one leg out of the bond, or put it on probation (#61).
@@ -2623,7 +2679,8 @@ class BondAgent:
         # prevent (see its own docstring). This gate had kept reading rtt_ms
         # anyway.
         ever_answered = p.has_ever_answered
-        if ever_answered and held_ms >= self.config.policy.probation_after_ms:
+        progress = self._sustained_progress(p, now)
+        if ever_answered and (progress or held_ms >= self.config.policy.probation_after_ms):
             # A REAL BUT MINIMAL SHARE, the same slice the all-legs valve
             # hands out, for the same reason: it is carrying because something
             # must, not because it has been judged fit. Full weight still
@@ -2653,9 +2710,10 @@ class BondAgent:
             p.no_reply_probes = 0
             p.no_reply_since_ms = None
             p.last_error = (
-                f"on probation - carrying a small share while it proves itself "
-                f"({streak:g}/{threshold:g}, held out {held_ms / 1000:.0f}s)"
-            )
+                "on probation after sustained packet progress "
+                if progress
+                else "on probation - carrying a small share while it proves itself "
+            ) + f"({streak:g}/{threshold:g}, held out {held_ms / 1000:.0f}s)"
             p.held_out_message_active = True
             return
         p.effective_weight = 0

@@ -12,7 +12,7 @@ three groups, which is the shape a second adapter has to provide:
 
     link sync   add_link, remove_link, forget_link, set_link_weight,
                 set_link_health, send_keepalives
-    link facts  link_bytes, link_rtt_ms, link_rx_age_s, link_loss_pct,
+    link facts  link_bytes, link_rtt_ms, link_reply_id, link_rx_age_s, link_loss_pct,
                 link_loss_resolution_pct
     stats       stats_dict, client_idle_for_s, reassembler
 
@@ -86,6 +86,7 @@ class DatapathPort(Protocol):
     # link facts
     def link_bytes(self) -> dict[int, tuple[int, int]]: ...
     def link_rtt_ms(self, path_id: int) -> float | None: ...
+    def link_reply_id(self, path_id: int) -> int | None: ...
     def link_rx_age_s(self, path_id: int) -> float | None: ...
     def link_loss_pct(self, path_id: int) -> float | None: ...
     def link_loss_resolution_pct(self, path_id: int) -> float | None: ...
@@ -131,6 +132,9 @@ class PythonDatapath:
 
     def link_rtt_ms(self, path_id: int) -> float | None:
         return self.transport.link_rtt_ms(path_id)
+
+    def link_reply_id(self, path_id: int) -> int | None:
+        return self.transport.link_reply_id(path_id)
 
     def link_rx_age_s(self, path_id: int) -> float | None:
         return self.transport.link_rx_age_s(path_id)

@@ -310,6 +310,12 @@ class DynamicLegs:
                 self._waiting.pop(n, None)
             return list(self._legs.values())
 
+    def active_at(self, name: str, endpoint: str) -> bool:
+        """Check a lease and its address together without advancing expiry."""
+        with self._lock:
+            leg = self._legs.get(name)
+            return bool(leg and leg.expires_at > self._clock() and leg.relay_endpoint == endpoint)
+
     def remaining(self, name: str) -> float | None:
         return self.lease_snapshot(name)[0]
 

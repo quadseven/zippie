@@ -653,3 +653,159 @@ def test_nonsense_values_hold_a_leg_out_less_never_more(tmp_path, clock, knobs):
         f"{knobs} let the leg carry on fewer passes than the defaults do; an "
         f"out-of-range value damped MORE rather than less"
     )
+
+
+def test_a_proven_uplink_can_earn_a_small_share_on_sustained_packet_progress(tmp_path, clock):
+    agent = _agent(tmp_path)
+    _steady(agent)
+    leg = _proven(agent)
+    leg.rtt_ms = None
+    leg.state = PathState.DEGRADED
+    for sample in range(3):
+        leg.effective_weight = 40
+        leg.tx_bytes += 90
+        leg.rx_bytes += 80_000
+        agent._gate_flapped_paths()
+        if sample < 2:
+            assert leg.effective_weight == 0
+        clock(2500)
+    assert leg.on_probation
+    assert 0 < leg.effective_weight <= agent.config.policy.weight_floor
+    assert "packet progress" in leg.last_error
+    assert leg.name in agent._flapped
+    assert agent._join_streak[leg.name] == 1.5
+
+
+@pytest.mark.parametrize(
+    "fault", ["stale", "burst", "probes", "reset", "no-send", "never", "relay", "down"]
+)
+def test_limited_share_requires_two_live_physical_intervals(tmp_path, clock, fault):
+    agent = _agent(tmp_path)
+    _steady(agent)
+    leg = _proven(agent)
+    if fault == "never":
+        leg.has_ever_answered = False
+        leg.rtt_ms = None
+    if fault == "relay":
+        leg.config.relay_endpoint = "192.0.2.9:51999"
+    for sample in range(3):
+        leg.state = PathState.DEGRADED
+        leg.effective_weight = 40
+        if fault != "no-send":
+            leg.tx_bytes += 90
+        if fault != "stale" and not (sample == 2 and fault == "burst"):
+            leg.rx_bytes += 90 if fault == "probes" else 80_000
+        if fault == "reset" and sample == 2:
+            leg.rx_bytes = 1
+        if fault == "down" and sample == 1:
+            leg.state = PathState.DOWN
+            leg.effective_weight = 0
+        agent._gate_flapped_paths()
+        assert not leg.on_probation
+        assert leg.effective_weight == 0
+        clock(2500)
+
+
+@pytest.fixture
+def active_phone(tmp_path, monkeypatch, clock):
+    """Use a real expiring lease with documentation addresses and a fake clock."""
+    from zippie import dynamic
+
+    monkeypatch.setattr(dynamic, "is_private_v4", lambda host: host in {"192.0.2.7", "192.0.2.8"})
+    agent = _agent(tmp_path)
+    agent.dynamic = dynamic.DynamicLegs(clock=lambda: agent_mod._now_ms() / 1000)
+    _steady(agent)
+    leg = _proven(agent)
+    leg.interface = "br-lan"
+    leg.config.relay_endpoint = agent.dynamic.announce(
+        name=leg.name, host="192.0.2.7", port=51999
+    ).relay_endpoint
+
+    class Replies:
+        last = 0
+
+        def link_reply_id(self, pid):
+            assert pid == 1
+            return self.last
+
+    agent._transport = Replies()
+    agent._transport_ids[leg.name] = 1
+    return agent, leg
+
+
+def _reply_pass(agent, leg, clock, *, reply=True, payload=True):
+    leg.state = PathState.DEGRADED
+    if reply:
+        agent._transport.last += 1
+    leg.rtt_ms = 80 if reply else None
+    leg.effective_weight = 40
+    leg.tx_bytes += 90
+    leg.rx_bytes += 8000 if payload else 90
+    agent._gate_flapped_paths()
+    clock(2500)
+
+
+def test_recovering_phone_can_earn_only_the_floor_before_full_admission(active_phone, clock):
+    agent, leg = active_phone
+    for _ in range(3):
+        _reply_pass(agent, leg, clock)
+    assert leg.on_probation
+    assert 0 < leg.effective_weight <= agent.config.policy.weight_floor
+    assert agent._join_streak[leg.name] == 1.5
+    for _ in range(12):
+        _reply_pass(agent, leg, clock)
+        assert leg.on_probation
+    _reply_pass(agent, leg, clock)
+    assert not leg.on_probation and leg.effective_weight == 40
+
+
+@pytest.mark.parametrize("fault", ["expired", "withdrawn", "moved", "rebound", "silent", "probes"])
+def test_phone_does_not_borrow_old_traffic(active_phone, clock, fault):
+    agent, leg = active_phone
+    leg.rx_bytes = 270_000_000
+    if fault == "expired":
+        agent.dynamic.announce(name=leg.name, host="192.0.2.7", port=51999, lease_s=5)
+        assert agent.dynamic.active_at(leg.name, leg.config.relay_endpoint)
+    _reply_pass(agent, leg, clock)
+    _reply_pass(agent, leg, clock)
+    if fault == "expired":
+        assert not agent.dynamic.active_at(leg.name, leg.config.relay_endpoint)
+    if fault == "withdrawn":
+        agent.dynamic.withdraw(leg.name)
+    if fault in {"moved", "rebound"}:
+        moved = agent.dynamic.announce(name=leg.name, host="192.0.2.8", port=51999)
+        if fault == "rebound":
+            leg.config.relay_endpoint = moved.relay_endpoint
+    _reply_pass(agent, leg, clock, reply=fault != "silent", payload=fault != "probes")
+    assert not leg.on_probation
+    assert leg.effective_weight == 0
+
+
+def test_a_reply_between_samples_counts_only_in_its_own_interval(active_phone, clock):
+    agent, leg = active_phone
+    for sample in range(13):
+        leg.state = PathState.DEGRADED
+        leg.effective_weight = 40
+        leg.tx_bytes += 45
+        leg.rx_bytes += 2048
+        if sample in (2, 6):
+            agent._transport.last += 1
+        leg.rtt_ms = 90 if sample in (2, 6) else None
+        agent._gate_flapped_paths()
+        assert leg.on_probation == (8 <= sample < 12)
+        clock()
+
+
+def test_a_cached_round_trip_cannot_count_again_for_new_payload(active_phone, clock):
+    agent, leg = active_phone
+    _reply_pass(agent, leg, clock)
+    for _ in range(2):
+        leg.state = PathState.DEGRADED
+        leg.effective_weight = 40
+        leg.tx_bytes += 90
+        leg.rx_bytes += 8000
+        assert leg.rtt_ms == 80
+        agent._gate_flapped_paths()
+        clock(2500)
+    assert not leg.on_probation
+    assert leg.effective_weight == 0
