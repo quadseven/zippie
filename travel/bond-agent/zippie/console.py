@@ -721,6 +721,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 tier=(None if body.get("tier") is None else int(body["tier"])),
                 isp_name=body.get("isp_name"),
                 relay_stats=body.get("relay_stats"),
+                leg_report=body.get("leg_report"),
                 managed=managed,
                 lease_s=float(body.get("lease_s", 45)),
             )

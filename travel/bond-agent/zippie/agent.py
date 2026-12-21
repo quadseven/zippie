@@ -2954,11 +2954,22 @@ class BondAgent:
             overrides=dict(all_overrides.get(path.name) or {}),
             lease_s=lease_s,
             relay_stats=relay_stats,
+            leg_report=self.dynamic.report_snapshot(path.name, endpoint),
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
             linked=pid is not None and pid in self._transport_links,
             link_bytes=link_bytes,
         )
+
+    def leg_report(self, name: str, endpoint: str = "") -> dict | None:
+        """What the relay behind a dynamic leg says its own state is.
+
+        The control pass reads this so a decision about a leg (dead-leg
+        eviction, row 45) can record the relay's reason beside the router's own
+        loss evidence. Read-only and from the current lease: None when the
+        relay sent no valid report. Never a reason to evict by itself.
+        """
+        return self.dynamic.report_snapshot(name, endpoint)
 
     def _link_totals(self) -> dict | None:
         """The transport's per-link byte counters, or None when unreadable."""

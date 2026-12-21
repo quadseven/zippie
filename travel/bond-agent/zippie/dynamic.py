@@ -111,6 +111,11 @@ class DynamicLeg:
     # The router cannot infer this from br-lan without naming its own egress.
     isp_name: str | None = None
     relay_stats: dict | None = None
+    # The relay's own account of its state, validated against the shared
+    # vocabulary in docs/leg-report/. Replaced by every announce, so a renewal
+    # from an older app that sends none leaves none.
+    leg_report: dict | None = None
+    leg_report_at: float = 0.0
     managed: bool = False
     announced_at: float = 0.0
 
@@ -189,6 +194,57 @@ def _relay_stats(value: object) -> dict | None:
     return result
 
 
+# THE SHARED LEG-REPORT VOCABULARY, version 1. Defined once in
+# docs/leg-report/schema.json; tests/test_leg_report.py loads the fixtures there
+# so a rename fails every layer together. Labels only: nothing free-form may
+# leave this function, because the hub renders what it returns.
+LEG_REPORT_VERSION = 1
+LEG_REPORT_STATES = (
+    "carrying",
+    "ready_idle",
+    "cellular_not_ready",
+    "dropped_upstream",
+    "listener_not_ready",
+    "paused",
+)
+LEG_REPORT_REASONS = (
+    "cellular_unusable",
+    "cellular_lost",
+    "dropped_upstream",
+    "listener_failed",
+    "budget_spent",
+    "other",
+)
+_LEG_REPORT_QUIET_STATES = ("carrying", "ready_idle")
+
+
+def _leg_report(value: object) -> dict | None:
+    """The report, or None when any part of it is not in the vocabulary.
+
+    Only the REPORT is dropped; the caller keeps the lease, so a newer app
+    cannot cost an older router a leg.
+    """
+    if not isinstance(value, dict) or set(value) - {"v", "state", "reason"}:
+        return None
+    version = value.get("v")
+    if type(version) is not int or version != LEG_REPORT_VERSION:
+        return None
+    state = value.get("state")
+    if not isinstance(state, str) or state not in LEG_REPORT_STATES:
+        return None
+    result: dict = {"v": version, "state": state}
+    if "reason" in value:
+        reason = value["reason"]
+        if (
+            not isinstance(reason, str)
+            or reason not in LEG_REPORT_REASONS
+            or state in _LEG_REPORT_QUIET_STATES
+        ):
+            return None
+        result["reason"] = reason
+    return result
+
+
 def _normalize_isp_name(value: str | None) -> str | None:
     if value is None:
         return None
@@ -226,6 +282,7 @@ class DynamicLegs:
         isp_name: str | None = None,
         lease_s: float = DEFAULT_LEASE_S,
         relay_stats: object = None,
+        leg_report: object = None,
         managed: bool = False,
     ) -> DynamicLeg:
         """Accept or renew a leg. Raises TypeError for wrong types and ValueError for unusable values.
@@ -261,6 +318,8 @@ class DynamicLegs:
             tier=(None if tier is None else int(tier)),
             isp_name=isp_name,
             relay_stats=_relay_stats(relay_stats),
+            leg_report=_leg_report(leg_report),
+            leg_report_at=self._clock(),
             expires_at=self._clock() + lease,
             managed=managed,
             announced_at=self._clock(),
@@ -329,6 +388,24 @@ class DynamicLegs:
             if remaining and leg.relay_endpoint == endpoint and leg.relay_stats:
                 return remaining, leg.relay_stats.copy()
             return remaining, None
+
+    def report_snapshot(self, name: str, endpoint: str = "") -> dict | None:
+        """The relay's latest report with its age, for the current lease only.
+
+        None when there is no lease, the lease has moved to another endpoint,
+        or the last announce carried no valid report.
+        """
+        with self._lock:
+            leg = self._legs.get(name)
+            if (
+                leg is None
+                or leg.leg_report is None
+                or leg.expires_at <= self._clock()
+                or (endpoint and leg.relay_endpoint != endpoint)
+            ):
+                return None
+            age = max(0.0, self._clock() - leg.leg_report_at)
+            return {**leg.leg_report, "age_s": round(age, 1)}
 
 
 def is_private_v4(host: str) -> bool:

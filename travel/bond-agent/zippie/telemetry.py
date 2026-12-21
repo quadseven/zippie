@@ -665,6 +665,23 @@ def _free_leg_idle(paths: list[dict], *, membership_known: bool = False) -> int:
     return 1 if free_idle else 0
 
 
+def _leg_report_samples(paths: list, bond: list[str]) -> list[tuple[str, float, list[str]]]:
+    """How many relays report each state and reason, so a fleet of silent
+    phones is one series to alarm on. Labels come from the router's validated
+    vocabulary, so tag cardinality is bounded."""
+    counts: dict[tuple[str, str], int] = {}
+    for p in paths:
+        report = p.get("leg_report") if isinstance(p, dict) else None
+        if not isinstance(report, dict):
+            continue
+        key = (str(report.get("state")), str(report.get("reason") or "none"))
+        counts[key] = counts.get(key, 0) + 1
+    return [
+        ("relay_legs", n, bond + [f"relay_state:{state}", f"relay_reason:{reason}"])
+        for (state, reason), n in sorted(counts.items())
+    ]
+
+
 def _samples(status: dict, deltas: _Deltas | None = None) -> list[tuple[str, float, list[str]]]:
     """(metric, value, tags) triples. Shared by both transports."""
     out: list[tuple[str, float, list[str]]] = []
@@ -696,6 +713,7 @@ def _samples(status: dict, deltas: _Deltas | None = None) -> list[tuple[str, flo
         )
     )
     out.append(("agent_up", 1, bond))
+    out.extend(_leg_report_samples(paths, bond))
     out.append(("uptime_s", status.get("uptime_s", 0), bond))
     # 0 here means address-loss withdrawal is degraded to probe speed. A
     # monitor that dies silently would otherwise be invisible until the next

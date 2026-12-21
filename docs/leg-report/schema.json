@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Relay leg report",
+  "description": "Sent by every phone relay inside its leg announce, under the key leg_report. Labels only: no free text, address, network name or configuration. Defined once here; the router, the hub and both apps test against fixtures.json.",
+  "version": 1,
+  "type": "object",
+  "required": ["v", "state"],
+  "additionalProperties": false,
+  "properties": {
+    "v": {"const": 1},
+    "state": {
+      "enum": [
+        "carrying",
+        "ready_idle",
+        "cellular_not_ready",
+        "dropped_upstream",
+        "listener_not_ready",
+        "paused"
+      ]
+    },
+    "reason": {
+      "description": "Optional. Never sent with carrying or ready_idle.",
+      "enum": [
+        "cellular_unusable",
+        "cellular_lost",
+        "dropped_upstream",
+        "listener_failed",
+        "budget_spent",
+        "other"
+      ]
+    }
+  },
+  "x-state-order": "Both apps pick the first that applies: paused, listener_not_ready, cellular_not_ready, dropped_upstream (the router is sending and nothing has been forwarded), carrying, ready_idle.",
+  "x-hub-words": {
+    "carrying": "carrying",
+    "ready_idle": "ready, nothing to carry",
+    "cellular_not_ready": "cellular not ready",
+    "dropped_upstream": "dropped upstream",
+    "listener_not_ready": "listener not ready",
+    "paused": "paused"
+  }
+}

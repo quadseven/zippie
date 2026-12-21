@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "valid": [
+    {"name": "carrying", "report": {"v": 1, "state": "carrying"}},
+    {"name": "ready_idle", "report": {"v": 1, "state": "ready_idle"}},
+    {"name": "cellular_not_ready", "report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}},
+    {"name": "cellular_lost", "report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_lost"}},
+    {"name": "dropped_upstream", "report": {"v": 1, "state": "dropped_upstream", "reason": "dropped_upstream"}},
+    {"name": "listener_not_ready", "report": {"v": 1, "state": "listener_not_ready", "reason": "listener_failed"}},
+    {"name": "paused", "report": {"v": 1, "state": "paused", "reason": "budget_spent"}}
+  ],
+  "invalid": [
+    {"name": "not an object", "report": []},
+    {"name": "unknown version", "report": {"v": 2, "state": "carrying"}},
+    {"name": "missing version", "report": {"state": "carrying"}},
+    {"name": "unknown state", "report": {"v": 1, "state": "on fire"}},
+    {"name": "state held back from version 1", "report": {"v": 1, "state": "stopping"}},
+    {"name": "reason held back from version 1", "report": {"v": 1, "state": "paused", "reason": "missing_setting"}},
+    {"name": "unknown reason", "report": {"v": 1, "state": "paused", "reason": "free text"}},
+    {"name": "reason on a carrying leg", "report": {"v": 1, "state": "carrying", "reason": "other"}},
+    {"name": "extra field", "report": {"v": 1, "state": "carrying", "ssid": "x"}},
+    {"name": "state is not text", "report": {"v": 1, "state": 3}},
+    {"name": "bool version", "report": {"v": true, "state": "carrying"}}
+  ]
+}
