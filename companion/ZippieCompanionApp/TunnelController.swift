@@ -197,7 +197,9 @@ final class TunnelController: ObservableObject {
             observeStatus()
             if case let .contribute(relay, _) = plan, !relay.routerSSIDs.isEmpty,
                Set(armedRouterSSIDs) != Set(relay.routerSSIDs) {
-                lastError = "The system did not retain the automatic Wi-Fi rejoin rules. Check the router wifi names and start again."
+                let refusal = "The system did not retain the automatic Wi-Fi rejoin rules. Check the router wifi names and start again."
+                await stopTunnel()
+                lastError = lastError.map { refusal + " " + $0 } ?? refusal
                 return
             }
             // #76: marks the moment a connect is REQUESTED, before iOS has
@@ -240,8 +242,11 @@ final class TunnelController: ObservableObject {
                 // Trap 2 again: the manager is stale the instant it is saved,
                 // and the next thing that touches it may be a start.
                 try await m.loadFromPreferences()
-                onDemandArmed = false
-                armedRouterSSIDs = []
+                onDemandArmed = m.isOnDemandEnabled
+                armedRouterSSIDs = TunnelProfile.armedRouterSSIDs(on: m)
+                if onDemandArmed {
+                    lastError = "The system left on-demand enabled. Turn it off in system VPN settings."
+                }
             } catch {
                 // Still stop. The tunnel may well come straight back, and
                 // the sentence says so rather than leaving a badge that

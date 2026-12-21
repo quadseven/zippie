@@ -52,6 +52,23 @@ def test_wifi_rejoin_scope_is_reviewed_and_checked_on_the_installed_profile():
     )
 
 
+def test_rejected_wifi_scope_disarms_the_saved_profile_before_returning():
+    controller = (APP / "TunnelController.swift").read_text()
+    refusal = controller.split("Set(armedRouterSSIDs) != Set(relay.routerSSIDs)", 1)[1].split(
+        "\n            }", 1
+    )[0]
+    assert refusal.index("await stopTunnel()") < refusal.index("return")
+    stop = controller.split("func stopTunnel()", 1)[1].split("// MARK: - supervision", 1)[0]
+    assert (
+        stop.index("TunnelProfile.disarmOnDemand(on: m)")
+        < stop.index("try await m.saveToPreferences()")
+        < stop.index("try await m.loadFromPreferences()")
+        < stop.index("onDemandArmed = m.isOnDemandEnabled")
+        < stop.index("m.connection.stopVPNTunnel()")
+    )
+    assert "if onDemandArmed" in stop
+
+
 def test_running_profile_explains_a_skipped_announcement_even_after_saving_a_token():
     controller = (APP / "TunnelController.swift").read_text()
     profile = controller.split("var activeRelay:", 1)[1].split("\n    }", 1)[0]
