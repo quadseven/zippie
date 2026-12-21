@@ -2824,7 +2824,9 @@ class BondAgent:
         """
         verdict = leg_verdict.judge(
             leg_verdict.LegFacts(
-                linked=pid is not None and pid in self._transport_links,
+                linked=pid is not None
+                and pid in self._transport_links
+                and not self._withdrawn_for_loss(path),
                 shed_for_latency=path.shed_for_latency,
                 weight=path.effective_weight,
                 rx_age_s=self._leg_rx_age_s(pid),
@@ -3686,6 +3688,40 @@ class BondAgent:
         transport.send_keepalives()
         self._last_transport_probe_at = now
 
+    def _withdrawn_for_loss(self, path: PathRuntime) -> bool:
+        # A stale link has no measured RTT. Keep that withdrawal unchanged.
+        return (
+            path.state is PathState.DOWN
+            and path.rtt_ms is not None
+            and path.loss_pct >= self.config.policy.failover_loss_pct
+        )
+
+    def _keep_loss_probe(
+        self, path: PathRuntime, pid: int, remote: tuple[str, int], tier: int | None
+    ) -> bool:
+        """Keep measuring a loss withdrawal without allowing payload.
+
+        Closing an answering socket discards its RTT. The next pass then
+        sees a new link awaiting transport and awards recovery credit even
+        while the loss window is still over the failover threshold.
+        """
+        if not self._withdrawn_for_loss(path) or path.config.tier != tier:
+            return False
+        if (
+            not path.config.enabled
+            or not path.interface
+            or pid not in self._transport_links
+            or self._link_devices.get(pid) != path.interface
+            or self._link_remotes.get(pid) != remote
+        ):
+            return False
+        endpoint = path.config.relay_endpoint
+        if not endpoint:
+            return True
+        return any(
+            leg.name == path.name and leg.relay_endpoint == endpoint for leg in self.dynamic.live()
+        )
+
     def sync_transport(self) -> None:
         """Push the control loop's view of the links into the transport.
 
@@ -3717,6 +3753,7 @@ class BondAgent:
         carrying = policy.carrying_legs(gated)
         gated_names = {p.name for p in gated}
         active = {p.name for p in carrying}
+        tier = next((p.config.tier for p in carrying if p.effective_weight > 0), None)
         self._log_leg_exclusions(gated, active)
         # Resolved ONCE per pass, not once per path: it is the same endpoint for
         # every leg, and the whole point of caching it is to keep name lookups
@@ -3730,18 +3767,16 @@ class BondAgent:
             # Per PATH, not hoisted: the fallback chain ends in path.port, so a
             # leg with its own port keeps it.
             default_remote = (home, self.config.policy.home_port or path.port or 51820)
+            # A phone leg dials its own LAN endpoint. The same destination
+            # check applies to a link retained only for keepalives.
+            remote = self._leg_remote(path, default_remote)
+            member = path.name in gated_names and path.interface is not None
             self._reconcile_link(
                 path,
                 pid,
-                # Tier membership decides whether it is a link at all; the
-                # latency verdict decides only whether it carries.
-                usable=path.name in gated_names and path.interface is not None,
+                usable=member or self._keep_loss_probe(path, pid, remote, tier),
                 carrying=path.name in active,
-                # A companion leg dials the PHONE on the LAN, not home: the
-                # phone is the hop that owns the cellular, and sending straight
-                # to home would just be this router's own uplink again under a
-                # different name. Everything else keeps the shared endpoint.
-                remote=self._leg_remote(path, default_remote),
+                remote=remote,
             )
 
         # AFTER membership is reconciled, so a leg adopted this pass is probed
