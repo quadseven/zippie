@@ -7,9 +7,11 @@ the paths named in /etc/sysupgrade.conf and /lib/upgrade/keep.d/*, and nothing
 named the agent. The crontab survived, so cron kept calling scripts that no
 longer existed.
 
-These tests hold the keep list to what the deploy and the runtime installer
-actually put on the router, so a new install path cannot land without being
-kept.
+These tests check a fixed set of paths against the keep list: the deploy's
+REMOTE_ROOT, the config, keys and env, the init script with its rc.d links, the
+wrapper, the pinned runtime and its python3 link, and the list itself. They do
+not discover install paths, so a path the deploy or the runtime installer starts
+to write must be added to the keep list and to these tests by hand.
 """
 
 from __future__ import annotations
