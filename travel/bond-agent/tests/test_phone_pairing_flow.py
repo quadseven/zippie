@@ -10,7 +10,10 @@ def test_first_run_shows_the_router_form_before_start_and_uses_one_confirmation(
     screen = (APP / "Design" / "RelayScreen.swift").read_text()
     first_run = screen.split("if showPairing {", 1)[1].split("} else {", 1)[0]
     assert (
-        first_run.index("routerConsole") < first_run.index("endpoint") < first_run.index("control")
+        first_run.index("routerConsole")
+        < first_run.index("endpoint")
+        < first_run.index("routerNetworks")
+        < first_run.index("control")
     )
     assert "Scan router QR code" in screen
     assert 'SecureField("Router write token"' in screen
@@ -25,6 +28,45 @@ def test_first_run_shows_the_router_form_before_start_and_uses_one_confirmation(
     scan = screen.split("private func loadSetup(", 1)[1].split("\n    }", 1)[0]
     assert 'tokenEntry = ""' in scan
     assert "save(" not in scan and "startBackground()" not in scan
+
+
+def test_wifi_rejoin_scope_is_reviewed_and_checked_on_the_installed_profile():
+    screen = (APP / "Design" / "RelayScreen.swift").read_text()
+    start = screen.split("private func startBackground()", 1)[1].split("private func persist(", 1)[
+        0
+    ]
+    assert start.index("!config.routerSSIDs.isEmpty || allowProbeOnlyStart") < start.index(
+        "pairing.confirm("
+    )
+    scan = screen.split("private func loadSetup(", 1)[1].split("\n    }", 1)[0]
+    assert "setup.rejoinNetworks(existing: formRouterSSIDs, sameRouter: sameRouter)" in scan
+    assert "allowProbeOnlyStart = false" in scan
+    assert "tunnel.armedRouterSSIDs" in screen
+    controller = (APP / "TunnelController.swift").read_text()
+    install = controller.split("func startTunnel(with", 1)[1].split("func stopTunnel()", 1)[0]
+    assert (
+        install.index("try await m.loadFromPreferences()")
+        < install.index("TunnelProfile.armedRouterSSIDs(on: m)")
+        < install.index("Set(armedRouterSSIDs) != Set(relay.routerSSIDs)")
+        < install.index("try m.connection.startVPNTunnel()")
+    )
+
+
+def test_rejected_wifi_scope_disarms_the_saved_profile_before_returning():
+    controller = (APP / "TunnelController.swift").read_text()
+    refusal = controller.split("Set(armedRouterSSIDs) != Set(relay.routerSSIDs)", 1)[1].split(
+        "\n            }", 1
+    )[0]
+    assert refusal.index("await stopTunnel()") < refusal.index("return")
+    stop = controller.split("func stopTunnel()", 1)[1].split("// MARK: - supervision", 1)[0]
+    assert (
+        stop.index("TunnelProfile.disarmOnDemand(on: m)")
+        < stop.index("try await m.saveToPreferences()")
+        < stop.index("try await m.loadFromPreferences()")
+        < stop.index("onDemandArmed = m.isOnDemandEnabled")
+        < stop.index("m.connection.stopVPNTunnel()")
+    )
+    assert "if onDemandArmed" in stop
 
 
 def test_running_profile_explains_a_skipped_announcement_even_after_saving_a_token():

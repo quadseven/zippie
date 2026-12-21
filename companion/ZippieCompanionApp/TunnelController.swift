@@ -77,6 +77,7 @@ final class TunnelController: ObservableObject {
     /// settings form: the form says what the NEXT start will arm, this says
     /// what is armed now.
     @Published private(set) var onDemandArmed = false
+    @Published private(set) var armedRouterSSIDs: [String] = []
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -115,6 +116,7 @@ final class TunnelController: ObservableObject {
             installed = manager != nil
             status = manager?.connection.status ?? .invalid
             onDemandArmed = manager?.isOnDemandEnabled ?? false
+            armedRouterSSIDs = manager.map { TunnelProfile.armedRouterSSIDs(on: $0) } ?? []
             observeStatus()
         } catch {
             lastError = Self.describe(error)
@@ -191,7 +193,15 @@ final class TunnelController: ObservableObject {
             manager = m
             installed = true
             onDemandArmed = m.isOnDemandEnabled
+            armedRouterSSIDs = TunnelProfile.armedRouterSSIDs(on: m)
             observeStatus()
+            if case let .contribute(relay, _) = plan, !relay.routerSSIDs.isEmpty,
+               Set(armedRouterSSIDs) != Set(relay.routerSSIDs) {
+                let refusal = "The system did not retain the automatic Wi-Fi rejoin rules. Check the router wifi names and start again."
+                await stopTunnel()
+                lastError = lastError.map { refusal + " " + $0 } ?? refusal
+                return
+            }
             // #76: marks the moment a connect is REQUESTED, before iOS has
             // necessarily delivered even one `.connecting` notification - see
             // `Observability.tunnelConnectRequested`. Ordered right before the
@@ -232,7 +242,11 @@ final class TunnelController: ObservableObject {
                 // Trap 2 again: the manager is stale the instant it is saved,
                 // and the next thing that touches it may be a start.
                 try await m.loadFromPreferences()
-                onDemandArmed = false
+                onDemandArmed = m.isOnDemandEnabled
+                armedRouterSSIDs = TunnelProfile.armedRouterSSIDs(on: m)
+                if onDemandArmed {
+                    lastError = "The system left on-demand enabled. Turn it off in system VPN settings."
+                }
             } catch {
                 // Still stop. The tunnel may well come straight back, and
                 // the sentence says so rather than leaving a badge that
@@ -391,6 +405,8 @@ final class TunnelController: ObservableObject {
             try await m.removeFromPreferences()
             manager = nil
             installed = false
+            onDemandArmed = false
+            armedRouterSSIDs = []
             status = .invalid
             report = nil
             supervision = nil

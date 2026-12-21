@@ -201,6 +201,17 @@ public struct TunnelProfile: Sendable {
         manager.isOnDemandEnabled = rules != nil
     }
 
+    /// Read the Wi-Fi scope that the system profile actually has armed. A
+    /// console probe can enable on-demand without installing any SSID rule.
+    public static func armedRouterSSIDs(on manager: NETunnelProviderManager) -> [String] {
+        guard manager.isEnabled, manager.isOnDemandEnabled else { return [] }
+        return (manager.onDemandRules ?? []).flatMap { rule -> [String] in
+            guard let connect = rule as? NEOnDemandRuleConnect,
+                  connect.interfaceTypeMatch == .wiFi else { return [] }
+            return connect.ssidMatch ?? []
+        }
+    }
+
     /// Take the on-demand rule's hands off the tunnel, so that a stop STAYS
     /// stopped (#55).
     ///

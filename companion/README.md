@@ -14,7 +14,7 @@ tethering (`RNDIS/NCM`) using [travel/gl-mt3000/README.md](../travel/gl-mt3000/R
 
 On first use, **Relay** opens **Pair this phone**. Enter the private LAN address and HTTPS port. For a self-signed P-256 listener, also enter its Base64 SHA-256 SPKI pin. The optional remote field accepts a full HTTPS status URL.
 
-On devices with camera scanning support, **Scan router QR code** fills the form from a version 1 JSON object with `consoleLanHost`, `consoleSpkiSha256`, `homeHost`, numeric `homePort` and `listenPort`, and optional `consoleUrl`. Review the addresses and pin, then paste the separate write token. **Pair and start** saves it in Keychain and starts the relay. The code contains no credential. See the [phone setup guide](../docs/phone-setup.md) for manual setup and verification.
+On devices with camera scanning support, **Scan router QR code** fills the form from a version 1 JSON object with `consoleLanHost`, `consoleSpkiSha256`, `homeHost`, numeric `homePort` and `listenPort`, optional `consoleUrl`, and optional `routerSSIDs` (an array of the router's wifi names). Review the addresses, pin and wifi names, or enter the names by hand. **Pair and start** saves the separate write token in Keychain and starts the relay with automatic rejoin scoped to those wifi names. The code contains no credential. See the [phone setup guide](../docs/phone-setup.md) for manual setup and verification.
 
 ## Building and installing from source
 

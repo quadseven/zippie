@@ -35,6 +35,17 @@ final class ConsoleSettingsTests: XCTestCase {
         let setup = try XCTUnwrap(ConsoleSettings.Bootstrap(json))
         XCTAssertEqual(setup.consoleLanHost, "10.99.42.17:9443") // leak-guard-allow: synthetic private endpoint for LAN validation
         XCTAssertEqual(setup.homePort, 51902)
+        XCTAssertEqual(setup.rejoinNetworks(existing: ["Road WiFi"], sameRouter: true), ["Road WiFi"])
+        XCTAssertEqual(setup.rejoinNetworks(existing: ["Road WiFi"], sameRouter: false), [])
+        let scoped = json.replacingOccurrences(of: "\"listenPort\":51999", with:
+            "\"listenPort\":51999,\"routerSSIDs\":[\" Road WiFi \" ,\"Road WiFi\",\"Road Guest\",\"\"]")
+        let decoded = try XCTUnwrap(ConsoleSettings.Bootstrap(scoped))
+        XCTAssertEqual(decoded.rejoinNetworks(existing: ["Old WiFi"], sameRouter: false),
+                       ["Road WiFi", "Road Guest"])
+        let empty = json.replacingOccurrences(of: "\"listenPort\":51999", with:
+            "\"listenPort\":51999,\"routerSSIDs\":[]")
+        XCTAssertEqual(try XCTUnwrap(ConsoleSettings.Bootstrap(empty))
+            .rejoinNetworks(existing: ["Road WiFi"], sameRouter: true), [])
         for bad in ["203.0.113.1", "fd::@example.invalid", "localhost/path"] {
             XCTAssertNil(ConsoleSettings.Bootstrap(json.replacingOccurrences(of: lan, with: bad)))
         }

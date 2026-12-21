@@ -312,6 +312,17 @@ final class TunnelProfileTests: XCTestCase {
         XCTAssertNil(manager.onDemandRules)
     }
 
+    func testAConsoleProbeDoesNotReportAnArmedWifiScope() throws {
+        var cfg = relayWithConsole()
+        cfg.routerSSIDs = []
+        let manager = try XCTUnwrap(installed(TunnelPlan.decide(
+            ModeDecision(proximity: .local), relay: cfg, client: nil)))
+        XCTAssertTrue(manager.isOnDemandEnabled)
+        let connect = try XCTUnwrap(manager.onDemandRules?.first as? NEOnDemandRuleConnect)
+        XCTAssertNotNil(connect.probeURL)
+        XCTAssertEqual(TunnelProfile.armedRouterSSIDs(on: manager), [])
+    }
+
     func testTheProbeURLIsBuiltFromTheConfiguredConsole() {
         XCTAssertEqual(TunnelProfile.consoleProbeURL("192.0.2.7:8787")?.absoluteString,
                        "https://192.0.2.7:8787/api/status")
@@ -342,12 +353,14 @@ final class TunnelProfileTests: XCTestCase {
         _ = installed(TunnelPlan.decide(ModeDecision(proximity: .local),
                                         relay: relay(), client: nil), onto: manager)
         XCTAssertTrue(manager.isOnDemandEnabled, "precondition")
+        XCTAssertEqual(TunnelProfile.armedRouterSSIDs(on: manager), ["zippie"])
 
         _ = installed(TunnelPlan.decide(ModeDecision(proximity: .remote),
                                         relay: relay(), client: client()), onto: manager)
         XCTAssertFalse(manager.isOnDemandEnabled,
                        "a contributor on-demand rule survived into a client profile")
         XCTAssertNil(manager.onDemandRules)
+        XCTAssertEqual(TunnelProfile.armedRouterSSIDs(on: manager), [])
     }
 
     /// A stop by hand switches on-demand OFF and leaves the rules in place,
@@ -359,11 +372,13 @@ final class TunnelProfileTests: XCTestCase {
             ModeDecision(proximity: .local),
             relay: relay(["TravelRouter"]), client: nil)))
         XCTAssertTrue(manager.isOnDemandEnabled, "precondition")
+        XCTAssertEqual(TunnelProfile.armedRouterSSIDs(on: manager), ["TravelRouter"])
 
         TunnelProfile.disarmOnDemand(on: manager)
         XCTAssertFalse(manager.isOnDemandEnabled,
                        "a stop that leaves this true is a restart on the router's wifi")
         XCTAssertFalse(manager.onDemandRules?.isEmpty ?? true, "the rules are not the switch")
+        XCTAssertEqual(TunnelProfile.armedRouterSSIDs(on: manager), [])
 
         _ = installed(TunnelPlan.decide(ModeDecision(proximity: .local),
                                         relay: relay(["TravelRouter"]), client: nil),
@@ -371,6 +386,7 @@ final class TunnelProfileTests: XCTestCase {
         XCTAssertTrue(manager.isOnDemandEnabled,
                       "a start after a stop must arm on-demand again, or a jetsammed "
                     + "extension stays dead until somebody opens the app")
+        XCTAssertEqual(TunnelProfile.armedRouterSSIDs(on: manager), ["TravelRouter"])
     }
 
     // MARK: - what the extension does with what it finds
