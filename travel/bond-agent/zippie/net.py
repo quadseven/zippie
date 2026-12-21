@@ -1071,6 +1071,9 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
     _fw_applied = set(ifaces)
     if ifaces and changed:
         log.info("firewall: tunnels %s masqueraded, forwarded and MSS-clamped", ", ".join(ifaces))
+        # Only a CHANGED set: the periodic forced rebuild is self-heal, not a
+        # reload the resolver client's connections can notice.
+        note_reload("firewall tunnels changed")
     elif ifaces:
         log.debug("firewall: rebuilt unchanged (%s)", ", ".join(ifaces))
 
@@ -1638,6 +1641,7 @@ def netifd_bounce(ifname: str) -> bool:
     run_or_dry(["ubus", "call", f"network.interface.{logical}", "down"], check=False)
     run_or_dry(["ubus", "call", f"network.interface.{logical}", "up"], check=False)
     log.warning("route-loss recovery ESCALATED: bounced %s (%s)", logical, ifname)
+    note_reload(f"bounced {logical}")
     return True
 
 
@@ -1681,6 +1685,65 @@ def resolver_port_answers(
                 pass
 
 
+def _dns_question(name: str) -> bytes:
+    labels = [part for part in name.strip(".").split(".") if part]
+    if not labels or any(not 0 < len(part) < 64 for part in labels):
+        raise ValueError(f"not a DNS name: {name!r}")
+    wire = b"".join(bytes([len(part)]) + part.encode("ascii") for part in labels)
+    return wire + b"\x00\x00\x01\x00\x01"
+
+
+def resolver_query_answers(
+    host: str = "127.0.0.1",
+    port: int = 5342,
+    name: str = "example.com",
+    timeout_s: float = 2.0,
+) -> bool:
+    """Does a real lookup through the resolver client's own listener succeed?
+
+    `resolver_port_answers` sends the root name, which a forwarder can answer
+    without asking its upstream, so it passed all three times the client wedged
+    on 2026-12-21 (every forwarded query timing out while the process ran). This
+    asks for a real name and judges the reply: the transaction id must match and
+    the code must be NOERROR or NXDOMAIN. SERVFAIL, REFUSED, a wrong id, or
+    silence is a failure.
+    """
+    import secrets
+    import socket
+
+    question = _dns_question(name)
+    txid = secrets.token_bytes(2)
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout_s)
+        sock.sendto(txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question, (host, port))
+        data, _ = sock.recvfrom(512)
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return (
+        len(data) >= 12 and data[:2] == txid and bool(data[2] & 0x80) and data[3] & 0x0F in (0, 3)
+    )
+
+
+# Bumped whenever the agent itself reloads the network or the firewall. The
+# resolver client's upstream connections do not survive either, so the watchdog
+# kicks it once afterwards instead of waiting for the failure window to fill.
+_reload_events = 0
+
+
+def note_reload(reason: str) -> None:
+    global _reload_events
+    _reload_events += 1
+    log.info("resolver: agent reloaded network or firewall (%s)", reason)
+
+
 class ResolverWatchdog:
     def __init__(
         self,
@@ -1695,6 +1758,15 @@ class ResolverWatchdog:
         clock: Callable[[], float] = time.monotonic,
         service_check: Callable[[], bool] | None = None,
         port_check: Callable[[], bool] | None = None,
+        upstream_check: Callable[[], bool] | None = None,
+        upstream_host: str = "127.0.0.1",
+        upstream_port: int = 5342,
+        upstream_name: str = "example.com",
+        upstream_interval_s: float = 60.0,
+        upstream_window_s: float = 300.0,
+        upstream_failures: int = 3,
+        reload_counter: Callable[[], int] | None = None,
+        reload_kick_min_interval_s: float = 60.0,
     ) -> None:
         if kicker is None and hasattr(kicker_or_service, "kick"):
             kicker = kicker_or_service
@@ -1730,6 +1802,27 @@ class ResolverWatchdog:
 
         self._service_check = service_check
         self._port_check = port_check
+        # The upstream probe: a real query through the client's own listener,
+        # judged over a window because the client has wedged and then cleared
+        # itself within two minutes. Failures in the window, not one probe.
+        self.upstream_interval_s = max(1.0, float(upstream_interval_s))
+        self.upstream_window_s = max(self.upstream_interval_s, float(upstream_window_s))
+        self.upstream_failures = max(1, int(upstream_failures))
+        self._upstream_log: list[tuple[float, bool]] = []
+        self._last_upstream_probe: float | None = None
+        self.upstream_last_ok: bool | None = None
+        if upstream_check is None and upstream_name:
+
+            def upstream_check() -> bool:
+                return resolver_query_answers(
+                    upstream_host, upstream_port, upstream_name, timeout_s=self.query_timeout_s
+                )
+
+        self._upstream_check = upstream_check
+        self._reload_counter = reload_counter or (lambda: _reload_events)
+        self._reloads_acted_on = self._reload_counter()
+        self.reload_kick_min_interval_s = max(0.0, float(reload_kick_min_interval_s))
+        self._last_reload_kick: float | None = None
 
     @property
     def last_check(self) -> bool | None:
@@ -1782,24 +1875,71 @@ class ResolverWatchdog:
         self.failures += 1
         log.warning("resolver watchdog check failed: %s", failed)
         if self._consecutive_failures >= self.threshold:
-            if self._last_restart is None or now - self._last_restart >= self.cooldown_s:
-                self._last_restart = now
-                restarted = False
-                if self.kicker is not None:
-                    try:
-                        restarted = bool(self.kicker.kick(f"watchdog: {failed}"))
-                    except Exception:
-                        log.exception("resolver watchdog kick failed")
-                        restarted = False
-                else:
-                    restarted = True
-                if restarted:
-                    self.restart_count += 1
-                    log.warning("resolver_watchdog_restart: %s", failed)
+            if self._restart(now, failed):
                 self._consecutive_failures = 0
-            else:
-                log.debug("resolver watchdog restart suppressed by cooldown")
         return False
+
+    def _kick(self, reason: str) -> bool:
+        if self.kicker is None:
+            return True
+        try:
+            return bool(self.kicker.kick(f"watchdog: {reason}"))
+        except Exception:
+            log.exception("resolver watchdog kick failed")
+            return False
+
+    def _restart(self, now: float, reason: str) -> bool:
+        """Kick the client unless one was kicked inside the cooldown. True when
+        the cooldown allowed an attempt, whether or not the restart took."""
+        if self._last_restart is not None and now - self._last_restart < self.cooldown_s:
+            log.debug("resolver watchdog restart suppressed by cooldown")
+            return False
+        self._last_restart = now
+        if self._kick(reason):
+            self.restart_count += 1
+            log.warning("resolver_watchdog_restart: %s", reason)
+        return True
+
+    def _upstream_tick(self, now: float) -> None:
+        if self._upstream_check is None:
+            return
+        if (
+            self._last_upstream_probe is not None
+            and now - self._last_upstream_probe < self.upstream_interval_s
+        ):
+            return
+        self._last_upstream_probe = now
+        ok = bool(self._upstream_check())
+        self.upstream_last_ok = ok
+        horizon = now - self.upstream_window_s
+        self._upstream_log = [(t, r) for t, r in self._upstream_log if t > horizon]
+        self._upstream_log.append((now, ok))
+        failed = sum(1 for _, r in self._upstream_log if not r)
+        if ok:
+            return
+        log.warning("resolver upstream query failed (%d in the window)", failed)
+        if failed >= self.upstream_failures and self._restart(
+            now,
+            f"upstream query failed {failed} of {len(self._upstream_log)} probes "
+            f"in {int(self.upstream_window_s)}s",
+        ):
+            self._upstream_log = []
+
+    def _reload_tick(self, now: float) -> None:
+        seen = self._reload_counter()
+        if seen == self._reloads_acted_on:
+            return
+        if (
+            self._last_reload_kick is not None
+            and now - self._last_reload_kick < self.reload_kick_min_interval_s
+        ):
+            return
+        self._reloads_acted_on = seen
+        self._last_reload_kick = now
+        if self._kick("the agent reloaded the network or firewall"):
+            self.restart_count += 1
+            self._last_restart = now
+            log.warning("resolver_watchdog_restart: agent reloaded the network or firewall")
 
     def check(self, now: float | None = None) -> bool:
         if now is None:
@@ -1818,6 +1958,8 @@ class ResolverWatchdog:
         self._last_check_time = now
         before = self.restart_count
         self.check(now=now)
+        self._upstream_tick(now)
+        self._reload_tick(now)
         return self.restart_count > before
 
     def run_once(self, now: float | None = None, force: bool = True) -> bool:

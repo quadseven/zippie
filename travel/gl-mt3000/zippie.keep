@@ -25,5 +25,24 @@
 /etc/rc.d/K10zippie
 /usr/bin/zippie
 
+# Who may log in, and the resolver client's config. Neither was kept: after a
+# flash the router had no login key and the resolver had no profile, so queries
+# landed in no profile and clients went unnamed. The deploy writes both from a
+# secret source and records the key comments in /etc/zippie/ssh-key-comments
+# (under /etc/zippie/ above); the drift check compares against that record.
+/etc/dropbear/authorized_keys
+/etc/config/nextdns
+/etc/zippie/identity-check.sh
+
+# The panel's client aliases, and the script that mirrors them into dhcp host
+# names so the resolver client can name every device (the dhcp sections are
+# regenerated from the aliases, so only the aliases need keeping).
+/etc/config/gl-client
+/usr/bin/zippie-client-names
+
+# Guest radio deny list hook (its list lives in /etc/zippie/guest-deny.list).
+/usr/bin/zippie-guest-deny
+/etc/hotplug.d/net/90-zippie-guest-deny
+
 # This list.
 /lib/upgrade/keep.d/zippie
