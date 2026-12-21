@@ -38,6 +38,7 @@ struct RelayScreen: View {
         return (configured.isEmpty ? [""] : configured).map(RouterSSIDRow.init(name:))
     }()
     @State private var currentSSID: String?
+    @State private var allowProbeOnlyStart = false
 
     @State private var foregroundRelay: CellularRelay?
     @State private var foregroundStats = CellularRelay.Stats()
@@ -77,15 +78,17 @@ struct RelayScreen: View {
             if showPairing {
                 routerConsole
                 endpoint
+                routerNetworks
                 control
                 numbers
             } else {
+                if !editingLocked { routerNetworks }
                 control
                 numbers
                 endpoint
                 routerConsole
+                if editingLocked { routerNetworks }
             }
-            routerNetworks
             advanced
         }
         .sheet(isPresented: $scanning) {
@@ -357,6 +360,11 @@ struct RelayScreen: View {
         }
         tokenEntry = ""
         reviewingCode = true
+        let sameRouter = Settings.consoleLANHost == setup.consoleLanHost
+            && Settings.console.pin == setup.consoleSpkiSha256
+        let names = setup.rejoinNetworks(existing: formRouterSSIDs, sameRouter: sameRouter)
+        routerSSIDRows = (names.isEmpty ? [""] : names).map(RouterSSIDRow.init(name:))
+        allowProbeOnlyStart = false
         consoleLANHost = setup.consoleLanHost
         remoteURL = setup.consoleUrl ?? ""
         pin = setup.consoleSpkiSha256
@@ -399,18 +407,27 @@ struct RelayScreen: View {
                     .padding(.top, Space.tight)
             }
             .buttonStyle(.plain)
-            // AFTER A STOP BY HAND THE RULE IS OFF, and the sentence has to
-            // say so (#55): the policy describes what the next start will
-            // arm, not what is armed now, and "the tunnel starts on X" beside
-            // a relay that was just stopped on X reads as a broken button.
-            if tunnel.installed, !tunnel.onDemandArmed, policy.isEnabled, !running {
-                Note(text: "Stopped by hand. The tunnel will not start itself again "
-                   + "until you start it - then it comes back on "
-                   + policy.connectSSIDs.joined(separator: " or ") + " by itself.",
-                     tone: .plain)
+            if !policy.isEnabled {
+                Note(text: "Enter the router's exact wifi names to enable automatic rejoin. "
+                    + "Without names, the system can only try the HTTPS console probe, "
+                    + "which may fail if the console uses a certificate trusted only by this app.",
+                     tone: .warning)
+                if !editingLocked {
+                    Toggle("Start without wifi names", isOn: $allowProbeOnlyStart)
+                }
             } else {
                 Note(text: policy.explain(currentSSID: currentSSID),
                      tone: policy.shouldRun(onSSID: currentSSID) ? .plain : .warning)
+            }
+            if tunnel.installed {
+                if tunnel.armedRouterSSIDs.isEmpty {
+                    Note(text: "Automatic wifi rejoin is off. Start with wifi names to arm it.",
+                         tone: .warning)
+                } else {
+                    Note(text: "Automatic wifi rejoin is armed for "
+                        + tunnel.armedRouterSSIDs.joined(separator: " or ") + ".",
+                         tone: .plain)
+                }
             }
         }
         .disabled(editingLocked)
@@ -492,6 +509,10 @@ struct RelayScreen: View {
     private func startBackground() {
         guard let config = configFromForm() else {
             startError = "Check the home host and both ports."
+            return
+        }
+        guard !config.routerSSIDs.isEmpty || allowProbeOnlyStart else {
+            startError = "Enter the router wifi names for automatic rejoin, or choose to start without wifi names."
             return
         }
         hasStoredToken = ConsoleWriteToken.shared.read() != nil

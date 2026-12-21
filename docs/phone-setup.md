@@ -108,6 +108,8 @@ Open **Relay** on the router’s Wi-Fi. Under **Pair this phone**, scan the admi
 
 Paste the separate **Router write token** from the previous section and tap **Pair and start**. Allow local network access, cellular data and the tunnel when prompted. The phone stores the token in Keychain before the tunnel takes its settings. It renews its 45-second lease every 15 seconds. The code alone never authorizes a write. A different console or pin requires a fresh token entry.
 
+Review the exact names broadcast by the router under **Router wifi** before starting. The administrator may include them as `routerSSIDs` in the version 1 setup code. The installed tunnel's automatic wifi rejoin indicator shows the scope retained by the system. For a wired or console-probe-only setup, choose **Start without wifi names** explicitly. A console using an app-pinned certificate may fail the system's own on-demand HTTPS probe. For a field check, leave and rejoin a configured wifi network without opening the app, then confirm renewed announcements and increasing traffic in both directions. Deliberately stopping the relay disarms automatic rejoin until the next manual start.
+
 On an older build, open the **Status** tab and tap the **Diagnostics** stethoscope ([BondScreen.swift](../companion/ZippieCompanionApp/Design/BondScreen.swift) and [DiagnosticsScreen.swift](../companion/ZippieCompanionApp/Design/DiagnosticsScreen.swift)). Use **Write token** and **Store token**, then save the router console in **Relay** and start.
 
 ### Android

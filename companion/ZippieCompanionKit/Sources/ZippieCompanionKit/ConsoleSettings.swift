@@ -110,6 +110,7 @@ public struct ConsoleSettings {
         public let homeHost: String
         public let homePort: UInt16
         public let listenPort: UInt16
+        public let routerSSIDs: [String]?
 
         public init?(_ payload: String) {
             guard let decoded = try? JSONDecoder().decode(Self.self, from: Data(payload.utf8)),
@@ -120,6 +121,13 @@ public struct ConsoleSettings {
                   (decoded.consoleUrl ?? "").isEmpty || ConsoleSettings.validRemoteURL(decoded.consoleUrl) != nil
             else { return nil }
             self = decoded
+        }
+
+        /// An older code can retain the reviewed names for the same router.
+        /// A different router needs its own scope, and an explicit empty list
+        /// clears the scope even when the router is unchanged.
+        public func rejoinNetworks(existing: [String], sameRouter: Bool) -> [String] {
+            RelayConfiguration.normalizedRouterSSIDs(routerSSIDs ?? (sameRouter ? existing : []))
         }
     }
 }
