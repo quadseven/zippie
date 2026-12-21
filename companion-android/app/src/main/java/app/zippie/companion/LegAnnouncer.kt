@@ -140,7 +140,7 @@ class LegAnnouncer(
      * One announcement. [address] is this phone's own LAN address; null means we
      * are not on a local network and there is nothing to announce.
      */
-    fun announce(config: Config, address: String?): Outcome {
+    fun announce(config: Config, address: String?, legReport: LegReport? = null): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         if (address.isNullOrEmpty()) {
             // NOT AN ERROR. Off a local network there is no address the router
@@ -155,6 +155,9 @@ class LegAnnouncer(
             // Asked for explicitly rather than left to the router's default, so
             // the two ends cannot drift apart silently.
             .put("lease_s", LEASE_S)
+        // Sent only when there is one, so an announce without a report is
+        // byte-for-byte what it was and an older router never sees the key.
+        if (legReport != null) body.put("leg_report", legReport.toJson())
         return send(ANNOUNCE_PATH, body, config)
     }
 
@@ -222,12 +225,13 @@ class LegAnnouncer(
         config: Config,
         address: () -> String?,
         gate: Gate = Gate.OPEN,
+        legReport: () -> LegReport? = { null },
         report: (Outcome) -> Unit,
     ) {
         stop()
         current = config
         running = true
-        worker = Thread({ loop(address, gate, report) }, "zippie-relay-announce").apply {
+        worker = Thread({ loop(address, gate, legReport, report) }, "zippie-relay-announce").apply {
             isDaemon = true
             start()
         }
@@ -288,7 +292,12 @@ class LegAnnouncer(
         wakeSignal.drainPermits()
     }
 
-    private fun loop(address: () -> String?, gate: Gate, report: (Outcome) -> Unit) {
+    private fun loop(
+        address: () -> String?,
+        gate: Gate,
+        legReport: () -> LegReport?,
+        report: (Outcome) -> Unit,
+    ) {
         // True from an announce attempt until the withdraw that follows it, so
         // a gate that closes after the leg was announced says goodbye once.
         var announced = false
@@ -298,7 +307,7 @@ class LegAnnouncer(
                 val closed = gate.closedBecause()
                 if (closed == null) {
                     announced = true
-                    report(announce(current, address()))
+                    report(announce(current, address(), legReport()))
                 } else {
                     if (announced) {
                         announced = false
