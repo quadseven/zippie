@@ -340,9 +340,16 @@ final class BondModel: ObservableObject {
     /// CLEARED on a clean stop, so absent means nothing is running, while a
     /// present-but-old report means something died holding it.
     private var localVerdict: RelayVerdict {
-        RelayVerdict.evaluate(run: report == nil ? .off : .running,
-                              report: report, now: now,
-                              hasToken: ConsoleWriteToken.shared.read() != nil)
+        relayVerdict(run: report == nil ? .off : .running, report: report, now: now)
+    }
+
+    /// Both screens use the last console probe. An unconfigured console or
+    /// a pending first probe supplies no evidence that the router failed.
+    func relayVerdict(run: RelayRun, report: RelayStatus?, now: Date = Date()) -> RelayVerdict {
+        let checkFailed = decision.unreachableReason != nil && !Settings.consoleCandidates.isEmpty
+        return RelayVerdict.evaluate(run: run, report: report, now: now,
+                                     hasToken: ConsoleWriteToken.shared.read() != nil,
+                                     routerReachable: !checkFailed)
     }
 
     /// The mode or released-route warning, said plainly. A client tunnel can

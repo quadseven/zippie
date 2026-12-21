@@ -83,7 +83,17 @@ data class BondUiState(
     /** The heading above the connection rows, pre-computed by [BondLegs] so
      *  the screen never has to guess at scope on its own. */
     val legsHeading: String = "What this phone carried",
-)
+) {
+    fun relayVerdict(optOut: OptOut?): RelayVerdict = RelayVerdict.evaluate(
+        relay,
+        nowMs,
+        // Match this phone by endpoint even when its leg has been renamed.
+        routerSeesNothing = legs.any { it.isYou && it.neverAnswered },
+        // A missing URL means no poll has completed against a configured console.
+        routerReachable = consoleUrl == null || bondReachable,
+        optOut = optOut,
+    )
+}
 
 class BondViewModel(app: Application) : AndroidViewModel(app) {
 

@@ -25,6 +25,40 @@ final class RelayVerdictTests: XCTestCase {
         return RelayStatus(stats: stats, updatedAt: now.addingTimeInterval(-age))
     }
 
+    func testUnreachableBeforeFirstPacket() {
+        let v = RelayVerdict.evaluate(run: .running, report: report { _ in }, now: now,
+                                      hasToken: true, routerReachable: false)
+        XCTAssertEqual(v, .routerUnreachable)
+        XCTAssertEqual(v.headline, "Router not reachable")
+    }
+
+    func testMissingTokenPrecedesFailedCheckBeforeFirstPacket() {
+        let v = RelayVerdict.evaluate(run: .running, report: report { _ in }, now: now,
+                                      hasToken: false, routerReachable: false)
+        XCTAssertEqual(v, .noToken)
+        XCTAssertFalse(v.isCarryingLeg)
+    }
+
+    func testWaitingBeyondQuietWindow() {
+        let initial = report { _ in }
+        let later = now.addingTimeInterval(RelayVerdict.routerQuietAfter + 1)
+        let fresh = RelayStatus(stats: initial.stats, updatedAt: later)
+        let v = RelayVerdict.evaluate(run: .running, report: fresh, now: later)
+        XCTAssertEqual(v.headline, "Waiting for router")
+        XCTAssertEqual(v.detail(), "Your zippie router has not sent anything to this phone yet.")
+    }
+
+    func testInboundVerdicts() {
+        let recent = report { $0.lastRouterInboundAt = now }
+        XCTAssertEqual(RelayVerdict.evaluate(run: .running, report: recent, now: now,
+                                             routerReachable: false), .notForwarding(detail: nil))
+        let quiet = report { $0.lastRouterInboundAt = now.addingTimeInterval(-40) }
+        XCTAssertEqual(RelayVerdict.evaluate(run: .running, report: quiet, now: now,
+                                             routerReachable: false), .routerQuiet(silentFor: 40))
+        let oldBinary = report { $0.upDatagrams = 1 }
+        XCTAssertEqual(RelayVerdict.evaluate(run: .running, report: oldBinary, now: now), .carrying)
+    }
+
     // MARK: - the fabricated claim
 
     /// THE BUG. Cellular is up, the tunnel is up, and nothing has ever arrived
@@ -34,7 +68,7 @@ final class RelayVerdictTests: XCTestCase {
         let v = RelayVerdict.evaluate(run: .running, report: report { _ in }, now: now)
 
         XCTAssertEqual(v, .listening)
-        XCTAssertEqual(v.headline, "Ready")
+        XCTAssertEqual(v.headline, "Waiting for router")
         XCTAssertEqual(v.detail(), "Your zippie router has not sent anything to this phone yet.")
     }
 

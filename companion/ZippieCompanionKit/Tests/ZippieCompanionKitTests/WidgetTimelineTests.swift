@@ -93,7 +93,7 @@ final class WidgetTimelineTests: XCTestCase {
     func testListeningIsIdleNotDown() {
         let content = WidgetTimeline.build(report: report { _ in }, now: now)
 
-        XCTAssertEqual(content.headline, "Ready")
+        XCTAssertEqual(content.headline, "Waiting for router")
         XCTAssertEqual(content.tone, .neutral)
         XCTAssertEqual(content.legs, [WidgetLeg(label: "This phone", state: .idle)])
     }

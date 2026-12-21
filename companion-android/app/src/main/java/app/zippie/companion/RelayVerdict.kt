@@ -93,7 +93,7 @@ sealed class RelayVerdict {
      */
     object RouterSeesNothing : RelayVerdict()
 
-    /** Local sends exist, but the console read failed, so the router's view is unknown. */
+    /** The console read failed, so the router's view is unknown. */
     object RouterUnreachable : RelayVerdict()
 
     /**
@@ -118,14 +118,14 @@ sealed class RelayVerdict {
             // NOT "Standing by" - that reads as "in position, ready to go", a
             // claim about the pair. This phone is listening and has heard
             // nothing; that is all it knows (quadseven/zippie#44).
-            Listening -> "Ready"
+            Listening -> "Waiting for router"
             is NotForwarding -> "Not relaying"
             is RouterQuiet -> "Router quiet"
             // NOT "Carrying, maybe" or "Degraded". The router is not reporting
             // a quality problem - it is reporting that nothing has EVER arrived
             // from this phone, which is a different and more actionable thing.
             RouterSeesNothing -> "Sending, nothing coming back"
-            RouterUnreachable -> "Sending, router not reachable"
+            RouterUnreachable -> "Router not reachable"
             Carrying -> "Carrying"
             is BatteryOptimizationRestricted -> "Battery optimization restricted"
             is OffByChoice -> "Off by choice"
@@ -257,7 +257,7 @@ sealed class RelayVerdict {
             if (!stats.listening) return NotListening(stats.lastError)
             (stats.batteryExemption as? BatteryExemption.AtRisk)?.let { return BatteryOptimizationRestricted(it.reason) }
 
-            if (stats.upDatagrams > 0 && !routerReachable) return RouterUnreachable
+            if (!routerReachable && (stats.lastRouterInboundAtMs == null || stats.upDatagrams > 0)) return RouterUnreachable
 
             val inbound = stats.lastRouterInboundAtMs
             if (inbound == null) {
