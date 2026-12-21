@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from zippie.bearer_rollback import DEFAULT_TTL_S, MAX_TTL_S, BearerRollback
 from zippie.config import validate_dashboard_tls
-from zippie.dynamic import DynamicLegs, announce_host, withdraw_reason
+from zippie.dynamic import RELAY_FILE, DynamicLegs, relay_bindings, announce_host, withdraw_reason
 from zippie.models import AgentConfig
 from zippie.pairing import PairingRequests
 
@@ -395,6 +395,17 @@ def _announce_host_for(body: dict, source: str, warned: dict, name: str) -> str:
     return host
 
 
+def _within_binding(binding: tuple[str, int], path: str, body: dict) -> bool:
+    """A managed credential cannot edit priority or another phone's endpoint."""
+    name, port = binding
+    return (
+        body.get("name") == name
+        and (path == "/api/legs/withdraw" or body.get("port") == port)
+        and "tier" not in body
+        and "weight" not in body
+    )
+
+
 def _token_matches(authorization: str | None, token: str) -> bool:
     """Whether a request's Authorization header carries the write token.
 
@@ -517,10 +528,35 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    relay_file: Path | None = None
+
+    def _managed_relay(self, path: str) -> tuple[str, int] | None:
+        if (
+            self.relay_file is None
+            or not isinstance(self.connection, ssl.SSLSocket)
+            or path not in ("/api/legs/announce", "/api/legs/withdraw")
+        ):
+            return None
+        offered = self.headers.get("Authorization")
+        if not offered or not offered.isascii():
+            return None
+        try:
+            roster = relay_bindings(self.relay_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            log.warning("managed relay roster unavailable")
+            return None
+        for name, (port, token) in roster.items():
+            if _token_matches(offered, token):
+                return name, port
+        return None
+
     def _write_actor(
         self,
         *,
         legacy_pairing: bool = False,
+        managed_relay: bool = False,
         allow_migration_bearer: bool = False,
     ) -> str | None:
         if self.device_records and isinstance(self.connection, ssl.SSLSocket):
@@ -531,8 +567,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     return f"device:{identity}"
                 self._reject(403, "client certificate is not authorized")
                 return None
-        if legacy_pairing or _token_matches(
-            self.headers.get("Authorization"), self.seam.console_token()
+        if (
+            legacy_pairing
+            or managed_relay
+            or _token_matches(self.headers.get("Authorization"), self.seam.console_token())
         ):
             # When certificate migration is complete, bearer tokens are refused
             # unless the rollback path is enabled. During the migration itself
@@ -627,12 +665,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         # AUTHENTICATED, because an announcement adds a leg the router
         # will DIAL. Unauthenticated, anything on this wifi could point
         # the bond at an address it chose.
-        actor = self._write_actor()
+        binding = self._managed_relay(parsed.path)
+        actor = self._write_actor(managed_relay=binding is not None)
         if actor is None:
             return
         body = self._json_body()
         if body is None:
             self._reject(400, "body must be a JSON object, 1..16384 bytes")
+            return
+
+        if binding and not _within_binding(binding, parsed.path, body):
+            self._reject(403, "request outside the managed relay binding")
             return
 
         if parsed.path == "/api/legs/pair/approve":
@@ -659,9 +702,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._ok(payload)
             return
 
-        self._announce(body, actor)
+        self._announce(body, actor, managed=binding is not None)
 
-    def _announce(self, body: dict, actor: str) -> None:
+    def _announce(self, body: dict, actor: str, *, managed: bool = False) -> None:
         name = str(body.get("name") or "")
         host = _announce_host_for(body, self.client_address[0], self.claimed_hosts, name)
 
@@ -678,6 +721,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 tier=(None if body.get("tier") is None else int(body["tier"])),
                 isp_name=body.get("isp_name"),
                 relay_stats=body.get("relay_stats"),
+                managed=managed,
                 lease_s=float(body.get("lease_s", 45)),
             )
         except (ValueError, TypeError, OverflowError) as exc:
@@ -931,7 +975,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._ok_json(self.seam.series_payload(since))
 
 
-def make_handler(seam: ConsoleSeam, *, device_records: str = "") -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    seam: ConsoleSeam, *, device_records: str = "", state_dir: str = ""
+) -> type[BaseHTTPRequestHandler]:
     """A request handler class bound to `seam`, shared by every listener."""
     return type(
         "Handler",
@@ -940,6 +986,7 @@ def make_handler(seam: ConsoleSeam, *, device_records: str = "") -> type[BaseHTT
             "seam": seam,
             "claimed_hosts": {},
             "device_records": device_records,
+            "relay_file": Path(state_dir) / RELAY_FILE if state_dir else None,
             # StreamRequestHandler applies this to the connection's socket, so
             # every read and write of a request is bounded (#534).
             "timeout": _REQUEST_TIMEOUT_S,

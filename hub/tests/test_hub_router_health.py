@@ -665,3 +665,42 @@ def test_nodes_preserve_phone_observations_without_inferring_membership():
     node = reg.snapshot()[0]
     assert node["legs"][0]["relay_stats"] == stats
     assert node["carrying"] == 0
+
+
+def test_declared_relay_verdicts_keep_bypass_distinct_from_silence():
+    status = {
+        "declared_relays": ["phone-a", "phone-b", "phone-c"],
+        "paths": [
+            {
+                "name": "phone-a",
+                "interface": "br-lan",
+                "rtt_ms": None,
+                "in_bond": True,
+                "contributing": False,
+                "link_rx_bytes": 0,
+                "state": "degraded",
+            },
+            {
+                "name": "phone-b",
+                "interface": "br-lan",
+                "rtt_ms": 21,
+                "in_bond": True,
+                "contributing": True,
+                "link_rx_bytes": 84,
+                "state": "up",
+            },
+        ],
+    }
+    legs = {p["name"]: p for p in hub.bond_legs(status)}
+    assert legs["phone-a"]["relay_state"] == "heartbeat_only"
+    assert legs["phone-a"]["state"] == "down"
+    assert legs["phone-b"]["relay_state"] == "carrying"
+    assert legs["phone-b"]["rtt_ms"] == 21
+    assert legs["phone-c"]["relay_state"] == "silent"
+    assert legs["phone-c"]["state"] == "down"
+    assert status["paths"][0]["state"] == "degraded"
+    status["bond_standdown"] = True
+    held = hub.bond_legs(status)
+    assert len(held) == 3
+    assert all(p["relay_state"] == "bypassed" for p in held)
+    assert not any(p["contributing"] for p in held)

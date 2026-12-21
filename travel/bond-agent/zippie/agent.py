@@ -42,7 +42,7 @@ from zippie.counters import (
 )
 from zippie.console import encode_json_body as encode_json_body
 from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
-from zippie.dynamic import DynamicLegs
+from zippie.dynamic import RELAY_FILE, DynamicLegs, relay_bindings
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
     AgentConfig,
@@ -1970,11 +1970,26 @@ class BondAgent:
         links are the transport's, so they are dropped here, before the next
         step reads the leg list (LegRoster.reconcile_dynamic).
         """
+        if any(leg.managed for leg in self.dynamic.live()):
+            self._repair_managed_legs()
         change = self.leg_roster.reconcile_dynamic(self.paths)
         for name in change.released:
             self._drop_transport_path(name)
         self.invalidate_status_cache()
         return change
+
+    def _repair_managed_legs(self) -> None:
+        answered = {p.name for p in self.paths if p.rtt_ms is not None and p.rtt_ms > 0}
+        paused = self._standdown.standing_down or self.config.policy.datapath is not Datapath.PACKET
+        retry = self.dynamic.require_rejoin(answered, paused=paused)
+        if retry and not net.dry_run():
+            # The existing policy job does network I/O outside the control loop.
+            try:
+                state = Path(self.config.state_dir)
+                state.mkdir(parents=True, exist_ok=True)
+                (state / "relay-refresh.request").touch(mode=0o600)
+            except OSError as exc:
+                log.warning("could not schedule relay policy refresh: %s", exc)
 
     def _allocate_transport_pid(self, name: str) -> int:
         """The transport id for this leg, stable for as long as the leg exists.
@@ -3066,7 +3081,17 @@ class BondAgent:
 
     def status_dict(self) -> dict[str, Any]:
         """The published status document (#374: built by status_doc)."""
-        return status_doc.build(self.status_snapshot())
+        status = status_doc.build(self.status_snapshot())
+        roster = Path(self.config.state_dir) / RELAY_FILE
+        try:
+            names = sorted(relay_bindings(roster.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return status
+        except (OSError, ValueError):
+            log.warning("declared relay names unavailable")
+            return status
+        status["declared_relays"] = names
+        return status
 
     def _status_cache_ttl_s(self) -> float:
         probe_interval_s = self.config.policy.probe_interval_ms / 1000.0
@@ -3845,7 +3870,12 @@ class BondAgent:
         # The console reaches the agent only through console.ConsoleSeam, which
         # this class satisfies as it stands (#374).
         _install_dashboard_listeners(
-            self, console.make_handler(self, device_records=self.config.dashboard_device_records)
+            self,
+            console.make_handler(
+                self,
+                device_records=self.config.dashboard_device_records,
+                state_dir=self.config.state_dir,
+            ),
         )
 
     def stop_dashboard(self) -> None:
