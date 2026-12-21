@@ -98,6 +98,9 @@ public actor LegAnnouncer {
             body["isp_name"] = name
         }
         body["relay_stats"] = stats?.relayFields
+        // Sent only when there are stats to derive it from, so an announce
+        // without them is what it was and an older router never sees the key.
+        if let stats { body["leg_report"] = LegReport.from(stats).json }
         return await post("/api/legs/announce", body, config)
     }
 
