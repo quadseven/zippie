@@ -1,0 +1,204 @@
+"""Check a signed release APK and publish it as a GitHub release.
+
+    publish-release.py check <dir>     read the one APK in <dir>, write its
+                                       .sha256 and .json beside it
+    publish-release.py publish <dir>   create the release from those files
+
+Run by the `publish` job of app.companion-android.release.yml. That job is handed
+the APK by the job that signed it and trusts nothing it is told about it: the
+package, the version and the signer are read out of the file, and the digest is
+compared with the one the signing job computed.
+
+WHY IT REFUSES AN OLDER VERSION. A release run can be started again days later,
+and the reader on the device side takes the newest release. A version that is not
+higher than every release so far is therefore not published at all.
+
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+CI_DIR = Path(__file__).resolve().parent
+PACKAGE = "app.zippie.companion"
+TAG_PREFIX = "companion-android-"
+GH_TIMEOUT_S = 300
+
+
+class Refused(Exception):
+    """The APK is not one this job may publish."""
+
+
+def pinned_signer() -> str:
+    """The fleet certificate, from the one place that states it."""
+    script = (CI_DIR / "build-signed-apk.sh").read_text(encoding="utf-8")
+    found = re.findall(r'^FLEET_SIGNER_SHA256="([0-9a-f]{64})"$', script, re.M)
+    if len(found) != 1:
+        raise Refused("build-signed-apk.sh does not pin exactly one fleet signer")
+    return found[0]
+
+
+def read_facts(apk: Path) -> dict:
+    """Package, version and signer, out of the file itself."""
+    result = subprocess.run(
+        [sys.executable, str(CI_DIR / "apk-facts.py"), "--json", str(apk)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise Refused(f"cannot read the APK: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def judge(
+    facts: dict, sha256: str, built_sha256: str, commit: str, signer: str
+) -> None:
+    """Raise Refused unless these facts describe this commit's release build."""
+    if sha256 != built_sha256:
+        raise Refused(
+            f"the file is {sha256}, the signing job built {built_sha256 or 'nothing'}"
+        )
+    if facts.get("package") != PACKAGE:
+        raise Refused(f"the package is {facts.get('package')}, not {PACKAGE}")
+    # The certificate, never the name: a build called TESTKEY in three places has
+    # reached a phone before. This is what keeps a throwaway build out.
+    if facts.get("signerSha256") != signer or "extraSigners" in facts:
+        raise Refused(f"signed by {facts.get('signerSha256')}, not only by {signer}")
+    code, name = facts.get("versionCode"), str(facts.get("versionName"))
+    label = re.search(r"-(\d+)-([0-9a-f]{7,40})$", name)
+    if (
+        not label
+        or label.group(1) != str(code)
+        or not commit.startswith(label.group(2))
+    ):
+        raise Refused(f"version {name} ({code}) is not a build of {commit}")
+
+
+def beside(apk: Path, ending: str) -> Path:
+    """The file next to the APK. Not with_suffix: the version has dots in it."""
+    return apk.with_name(apk.name + ending)
+
+
+def check(folder: Path) -> Path:
+    apks = sorted(folder.glob("*.apk"))
+    if len(apks) != 1:
+        raise Refused(f"expected one APK in {folder}, found {len(apks)}")
+    apk = apks[0]
+    sha256 = hashlib.sha256(apk.read_bytes()).hexdigest()
+    commit = os.environ["GITHUB_SHA"]
+    facts = read_facts(apk)
+    judge(facts, sha256, os.environ.get("BUILT_SHA256", ""), commit, pinned_signer())
+    record = {
+        "file": apk.name,
+        "sha256": sha256,
+        "package": facts["package"],
+        "versionCode": facts["versionCode"],
+        "versionName": facts["versionName"],
+        "signerSha256": facts["signerSha256"],
+        "commit": commit,
+    }
+    beside(apk, ".sha256").write_text(f"{sha256}  {apk.name}\n", encoding="ascii")
+    beside(apk, ".json").write_text(
+        json.dumps(record, indent=2) + "\n", encoding="ascii"
+    )
+    print(json.dumps(record, indent=2))
+    return apk
+
+
+def released_codes(tags: list[str]) -> list[int]:
+    codes = [re.fullmatch(re.escape(TAG_PREFIX) + r"(\d+)", tag) for tag in tags]
+    return [int(m.group(1)) for m in codes if m]
+
+
+def gh(*args: str) -> str:
+    """Run gh. A failure raises, with gh's own words already on stderr."""
+    return subprocess.run(
+        ["gh", *args],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+        timeout=GH_TIMEOUT_S,
+    ).stdout
+
+
+def notes(record: dict, repo: str) -> str:
+    return (
+        f"Zippie Companion for Android {record['versionName']}, "
+        f"built from {record['commit']}.\n\n"
+        f"- APK SHA-256: `{record['sha256']}`\n"
+        f"- Signer SHA-256: `{record['signerSha256']}`\n\n"
+        "Check where it came from:\n\n"
+        "```\n"
+        f"gh attestation verify {record['file']} --repo {repo} \\\n"
+        f"  --signer-workflow {repo}/.github/workflows/app.companion-android.release.yml \\\n"
+        "  --source-ref refs/heads/main\n"
+        "```\n"
+    )
+
+
+def publish(folder: Path) -> None:
+    records = sorted(folder.glob("*.apk.json"))
+    if len(records) != 1:
+        raise Refused(f"expected one checked build in {folder}, found {len(records)}")
+    record = json.loads(records[0].read_text(encoding="ascii"))
+    repo = os.environ["GITHUB_REPOSITORY"]
+    code = record["versionCode"]
+    published = ".[] | select(.draft | not) | .tag_name"
+    tags = gh("api", "--paginate", f"repos/{repo}/releases", "--jq", published).split()
+    newest = max(released_codes(tags), default=0)
+    if code <= newest:
+        raise Refused(f"version code {code} is not higher than the released {newest}")
+    apk = folder / record["file"]
+    text = folder / "notes.md"
+    text.write_text(notes(record, repo), encoding="ascii")
+    options = {
+        "--repo": repo,
+        "--target": record["commit"],
+        "--title": f"Android companion {record['versionName']}",
+        "--notes-file": str(text),
+    }
+    files = [apk, beside(apk, ".sha256"), records[0]]
+    # gh creates a draft, uploads the files and only then publishes, so nobody
+    # reads a release that has no APK yet.
+    gh(
+        "release",
+        "create",
+        f"{TAG_PREFIX}{code}",
+        "--latest",
+        *(part for option in options.items() for part in option),
+        *map(str, files),
+    )
+    print(f"published {TAG_PREFIX}{code}, SHA-256 {record['sha256']}")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[0] not in ("check", "publish"):
+        sys.stderr.write("usage: publish-release.py check|publish <dir>\n")
+        return 2
+    folder = Path(argv[1])
+    try:
+        if argv[0] == "publish":
+            publish(folder)
+            return 0
+        apk = check(folder)
+    except Refused as why:
+        sys.stderr.write(f"::error::not published: {why}\n")
+        return 1
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as fh:
+            fh.write(f"apk={apk}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

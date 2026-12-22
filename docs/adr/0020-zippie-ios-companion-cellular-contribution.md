@@ -161,6 +161,8 @@ Reuse the proven macchina Companion pipeline rather than inventing one:
 - existing secrets: `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`,
   `CI_KEYCHAIN_PASSWORD`
 - **TestFlight release stays manual** - CI builds and uploads, a human promotes
+  (superseded by the operator decision of 2026-12-22: a merge to `main` that
+  changes the app releases it)
 
 New and requiring operator action in the Apple portal: a bundle ID
 (`app.zippie.companion`) and a matching App Store provisioning profile. CI

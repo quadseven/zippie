@@ -51,5 +51,9 @@ jobs:
         run: python3 travel/bond-agent/tests/test_readme_standard.py
       - name: Docs stay consistent with code defaults and build targets
         run: python3 travel/bond-agent/tests/test_doc_consistency.py
+      # A merge to main releases both apps. On every pull request, because the file
+      # that breaks it can be anywhere.
+      - name: The app releases trigger on what the apps are built from
+        run: python3 scripts/test_release_workflows.py
       - name: No Datadog intake reference in either companion tree
         run: bash scripts/check-no-datadog-intake.sh
