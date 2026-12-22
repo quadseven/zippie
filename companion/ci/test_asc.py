@@ -3,6 +3,7 @@ import io
 import json
 import os
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import asc
@@ -135,3 +136,124 @@ class AppStoreConnectErrorsTest(unittest.TestCase):
         self.assertIn(
             "build 1 confirmed released to internal testers", stdout.getvalue()
         )
+
+
+class InstalledBuildsTest(unittest.TestCase):
+    """What the testers' devices run, and what must never reach a public log."""
+
+    now = datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc)
+    private = ("Someone", "someone@example.com", "iPhone99,9", "Private iPhone")
+
+    def person(self, *versions, state="INSTALLED"):
+        # More than the call asks for, as if the server ignored the field list.
+        devices = [
+            {"model": "iPhone99,9", "platform": "IOS", "appBuildVersion": v}
+            for v in versions
+        ]
+        return {
+            "attributes": {
+                "firstName": "Someone",
+                "email": "someone@example.com",
+                "state": state,
+                "appDevices": devices,
+            }
+        }
+
+    def answer(self, body, status=200):
+        response = requests.Response()
+        response.status_code = status
+        response._content = json.dumps(body).encode()
+        return response
+
+    def run_command(self, testers, builds=(("25", "2026-12-20T10:00:00-08:00"),)):
+        """The exit message (None for success), and everything that was printed."""
+        listed = [
+            {"attributes": {"version": v, "uploadedDate": at}} for v, at in builds
+        ]
+        answers = [self.answer({"data": testers}), self.answer({"data": listed})]
+        failed = None
+        with (
+            patch.object(asc, "_token", return_value="synthetic-token"),
+            patch.object(asc.requests, "request", side_effect=answers) as sent,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            try:
+                asc.installed_builds(self.now)
+            except SystemExit as stop:
+                failed = str(stop.code)
+        self.sent = sent
+        printed = out.getvalue() + err.getvalue() + (failed or "")
+        for word in self.private:
+            self.assertNotIn(word, printed)
+        return failed, printed
+
+    def test_a_phone_on_the_newest_due_build_passes(self):
+        failed, printed = self.run_command([self.person("25")])
+        self.assertIsNone(failed)
+        self.assertIn("testers INSTALLED: 1", printed)
+        self.assertIn("build 25: installed on 1 device(s)", printed)
+        self.assertIn("build 25 is the newest one that is due", printed)
+
+    def test_a_phone_behind_a_build_that_is_a_day_old_fails(self):
+        failed, printed = self.run_command([self.person("24"), self.person("25")])
+        self.assertIn("1 device(s) behind build 25", failed)
+        self.assertIn("build 24: installed on 1 device(s)", printed)
+
+    def test_a_build_is_due_exactly_a_day_after_its_upload(self):
+        for uploaded, due in (
+            ("2026-12-21T16:00:00+00:00", True),
+            ("2026-12-21T16:00:01+00:00", False),
+        ):
+            with self.subTest(uploaded):
+                builds = (("26", uploaded), ("25", "2026-12-01T00:00:00+00:00"))
+                failed, _ = self.run_command([self.person("25")], builds)
+                self.assertEqual(failed is not None, due)
+
+    def test_no_device_is_a_failure_and_not_a_pass(self):
+        failed, printed = self.run_command([self.person(state="ACCEPTED")])
+        self.assertIn("no device reports a build", failed)
+        self.assertIn("testers ACCEPTED: 1", printed)
+
+    def test_a_value_that_is_not_a_build_number_is_counted_and_not_printed(self):
+        failed, printed = self.run_command(
+            [self.person("25", "Private iPhone", state="Someone")]
+        )
+        self.assertIn("1 device(s) unreadable", failed)
+        self.assertIn("testers UNKNOWN: 1", printed)
+
+    def test_devices_of_another_shape_are_unreadable_and_not_a_crash(self):
+        for shape in (
+            {"model": "Private iPhone"},
+            "Private iPhone",
+            ["Private iPhone"],
+        ):
+            with self.subTest(type(shape).__name__):
+                odd = self.person("25")
+                odd["attributes"]["appDevices"] = shape
+                failed, _ = self.run_command([self.person("25"), odd])
+                self.assertIn("1 device(s) unreadable", failed)
+
+    def test_only_the_state_and_the_devices_are_asked_for(self):
+        self.run_command([self.person("25")])
+        params = self.sent.call_args_list[0].kwargs["params"]
+        self.assertEqual(params["fields[betaTesters]"], "state,appDevices")
+
+    def test_a_refused_call_prints_nothing_the_server_said(self):
+        said = {
+            "errors": [
+                {"code": "Someone", "title": "Someone", "detail": "someone@example.com"}
+            ]
+        }
+        with (
+            patch.object(asc, "_token", return_value="synthetic-token"),
+            patch.object(asc.requests, "request", return_value=self.answer(said, 403)),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(requests.HTTPError) as raised,
+        ):
+            asc.installed_builds(self.now)
+        self.assertEqual(
+            err.getvalue(), "App Store Connect HTTP 403 GET /v1/betaTesters\n"
+        )
+        self.assertIsNone(raised.exception.response)
+        self.assertNotIn("omeone", str(raised.exception))

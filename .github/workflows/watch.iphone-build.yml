@@ -1,0 +1,61 @@
+name: Watch - which build the iPhones run
+
+# Asks App Store Connect which build of the companion app the testers' devices
+# have installed, and fails when a device is behind a build that was uploaded more
+# than a day ago. A release that reached TestFlight and no phone is otherwise
+# invisible: nothing in the app or the router carries the build number.
+#
+# THE LOG IS PUBLIC. It holds build numbers, counts and tester states, and never a
+# name, an address or a device model. companion/ci/asc.py asks for the state and
+# the devices only, and keeps the server's own error text out of the log.
+#
+# THE API KEY IS READ ON main ONLY. A schedule always runs the file that is on
+# main, a run by hand is refused elsewhere, and there is no pull request trigger.
+# A hosted runner is enough: it needs no signing identity.
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: watch-iphone-build
+  cancel-in-progress: false
+
+jobs:
+  installed:
+    name: installed builds
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Refuse anything that is not main
+        run: |
+          [ "$GITHUB_REF" = "refs/heads/main" ] \
+            || { echo "::error::this job reads the API key and runs for main only"; exit 1; }
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      # Before the step that has the key, so an installer never sees it.
+      - name: Python deps for the App Store Connect helper
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/asc"
+          "$RUNNER_TEMP/asc/bin/python" -m pip install --quiet --disable-pip-version-check \
+            -r companion/ci/requirements.txt
+
+      - name: Which builds are installed
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          # The app in app.companion-ios.testflight.yml. asc.py's own default is
+          # another app.
+          ASC_APP_ID: "6797142616"
+        run: '"$RUNNER_TEMP/asc/bin/python" companion/ci/asc.py installed-builds'
