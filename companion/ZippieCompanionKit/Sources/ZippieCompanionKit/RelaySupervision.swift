@@ -44,11 +44,11 @@ import Foundation
 ///     initiate tunnel destruction when a network error is encountered that
 ///     renders the tunnel no longer viable" - a description of this fault
 ///     rather than a reach. What brings the tunnel BACK is the on-demand rule
-///     `TunnelProfile` installs: with a router SSID configured the system
-///     reconnects on its own. With no SSID, `OnDemandPolicy.isEnabled` is false
-///     and NO rule is installed, so a cancel would take the leg down with
-///     nothing on the phone able to raise it. The extension's remedy is hard
-///     gated on that fact and declines out loud when it is missing.
+///     `TunnelProfile` installs. A saved wifi name matches by itself. With no
+///     name, the rule matches only while the router's console answers, so a
+///     cancel at any other time would take the leg down with nothing on the
+///     phone able to raise it. The extension's remedy is hard gated on that
+///     fact (`RouterPresence.wouldReconnect`) and declines out loud.
 ///
 /// AND THE GAP THAT IS NOT CLOSED HERE. If the extension process is alive but
 /// is not being SCHEDULED, the code that would notice is the code that is not
@@ -288,10 +288,8 @@ public enum RelaySupervision: Equatable, Sendable {
     /// reach it, and one of those levers only works when on-demand is armed.
     ///
     /// - Parameters:
-    ///   - onDemandArmed: whether an on-demand rule is installed for this
-    ///     tunnel, i.e. whether anything would reconnect it. Read from
-    ///     `OnDemandPolicy.isEnabled` over the SAME router SSIDs `TunnelProfile`
-    ///     builds its rules from, so the two cannot disagree.
+    ///   - onDemandArmed: whether an on-demand rule would reconnect this
+    ///     tunnel now. The extension asks `RouterPresence.wouldReconnect`.
     ///   - lastRemedyAt: when supervision last acted, from
     ///     `RelaySupervisionStore` - which persists it across the restart it
     ///     caused, because an in-memory value would die with the process and be
@@ -326,14 +324,14 @@ public enum RelaySupervision: Equatable, Sendable {
             guard onDemandArmed else {
                 return .hold(why:
                     "\(summary) The extension's only lever is cancelTunnelWithError, and nothing "
-                  + "would bring the tunnel back: no router wifi name is configured, so "
-                  + "OnDemandPolicy installs no rule. Cancelling here would turn a leg that "
-                  + "carries nothing into a leg that is gone. Set the router's wifi names to let "
-                  + "this phone recover without anyone holding it.")
+                  + "would bring the tunnel back: no router wifi name is saved and the router's "
+                  + "console is not answering, so no on-demand rule would match. Cancelling here "
+                  + "would turn a leg that carries nothing into a leg that is gone. This is "
+                  + "judged again once the console answers.")
             }
             return .cancelTunnel(why:
                 "\(summary) Cancelling from inside the extension, which the on-demand rule then "
-              + "reconnects on the router's wifi. This is the only remedy that works with nobody "
+              + "reconnects on the router's network. This is the only remedy that works with nobody "
               + "holding the phone.")
         }
     }

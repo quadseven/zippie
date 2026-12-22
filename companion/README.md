@@ -14,7 +14,21 @@ tethering (`RNDIS/NCM`) using [travel/gl-mt3000/README.md](../travel/gl-mt3000/R
 
 On first use, **Relay** opens **Pair this phone**. Enter the private LAN address and HTTPS port. For a self-signed P-256 listener, also enter its Base64 SHA-256 SPKI pin. The optional remote field accepts a full HTTPS status URL.
 
-On devices with camera scanning support, **Scan router QR code** fills the form from a version 1 JSON object with `consoleLanHost`, `consoleSpkiSha256`, `homeHost`, numeric `homePort` and `listenPort`, optional `consoleUrl`, and optional `routerSSIDs` (an array of the router's wifi names). Review the addresses, pin and wifi names, or enter the names by hand. **Pair and start** saves the separate write token in Keychain and starts the relay with automatic rejoin scoped to those wifi names. The code contains no credential. See the [phone setup guide](../docs/phone-setup.md) for manual setup and verification.
+On devices with camera scanning support, **Scan router QR code** fills the form from a version 1 JSON object with `consoleLanHost`, `consoleSpkiSha256`, `homeHost`, numeric `homePort` and `listenPort`, optional `consoleUrl`, and optional `routerSSIDs` (an array of the router's wifi names). Review the addresses, pin and wifi names, or enter the names by hand. **Pair and start** saves the separate write token in Keychain and starts the relay. The code contains no credential. See the [phone setup guide](../docs/phone-setup.md) for manual setup and verification.
+
+## When the relay starts and stops by itself
+
+Wifi names are optional. The app cannot read the name of the current wifi, because that needs an entitlement it does not have, so a saved name is one that somebody entered or scanned.
+
+| | Starts | Stops |
+|---|---|---|
+| Wifi names saved | On a wifi with a saved name, and where the router's console answers | On any other wifi, and on cellular |
+| No names saved | Where the router's console answers | After 10 minutes in which the console has not answered the relay |
+
+- iOS asks the console itself, with its own certificate trust. A console with a self-signed certificate is trusted only by this app's pin, so iOS asks it over plain HTTP instead: `http://<console address>:8787/api/status`. The router must keep answering that path on that port, with 200 and no credential. The answer only says that something like the router is here. The announce, the token and every console call use the pinned HTTPS connection.
+- **Stop relaying** in the app switches the automatic start off until the next start by hand.
+- Each time the app opens, and now and then in the background, it repairs a VPN profile that is disabled, not armed or has out-of-date rules. It leaves the profile alone after a stop by the owner, in the app or in iOS Settings, and while another VPN is up. iOS keeps the old rules until the new build has run once.
+- If the relay ends itself while the phone stays on the router's network, for example because the router's agent was down for more than 10 minutes, iOS may not ask again until the network changes.
 
 ## Building and installing from source
 

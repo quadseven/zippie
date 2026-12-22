@@ -38,7 +38,6 @@ struct RelayScreen: View {
         return (configured.isEmpty ? [""] : configured).map(RouterSSIDRow.init(name:))
     }()
     @State private var currentSSID: String?
-    @State private var allowProbeOnlyStart = false
 
     @State private var foregroundRelay: CellularRelay?
     @State private var foregroundStats = CellularRelay.Stats()
@@ -364,7 +363,6 @@ struct RelayScreen: View {
             && Settings.console.pin == setup.consoleSpkiSha256
         let names = setup.rejoinNetworks(existing: formRouterSSIDs, sameRouter: sameRouter)
         routerSSIDRows = (names.isEmpty ? [""] : names).map(RouterSSIDRow.init(name:))
-        allowProbeOnlyStart = false
         consoleLANHost = setup.consoleLanHost
         remoteURL = setup.consoleUrl ?? ""
         pin = setup.consoleSpkiSha256
@@ -379,8 +377,9 @@ struct RelayScreen: View {
         return VStack(alignment: .leading, spacing: 0) {
             SectionHead(
                 title: "Router wifi",
-                note: "The contributor tunnel starts on any network listed here. "
-                    + "Add every wifi name the router broadcasts. Matching is exact."
+                note: "Optional. The relay starts on any wifi listed here without asking "
+                    + "the router's console first. If you list one, list every name the "
+                    + "router broadcasts. Matching is exact."
             )
             ForEach($routerSSIDRows) { $row in
                 let index = routerSSIDRows.firstIndex { $0.id == row.id } ?? 0
@@ -407,24 +406,20 @@ struct RelayScreen: View {
                     .padding(.top, Space.tight)
             }
             .buttonStyle(.plain)
-            if !policy.isEnabled {
-                Note(text: "Enter the router's exact wifi names to enable automatic rejoin. "
-                    + "Without names, the system can only try the HTTPS console probe, "
-                    + "which may fail if the console uses a certificate trusted only by this app.",
-                     tone: .warning)
-                if !editingLocked {
-                    Toggle("Start without wifi names", isOn: $allowProbeOnlyStart)
-                }
-            } else {
-                Note(text: policy.explain(currentSSID: currentSSID),
-                     tone: policy.shouldRun(onSSID: currentSSID) ? .plain : .warning)
-            }
+            // Plain when the name is unknown: that is every phone today, and
+            // it is not a fault. A warning is for a wifi known to be another.
+            Note(text: policy.explain(currentSSID: currentSSID, asksConsole: asksConsole),
+                 tone: canStartItself(policy) ? .plain : .warning)
             if tunnel.installed {
-                if tunnel.armedRouterSSIDs.isEmpty {
-                    Note(text: "Automatic wifi rejoin is off. Start with wifi names to arm it.",
+                if !tunnel.onDemandArmed {
+                    Note(text: "Automatic start is off. Start the relay to arm it.",
                          tone: .warning)
+                } else if tunnel.armedRouterSSIDs.isEmpty {
+                    Note(text: "Automatic start is armed for any network where the router's "
+                        + "console answers.",
+                         tone: .plain)
                 } else {
-                    Note(text: "Automatic wifi rejoin is armed for "
+                    Note(text: "Automatic start is armed for "
                         + tunnel.armedRouterSSIDs.joined(separator: " or ") + ".",
                          tone: .plain)
                 }
@@ -432,6 +427,15 @@ struct RelayScreen: View {
         }
         .disabled(editingLocked)
         .opacity(editingLocked ? 0.5 : 1)
+    }
+
+    private var asksConsole: Bool {
+        RelayConfiguration.validConsoleLANHost(consoleLANHost) != nil
+    }
+
+    private func canStartItself(_ policy: OnDemandPolicy) -> Bool {
+        guard policy.isEnabled else { return asksConsole }
+        return currentSSID == nil || policy.shouldRun(onSSID: currentSSID)
     }
 
     private var formRouterSSIDs: [String] {
@@ -509,10 +513,6 @@ struct RelayScreen: View {
     private func startBackground() {
         guard let config = configFromForm() else {
             startError = "Check the home host and both ports."
-            return
-        }
-        guard !config.routerSSIDs.isEmpty || allowProbeOnlyStart else {
-            startError = "Enter the router wifi names for automatic rejoin, or choose to start without wifi names."
             return
         }
         hasStoredToken = ConsoleWriteToken.shared.read() != nil
