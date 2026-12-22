@@ -56,15 +56,32 @@ final class OnDemandPolicyTests: XCTestCase {
     /// "Disconnected" with no reason is what sends someone into the logs.
     func testItExplainsItself() {
         let p = OnDemandPolicy(routerSSIDs: ["TravelRouter", "GL-MT3000-000"])
-        XCTAssertTrue(p.explain(currentSSID: "TravelRouter").contains("contributing"))
-        let mismatch = p.explain(currentSSID: "Hotel")
+        XCTAssertTrue(p.explain(currentSSID: "TravelRouter", asksConsole: false).contains("contributing"))
+        let mismatch = p.explain(currentSSID: "Hotel", asksConsole: false)
         XCTAssertTrue(mismatch.contains("Hotel"))
         XCTAssertTrue(mismatch.contains("TravelRouter"))
         XCTAssertTrue(mismatch.contains("GL-MT3000-000"))
         XCTAssertTrue(mismatch.contains("stays down"))
-        XCTAssertTrue(p.explain(currentSSID: nil).contains("Waiting for wifi"))
-        XCTAssertTrue(OnDemandPolicy(routerSSIDs: []).explain(currentSSID: "x")
-            .contains("router's wifi names"))
+        XCTAssertFalse(p.explain(currentSSID: "Hotel", asksConsole: true).contains("stays down"),
+                       "the console can start the relay on a network that is not listed")
+    }
+
+    /// THE APP CANNOT READ THE WIFI NAME, so no name is not "no wifi". It used
+    /// to say it was waiting for wifi on a phone that was on the router's.
+    func testAnUnreadableNameIsSaidAndNotReportedAsNoWifi() {
+        let p = OnDemandPolicy(routerSSIDs: ["TravelRouter"])
+        for unreadable in [nil, ""] as [String?] {
+            let text = p.explain(currentSSID: unreadable, asksConsole: true)
+            XCTAssertFalse(text.lowercased().contains("waiting"), text)
+            XCTAssertTrue(text.contains("cannot read"), text)
+            XCTAssertTrue(text.contains("TravelRouter"), text)
+        }
+    }
+
+    func testWithoutNamesItSaysWhatStartsTheRelay() {
+        let p = OnDemandPolicy(routerSSIDs: [])
+        XCTAssertTrue(p.explain(currentSSID: nil, asksConsole: true).contains("console answers"))
+        XCTAssertTrue(p.explain(currentSSID: nil, asksConsole: false).contains("router's wifi names"))
     }
 }
 

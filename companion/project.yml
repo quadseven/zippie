@@ -70,6 +70,14 @@ targets:
         # prefix and App Group stay aligned across the app, tunnel, and widget.
         ZippieAppGroupIdentifier: "$(ZIPPIE_APP_GROUP_ID)"
         ZippieTunnelBundleIdentifier: "$(ZIPPIE_APP_BUNDLE_ID).tunnel"
+        # The background refresh that repairs the relay's VPN profile (#691).
+        # The identifier must equal RelayRefresh.identifier() in the Kit: the
+        # system refuses a task that is not listed here. Neither key needs an
+        # entitlement or a new provisioning profile.
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - "$(ZIPPIE_APP_BUNDLE_ID).relay-refresh"
     configFiles:
       Debug: Base.xcconfig
       Release: Base.xcconfig
