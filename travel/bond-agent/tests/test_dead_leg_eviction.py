@@ -431,6 +431,16 @@ def test_sticky_primary_does_not_hold_a_flawed_leg(flaw):
     )
 
 
+@pytest.mark.parametrize("mode", [BondMode.PREFER, BondMode.FAILOVER, BondMode.AGGREGATE])
+@pytest.mark.parametrize("pol", [None, PolicyConfig()], ids=["no-policy", "default-policy"])
+@pytest.mark.parametrize("loss", [0.0, 1.0, 40.0, 99.9])
+def test_an_ordinary_leg_is_not_flawed_for_losing_some_packets(mode, pol, loss):
+    """The negative case: loss short of the dead-loss line leaves the old ranking alone."""
+    better = _leg("z-better", loss_pct=loss, rtt_ms=20.0, effective_weight=90)
+    worse = _leg("a-worse", rtt_ms=300.0, effective_weight=10)
+    assert policy.select_primary([worse, better], mode, policy=pol) == "z-better"
+
+
 def test_an_evicted_leg_is_never_chosen_even_alone():
     assert policy.select_primary([_leg("a", evicted=True)], BondMode.PREFER) is None
 
