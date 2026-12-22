@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from _memory_tunnel_host import MemoryTunnelHost
 from test_tick_characterization import (
     GATEWAYS,
     HOME_IP,
@@ -29,7 +30,6 @@ from test_tick_characterization import (
 from zippie import net
 from zippie.models import Datapath, PathConfig, PathMatch, PathRuntime, PathState
 from zippie.tunnel_lifecycle import (
-    MemoryTunnelHost,
     NetTunnelHost,
     PacketTunnel,
     PacketTunnelSpec,
@@ -59,7 +59,9 @@ def _memory_host(monkeypatch, agent) -> MemoryTunnelHost:
     host.now = 1000.0
     host.gateways = dict(GATEWAYS)
     host.links_with_default = set(GATEWAYS)
-    agent._tunnels.use_host(host)
+    agent._tunnels = TunnelLifecycle(
+        agent.config, renew_cooldown_s=agent._renew_cooldown_s, host=host
+    )
 
     def bypassed(*_args, **_kwargs):
         pytest.fail("the tunnel lifecycle reached the host without the seam")
@@ -331,10 +333,8 @@ def test_an_address_loss_withdraws_every_leg_on_the_link():
     assert not loss.withdraw([live, dead], "eth9", "address")
 
 
-def test_the_lifecycle_shares_one_host_and_can_swap_it(tmp_path):
-    tunnels = TunnelLifecycle(None, renew_cooldown_s=30.0)
-    assert isinstance(tunnels.host, NetTunnelHost)
+@pytest.mark.parametrize("host", [None, MemoryTunnelHost()])
+def test_every_part_of_the_lifecycle_shares_one_host(host):
+    tunnels = TunnelLifecycle(None, renew_cooldown_s=30.0, host=host)
+    assert isinstance(tunnels.host, NetTunnelHost) if host is None else tunnels.host is host
     assert tunnels.route.host is tunnels.packet.host is tunnels.uplink.host is tunnels.host
-    memory = MemoryTunnelHost()
-    tunnels.use_host(memory)
-    assert tunnels.route.host is tunnels.packet.host is tunnels.uplink.host is memory

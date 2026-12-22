@@ -10,7 +10,7 @@ once.
 All of that used to live inline in BondAgent, coupled through agent fields
 that the tick, stop_transport and the monitor thread each reset behind one
 another's backs. It lives here now, and every host effect goes through one
-TunnelHost: NetTunnelHost on a router, MemoryTunnelHost in a test. The tick
+TunnelHost: NetTunnelHost on a router, an in-memory host in a test. The tick
 gets an explicit result back from each step (TunnelPass, PacketTunnelResult,
 Withdrawal) and hands it on, instead of leaving a field set for a later step
 to find.
@@ -54,86 +54,6 @@ class NetTunnelHost(NetRouteTunnelHost):
     def replace_route(self, route: Sequence[str]) -> bool:
         proc = net.run_or_dry(["ip", "route", "replace", *route], check=False)
         return proc is None or proc.returncode == 0
-
-
-class MemoryTunnelHost:
-    """The in-memory adapter: simulated host state and an ordered effect trace.
-
-    Read on every call, so changing a field between ticks is the host
-    changing underneath the agent. `trace` records each effect in order.
-    """
-
-    def __init__(self, *, dry_run: bool = False) -> None:
-        self.is_dry_run = dry_run
-        self.now = 0.0
-        self.gateways: dict[str, Optional[str]] = {}
-        self.links_with_default: set[str] = set()
-        self.configs: set[Path] = set()
-        self.up_interfaces: set[str] = set()
-        self.failing_starts: dict[str, net.NetError] = {}
-        self.refused_routes: set[tuple[str, ...]] = set()
-        self.trace: list[tuple] = []
-
-    def write_config(self, conf: Path, **settings: Any) -> None:
-        self.trace.append(("conf", conf.stem, settings.get("endpoint"), settings.get("fwmark")))
-        if not self.is_dry_run:
-            self.configs.add(conf)
-
-    def start(self, conf: Path, iface: str, *, address: Optional[str], mtu: int) -> bool:
-        if self.is_dry_run or iface in self.up_interfaces:
-            return False
-        if iface in self.failing_starts:
-            raise self.failing_starts[iface]
-        self.up_interfaces.add(iface)
-        self.trace.append(("up", iface, address, mtu))
-        return True
-
-    def bring_up(self, conf: Path, iface: str, *, address: Optional[str], mtu: int) -> None:
-        self.start(conf, iface, address=address, mtu=mtu)
-
-    def config_exists(self, conf: Path) -> bool:
-        return conf in self.configs
-
-    def dry_run(self) -> bool:
-        return self.is_dry_run
-
-    def bring_down(self, conf: Path, iface: Optional[str]) -> None:
-        self.trace.append(("down", iface))
-        if not self.is_dry_run and iface is not None:
-            self.up_interfaces.discard(iface)
-
-    def gateway(self, iface: str) -> Optional[str]:
-        return self.gateways.get(iface)
-
-    def pin_table(self, table: int, iface: str, gateway: Optional[str]) -> bool:
-        self.trace.append(("table", table, iface, gateway))
-        return gateway is not None
-
-    def ensure_rule(self, mark: int, table: int) -> None:
-        self.trace.append(("rule", mark, table))
-
-    def resolve_endpoint(self, endpoint: str) -> None:
-        self.trace.append(("resolve", endpoint))
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def has_default(self, iface: str) -> bool:
-        return iface in self.links_with_default
-
-    def renew(self, iface: str) -> None:
-        self.trace.append(("renew", iface))
-
-    def bounce(self, iface: str) -> None:
-        self.trace.append(("bounce", iface))
-
-    def pin_host_route(self, host_ip: str, iface: str, gateway: Optional[str]) -> bool:
-        self.trace.append(("pin", host_ip, iface, gateway))
-        return True
-
-    def replace_route(self, route: Sequence[str]) -> bool:
-        self.trace.append(("route", tuple(route)))
-        return tuple(route) not in self.refused_routes
 
 
 @dataclass(frozen=True)
@@ -378,13 +298,6 @@ class TunnelLifecycle:
         self.route = RouteTunnels(config, heal_cooldown_s=renew_cooldown_s, host=self.host)
         self.packet = PacketTunnel(self.host)
         self.uplink = UplinkLoss(self.host, renew_cooldown_s=renew_cooldown_s)
-
-    def use_host(self, host: TunnelHost) -> None:
-        """Point every part of the lifecycle at `host` (a test's MemoryTunnelHost)."""
-        self.host = host
-        self.route.host = host
-        self.packet.host = host
-        self.uplink.host = host
 
     def withdraw_uplink(self, paths: Iterable[PathRuntime], iface: str, cause: str) -> Withdrawal:
         """Withdraw the legs on a lost uplink and forget a home pin that rode it."""
