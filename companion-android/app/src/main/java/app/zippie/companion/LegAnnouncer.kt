@@ -90,6 +90,14 @@ class LegAnnouncer(
         data class Refused(val reason: String) : Outcome()
 
         data class Unreachable(val reason: String) : Outcome()
+
+        /**
+         * Nothing was sent, on purpose: the caller's gate was closed (the relay
+         * has no bound cellular socket, so it cannot carry what the router
+         * would send it). Not a refusal and not a failure - the router was
+         * never asked (zippie#603).
+         */
+        data class Held(val reason: String) : Outcome()
     }
 
     companion object {
@@ -213,12 +221,13 @@ class LegAnnouncer(
     fun start(
         config: Config,
         address: () -> String?,
+        gate: Gate = Gate.OPEN,
         report: (Outcome) -> Unit,
     ) {
         stop()
         current = config
         running = true
-        worker = Thread({ loop(address, report) }, "zippie-relay-announce").apply {
+        worker = Thread({ loop(address, gate, report) }, "zippie-relay-announce").apply {
             isDaemon = true
             start()
         }
@@ -242,11 +251,61 @@ class LegAnnouncer(
         if (running) current = config
     }
 
-    private fun loop(address: () -> String?, report: (Outcome) -> Unit) {
+    /**
+     * Whether this phone may be a leg right now. Re-read every pass.
+     *
+     * A relay that cannot carry must not be announced (zippie#603): the router
+     * counts an announced leg, and a leg whose upstream socket is unbound drops
+     * every frame it is sent. [reason] is what the phone says on screen while
+     * the gate is closed.
+     */
+    fun interface Gate {
+        /** Null when the phone may announce; otherwise why it may not. */
+        fun closedBecause(): String?
+
+        companion object {
+            val OPEN = Gate { null }
+        }
+    }
+
+    /** One permit per [wake]; the loop waits on it instead of sleeping. */
+    private val wakeSignal = java.util.concurrent.Semaphore(0)
+
+    /**
+     * End the wait between passes now. The gate is only read once a pass, so
+     * a caller whose gate just changed (cellular bound, cellular lost) calls
+     * this and the change is announced or withdrawn at once and not up to a
+     * whole renewal interval later.
+     */
+    fun wake() {
+        wakeSignal.release()
+    }
+
+    private fun waitForNextPass(sleepMs: Long) {
+        // Throws InterruptedException on stop(), which leaves the loop.
+        wakeSignal.tryAcquire(sleepMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        // Several wakes before one pass are one pass, not several.
+        wakeSignal.drainPermits()
+    }
+
+    private fun loop(address: () -> String?, gate: Gate, report: (Outcome) -> Unit) {
+        // True from an announce attempt until the withdraw that follows it, so
+        // a gate that closes after the leg was announced says goodbye once.
+        var announced = false
         try {
             while (running) {
                 val startedAtMs = System.currentTimeMillis()
-                report(announce(current, address()))
+                val closed = gate.closedBecause()
+                if (closed == null) {
+                    announced = true
+                    report(announce(current, address()))
+                } else {
+                    if (announced) {
+                        announced = false
+                        withdraw(current)
+                    }
+                    report(Outcome.Held(closed))
+                }
                 // The cadence is measured from the START of the attempt, so a
                 // request that spent its whole timeout does not push the next
                 // renewal out to 19s. The lease is wall-clock; the router does
@@ -256,7 +315,7 @@ class LegAnnouncer(
                 // a spin, and never above the interval itself, which is what a
                 // test drives down.
                 val floor = minOf(MIN_SLEEP_MS, renewIntervalMs)
-                Thread.sleep((renewIntervalMs - elapsed).coerceAtLeast(floor))
+                waitForNextPass((renewIntervalMs - elapsed).coerceAtLeast(floor))
             }
         } catch (e: InterruptedException) {
             // The stop signal. Fall through to the withdraw below rather than
@@ -267,7 +326,8 @@ class LegAnnouncer(
             // request there is NetworkOnMainThreadException. The 45s lease is
             // the backstop if the process is killed before this lands.
             val goodbye = current
-            if (goodbye.isUsable) withdraw(goodbye, withdrawReason)
+            // Not when the gate left nothing announced: there is no leg to withdraw.
+            if (goodbye.isUsable && announced) withdraw(goodbye, withdrawReason)
         }
     }
 

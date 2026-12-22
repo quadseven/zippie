@@ -285,6 +285,105 @@ class LegAnnouncerTest {
             assertEquals("the router would still be dialling the old address", "10.99.0.152", seen[1])
         }
     }
+
+    /** Counts what reached the console, by path. */
+    private class Counting : ConsolePost {
+        val announces = java.util.concurrent.atomic.AtomicInteger()
+        val withdrawals = java.util.concurrent.atomic.AtomicInteger()
+        override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
+            if (url.endsWith(LegAnnouncer.WITHDRAW_PATH)) withdrawals.incrementAndGet()
+            else announces.incrementAndGet()
+            return ConsoleReply(200, """{"lease_s":45}""")
+        }
+    }
+
+    private fun waitUntil(what: String, condition: () -> Boolean) {
+        for (i in 0 until 250) {
+            if (condition()) return
+            Thread.sleep(20)
+        }
+        throw AssertionError("timed out waiting for: $what")
+    }
+
+    /**
+     * zippie#603: a relay with no bound cellular socket must not be a leg. With
+     * the gate closed the router is never asked, and the phone says why.
+     */
+    @Test
+    fun `a closed gate announces nothing and reports held`() {
+        val http = Counting()
+        val held = CountDownLatch(3)
+        val reasons = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val announcer = LegAnnouncer(http, renewIntervalMs = 20)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { "cellular not bound" },
+        ) { outcome ->
+            if (outcome is LegAnnouncer.Outcome.Held) {
+                reasons.add(outcome.reason)
+                held.countDown()
+            }
+        }
+        assertTrue("the held outcome was never reported", held.await(5, TimeUnit.SECONDS))
+        announcer.stop()
+        assertEquals("a gated relay announced itself", 0, http.announces.get())
+        assertEquals("nothing was announced, so there is nothing to withdraw", 0, http.withdrawals.get())
+        assertEquals("cellular not bound", reasons[0])
+    }
+
+    /**
+     * The gate opening is announced at once: with a renewal interval of a
+     * minute, only [LegAnnouncer.wake] can explain an announce inside the
+     * test's timeout.
+     */
+    @Test
+    fun `opening the gate and waking announces without waiting out the interval`() {
+        val http = Counting()
+        val bound = java.util.concurrent.atomic.AtomicBoolean(false)
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { if (bound.get()) null else "cellular not bound" },
+        ) {}
+        Thread.sleep(100)
+        assertEquals("announced before cellular bound", 0, http.announces.get())
+
+        bound.set(true)
+        announcer.wake()
+        waitUntil("the announce after the gate opened") { http.announces.get() >= 1 }
+        announcer.stop()
+    }
+
+    /**
+     * Cellular lost after a bind: the leg is withdrawn once, promptly, and not
+     * announced again until the gate reopens.
+     */
+    @Test
+    fun `closing the gate after an announce withdraws once and stays quiet`() {
+        val http = Counting()
+        val bound = java.util.concurrent.atomic.AtomicBoolean(true)
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { if (bound.get()) null else "cellular lost" },
+        ) {}
+        waitUntil("the first announce") { http.announces.get() == 1 }
+
+        bound.set(false)
+        announcer.wake()
+        waitUntil("the withdraw after the gate closed") { http.withdrawals.get() == 1 }
+        announcer.wake()
+        Thread.sleep(100)
+        assertEquals("a closed gate announced again", 1, http.announces.get())
+        assertEquals("a closed gate withdrew twice", 1, http.withdrawals.get())
+
+        announcer.stop()
+        Thread.sleep(100)
+        assertEquals("stopping a withdrawn leg withdrew it again", 1, http.withdrawals.get())
+    }
 }
 
 /**

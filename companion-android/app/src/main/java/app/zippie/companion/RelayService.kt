@@ -52,6 +52,9 @@ class RelayService : Service() {
     companion object {
         private const val TAG = "ZippieRelay"
 
+        /** Said on screen while the announcement is withheld (zippie#603). */
+        private const val CELLULAR_UNBOUND = "waiting for the cellular network to bind."
+
         /** How often a repeating packet-loop complaint may re-notify (#186).
          *  Unthrottled, the downstream drops would call publish() thousands of
          *  times a second and bury the signal they exist to report. */
@@ -307,9 +310,11 @@ class RelayService : Service() {
      * at a port nothing answers on, and the leg's first probe fails for a reason
      * that has nothing to do with the radio.
      *
-     * Started even while cellular is still coming up: a leg that is present and
-     * failing its probe is a state the router draws honestly, and it is a much
-     * better one than a phone that is relaying and cannot be seen at all.
+     * Started while cellular is still coming up, but it announces nothing until
+     * the cellular socket is bound (zippie#603): a leg the router counts that
+     * cannot carry is worse than a leg that is absent. The phone says on its own
+     * screen why it is not announcing, and the stall watchdog logs each retry
+     * of the bind, so the state is visible while it lasts.
      */
     private fun startAnnouncing() {
         if (lanSocket == null) {
@@ -344,6 +349,12 @@ class RelayService : Service() {
             // RENEWAL of the address, and a phone that moved on DHCP must not
             // leave the router dialling the old endpoint.
             address = { LocalAddress.wifiIPv4(this) },
+            // NOT A LEG WHILE IT CANNOT CARRY (zippie#603). With no bound cellular
+            // socket every frame the router sends is dropped, and an announced
+            // leg is one the router counts. Re-read every pass, and woken by the
+            // bind, bind failure and loss callbacks so a change is not left
+            // waiting out a renewal interval.
+            gate = { if (cellularReady) null else CELLULAR_UNBOUND },
         ) { outcome -> onAnnounced(name, outcome) }
     }
 
@@ -390,6 +401,10 @@ class RelayService : Service() {
                 "The router refused this phone's announcement: ${outcome.reason}"
             is LegAnnouncer.Outcome.Unreachable ->
                 "Could not reach the router console to announce: ${outcome.reason}"
+            // Never starts with "Announced": the app and the second-chance guard
+            // read that prefix as "the router has this leg".
+            is LegAnnouncer.Outcome.Held ->
+                "Not announcing: ${outcome.reason}"
         }
         if (text == announceState) return
         announceState = text
@@ -706,6 +721,8 @@ class RelayService : Service() {
         // announcing a label with no carrier in it, which is the very thing
         // an Android leg exists to stop doing.
         relabelAnnouncement()
+        // The gate just opened: announce now, not at the next renewal.
+        announcer.wake()
         publish()
     }
 
@@ -716,6 +733,7 @@ class RelayService : Service() {
         lastError = "cellular bind failed: ${error.message}"
         errors.incrementAndGet()
         Log.w(TAG, "cellular bind failed; retrying in ${nextRetryDelayMs}ms", error)
+        announcer.wake()
         publish()
     }
 
@@ -731,6 +749,8 @@ class RelayService : Service() {
             "cellular",
             "LOST: the relay is no longer carrying",
         )
+        // The gate just closed: withdraw the leg now, not when its lease runs out.
+        announcer.wake()
         publish()
     }
 
