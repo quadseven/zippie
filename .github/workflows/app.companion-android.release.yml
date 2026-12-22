@@ -1,14 +1,35 @@
-name: App - zippie companion android - signed release APK (manual)
+name: App - zippie companion android - signed release APK
 
-# MANUAL ONLY. Merging to main does not produce a release build, matching the
-# rule the iOS side already follows in app.companion-ios.testflight.yml: a human
-# promotes builds, a merge does not. There is no `push:` trigger here and there
-# must never be one.
+# A MERGE TO MAIN RELEASES (operator decision of 2026-12-22). A push to main that
+# changes what goes into the app builds it, signs it with the release key, attests
+# where it came from and publishes it as a GitHub release. This replaces the old
+# rule that a merge never releases. A run by hand (workflow_dispatch) still works,
+# from main only.
 #
-# It also publishes NOWHERE. The APK is a workflow artifact you download and
-# sideload with `adb install`. No Play Console, no store, no upload of any kind
-# - that is a separate decision with a developer account and a review loop
-# behind it (#55 lists both routes; this is the sideload route).
+# NEVER ON A PULL REQUEST. This job signs with the release key on a persistent
+# machine, so the only code it may run is code that is already on main. `gate`
+# refuses every other event and ref, and the signing job checks again itself.
+#
+# WHAT A RELEASE IS: the APK, its SHA-256, a small JSON file with the version, the
+# signer, the commit and whether the device policy may have to change first
+# (needs_device_settings), and the build provenance attestation on the APK and that
+# file, under the tag companion-android-<version code>. The device side pulls it and
+# checks it.
+# Nothing here can reach a phone, a store or a device policy.
+#
+# NEWEST WINS, AND NOTHING IS CUT OFF HALF WAY. Runs share one concurrency group
+# with cancel-in-progress off:
+#   - a merge during a build waits, and builds when the running one has finished;
+#   - a second merge while one waits replaces the waiting one, whose commits are in
+#     it anyway, so the last run to start is always the newest commit;
+#   - publish-release.py refuses to publish a version that is not higher than every
+#     release so far, so running an old run again cannot take the lead back.
+#
+# WHAT TRIGGERS IT is the `paths` list below, and the build checks out those files
+# and nothing else (`sparse-checkout`). A source the build reads and the list does
+# not name is missing from the build, which fails. It cannot be missed in silence.
+# scripts/test_release_workflows.py holds the two lists together on every pull
+# request, and check.android-signing.yml builds from the same files.
 #
 # THE SIGNING SECRETS NOW EXIST - all four were seeded 2026-08-28 (re-checked
 # 2026-09-02 against the repository's secret list). The header used to say they
@@ -25,9 +46,10 @@ name: App - zippie companion android - signed release APK (manual)
 # upgrade install will work. If they differ the only way on is an uninstall,
 # which discards the on-device DataBudget counters.
 #
-# `keystore: throwaway` still produces an installable build signed with a key
-# created and destroyed inside the job - a different certificate again, so it
-# also cannot upgrade build 157 in place.
+# `keystore: throwaway` (by hand only) still produces an installable build signed
+# with a key created and destroyed inside the job - a different certificate again,
+# so it also cannot upgrade build 157 in place. It is a workflow artifact and never
+# a release.
 #
 # Repo secrets (seeded from SSM /infra/android/*, exactly as the ASC_* secrets
 # are seeded from /infra/apple/*):
@@ -37,6 +59,22 @@ name: App - zippie companion android - signed release APK (manual)
 #   ANDROID_KEY_PASSWORD       key password
 
 on:
+  push:
+    branches: [main]
+    # Last match wins. The "!" lines are files the app is not built from.
+    paths:
+      - 'companion-android/**'
+      - 'companion/scripts/setup-gomobile.sh'
+      - 'travel/datapath-go/**'
+      - '.github/workflows/app.companion-android.release.yml'
+      - '!companion-android/**/*.md'
+      - '!companion-android/mdm/**'
+      - '!companion-android/ci/tests/**'
+      - '!companion-android/app/src/test/**'
+      - '!travel/datapath-go/**/*.md'
+      - '!travel/datapath-go/**/*_test.go'
+      - '!travel/datapath-go/cmd/**'
+      - '!travel/datapath-go/Dockerfile.clienthome'
   workflow_dispatch:
     inputs:
       keystore:
@@ -47,18 +85,46 @@ on:
         options:
           - release
           - throwaway
+      needs_device_settings:
+        description: 'The phones need a policy change before this build (a new pin or app setting)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: app-companion-android-release
+  # A throwaway build has a group of its own. In the shared one it would replace a
+  # waiting release, and that merge would never be released.
+  group: app-companion-android-release${{ inputs.keystore == 'throwaway' && '-throwaway' || '' }}
   cancel-in-progress: false
 
 jobs:
+  # Refuses, rather than skips: a run that did nothing must not look like a release.
+  gate:
+    name: main only
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Refuse anything that is not main
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push|workflow_dispatch) ;;
+            *) echo "::error::a release never runs on '$GITHUB_EVENT_NAME'"; exit 1 ;;
+          esac
+          [ "$GITHUB_REF" = "refs/heads/main" ] \
+            || { echo "::error::a release is built from main only, not from $GITHUB_REF"; exit 1; }
+
   apk:
     name: build + sign + verify
+    needs: gate
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.release.outputs.sha256 }}
     timeout-minutes: 40
     env:
       # Mapped at job level rather than tested through the `secrets` context in
@@ -69,11 +135,36 @@ jobs:
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
+      - name: Refuse anything that is not main
+        # Again, in the job that holds the key, so it does not rest on `needs`.
+        run: |
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+            "push refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
+            *) echo "::error::this job signs a release and runs for main only"; exit 1 ;;
+          esac
+
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           # The version code is the commit count; a shallow clone would produce
           # a smaller one and mint a version that goes backwards.
           fetch-depth: 0
+          # The trigger's own list, so an input it does not name fails the build.
+          # .gitignore is not an input; git needs it to ignore what the build writes.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            companion-android/**
+            companion/scripts/setup-gomobile.sh
+            travel/datapath-go/**
+            .github/workflows/app.companion-android.release.yml
+            !companion-android/**/*.md
+            !companion-android/mdm/**
+            !companion-android/ci/tests/**
+            !companion-android/app/src/test/**
+            !travel/datapath-go/**/*.md
+            !travel/datapath-go/**/*_test.go
+            !travel/datapath-go/cmd/**
+            !travel/datapath-go/Dockerfile.clienthome
+            /.gitignore
 
       # STAGING AND BUILDING ARE ONE STEP ON PURPOSE. Splitting them would mean
       # handing the passwords between steps through $GITHUB_ENV, which is a file
@@ -121,8 +212,10 @@ jobs:
       - name: Bind the Go core aar
         run: bash companion-android/scripts/bind-datapath-aar.sh
 
+      # A push has no inputs, and a push is a release.
       - name: Build and verify the release APK and Play bundle
-        if: ${{ inputs.keystore == 'release' }}
+        id: release
+        if: ${{ (inputs.keystore || 'release') == 'release' }}
         env:
           ZIPPIE_BUILD_BUNDLE: "1"
         run: |
@@ -181,7 +274,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP"/zippie-release.*
 
       - name: Upload the Play bundle
-        if: ${{ inputs.keystore == 'release' }}
+        if: ${{ (inputs.keystore || 'release') == 'release' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: zippie-companion-release-aab
@@ -199,3 +292,52 @@ jobs:
           # installed by mistake months later.
           retention-days: 30
           if-no-files-found: error
+
+  # THE ONLY JOB THAT CAN WRITE, and it holds no signing secret. The machine with
+  # the key has a read-only token; this one, on a hosted runner, has the token and
+  # no key. It vouches for what it was handed only after reading the file itself.
+  publish:
+    name: attest + publish the release
+    needs: apk
+    if: ${{ (inputs.keystore || 'release') == 'release' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and its tag
+      id-token: write # sign the attestation as this workflow
+      attestations: write # store the attestation
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          # History and tags, to compare the managed settings with the last release.
+          fetch-depth: 0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: companion-android/ci/**
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zippie-companion-release-apk-signed
+          path: dist
+
+      - name: Check the APK is the one that was built, and is ours
+        id: check
+        env:
+          BUILT_SHA256: ${{ needs.apk.outputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_DEVICE_SETTINGS: ${{ inputs.needs_device_settings }}
+        run: python3 companion-android/ci/publish-release.py check dist
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
+        with:
+          # The facts too: the device side acts on them, so they are vouched for.
+          subject-path: |
+            ${{ steps.check.outputs.apk }}
+            ${{ steps.check.outputs.record }}
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: python3 companion-android/ci/publish-release.py publish dist

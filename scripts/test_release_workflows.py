@@ -1,0 +1,550 @@
+"""A merge to main releases the apps, on what they are built from and on nothing else.
+
+What this holds together (#683):
+
+- Each release workflow is triggered by a list of paths, and checks out that same
+  list with sparse-checkout. So a source the build reads and the list does not name
+  is absent from the build, which fails. The pull request checks build from the
+  same files, so it fails there first.
+- A release runs on a push to main or by hand from main, never on a pull request.
+- A running release is not cancelled, and a throwaway build cannot replace a
+  waiting release.
+- One job can write to the repository, and it holds no signing secret.
+
+The path patterns are run through git itself, on this repository's own files.
+
+Runs on every pull request from check.operator-hosts.yml, without pytest and
+without PyYAML: `python3 scripts/test_release_workflows.py`.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import itertools
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+WORKFLOWS = REPO / ".github" / "workflows"
+ANDROID = "app.companion-android.release.yml"
+IOS = "app.companion-ios.testflight.yml"
+
+# Checked out and not a trigger: git and the package manifest need these to exist,
+# and nothing in them goes into the app.
+NOT_SHIPPED = {
+    ANDROID: ["/.gitignore"],
+    IOS: ["/.gitignore", "companion/ZippieCompanionKit/Tests/**"],
+}
+# The job that signs, and the pull request job that builds the same app from the
+# same files.
+SIGNING_JOB = {ANDROID: "apk", IOS: "testflight"}
+PR_BUILD = {
+    ANDROID: ("check.android-signing.yml", "release-apk"),
+    IOS: ("app.companion-ios.ci.yml", "app"),
+}
+
+
+def code(name: str) -> str:
+    """The workflow without its comments."""
+    lines = (WORKFLOWS / name).read_text(encoding="utf-8").splitlines()
+    kept = (ln for ln in lines if not ln.lstrip().startswith("#"))
+    return "\n".join(re.sub(r"\s+#\s.*$", "", ln) for ln in kept) + "\n"
+
+
+def block(text: str, key: str, indent: int) -> str:
+    """The body under `key` at this indent: every deeper line that follows it."""
+    pad = " " * indent
+    found = re.search(rf"^{pad}{re.escape(key)}:.*\n((?:{pad} +.*\n|\n)*)", text, re.M)
+    if not found:
+        raise AssertionError(f"no `{key}:` at indent {indent}")
+    return found.group(1)
+
+
+def event_paths(name: str, event: str) -> list[str]:
+    body = block(block(code(name), "on", 0), event, 2)
+    return re.findall(r"^      - '([^']+)'$", block(body, "paths", 4), re.M)
+
+
+def trigger_paths(name: str) -> list[str]:
+    return event_paths(name, "push")
+
+
+def jobs(name: str) -> list[str]:
+    return re.findall(r"^  ([\w-]+):$", block(code(name), "jobs", 0), re.M)
+
+
+def job(name: str, job_id: str) -> str:
+    return block(block(code(name), "jobs", 0), job_id, 2)
+
+
+def sparse_paths(name: str, job_id: str) -> list[str]:
+    text = job(name, job_id)
+    if "sparse-checkout-cone-mode: false" not in text:
+        raise AssertionError(f"{name}:{job_id} does not use pattern mode")
+    return block(text, "sparse-checkout", 10).split()
+
+
+def git(*args: str, cwd: Path) -> str:
+    done = subprocess.run(
+        ["git", *args],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        timeout=60,
+    )
+    return done.stdout
+
+
+def selected(patterns: list[str]) -> set[str]:
+    """The tracked files a sparse checkout with these patterns puts on disk.
+
+    Asked of git, in an empty repository that borrows this one's objects. An
+    ignore file is no stand-in: there, a "!" line cannot bring back a file whose
+    directory is already matched.
+    """
+    tree = git("rev-parse", "HEAD^{tree}", cwd=REPO).strip()
+    objects = git(
+        "rev-parse", "--path-format=absolute", "--git-path", "objects", cwd=REPO
+    ).strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        git("init", "-q", ".", cwd=repo)
+        info = repo / ".git"
+        (info / "objects" / "info" / "alternates").write_text(
+            objects + "\n", encoding="utf-8"
+        )
+        (info / "info").mkdir(exist_ok=True)
+        rules = "\n".join(patterns) + "\n"
+        (info / "info" / "sparse-checkout").write_text(rules, encoding="utf-8")
+        git("config", "core.sparseCheckout", "true", cwd=repo)
+        git("read-tree", "-mu", tree, cwd=repo)
+        listed = git(
+            "-c", "core.quotePath=off", "ls-files", "-t", cwd=repo
+        ).splitlines()
+    # "S" marks a file the sparse checkout leaves out.
+    return {line[2:] for line in listed if not line.startswith("S ")}
+
+
+def commit_all(repo: Path, message: str) -> None:
+    git("add", ".", cwd=repo)
+    who = ("-c", "user.name=test", "-c", "user.email=test@example.com")
+    git(*who, "-c", "commit.gpgsign=false", "commit", "-qm", message, cwd=repo)
+
+
+class TriggerIsWhatTheBuildReads(unittest.TestCase):
+    def test_the_release_checks_out_its_trigger_list_and_only_named_extras(self):
+        for name, job_id in SIGNING_JOB.items():
+            with self.subTest(name):
+                wanted = trigger_paths(name) + NOT_SHIPPED[name]
+                self.assertEqual(sparse_paths(name, job_id), wanted)
+
+    def test_the_pull_request_build_reads_the_same_files(self):
+        for name, (check, job_id) in PR_BUILD.items():
+            with self.subTest(name):
+                wanted = trigger_paths(name) + NOT_SHIPPED[name]
+                self.assertEqual(sparse_paths(check, job_id), wanted)
+
+    def test_the_pull_request_build_runs_for_every_path_that_releases(self):
+        for name, (check, _) in PR_BUILD.items():
+            runs_for = event_paths(check, "pull_request")
+            with self.subTest(name):
+                wanted = [p for p in trigger_paths(name) if not p.startswith("!")]
+                self.assertEqual([p for p in wanted if p not in runs_for], [])
+
+    def test_the_workflow_file_itself_is_a_trigger(self):
+        for name in SIGNING_JOB:
+            self.assertIn(f".github/workflows/{name}", trigger_paths(name))
+
+    # Expected values: what each build script opens. bind-datapath-aar.sh sources
+    # companion/scripts/setup-gomobile.sh and binds travel/datapath-go/mobile, whose
+    # go.mod replaces the core module with ../. build-datapath-framework.sh binds
+    # the same module for iOS.
+    CORE = (
+        "travel/datapath-go/go.mod",
+        "travel/datapath-go/mobile/mobile.go",
+        "travel/datapath-go/zippie/transport.go",
+        "companion/scripts/setup-gomobile.sh",
+    )
+    RELEASES = {
+        ANDROID: (
+            "companion-android/app/build.gradle.kts",
+            "companion-android/app/src/main/java/app/zippie/companion/RelayService.kt",
+            "companion-android/ci/build-signed-apk.sh",
+            "companion-android/gradlew",
+        ),
+        IOS: (
+            "companion/Base.xcconfig",
+            "companion/ZippieCompanionTunnel/PacketTunnelProvider.swift",
+            "companion/ci/asc.py",
+            "companion/project.yml",
+        ),
+    }
+    NEVER = (
+        "AGENTS.md",
+        "README.md",
+        "companion-android/README.md",
+        "companion-android/app/src/test/java/app/zippie/companion/RelayStatsTest.kt",
+        "companion/README.md",
+        "companion/ZippieCompanionKit/Tests/ZippieCompanionKitTests/RelayVerdictTests.swift",
+        "hub/hub.py",
+        "travel/bond-agent/zippie/agent.py",
+        "travel/datapath-go/cmd/zippie-clienthome/main.go",
+        "travel/datapath-go/zippie/transport_test.go",
+    )
+
+    def test_sources_release_and_everything_else_does_not(self):
+        for name, other in ((ANDROID, IOS), (IOS, ANDROID)):
+            files = selected(trigger_paths(name))
+            yes = self.CORE + self.RELEASES[name]
+            no = self.NEVER + self.RELEASES[other]
+            with self.subTest(name):
+                for path in yes + no:
+                    self.assertTrue(
+                        (REPO / path).is_file(), f"{path} moved; follow it here"
+                    )
+                self.assertEqual([p for p in yes if p not in files], [])
+                self.assertEqual([p for p in no if p in files], [])
+
+
+class OnlyMainReleases(unittest.TestCase):
+    def test_the_only_events_are_a_push_to_main_and_a_run_by_hand(self):
+        for name in SIGNING_JOB:
+            on = block(code(name), "on", 0)
+            with self.subTest(name):
+                self.assertEqual(
+                    re.findall(r"^  (\w+):", on, re.M), ["push", "workflow_dispatch"]
+                )
+                self.assertIn("    branches: [main]\n", block(on, "push", 2))
+
+    def test_every_job_waits_for_the_gate(self):
+        for name, order in (
+            (ANDROID, ["gate", "apk", "publish"]),
+            (IOS, ["gate", "testflight"]),
+        ):
+            with self.subTest(name):
+                self.assertEqual(jobs(name), order)
+                for before, job_id in itertools.pairwise(order):
+                    self.assertIn(f"    needs: {before}\n", job(name, job_id))
+
+    def run_refusal(self, name: str, job_id: str, event: str, ref: str) -> int:
+        """Run the refusing step of a job, the way the runner would."""
+        step = job(name, job_id).split(
+            "      - name: Refuse anything that is not main\n"
+        )[1]
+        script = block(step.split("\n      - ")[0] + "\n", "run", 8)
+        return subprocess.run(
+            ["bash", "-e", "-c", script],
+            env={
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_REF": ref,
+                "PATH": "/usr/bin:/bin",
+            },
+            stdout=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        ).returncode
+
+    def test_the_gate_and_the_signing_job_refuse_what_is_not_main(self):
+        main = "refs/heads/main"
+        refused = [("push", r) for r in ("refs/heads/topic", "refs/tags/main", "")]
+        refused += [("workflow_dispatch", "refs/heads/topic"), ("pull_request", main)]
+        refused += [("pull_request", "refs/pull/1/merge"), ("schedule", main)]
+        refused += [("workflow_run", main), ("pull_request_target", main)]
+        for name, signing in SIGNING_JOB.items():
+            for job_id in ("gate", signing):
+                with self.subTest(f"{name}:{job_id}"):
+                    for event in ("push", "workflow_dispatch"):
+                        self.assertEqual(self.run_refusal(name, job_id, event, main), 0)
+                    for event, ref in refused:
+                        self.assertNotEqual(
+                            self.run_refusal(name, job_id, event, ref), 0, ref
+                        )
+
+    def test_the_gate_and_the_signing_job_accept_exactly_the_same(self):
+        events = ("push", "workflow_dispatch", "pull_request", "pull_request_target")
+        events += ("schedule", "workflow_run", "release", "repository_dispatch", "")
+        refs = ("refs/heads/main", "refs/heads/main2", "refs/tags/main", "")
+        for name, signing in SIGNING_JOB.items():
+            for event, ref in itertools.product(events, refs):
+                with self.subTest(f"{name} {event} {ref}"):
+                    accepted = [
+                        self.run_refusal(name, job_id, event, ref) == 0
+                        for job_id in ("gate", signing)
+                    ]
+                    expected = event in events[:2] and ref == refs[0]
+                    self.assertEqual(accepted, [expected, expected])
+
+    def test_the_signing_job_refuses_before_it_checks_anything_out(self):
+        for name, job_id in SIGNING_JOB.items():
+            text = job(name, job_id)
+            self.assertLess(
+                text.index("Refuse anything that is not main"), text.index("uses: ")
+            )
+
+
+class NewestWins(unittest.TestCase):
+    def test_a_running_release_is_never_cancelled(self):
+        for name in SIGNING_JOB:
+            self.assertIn(
+                "  cancel-in-progress: false\n", block(code(name), "concurrency", 0)
+            )
+
+    def test_a_throwaway_build_does_not_share_the_release_queue(self):
+        group = block(code(ANDROID), "concurrency", 0)
+        self.assertIn(
+            "${{ inputs.keystore == 'throwaway' && '-throwaway' || '' }}", group
+        )
+
+    def test_an_old_ios_run_started_again_is_refused_once_main_has_newer_app_changes(
+        self,
+    ):
+        step = job(IOS, "testflight").split(
+            "Refuse an old release that is started again\n"
+        )[1]
+        self.assertTrue(step.lstrip().startswith("if: ${{ github.run_attempt > 1 }}"))
+        script = block(step.split("\n      - ")[0] + "\n", "run", 8)
+        for changed, refused in (("README.md", False), ("companion/App.swift", True)):
+            with self.subTest(changed), tempfile.TemporaryDirectory() as tmp:
+                main, runner = Path(tmp, "main"), Path(tmp, "runner")
+                git("init", "-q", "-b", "main", str(main), cwd=Path(tmp))
+                self.commit(main, "companion/App.swift", "one")
+                git("clone", "-q", str(main), str(runner), cwd=Path(tmp))
+                self.commit(main, changed, "two")
+                done = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=runner,
+                    stdout=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(done.returncode != 0, refused)
+
+    def commit(self, repo: Path, path: str, text: str) -> None:
+        (repo / path).parent.mkdir(exist_ok=True)
+        (repo / path).write_text(text, encoding="utf-8")
+        commit_all(repo, text)
+
+
+class LeastPermission(unittest.TestCase):
+    def test_only_the_publishing_job_can_write(self):
+        for name in SIGNING_JOB:
+            self.assertEqual(
+                block(code(name), "permissions", 0).split(), ["contents:", "read"]
+            )
+            for job_id in jobs(name):
+                writes = re.findall(r"([\w-]+): write", job(name, job_id))
+                wanted = (
+                    ["contents", "id-token", "attestations"]
+                    if job_id == "publish"
+                    else []
+                )
+                self.assertEqual(writes, wanted, f"{name}:{job_id}")
+
+    def test_the_job_that_can_write_has_no_signing_secret_and_no_persistent_machine(
+        self,
+    ):
+        publish = job(ANDROID, "publish")
+        self.assertNotIn("secrets.", publish)
+        self.assertIn("runs-on: ubuntu-latest", publish)
+
+    def test_a_throwaway_build_is_never_published(self):
+        condition = "if: ${{ (inputs.keystore || 'release') == 'release' }}"
+        self.assertIn(condition, job(ANDROID, "publish"))
+
+
+def load_publisher():
+    path = REPO / "companion-android" / "ci" / "publish-release.py"
+    spec = importlib.util.spec_from_file_location("publish_release", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ANewDeviceSettingIsAnnounced(unittest.TestCase):
+    """needs_device_settings: true stops the device side until a person has looked."""
+
+    def setUp(self):
+        self.pub = load_publisher()
+        kept = unittest.mock.patch.dict("os.environ")
+        kept.start()
+        self.addCleanup(kept.stop)
+        os.environ.pop("NEEDS_DEVICE_SETTINGS", None)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.repo = Path(folder.name)
+        git("init", "-q", "-b", "main", ".", cwd=self.repo)
+        for path in self.pub.SETTINGS_FILES:
+            self.commit(path, "one")
+        self.tag(516)
+
+    def commit(self, path: str, text: str) -> str:
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(text, encoding="utf-8")
+        commit_all(self.repo, text)
+        return git("rev-parse", "HEAD", cwd=self.repo).strip()
+
+    def tag(self, code: int) -> None:
+        git("tag", f"companion-android-{code}", cwd=self.repo)
+
+    def needs(self, commit: str, newest: int = 516) -> bool:
+        # From below the root, where the real script stands.
+        folder = self.repo / "companion-android" / "app"
+        return self.pub.needs_device_settings(commit, newest, folder)
+
+    OTHER = "companion-android/app/Other.kt"
+
+    def test_false_when_only_other_code_changed(self):
+        self.assertIs(self.needs(self.commit(self.OTHER, "two")), False)
+
+    def test_true_when_any_settings_file_changed(self):
+        for number, path in enumerate(self.pub.SETTINGS_FILES, start=600):
+            with self.subTest(path):
+                self.tag(number)
+                commit = self.commit(path, f"at {number}")
+                self.assertIs(self.needs(commit, number), True)
+
+    def test_a_change_in_a_commit_that_was_never_released_still_counts(self):
+        self.commit(self.pub.SETTINGS_FILES[0], "two")
+        self.assertIs(self.needs(self.commit(self.OTHER, "two")), True)
+
+    def test_a_change_that_was_taken_back_still_counts(self):
+        # The ticket asks about commits since the last release, not the net result.
+        self.commit(self.pub.SETTINGS_FILES[0], "two")
+        self.assertIs(self.needs(self.commit(self.pub.SETTINGS_FILES[0], "one")), True)
+
+    def test_false_again_in_the_release_after_that(self):
+        self.commit(self.pub.SETTINGS_FILES[0], "two")
+        self.tag(517)
+        self.assertIs(self.needs(self.commit(self.OTHER, "three"), 517), False)
+
+    def test_a_person_can_set_it_and_not_unset_it(self):
+        other = self.commit(self.OTHER, "two")
+        os.environ["NEEDS_DEVICE_SETTINGS"] = "true"
+        self.assertIs(self.needs(other), True)
+        os.environ["NEEDS_DEVICE_SETTINGS"] = "false"
+        self.assertIs(self.needs(other), False)
+        settings = self.commit(self.pub.SETTINGS_FILES[0], "three")
+        self.assertIs(self.needs(settings), True)
+
+    def test_a_release_it_cannot_compare_with_is_an_error_and_not_a_no(self):
+        head = git("rev-parse", "HEAD", cwd=self.repo).strip()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.needs(head, 999)
+
+    def test_the_list_names_real_files_and_every_reader_of_the_restrictions(self):
+        for path in self.pub.SETTINGS_FILES:
+            self.assertTrue((REPO / path).is_file(), f"{path} moved; follow it there")
+        sources = REPO / "companion-android" / "app" / "src" / "main"
+        for source in sources.rglob("*.kt"):
+            if "applicationRestrictions" in source.read_text(encoding="utf-8"):
+                self.assertIn(str(source.relative_to(REPO)), self.pub.SETTINGS_FILES)
+
+    def test_the_attestation_covers_the_file_that_says_so(self):
+        attest = job(ANDROID, "publish").split("actions/attest-build-provenance@")[1]
+        subjects = block(attest, "subject-path", 10).split("\n")
+        wanted = ["apk", "record"]
+        named = [
+            f"            ${{{{ steps.check.outputs.{name} }}}}" for name in wanted
+        ]
+        self.assertEqual(subjects[:2], named)
+
+
+class ThePublisherTrustsNothingItIsTold(unittest.TestCase):
+    commit = "7c98573c1dc96e9b888e28fce552f8b6a9c74858"
+    signer = "a" * 64
+    sha = "b" * 64
+
+    def setUp(self):
+        self.pub = load_publisher()
+        self.facts = {
+            "package": "app.zippie.companion",
+            "versionCode": 516,
+            "versionName": "0.1.0-516-7c98573",
+            "signerSha256": self.signer,
+        }
+
+    def judge(self, sha=sha, built=sha, **changed):
+        self.pub.judge({**self.facts, **changed}, sha, built, self.commit, self.signer)
+
+    def test_this_commits_release_build_is_accepted(self):
+        self.judge()
+
+    def test_anything_else_is_refused(self):
+        cases = {
+            "another file": {"sha": "c" * 64},
+            "no digest from the signing job": {"built": ""},
+            "another package": {"package": "app.example"},
+            "a throwaway signer": {"signerSha256": "d" * 64},
+            "a second signer": {"extraSigners": "d" * 64},
+            "another commit": {"versionName": "0.1.0-516-0000000"},
+            "a throwaway name": {"versionName": "0.1.0-516-7c98573-TESTKEY"},
+            "a name that disagrees with the code": {"versionCode": 517},
+        }
+        for why, changed in cases.items():
+            with self.subTest(why), self.assertRaises(self.pub.Refused):
+                self.judge(**changed)
+
+    def test_the_pinned_signer_is_read_from_the_build_script(self):
+        self.assertRegex(self.pub.pinned_signer(), r"^[0-9a-f]{64}$")
+
+    def publish(self, tags: str, bundle: str = "{}") -> list:
+        calls = []
+
+        def gh(*args):
+            calls.append(args)
+            return tags if args[0] == "api" else ""
+
+        self.pub.gh = gh
+        kept = unittest.mock.patch.dict("os.environ")
+        with tempfile.TemporaryDirectory() as tmp, kept:
+            made = Path(tmp, "attestation.json")
+            made.write_text(bundle, encoding="ascii")
+            os.environ["GITHUB_REPOSITORY"] = "example/app"
+            os.environ["ATTESTATION_BUNDLE"] = str(made)
+            record = {
+                **self.facts,
+                "file": "a.apk",
+                "sha256": self.sha,
+                "commit": self.commit,
+            }
+            Path(tmp, "a.apk.json").write_text(json.dumps(record), encoding="ascii")
+            self.pub.publish(Path(tmp))
+        return calls
+
+    def test_a_higher_version_is_published_with_its_four_files(self):
+        create = self.publish("companion-android-515\nsome-other-tag-900\n")[-1]
+        self.assertEqual(create[:3], ("release", "create", "companion-android-516"))
+        self.assertEqual(create[create.index("--target") + 1], self.commit)
+        files = [Path(a).name for a in create[-4:]]
+        # The names the device side's fetch job looks for.
+        wanted = ["a.apk", "a.apk.sha256", "a.apk.json", "a.apk.sigstore.json"]
+        self.assertEqual(files, wanted)
+
+    def test_a_release_without_its_attestation_is_refused(self):
+        with self.assertRaises(self.pub.Refused):
+            self.publish("", bundle="")
+
+    def test_the_publish_step_is_given_the_attestation_that_was_just_made(self):
+        attest = job(ANDROID, "publish").split("actions/attest-build-provenance@")[1]
+        self.assertIn("        id: attest\n", attest)
+        passed_on = "ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}"
+        self.assertIn(passed_on, attest)
+
+    def test_the_same_or_an_older_version_is_refused(self):
+        for tags in (
+            "companion-android-516\n",
+            "companion-android-515\ncompanion-android-600\n",
+        ):
+            with self.subTest(tags), self.assertRaises(self.pub.Refused):
+                self.publish(tags)
+
+
+if __name__ == "__main__":
+    unittest.main()

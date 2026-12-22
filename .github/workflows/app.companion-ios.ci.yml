@@ -13,10 +13,11 @@
 # Both run on a GitHub-hosted macOS runner (#538): neither needs a secret,
 # a certificate or our network, and hosted minutes are free on a public repo.
 #
-# TestFlight is deliberately NOT here. That is a separate, manually-triggered
-# workflow on the Mac mini runner, because it signs with the distribution
-# identity in that machine's CI keychain, matching the macchina Companion rule
-# that a human promotes builds rather than a merge doing it.
+# TestFlight is deliberately NOT here. That is a separate workflow on the Mac mini
+# runner, because it signs with the distribution identity in that machine's CI
+# keychain. It releases on a merge to main (operator decision of 2026-12-22), so
+# the `app` job below builds from exactly the files that release is built from: a
+# source its `paths` do not name fails here, before the merge.
 name: zippie companion
 
 # THE `kit` JOB NOW GATES EVERY PR. The `app` job does not - see below.
@@ -34,6 +35,9 @@ on:
   pull_request:
     paths:
       - 'companion/**'
+      # The shared Go core: a merge there releases the app too.
+      - 'travel/datapath-go/**'
+      - '.github/workflows/app.companion-ios.testflight.yml'
       - '.github/workflows/app.companion-ios.ci.yml'
   push:
     branches: [main]
@@ -93,6 +97,23 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v4
+        with:
+          # The release's own list (scripts/test_release_workflows.py).
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            companion/**
+            travel/datapath-go/**
+            .github/workflows/app.companion-ios.testflight.yml
+            !companion/**/*.md
+            !companion/Local.xcconfig.example
+            !companion/ci/test_asc.py
+            !companion/ZippieCompanionKit/Tests/**
+            !travel/datapath-go/**/*.md
+            !travel/datapath-go/**/*_test.go
+            !travel/datapath-go/cmd/**
+            !travel/datapath-go/Dockerfile.clienthome
+            /.gitignore
+            companion/ZippieCompanionKit/Tests/**
       - name: locate toolchain
         # The hosted image selects a full Xcode by default. xcodegen is not
         # on it, so it is installed here.

@@ -296,7 +296,7 @@ GitHub-hosted runners for every PR touching `companion-android/`.
 |---|---|---|---|
 | `check.android.yml` | every PR | debug (SDK's shared key) | test reports |
 | `check.android-signing.yml` | every PR | **throwaway**, made and destroyed in the job | `zippie-companion-release-apk-THROWAWAY-KEY` (the `.aab` is built and verified too, never uploaded) |
-| `app.companion-android.release.yml` | **manual dispatch only** | the real one, from repo secrets | `zippie-companion-release-apk-signed`, `zippie-companion-release-aab` |
+| `app.companion-android.release.yml` | **a merge to `main`** that changes the app's sources, or by hand from `main` | the real one, from repo secrets | a GitHub release, plus `zippie-companion-release-apk-signed` and `zippie-companion-release-aab` |
 
 Both signed builds go through `ci/build-signed-apk.sh`, which is the single
 place the version numbering and the post-build checks live. It refuses to
@@ -305,9 +305,40 @@ reports the exact `versionCode`, `versionName` and package it was asked for -
 reading them back out of the file with `aapt2` rather than trusting that the
 environment reached gradle.
 
-Nothing is published to Google Play or anywhere else. The APK is a workflow
-artifact you download and `adb install`. The Play internal-testing route is a
-separate decision (a developer account, a review loop) and is not wired here.
+**A merge releases** (operator decision of 2026-12-22; until then it never did).
+The release is tagged `companion-android-<versionCode>` and holds the APK, its
+SHA-256 (`.apk.sha256`), its facts (`.apk.json`: package, version, signer, commit
+and `needs_device_settings`) and the build provenance attestation on the APK and
+its facts (`.apk.sigstore.json`).
+
+`needs_device_settings` is true when the managed settings changed since the last
+release: the settings the app declares, the code that reads them, or how it reaches
+and trusts the console (`SETTINGS_FILES` in `ci/publish-release.py`). A person can
+also set it on a run by hand. The device policy may then have to change before a
+phone takes the build. It compares with the last release, not with the build a phone
+runs, so for a phone that skipped a release, read the field of every release since.
+
+To check the attestation:
+
+```
+gh attestation verify <apk> --repo quadseven/zippie \
+  --signer-workflow quadseven/zippie/.github/workflows/app.companion-android.release.yml \
+  --source-ref refs/heads/main
+```
+
+The attestation says that this repository's release workflow, on `main` at that
+commit, vouches for these bytes. The APK is built and signed on the self-hosted
+Mac and attested by a second job on a hosted runner, which has the write token and
+no key. `ci/publish-release.py` runs there: it reads the package, version and
+signer out of the file, compares the digest with the build's, and refuses a version
+that is not higher than every release so far. A throwaway-key build is never
+released.
+
+A merge that arrives during a build waits for it, and a newer waiting merge
+replaces an older one, so the last release is always the newest commit.
+
+Nothing is published to Google Play. The Play internal-testing route is a separate
+decision (a developer account, a review loop) and is not wired here.
 
 ### THE REAL SIGNING KEY DOES NOT EXIST YET
 
@@ -477,7 +508,7 @@ by a human, and backed up before it signs anything.
    done
    ```
 
-5. Build one:
+5. Build one now, without waiting for a merge:
 
    ```
    gh workflow run app.companion-android.release.yml -R quadseven/zippie -f keystore=release
@@ -594,9 +625,14 @@ phone will install.
 
 ### Installing a CI release artifact (operator fleet)
 
-Release build, from a CI artifact. This is the operator delivery route - there
-is no public store and no public update channel, so getting a CI build onto
-operator handsets is: download the artifact, `adb install`, once per phone.
+By hand, one phone at a time. The newest release:
+
+```
+gh release download -R quadseven/zippie -p 'zippie-companion-*.apk' -D /tmp/zippie-apk
+adb install -r /tmp/zippie-apk/zippie-companion-*.apk
+```
+
+A throwaway-key build, to try a branch:
 
 ```
 # the newest signing run, whatever branch it came from
@@ -606,10 +642,8 @@ gh run download "$RUN" -R quadseven/zippie -D /tmp/zippie-apk
 adb install -r /tmp/zippie-apk/*/zippie-companion-*.apk
 ```
 
-For a real-key build, swap the workflow name for
-`App - zippie companion android - signed release APK (manual)`. The file names
-itself, so the phone and the filename agree about which commit and which key:
-`zippie-companion-0.1.0-341-0ce0f7f-TESTKEY.apk`.
+The file names itself, so the phone and the filename agree about which commit and
+which key: `zippie-companion-0.1.0-341-0ce0f7f-TESTKEY.apk`.
 
 Then, on the phone: grant the notification permission when asked (the relay runs
 without it, but its notification - the only visible sign it is spending cellular,

@@ -20,15 +20,16 @@ CI produces a signed Android App Bundle from the same invocation as the APK
     signer        SHA-256 ecaaf695e2ac5bee845edf075038437ab8ae668890c07012525640c652e477f7
     verified      jarsigner: jar verified, no unsigned entries
 
-Rebuild it any time with the manual workflow
-`app.companion-android.release.yml`, `keystore: release`; the bundle uploads as
-the `zippie-companion-release-aab` artifact.
+Every merge to `main` that changes the app's sources rebuilds it with
+`app.companion-android.release.yml`, which can also be started by hand with
+`keystore: release`; the bundle uploads as the `zippie-companion-release-aab`
+artifact.
 
 Every PR that touches the app also builds and verifies a bundle, in
 `check.android-signing.yml`, with the throwaway key (#228). That bundle is never
 uploaded: Play binds an app to its upload key for good, so it exists only to
 prove `bundleRelease` and the jarsigner check still pass before a release
-dispatch depends on them.
+depends on them.
 
 The Android app carries **no compiled-in personal infrastructure**. Its defaults
 are empty strings and a CI ratchet (#208) fails the build if a host reappears.

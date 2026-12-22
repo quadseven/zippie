@@ -203,6 +203,7 @@ def _setup_workspace(tmp_path: Path) -> dict[str, Path]:
         "bin_dir": bin_dir,
         "gradlew_log": tmp_path / "gradlew.log",
         "jarsigner_log": tmp_path / "jarsigner.log",
+        "output": tmp_path / "github-output",
     }
 
 
@@ -213,6 +214,7 @@ def _run_build_script(
     env.pop("ZIPPIE_BUILD_BUNDLE", None)
     env.pop("ZIPPIE_VERSION_CODE", None)
     env.pop("GITHUB_STEP_SUMMARY", None)
+    env["GITHUB_OUTPUT"] = str(ws["output"])
     env.update(
         {
             "PATH": str(ws["bin_dir"]) + os.pathsep + env["PATH"],
@@ -266,6 +268,26 @@ def test_bundle_enabled_invokes_gradlew_once_with_both_tasks(tmp_path: Path) -> 
     )
     assert dist_files == [".aab", ".apk"]
     assert len(ws["jarsigner_log"].read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_the_digest_of_the_shipped_file_is_printed_and_handed_on(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_workspace(tmp_path)
+    result = _run_build_script(ws, bundle_env=None)
+    assert result.returncode == 0, result.stderr
+    (apk,) = (ws["project_dir"] / "app/build/dist").glob("*.apk")
+    # Oracle: the system's own tool on the shipped file, not the hash the script uses.
+    tool = shutil.which("sha256sum") or shutil.which("shasum")
+    assert tool, "no system SHA-256 tool"
+    flags = ["-a", "256"] if tool.endswith("shasum") else []
+    listed = subprocess.run(
+        [tool, *flags, str(apk)], capture_output=True, text=True, check=True
+    )
+    digest = listed.stdout.split()[0]
+    assert len(digest) == 64
+    assert f"  file        SHA-256 {digest}" in result.stdout.splitlines()
+    assert ws["output"].read_text(encoding="utf-8") == f"sha256={digest}\n"
 
 
 @pytest.mark.parametrize("bundle_env", ["0", None])
