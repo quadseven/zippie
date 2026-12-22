@@ -274,7 +274,6 @@ def cmd_import(args: argparse.Namespace) -> int:
         'mode = "prefer"',
         "probe_interval_ms = 500",
         "idle_after_s = 60",
-        "idle_probe_interval_ms = 2000",
         "idle_persistent_keepalive = 25",
         "",
         "[agent]",

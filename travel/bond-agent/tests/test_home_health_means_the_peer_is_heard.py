@@ -8,8 +8,8 @@ none, so nothing in the stats line said "the peer is gone".
 
 THE DISTINCTION THAT MATTERS is "the peer is gone" versus "nobody is
 browsing". Both freeze client_idle_s. Only the first freezes the receive
-clock, because the travel side probes every leg at least every 2 s whether
-or not anyone is using the bond (agent._idle_transport_probe_interval_s).
+clock, because the travel side probes every leg on every control pass, whether or
+not anyone is using the bond (agent._sync_idle_cadence).
 So `healthy` is judged on receive age, never on client idle time, and
 `peer_silent_s` is emitted as the duration a monitor can threshold.
 

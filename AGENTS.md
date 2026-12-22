@@ -312,7 +312,7 @@ Three specific traps, each found the hard way:
 
 **Adding a module means editing both**, plus `test_manifest_copy_in_sync.py`. A module that ships without being listed is not drift-checked, so nothing reports a pod running something other than the commit.
 
-Merging anything under `deploy/oke/**` rolls the home pod, which is the far end of the bond. Expect the tunnel to drop while it restarts. Measured recovery has ranged from about 95 seconds to about 6 minutes.
+Merging a change to `deploy/oke/zippie-home/**` rolls the home pod, which is the far end of the bond. Expect the tunnel to drop while it restarts. A change to another folder there, such as `zippie-hub`, does not. Measured recovery has ranged from about 95 seconds to about 6 minutes.
 
 ### Datapath authentication
 

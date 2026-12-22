@@ -81,14 +81,12 @@ def test_idle_economy_policy_is_configurable():
             "home": {"endpoint": "home.example.com"},
             "policy": {
                 "idle_after_s": 90,
-                "idle_probe_interval_ms": 4000,
                 "idle_persistent_keepalive": 25,
             },
             "paths": [],
         }
     )
     assert cfg.policy.idle_after_s == 90
-    assert cfg.policy.idle_probe_interval_ms == 4000
     assert cfg.policy.idle_persistent_keepalive == 25
 
 

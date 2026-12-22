@@ -167,13 +167,14 @@ class PolicyConfig:
     mode: BondMode = BondMode.PREFER
     min_paths: int = 1
     probe_interval_ms: int = 500
-    # Packet mode's economy state starts after this long without a real
-    # WireGuard data packet. Handshakes and empty keepalives do not reset it.
+    # The packet bond counts as idle after this long without client traffic.
+    # Handshakes, empty keepalives and the agent's own delivery check are not
+    # client traffic. Per-leg probes keep their rate while idle (#701).
     idle_after_s: float = 60.0
-    # Per-leg zippie probes back off while idle, but the agent clamps this to a
-    # cadence that cannot extend PACKET_LINK_STALE_S.
+    # RETIRED, and read by nothing in the agent (#701). A test in the open change
+    # for #697 still reads this default, so the field goes after that one lands.
     idle_probe_interval_ms: int = 2000
-    # WireGuard's own empty keepalive is also slowed while idle. Real traffic
+    # WireGuard's own empty keepalive is slowed while idle. Real traffic
     # still leaves immediately and restores the active value on the next tick.
     idle_persistent_keepalive: int = 25
     # KEEP A RELAY PHONE'S WI-FI AWAKE (#699). How long a relay phone on the
