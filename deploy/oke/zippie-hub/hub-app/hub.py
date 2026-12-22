@@ -1220,9 +1220,12 @@ def _judge_since(points: list[LegPoint], before: dict) -> tuple[str, str]:
     if not _whole(proving[0], proving[-1]):
         return "not yet", "15_minutes_not_over"
     window = _measure(_last_window(proving))
-    if not before["failed"] or not window["failed"]:
-        return "worse", "not_as_good_as_before"
-    return "not yet", "no_better_than_before"
+    if window["failed"] and before["failed"]:
+        return "not yet", "no_better_than_before"
+    # A window that meets the rule and holds up to `before` is `carried`, and never
+    # gets here. So this one fails where `before` did not, or meets the rule and
+    # carries in less than half as many readings.
+    return "worse", "not_as_good_as_before"
 
 
 def _cannot_see(history: LegHistory, leg: str, now: float) -> tuple[str, str] | None:

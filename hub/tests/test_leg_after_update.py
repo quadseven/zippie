@@ -218,6 +218,17 @@ def test_bad_before_and_the_same_after_is_not_worse(fleet):
     assert answer["verdict"] == "not yet"
 
 
+def test_bad_before_and_good_after_carried(fleet):
+    for n in range(192):
+        down = {"state": "down", "in_bond": False} if n % 10 == 0 else {}
+        fleet.poll({"paths": [fleet.leg(**down)]})
+    updated = fleet.now
+    fleet.run(16 * MIN)
+    answer = fleet.ask(updated)
+    assert answer["before"]["failed"] == ["up"]
+    assert answer["verdict"] == "carried"
+
+
 def test_a_leg_that_starts_late_is_not_called_worse_while_it_proves_itself(fleet):
     """20 minutes asleep, 5 minutes carrying: the 15 minutes begin when it does."""
     updated = fleet.run(16 * MIN)
@@ -408,17 +419,8 @@ def test_the_longest_history_is_judged_quickly(fleet):
 # --- the recorded update ----------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["phone-a", "phone-b"])
-def test_the_recorded_update_gets_the_verdict_a_person_gave(fleet, name):
-    """2026-12-22: both phones were updated, watched for 15 minutes and passed.
-
-    What was recorded: the router's own series before the update (180 points:
-    state, weight, round trip, rates), four minutes of whether each leg was held
-    out of the bond, and for the 15 minutes after it only totals. So the four
-    minutes are repeated to cover the 15 before, and the totals after are spread
-    evenly. The person's verdict is the expected value: passed, for both.
-    """
-    recorded = json.loads(FIXTURE.read_text(encoding="utf-8"))["legs"][name]
+def replay(fleet: Fleet, recorded: dict, shift: int) -> dict:
+    """The answer for a leg whose recorded readings go through the hub again."""
     in_bond = recorded["in_bond_every_5s"]
     sent = received = 0
 
@@ -431,9 +433,10 @@ def test_the_recorded_update_gets_the_verdict_a_person_gave(fleet, name):
     series = recorded["router_series"]
     for n, (state, weight, rtt, tx_bps, rx_bps) in enumerate([*series, *series[:8]]):
         moved = [round(bps * hub.POLL_INTERVAL_S / 8) for bps in (tx_bps, rx_bps)]
-        row = reading(state, weight, rtt, *moved, in_bond[n % len(in_bond)])
-        fleet.poll({"paths": [row]})
-    updated = fleet.now
+        carrying = in_bond[(n + shift) % len(in_bond)]
+        fleet.poll({"paths": [reading(state, weight, rtt, *moved, carrying)]})
+    # Between two polls, so that no reading is both before and after it.
+    updated = fleet.now - 1
 
     after = recorded["after_15_min"]
     count = after["readings"]
@@ -449,9 +452,39 @@ def test_the_recorded_update_gets_the_verdict_a_person_gave(fleet, name):
             {"paths": [reading(up, 16, after["rtt_ms"], moved, moved, carrying)]},
         )
         fleet.now += step
-    answer = fleet.ask(updated)
-    assert answer["before"]["failed"] == []
-    assert answer["verdict"] == "carried"
+    return fleet.ask(updated)
+
+
+# Counted in the recordings, not by the hub: in the bond in 27 of the 48 readings
+# before, and carrying in 106 of 119 and in 56 of 120 after.
+@pytest.mark.parametrize(
+    ("name", "before", "after"),
+    [("phone-a", 27, 106 / 119), ("phone-b", 27, 56 / 120)],
+)
+def test_the_recorded_update_gets_the_verdict_a_person_gave(
+    monkeypatch, name, before, after
+):
+    """2026-12-22: both phones were updated, watched for 15 minutes and passed.
+
+    "Passed" is the person's answer, and so the expected verdict.
+
+    What was recorded: the router's own series before the update (180 points:
+    state, weight, round trip, rates), four minutes of whether each leg was held
+    out of the bond, and for the 15 minutes after it only totals. So two things
+    here are laid out and not recorded: the four minutes are repeated to cover the
+    15 before, starting at each of their readings in turn, and the totals after are
+    spread evenly. How long the quiet times after it were is not known.
+    """
+    recorded = json.loads(FIXTURE.read_text(encoding="utf-8"))["legs"][name]
+    for shift in range(len(recorded["in_bond_every_5s"])):
+        answer = replay(Fleet(monkeypatch), recorded, shift)
+        assert answer["verdict"] == "carried", shift
+        assert answer["before"]["failed"] == [], shift
+        # 181 readings are four times the 48 less 11, and of those 11 none or all
+        # may be carrying.
+        assert (4 * before - 11) / 181 <= answer["before"]["carrying"] + 0.0005
+        assert answer["before"]["carrying"] - 0.0005 <= 4 * before / 181
+        assert answer["after"]["carrying"] == pytest.approx(after, abs=0.001)
 
 
 # --- over HTTP --------------------------------------------------------------
