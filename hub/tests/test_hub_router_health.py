@@ -304,7 +304,7 @@ def test_a_gone_router_reports_the_down_value_rather_than_going_absent(
     assert reading is not None, "the router is gone and so is the reading"
     assert reading["reachable"] == "0"
     assert reading["answering"] == "0"
-    assert reading["carrying_legs"] == "0"
+    assert reading["carrying_legs"] == "unknown"
     assert reading["config_error"] == "0"
 
 
@@ -321,7 +321,7 @@ def test_a_parked_router_is_not_a_gone_router(log_lines, run_poller, parked_rout
     reading = latest(log_lines, "travel-router")
     assert reading["reachable"] == "1"
     assert reading["answering"] == "0"
-    assert reading["carrying_legs"] == "0"
+    assert reading["carrying_legs"] == "unknown"
 
 
 def test_answering_with_zero_legs_is_told_apart_from_not_answering(
@@ -329,8 +329,7 @@ def test_answering_with_zero_legs_is_told_apart_from_not_answering(
 ):
     """A router serving a status document in which nothing is in the bond has
     a different cause and a different fix from a router that cannot be
-    reached. Today both read as silence; here they differ in `answering`
-    while agreeing in `carrying_legs`.
+    reached. Only the first is a count of zero (#707).
     """
     url, srv = answering_router
     srv.status = NO_LEGS_STATUS
@@ -381,7 +380,7 @@ def test_the_signal_recovers_and_does_not_latch(
     assert wait_until(
         lambda: (latest(log_lines, "travel-router") or {}).get("answering") == "0"
     )
-    assert latest(log_lines, "travel-router")["carrying_legs"] == "0"
+    assert latest(log_lines, "travel-router")["carrying_legs"] == "unknown"
     sequence = readings(log_lines)
     assert sequence[-1]["answering"] == "0" and any(
         r["answering"] == "1" for r in sequence[:-1]
@@ -438,7 +437,7 @@ def test_a_config_error_router_logs_its_own_value_and_is_never_dialled(
 
     A reserved documentation address can never answer, so this router is
     never dialled at all - and its reading still arrives every cycle,
-    carrying config_error=1 beside explicit zeroes, rather than reading as
+    carrying config_error=1 beside explicit values, rather than reading as
     a router that has gone away.
     """
     run_poller(
@@ -451,7 +450,7 @@ def test_a_config_error_router_logs_its_own_value_and_is_never_dialled(
     assert reading["config_error"] == "1"
     assert reading["reachable"] == "0"
     assert reading["answering"] == "0"
-    assert reading["carrying_legs"] == "0"
+    assert reading["carrying_legs"] == "unknown"
 
 
 def test_the_page_and_the_log_count_the_same_legs(
@@ -607,6 +606,29 @@ def test_every_reading_carries_all_four_values():
         "config_error",
     }
     assert reading["carrying_legs"] == 2
+
+
+@pytest.mark.parametrize("reachable", [False, True], ids=["gone", "parked"])
+@pytest.mark.parametrize("config_error", [False, True])
+def test_an_unanswered_poll_does_not_claim_zero_carrying_legs(
+    log_lines, reachable, config_error
+):
+    """MEASURED 2026-12-22, 13:55:36Z to 13:57:42Z: the hub lost its path to
+    the router and logged carrying_legs=0 on every check, while the home end
+    received about 45,000 packets a minute over the bond (#707)."""
+    hub.log_router_health(hub.router_health("r", None, reachable, config_error))
+    assert log_lines[-1] == (
+        f"router_health router=r reachable={int(reachable)} answering=0 "
+        f"carrying_legs=unknown config_error={int(config_error)}"
+    )
+
+
+def test_an_answered_poll_with_no_carrying_leg_says_zero(log_lines):
+    """The router said so itself, so this zero is a count."""
+    hub.log_router_health(hub.router_health("r", NO_LEGS_STATUS, True))
+    assert log_lines[-1] == (
+        "router_health router=r reachable=1 answering=1 carrying_legs=0 config_error=0"
+    )
 
 
 def test_a_router_name_cannot_inject_a_second_line(log_lines):
