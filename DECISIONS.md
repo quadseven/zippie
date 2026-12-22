@@ -1604,6 +1604,34 @@ the fix and do not describe the current code. This decision does not depend
 on them: it holds whatever the current ceiling is, because failover is the
 property being bought.
 
+### D40. The router keeps a relay phone's Wi-Fi awake, with a packet the relay never sees
+
+**2026-12-22 (#699).** A phone's Wi-Fi dozes between packets. From the travel
+router, echo packets to two relay phones came back in 3 to 5 ms or in 100 to
+900 ms; at one a second 9 to 72% took over 100 ms, at one every 50 ms 0 to 6%.
+So while the bond carries client traffic, `relay_wake.py` sends a local relay
+phone an echo request whenever nothing else has gone to it for about 50 ms.
+
+**Not a bond frame.** A relay forwards every datagram on its port over cellular
+without looking inside, so there is no frame it ignores, and a packet from a
+second router socket would move one relay app's return path to that socket. The
+phone's own network stack answers an echo request and the relay never sees it.
+
+**Not a lock in the phone app.** From API level 34 the platform turns the
+high-performance Wi-Fi lock into the low-latency one, which holds only with the
+screen on and the app in front. A phone relaying in a car has neither.
+
+**Not in the transport loop.** `transport.py` is shipped to the home end too, so
+changing it restarts the far end of the bond. The waker only reads what the
+transport already publishes, which is also why it cannot disturb a round-trip,
+loss or usage reading.
+
+**When it stops.** 30 s after the last client traffic, so a phone on battery is
+not kept awake for a bond nobody uses. `client_idle_for_s` cannot say when that
+is: the agent's delivery check pings through the tunnel every 5 s and the
+transport counts those as client data. The waker compares byte totals and takes
+the check's own bytes off.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.

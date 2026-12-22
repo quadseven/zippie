@@ -176,6 +176,14 @@ class PolicyConfig:
     # WireGuard's own empty keepalive is also slowed while idle. Real traffic
     # still leaves immediately and restores the active value on the next tick.
     idle_persistent_keepalive: int = 25
+    # KEEP A RELAY PHONE'S WI-FI AWAKE (#699). How long a relay phone on the
+    # local network may go without a packet before the router sends it a small
+    # one of its own, and how long after the last client traffic that stops, so
+    # a phone on battery is not kept awake for a bond nobody uses. Zero in
+    # either turns it off; anything else out of range is clamped. Read these
+    # through relay_wake.wake_settings, never directly.
+    relay_wake_interval_ms: int = 50
+    relay_wake_idle_after_s: float = 30.0
     failover_loss_pct: float = 15.0
     failover_rtt_ms: float = 400.0
     degraded_loss_pct: float = 5.0

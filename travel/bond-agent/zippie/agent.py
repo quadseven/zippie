@@ -42,7 +42,7 @@ from zippie.counters import (
 )
 from zippie.console import encode_json_body as encode_json_body
 from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
-from zippie.dynamic import RELAY_FILE, DynamicLegs, relay_bindings
+from zippie.dynamic import RELAY_FILE, DynamicLegs, is_private_v4, relay_bindings
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
     AgentConfig,
@@ -53,6 +53,7 @@ from zippie.models import (
     PolicyConfig,
 )
 from zippie.pairing import PairingRequests
+from zippie.relay_wake import RelayWaker, WakeLeg, wake_settings
 from zippie.route_tunnels import RouteTunnels
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, UsageStore
@@ -133,6 +134,11 @@ PACKET_PROVE_MIN_BYTES = 4096
 # bulk-sized frame without ever fragmenting.
 PACKET_PROVE_INTERVAL_S = 5.0
 PACKET_PROVE_BULK_PAYLOAD = 1184
+# The most one prover round can add to the transport's client byte count: a
+# small and a bulk ping, each out and back. Each is its payload (56 by default)
+# plus 28 bytes of IP and ICMP header, padded by WireGuard to a multiple of 16:
+# 84 to 96 and 1212 to 1216.
+PACKET_PROVE_ROUND_BYTES = 2 * (96 + 1216)
 # How long a resolved home address is trusted. The endpoint is dynamic DNS, so
 # it can move; five minutes bounds how long the bond dials a dead address while
 # keeping resolution far away from the per-packet path.
@@ -465,6 +471,10 @@ class BondAgent:
         self._transport = None
         self._transport_thread = None
         self._last_transport_probe_at = float("-inf")
+        # Keeps relay phones' Wi-Fi awake (#699). None in route mode and when
+        # the policy switches it off.
+        self._relay_waker: RelayWaker | None = None
+        self._prover_rounds = 0
         # The tunnel is created with this active value. Recording it here
         # avoids one `wg set` on every startup; transitions update it below.
         self._packet_keepalive_s = self.config.home.persistent_keepalive
@@ -3284,6 +3294,23 @@ class BondAgent:
             self.config.policy.transport_port,
         )
         threading.Thread(target=self._packet_prover, name="zippie-prover", daemon=True).start()
+        self._start_relay_waker()
+
+    def _start_relay_waker(self) -> None:
+        settings = wake_settings(self.config.policy)
+        if settings is None:
+            return
+        interval_s, idle_after_s = settings
+        self._relay_waker = RelayWaker(
+            self._transport,
+            interval_s=interval_s,
+            idle_after_s=idle_after_s,
+            check_rounds=lambda: self._prover_rounds,
+            check_round_bytes=PACKET_PROVE_ROUND_BYTES,
+        )
+        threading.Thread(
+            target=self._relay_waker.run, name="zippie-relay-wake", daemon=True
+        ).start()
 
     def _packet_prover(self) -> None:
         """Generate the bulk-delivery evidence the route gate demands.
@@ -3310,6 +3337,9 @@ class BondAgent:
                 continue
             if not Path(f"/sys/class/net/{PACKET_IFACE}").exists():
                 continue
+            # Counted BEFORE the pings leave, so their bytes are never on the
+            # transport's total without the round that explains them (#699).
+            self._prover_rounds += 1
             for size in (None, PACKET_PROVE_BULK_PAYLOAD):
                 try:
                     net.ping_rtt_ms(
@@ -3326,6 +3356,10 @@ class BondAgent:
         self._packet_wg_params = None
         self._packet_tunnel_route = None
         self._pinned_packet_endpoint = None
+        waker = getattr(self, "_relay_waker", None)
+        if waker is not None:
+            waker.stop()
+            self._relay_waker = None
         if getattr(self, "_transport", None) is None:
             return
         self._transport.close()
@@ -3841,6 +3875,32 @@ class BondAgent:
         # this pass instead of waiting a full tick to start proving itself.
         if self.config.policy.datapath is Datapath.PACKET:
             self._sync_idle_cadence()
+            self._sync_relay_waker()
+
+    def _sync_relay_waker(self) -> None:
+        """Tell the waker which transport links are phones on the local network.
+
+        EVERY RELAY LINK, INCLUDING ONE SHED FOR LATENCY. A sleeping phone is
+        slow because it sleeps, so waking only the legs that carry would hold a
+        shed phone at the very latency that keeps it out. A leg the tier gate
+        excludes, a standby, is not a transport link and is left to sleep.
+
+        Only a leg that really dials its relay: a malformed relay_endpoint falls
+        back to home (see _leg_remote), and home is not a phone.
+        """
+        waker = getattr(self, "_relay_waker", None)
+        if waker is None:
+            return
+        legs = []
+        for path in self.paths:
+            relay_host = (path.config.relay_endpoint or "").strip().rpartition(":")[0]
+            pid = self._transport_ids.get(path.name)
+            if not is_private_v4(relay_host) or pid not in self._transport_links:
+                continue
+            device = self._link_devices.get(pid)
+            if device and self._link_remotes[pid][0] == relay_host:
+                legs.append(WakeLeg(pid, path.name, relay_host, device))
+        waker.set_legs(legs)
 
     def console_token(self) -> str:
         """Shared secret for WRITES to the console.
