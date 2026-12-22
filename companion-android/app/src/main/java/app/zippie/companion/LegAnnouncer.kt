@@ -163,13 +163,15 @@ class LegAnnouncer(
 
     /**
      * An explicit goodbye, so a phone that stops relaying on purpose does not
-     * linger for a whole lease.
+     * linger for a whole lease. [legReport] is sent by a phone that is held: it
+     * is not a leg, and this is the only way it can tell the router why.
      */
-    fun withdraw(config: Config, reason: String? = null): Outcome {
+    fun withdraw(config: Config, reason: String? = null, legReport: LegReport? = null): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         val body = JSONObject().put("name", config.name)
         // Sent only when there is one, so a plain goodbye is byte-for-byte what it was.
         if (reason != null) body.put("reason", reason)
+        if (legReport != null) body.put("leg_report", legReport.toJson())
         return send(WITHDRAW_PATH, body, config)
     }
 
@@ -309,9 +311,15 @@ class LegAnnouncer(
                     announced = true
                     report(announce(current, address(), legReport()))
                 } else {
-                    if (announced) {
+                    // HELD IS NOT SILENT. The withdraw goes out on every pass
+                    // with the phone's own reason, so the router can say why
+                    // there is no leg. It never adds one. With no report to
+                    // give, one goodbye is enough. Not after stop(): a relay
+                    // that is stopped or opted out has nothing to explain.
+                    val why = legReport()
+                    if (running && (announced || why != null)) {
                         announced = false
-                        withdraw(current)
+                        withdraw(current, legReport = why)
                     }
                     report(Outcome.Held(closed))
                 }

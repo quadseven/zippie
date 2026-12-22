@@ -21,5 +21,23 @@
     {"name": "extra field", "report": {"v": 1, "state": "carrying", "ssid": "x"}},
     {"name": "state is not text", "report": {"v": 1, "state": 3}},
     {"name": "bool version", "report": {"v": true, "state": "carrying"}}
+  ],
+  "withdraw": [
+    {
+      "name": "held before cellular ever bound",
+      "body": {"name": "phone", "leg_report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}},
+      "published": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}
+    },
+    {
+      "name": "held after cellular was lost",
+      "body": {"name": "phone", "leg_report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_lost"}},
+      "published": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_lost"}
+    },
+    {"name": "bare goodbye from an older phone", "body": {"name": "phone"}, "published": null},
+    {
+      "name": "unusable report",
+      "body": {"name": "phone", "leg_report": {"v": 1, "state": "on fire"}},
+      "published": null
+    }
   ]
 }

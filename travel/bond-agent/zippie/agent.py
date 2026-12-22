@@ -3089,8 +3089,14 @@ class BondAgent:
                 )
                 for p in self.paths
             )
+            names = {p.name for p in self.paths}
             fields: dict[str, Any] = {
                 "mode": self.config.policy.mode.value,
+                "withdrawn_legs": tuple(
+                    item
+                    for item in sorted(self.dynamic.withdrawn_reports().items())
+                    if item[0] not in names
+                ),
                 "datapath": self.config.policy.datapath.value,
                 "transport_stats": stats,
                 "economy": self._economy_facts(stats),

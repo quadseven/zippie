@@ -144,3 +144,86 @@ def test_a_held_bond_stays_bypassed_whatever_the_relay_says():
         "paths": [_leg(leg_report=report)],
     }
     assert hub.bond_legs(status)[0]["relay_state"] == "bypassed"
+
+
+# ------------------------------------------------ a phone that is held (#603)
+WITHDRAWN = [
+    pytest.param(c["published"], id=c["name"])
+    for c in FIXTURES["withdraw"]
+    if c["published"] is not None
+]
+HELD = {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}
+
+
+def _hub(status, **config):
+    registry = hub.Registry([{"name": "r", **config}])
+    registry.note_router("r", status)
+    return registry
+
+
+def _phone(registry):
+    (node,) = registry.snapshot()
+    return next((p for p in node["legs"] if p["name"] == "phone"), None)
+
+
+def _held(report, age_s=4.0, name="phone"):
+    return [{"name": name, "leg_report": {**report, "age_s": age_s}}]
+
+
+@pytest.mark.parametrize("published", WITHDRAWN)
+@pytest.mark.parametrize("declared", [[], ["phone"]], ids=["undeclared", "declared"])
+def test_a_phone_that_only_ever_withdrew_shows_its_reason(published, declared):
+    status = {
+        "paths": [],
+        "declared_relays": declared,
+        "withdrawn_legs": _held(published),
+    }
+    leg = _phone(_hub(status))
+    assert leg["relay_state"] == "cellular_not_ready"
+    assert leg["leg_report"] == {**published, "age_s": 4.0}
+    # Explained, and still down: it is no part of the bond.
+    assert leg["missing"] is True and leg["state"] == "down"
+    assert leg["in_bond"] is False and leg["effective_weight"] == 0
+    assert not leg.get("last_error")
+
+
+def test_a_held_phone_is_not_counted_as_a_leg():
+    status = {"paths": [], "withdrawn_legs": _held(HELD)}
+    assert hub.bond_legs(status) == []
+    assert hub.router_health("r", status, True)["carrying_legs"] == 0
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        None,
+        "phone",
+        [None, 3],
+        _held({"v": 1, "state": "on fire"}),
+        _held(HELD, age_s=hub.LEG_REPORT_FRESH_S + 1),
+        _held({"v": 1, "state": "carrying"}),
+        _held(HELD, name="other"),
+    ],
+)
+def test_silent_stays_for_a_declared_phone_with_no_usable_report(rows):
+    status = {"paths": [], "declared_relays": ["phone"], "withdrawn_legs": rows}
+    assert _phone(_hub(status))["relay_state"] == "silent"
+
+
+def test_a_phone_seen_before_is_explained_while_it_is_held():
+    registry = _hub({"paths": [_leg(label="Phone", relay_endpoint="192.0.2.8:51999")]})
+    registry.note_router("r", {"paths": [], "withdrawn_legs": _held(HELD)})
+    leg = _phone(registry)
+    assert (leg["label"], leg["relay_state"]) == ("Phone", "cellular_not_ready")
+    assert leg["lastSeen"] is not None
+
+    # The report lapses on the router: the row goes back to plain absence.
+    registry.note_router("r", {"paths": []})
+    leg = _phone(registry)
+    assert "leg_report" not in leg and leg["last_error"] == "absent from report"
+
+
+def test_an_unreachable_router_vouches_for_no_held_phone():
+    registry = _hub({"paths": [], "withdrawn_legs": _held(HELD)})
+    registry.note_router("r", None)
+    assert "leg_report" not in _phone(registry)

@@ -153,4 +153,105 @@ class LegReportTest {
         assertTrue(outcome is LegAnnouncer.Outcome.Announced)
         assertNull(http.sent!!.optJSONObject("leg_report"))
     }
+
+    // ---- held: no bound cellular, so no announce (zippie#603) -------------
+
+    /** Every request, in order: its path and its body. */
+    private class Wire : ConsolePost {
+        private val requests = mutableListOf<Pair<String, JSONObject>>()
+        override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
+            val path = if (url.endsWith(LegAnnouncer.WITHDRAW_PATH)) "withdraw" else "announce"
+            synchronized(requests) { requests.add(path to JSONObject(body)) }
+            return ConsoleReply(200, """{"lease_s":45}""")
+        }
+        fun all(): List<Pair<String, JSONObject>> = synchronized(requests) { requests.toList() }
+    }
+
+    private fun waitUntil(what: String, condition: () -> Boolean) {
+        for (i in 0 until 250) {
+            if (condition()) return
+            Thread.sleep(20)
+        }
+        throw AssertionError("timed out waiting for: $what")
+    }
+
+    private val phone = LegAnnouncer.Config("192.0.2.7:8787", "tok", "phone", "Phone", 51999)
+
+    @Test
+    fun `a held phone says why on every pass and never announces`() {
+        val cases = fixtures.getJSONArray("withdraw")
+        var checked = 0
+        for (i in 0 until cases.length()) {
+            val case = cases.getJSONObject(i)
+            if (case.isNull("published")) continue
+            val published = case.getJSONObject("published")
+            val wire = Wire()
+            val announcer = LegAnnouncer(wire, renewIntervalMs = 20)
+            announcer.start(
+                phone,
+                address = { "192.0.2.151" },
+                gate = LegAnnouncer.Gate { "cellular not bound" },
+                legReport = { LegReport(published.getString("state"), published.getString("reason")) },
+            ) {}
+            waitUntil("three held passes") { wire.all().size >= 3 }
+            announcer.stop()
+            for ((path, body) in wire.all()) {
+                assertEquals("a held phone must not become a leg", "withdraw", path)
+                assertEquals(
+                    "fixture ${case.getString("name")}",
+                    normalise(case.getJSONObject("body").toString()),
+                    normalise(body.toString()),
+                )
+            }
+            checked++
+        }
+        assertEquals("the shared withdraw fixtures were not read", 2, checked)
+    }
+
+    /** Stopping, and opting out, end the relay: no report may follow either. */
+    @Test
+    fun `a held phone that is stopped sends nothing more`() {
+        val wire = Wire()
+        val announcer = LegAnnouncer(wire, renewIntervalMs = 20)
+        announcer.start(
+            phone,
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { "cellular not bound" },
+            legReport = { LegReport("cellular_not_ready", "cellular_unusable") },
+        ) {}
+        waitUntil("a held pass") { wire.all().isNotEmpty() }
+        announcer.stop(reason = LegAnnouncer.WITHDRAW_OFF_BY_CHOICE)
+        Thread.sleep(100)
+        val sent = wire.all().size
+        Thread.sleep(200)
+        assertEquals("a stopped relay went on reporting", sent, wire.all().size)
+    }
+
+    @Test
+    fun `the report moves from the announce to the withdraw and back with the gate`() {
+        val bound = java.util.concurrent.atomic.AtomicBoolean(true)
+        val wire = Wire()
+        val announcer = LegAnnouncer(wire, renewIntervalMs = 60_000)
+        announcer.start(
+            phone,
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { if (bound.get()) null else "cellular lost" },
+            legReport = {
+                if (bound.get()) LegReport("ready_idle") else LegReport("cellular_not_ready", "cellular_lost")
+            },
+        ) {}
+        waitUntil("the first announce") { wire.all().size == 1 }
+        bound.set(false)
+        announcer.wake()
+        waitUntil("the withdraw") { wire.all().size == 2 }
+        bound.set(true)
+        announcer.wake()
+        waitUntil("the second announce") { wire.all().size == 3 }
+        val seen = wire.all().map { (path, body) -> path to body.getJSONObject("leg_report").getString("state") }
+        announcer.stop()
+        assertEquals(
+            listOf("announce" to "ready_idle", "withdraw" to "cellular_not_ready", "announce" to "ready_idle"),
+            seen,
+        )
+    }
 }

@@ -345,6 +345,27 @@ render([node('travel-router', { degraded: true, legs: [starlink, { ...fiSilent, 
 await settle();
 check('the headline names the relay\'s reason instead of silence',
       byId.headline.textContent, 'Phone B cellular not ready');
+// A HELD PHONE (#603) is not a leg: the row is there because the hub knows the
+// phone, and it says what the phone said on its withdraw.
+const heldLeg = (published) => ({ name: 'phone', missing: true, state: 'down', in_bond: false,
+  effective_weight: 0, lastSeen: null, last_error: null, leg_report: { ...published, age_s: 4 } });
+for (const { name, published } of reportFixtures.withdraw.filter((c) => c.published)) {
+  const row = legRow(heldLeg(published));
+  check(`withdraw fixture ${name}: the row says why the phone is absent`,
+        [row.querySelector('.word').textContent, row.querySelector('.relay-report')?.textContent,
+         !!row.querySelector('.bad')],
+        ['cellular not ready', `Relay reports: cellular not ready (${published.reason.replaceAll('_', ' ')}) · 4 s ago`, false]);
+}
+const absent = legRow({ ...heldLeg({}), leg_report: undefined });
+check('an absent phone with no report still reads DOWN',
+      [absent.querySelector('.word').textContent, absent.querySelector('.bad').textContent],
+      ['DOWN', 'awaiting first report']);
+const lapsed = legRow({ ...heldLeg({ v: 1, state: 'cellular_not_ready' }),
+  leg_report: { v: 1, state: 'cellular_not_ready', age_s: 300 }, last_error: 'absent from report' });
+check('a stale report on an absent phone is shown and does not replace DOWN',
+      [lapsed.querySelector('.word').textContent, lapsed.querySelector('.relay-report')?.textContent],
+      ['DOWN', 'Relay reports: cellular not ready · 5 min ago']);
+check('a held phone is drawn as down', legClass(heldLeg({ v: 1, state: 'cellular_not_ready' })), 'down');
 check('a leg held out for latency reads as standby, not a failure',
       legRow({ name: 'p', state: 'up', in_bond: false, effective_weight: 24, shed_for_latency: true, rtt_ms: 337,
         relay_endpoint: '192.0.2.8:51999', rx_bytes: 5 }).querySelector('.word').textContent,

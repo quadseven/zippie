@@ -38,6 +38,10 @@ from dataclasses import dataclass
 # has genuinely gone rather than one that missed a tick behind a bad radio.
 DEFAULT_LEASE_S = 45.0
 
+# Phones that are held (no bound cellular) report on a withdraw and hold no
+# lease, so nothing else bounds how many names this can remember.
+MAX_WITHDRAWN_REPORTS = 64
+
 # Deliberately strict. This name becomes a path name, a metric tag, and a
 # dict key, and it arrives over the network.
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$")
@@ -269,6 +273,9 @@ class DynamicLegs:
         self._clock = clock
         self._waiting: dict[str, float] = {}
         self._retry_after: dict[str, float] = {}
+        # name -> (report, arrival) from a withdraw. Words about a phone that is
+        # NOT a leg: nothing that builds a path, a link or a route reads this.
+        self._withdrawn_reports: dict[str, tuple[dict, float]] = {}
 
     def announce(
         self,
@@ -326,6 +333,7 @@ class DynamicLegs:
         )
         with self._lock:
             self._legs[name] = leg
+            self._withdrawn_reports.pop(name, None)
         return leg
 
     def require_rejoin(self, answered: set[str], *, paused: bool) -> list[str]:
@@ -351,12 +359,38 @@ class DynamicLegs:
                 self._retry_after[name] = now + 300
             return retry
 
-    def withdraw(self, name: str) -> bool:
+    def withdraw(self, name: str, *, leg_report: object = None) -> bool:
         """An explicit goodbye, so a phone that stops relaying on purpose does
-        not linger for a whole lease."""
+        not linger for a whole lease.
+
+        `leg_report` is why, from a phone that is held and so does not announce
+        (#603). It is kept for one lease for display only; the leg goes either
+        way, and a report that is not in the vocabulary is dropped.
+        """
+        report = _leg_report(leg_report) if is_leg_name(name) else None
         with self._lock:
             self._waiting.pop(name, None)
+            if report is not None:
+                # Re-inserted, so the oldest arrival is always first out.
+                self._withdrawn_reports.pop(name, None)
+                while len(self._withdrawn_reports) >= MAX_WITHDRAWN_REPORTS:
+                    del self._withdrawn_reports[next(iter(self._withdrawn_reports))]
+                self._withdrawn_reports[name] = (report, self._clock())
             return self._legs.pop(name, None) is not None
+
+    def withdrawn_reports(self) -> dict[str, dict]:
+        """Each held phone's latest report with its age, for one lease after it came."""
+        with self._lock:
+            now = self._clock()
+            self._withdrawn_reports = {
+                name: (report, at)
+                for name, (report, at) in self._withdrawn_reports.items()
+                if now - at < DEFAULT_LEASE_S
+            }
+            return {
+                name: {**report, "age_s": round(max(0.0, now - at), 1)}
+                for name, (report, at) in self._withdrawn_reports.items()
+            }
 
     def live(self) -> list[DynamicLeg]:
         """Unexpired legs. Expiry happens HERE rather than on a timer, so there

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Relay leg report",
-  "description": "Sent by every phone relay inside its leg announce, under the key leg_report. Labels only: no free text, address, network name or configuration. Defined once here; the router, the hub and both apps test against fixtures.json.",
+  "description": "Sent by every phone relay inside its leg announce, under the key leg_report. A phone that is held, because its cellular is not bound, sends the same object on its withdraw instead, and is not a leg. Labels only: no free text, address, network name or configuration. Defined once here; the router, the hub and both apps test against fixtures.json.",
   "version": 1,
   "type": "object",
   "required": ["v", "state"],

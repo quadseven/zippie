@@ -431,6 +431,18 @@ function updateNodeRow(li, node) {
   detail.replaceChildren(...(node.legs || []).map(legRow));
 }
 
+/** The relay's own state, reason and age, as a line under its row. */
+function appendReport(row, leg) {
+  const report = legReport(leg);
+  if (!report) return;
+  const note = document.createElement('p');
+  note.className = 'note relay-report';
+  const reason = typeof report.reason === 'string'
+    ? ` (${report.reason.replaceAll('_', ' ')})` : '';
+  note.textContent = `Relay reports: ${REPORT_WORDS[report.state]}${reason} · ${duration(report.age_s)} ago`;
+  row.append(note);
+}
+
 function legRow(leg) {
   const row = document.createElement('div');
   row.className = 'leg';
@@ -438,13 +450,19 @@ function legRow(leg) {
   row.innerHTML = `<span class="name"></span><span class="word"></span><span class="age"></span>`;
   row.querySelector('.name').textContent = leg.label || leg.name;
   if (leg.missing) {
-    row.querySelector('.word').textContent = 'DOWN';
+    // A HELD PHONE SAYS WHY IT IS ABSENT. With no bound cellular it does not
+    // announce, so there is no leg, but its withdraw carries its own reason.
+    const why = reportedFault(leg);
+    row.querySelector('.word').textContent = why || 'DOWN';
     row.querySelector('.age').textContent = lastSeen(leg.lastSeen);
-    const note = document.createElement('p');
-    note.className = 'note bad';
-    note.textContent = leg.last_error
-      || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
-    row.append(note);
+    if (!why) {
+      const note = document.createElement('p');
+      note.className = 'note bad';
+      note.textContent = leg.last_error
+        || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
+      row.append(note);
+    }
+    appendReport(row, leg);
     return row;
   }
   // A LEG WITH NOTHING AT ITS ADDRESS IS NOT "UP". A companion leg whose
@@ -495,15 +513,7 @@ function legRow(leg) {
     n.textContent = leg.last_error;
     row.append(n);
   }
-  const report = legReport(leg);
-  if (report) {
-    const note = document.createElement('p');
-    note.className = 'note relay-report';
-    const reason = typeof report.reason === 'string'
-      ? ` (${report.reason.replaceAll('_', ' ')})` : '';
-    note.textContent = `Relay reports: ${REPORT_WORDS[report.state]}${reason} · ${duration(report.age_s)} ago`;
-    row.append(note);
-  }
+  appendReport(row, leg);
   const stats = leg.relay_stats;
   if (stats && typeof stats.listener === 'string' && Number.isSafeInteger(stats.from_router)) {
     const note = document.createElement('p');

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from zippie import telemetry
-from zippie.dynamic import DynamicLegs
+from zippie.dynamic import DEFAULT_LEASE_S, MAX_WITHDRAWN_REPORTS, DynamicLegs
 from tests.test_console_seam import PHONE_HOST, _agent, _call
 
 FIXTURES = json.loads(
@@ -24,6 +24,8 @@ FIXTURES = json.loads(
 )
 VALID = [(c["name"], c["report"]) for c in FIXTURES["valid"]]
 INVALID = [(c["name"], c["report"]) for c in FIXTURES["invalid"]]
+WITHDRAW = [pytest.param(c["body"], c["published"], id=c["name"]) for c in FIXTURES["withdraw"]]
+HELD = {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}
 
 
 @pytest.fixture
@@ -116,6 +118,105 @@ def test_the_report_age_counts_from_its_own_receipt():
     now[0] += 42.4
     snap = legs.report_snapshot("phone", f"{PHONE_HOST}:51999")
     assert snap == {"v": 1, "state": "carrying", "age_s": 42.4}
+
+
+# ------------------------------------------------ a phone that is held (#603)
+# It cannot carry, so it does not announce. It withdraws on every pass instead,
+# and the withdraw says why. That must be visible and must never make it a leg.
+def _withdraw(base, agent, body):
+    return _call(base, "POST", "/api/legs/withdraw", body, token=agent.console_token())
+
+
+def _published(agent):
+    return {w["name"]: w["leg_report"] for w in agent.status_dict()["withdrawn_legs"]}
+
+
+@pytest.mark.parametrize("body,published", WITHDRAW)
+def test_a_phone_that_never_announced_is_explained_and_is_not_a_leg(served, body, published):
+    agent, base = served
+    before = [p.name for p in agent.paths]
+    status, answer = _withdraw(base, agent, body)
+    assert (status, answer) == (200, {"leg": "phone", "withdrawn": False})
+
+    agent.reconcile_dynamic_legs()
+    seen = _published(agent)
+    if published is None:
+        assert seen == {}
+    else:
+        assert seen["phone"].pop("age_s") >= 0
+        assert seen == {"phone": published}
+    # No lease, no path, and so nothing a route or a link could be built from.
+    assert [p.name for p in agent.paths] == before
+    assert agent.dynamic.live() == [] and agent.dynamic.remaining("phone") is None
+    assert "phone" not in agent._transport_ids
+
+
+def test_a_report_on_a_withdraw_never_keeps_the_leg(served):
+    agent, base = served
+    _announce(base, agent)
+    status, answer = _withdraw(base, agent, {"name": "phone", "leg_report": HELD})
+    assert (status, answer["withdrawn"]) == (200, True)
+    assert agent.dynamic.live() == []
+    agent.reconcile_dynamic_legs()
+    assert all(p.name != "phone" for p in agent.paths)
+    assert _published(agent)["phone"]["state"] == "cellular_not_ready"
+
+
+def test_announcing_again_clears_the_held_report(served):
+    agent, base = served
+    _withdraw(base, agent, {"name": "phone", "leg_report": HELD})
+    assert "phone" in _published(agent)
+    _announce(base, agent)
+    assert _published(agent) == {}
+    assert "leg_report" not in _row(agent)
+
+
+def test_a_path_the_router_already_has_is_not_listed_as_withdrawn(served):
+    agent, base = served
+    static = agent.paths[0].name
+    _withdraw(base, agent, {"name": static, "leg_report": HELD})
+    assert _published(agent) == {}
+    assert agent.paths[0].name == static
+
+
+def test_a_held_report_lasts_one_lease_from_its_own_arrival():
+    now = [0.0]
+    legs = DynamicLegs(clock=lambda: now[0])
+    assert legs.withdraw("phone", leg_report=HELD) is False
+    now[0] = 30.0
+    later = {**HELD, "reason": "cellular_lost"}
+    legs.withdraw("phone", leg_report=later)
+    now[0] = 30.0 + DEFAULT_LEASE_S - 1
+    assert legs.withdrawn_reports() == {"phone": {**later, "age_s": DEFAULT_LEASE_S - 1}}
+    now[0] += 1
+    assert legs.withdrawn_reports() == {}
+
+
+def test_held_reports_are_capped_and_need_a_leg_name():
+    legs = DynamicLegs(clock=lambda: 0.0)
+    for i in range(MAX_WITHDRAWN_REPORTS + 1):
+        legs.withdraw(f"phone-{i}", leg_report=HELD)
+    legs.withdraw("Not A Leg Name", leg_report=HELD)
+    kept = legs.withdrawn_reports()
+    assert len(kept) == MAX_WITHDRAWN_REPORTS
+    assert "phone-0" not in kept and f"phone-{MAX_WITHDRAWN_REPORTS}" in kept
+
+
+def test_a_held_phone_is_logged_once_not_every_pass(served, caplog):
+    agent, base = served
+    with caplog.at_level("INFO"):
+        for _ in range(3):
+            _withdraw(base, agent, {"name": "phone", "leg_report": HELD})
+    lines = [r for r in caplog.records if "leg withdrawn" in r.getMessage()]
+    assert len(lines) == 1
+    assert "cellular_not_ready" in lines[0].getMessage()
+
+
+def test_telemetry_counts_a_held_phone_too():
+    held = [{"name": "phone", "leg_report": {**HELD, "age_s": 1.0}}]
+    samples = telemetry._samples({"mode": "aggregate", "paths": [], "withdrawn_legs": held})
+    tags = ["mode:aggregate", "relay_state:cellular_not_ready", "relay_reason:cellular_unusable"]
+    assert ("relay_legs", 1, tags) in samples
 
 
 def test_telemetry_counts_legs_by_state_and_reason():

@@ -154,6 +154,7 @@
       "link_rx_bytes": 1000
     }
   ],
+  "withdrawn_legs": [],
   "legs_carrying": 2,
   "legs_in_bond": 2,
   "legs_total": 2,

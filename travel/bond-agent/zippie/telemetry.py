@@ -713,7 +713,9 @@ def _samples(status: dict, deltas: _Deltas | None = None) -> list[tuple[str, flo
         )
     )
     out.append(("agent_up", 1, bond))
-    out.extend(_leg_report_samples(paths, bond))
+    # A held phone has no path, and is the case most worth an alarm.
+    held = status.get("withdrawn_legs")
+    out.extend(_leg_report_samples(paths + (held if isinstance(held, list) else []), bond))
     out.append(("uptime_s", status.get("uptime_s", 0), bond))
     # 0 here means address-loss withdrawal is degraded to probe speed. A
     # monitor that dies silently would otherwise be invisible until the next

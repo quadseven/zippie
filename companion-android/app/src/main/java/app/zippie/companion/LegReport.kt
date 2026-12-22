@@ -4,7 +4,8 @@ import org.json.JSONObject
 
 /**
  * What this relay says about its own leg, sent inside the announce it already
- * renews every 15 seconds (the relay heartbeat).
+ * renews every 15 seconds (the relay heartbeat). While cellular is not bound the
+ * phone does not announce (zippie#603), and sends it on a withdraw instead.
  *
  * THE PHONE KNOWS WHY. On 2026-12-20 this phone's leg read as plain silence on
  * the hub for hours while the phone knew its cellular uplink was not ready and
