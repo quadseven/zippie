@@ -130,17 +130,24 @@ class RelayService : Service() {
     private val downDroppedNoSocket = AtomicLong()
     private val downDroppedSendError = AtomicLong()
 
-    private val dropNoteLimiter = DropNoteRateLimiter(
-        renoteMs = RENOTE_MS,
-        onErrorCounted = { errors.incrementAndGet() },
-        onRecordLastError = { lastError = it },
-        onEmit = { message ->
-            Log.w(TAG, message)
-            publish()
-        },
-    )
+    /** What has failed and whether it still does, one record per operation. */
+    private val faults = RelayFaults()
 
-    @Volatile private var lastError: String? = null
+    /** One limiter per source. With one between them, two operations failing at
+     *  the same time would each look like a new message to the other, and both
+     *  would log and publish on every datagram. */
+    private val dropNoteLimiters = FaultSource.entries.map { source ->
+        DropNoteRateLimiter(
+            renoteMs = RENOTE_MS,
+            onErrorCounted = { errors.incrementAndGet() },
+            onRecordLastError = { faults.failed(source, it) },
+            onEmit = { message ->
+                Log.w(TAG, message)
+                publish()
+            },
+        )
+    }
+
     @Volatile private var budgetExhausted: String? = null
     @Volatile private var cellularReady = false
     @Volatile private var carrier: CarrierInfo? = null
@@ -327,10 +334,10 @@ class RelayService : Service() {
             publish()
             return
         }
-        // stablePrefs, not prefs: the leg NAME is identity and must be the same
-        // string whether or not the phone is unlocked. Reading it from
-        // lock-state-dependent storage renamed the phone on a locked boot.
-        val name = LegName.resolve(RelayConfiguration.stablePrefs(this), Build.MODEL)
+        // LegNameStore, which the screens read too: the leg NAME is identity and
+        // must be the same string whether or not the phone is unlocked. Reading
+        // it from lock-state-dependent storage renamed the phone on a locked boot.
+        val name = LegNameStore.resolve(this, Build.MODEL)
         legName = name
         val announceConfig = config.announceConfig(name, LegLabel.forDevice(Build.MODEL, carrier))
         if (announceConfig == null) {
@@ -467,7 +474,7 @@ class RelayService : Service() {
     private fun watchWifiForLegPin() {
         val cm = getSystemService(ConnectivityManager::class.java)
         if (cm == null) {
-            note("no ConnectivityManager; the leg socket cannot be pinned to wifi")
+            note("no ConnectivityManager; the leg socket cannot be pinned to wifi", FaultSource.LEG_PIN)
             return
         }
         connectivity = cm
@@ -513,7 +520,7 @@ class RelayService : Service() {
             cm.registerNetworkCallback(request, callback, Handler(handlerThread.looper))
         } catch (e: SecurityException) {
             wifiPinCallback = null
-            note("cannot observe wifi to pin the leg socket: ${e.message}")
+            note("cannot observe wifi to pin the leg socket: ${e.message}", FaultSource.LEG_PIN)
         }
     }
 
@@ -524,6 +531,7 @@ class RelayService : Service() {
             network.bindSocket(socket)
             pinnedNetwork = network
             legPinned = true
+            faults.cleared(FaultSource.LEG_PIN)
             BootLog.record(this, "leg", "leg socket pinned to wifi; replies leave on wlan")
         } catch (e: Exception) {
             // NOT fatal. On a phone whose wifi IS the default network an unpinned
@@ -532,7 +540,7 @@ class RelayService : Service() {
             // beats refusing to relay.
             pinnedNetwork = null
             legPinned = false
-            note("could not pin the leg socket to wifi: ${e.message}")
+            note("could not pin the leg socket to wifi: ${e.message}", FaultSource.LEG_PIN)
         }
         publish()
     }
@@ -690,7 +698,7 @@ class RelayService : Service() {
                 override fun onStalled(waitedMs: Long) {
                     val message = "cellular not bound after ${waitedMs / 1000}s; " +
                         "requesting the cellular network again"
-                    lastError = message
+                    faults.failed(FaultSource.CELLULAR, message)
                     errors.incrementAndGet()
                     Log.w(TAG, message)
                     reRequestCellular(waitedMs)
@@ -703,7 +711,12 @@ class RelayService : Service() {
         homeAddress = resolvedHome
         cellularGate.set(socket)
         cellularReady = true
-        lastError = null
+        // The bind ends the cellular faults and only those: the sends and
+        // receives that failed used a socket that is gone. A fault towards the
+        // router is not cellular's to clear.
+        faults.cleared(FaultSource.CELLULAR)
+        faults.cleared(FaultSource.CELL_SEND)
+        faults.cleared(FaultSource.CELL_RECEIVE)
         // THE TRANSITION, not the per-packet drop. `dropped upstream:
         // cellular not ready` sits inside the pump loop, and recording
         // there would write thousands of lines a second to flash. This is
@@ -730,7 +743,7 @@ class RelayService : Service() {
         cellularGate.set(null)
         homeAddress = null
         cellularReady = false
-        lastError = "cellular bind failed: ${error.message}"
+        faults.failed(FaultSource.CELLULAR, "cellular bind failed: ${error.message}")
         errors.incrementAndGet()
         Log.w(TAG, "cellular bind failed; retrying in ${nextRetryDelayMs}ms", error)
         announcer.wake()
@@ -743,7 +756,7 @@ class RelayService : Service() {
         cellularGate.set(null)
         homeAddress = null
         cellularReady = false
-        lastError = "cellular lost; the relay is not carrying"
+        faults.failed(FaultSource.CELLULAR, "cellular lost; the relay is not carrying")
         BootLog.record(
             this,
             "cellular",
@@ -766,9 +779,10 @@ class RelayService : Service() {
             try {
                 lan.receive(rxPacket)
             } catch (e: Exception) {
-                if (running) noteRateLimited("upstream receive: ${e.message}")
+                if (running) noteRateLimited("upstream receive: ${e.message}", FaultSource.LAN_RECEIVE)
                 continue
             }
+            faults.worked(FaultSource.LAN_RECEIVE)
             if (!guard.accept(rxPacket.address, rxPacket.port)) continue
 
             // THE ONE PLACE INBOUND EVIDENCE IS RECORDED, and BEFORE the
@@ -794,20 +808,21 @@ class RelayService : Service() {
                 // Dropped rather than queued. A relay that buffers while its
                 // uplink is down delivers a burst of stale packets when it
                 // recovers, which is worse for a reordering transport than loss.
-                noteRateLimited("dropped upstream: cellular not ready")
+                noteRateLimited("dropped upstream: cellular not ready", FaultSource.CELL_SEND)
                 continue
             }
             try {
                 txPacket.setData(buffer, 0, rxPacket.length)
                 txPacket.socketAddress = home
                 cell.send(txPacket)
+                faults.worked(FaultSource.CELL_SEND)
                 upDatagrams.incrementAndGet()
                 upBytes.addAndGet(rxPacket.length.toLong())
                 // BOTH directions count against the cap. The carrier bills for
                 // the download too, and on a phone that is the larger half.
                 ledger.record(rxPacket.length.toLong())
             } catch (e: Exception) {
-                noteRateLimited("up: ${e.message}")
+                noteRateLimited("up: ${e.message}", FaultSource.CELL_SEND)
             }
         }
     }
@@ -824,9 +839,12 @@ class RelayService : Service() {
             } catch (e: Exception) {
                 // Expected when the socket is swapped out under us; the next
                 // iteration picks up the replacement.
-                if (running && cellSocket === cell) noteRateLimited("downstream receive: ${e.message}")
+                if (running && cellSocket === cell) {
+                    noteRateLimited("downstream receive: ${e.message}", FaultSource.CELL_RECEIVE)
+                }
                 continue
             }
+            faults.worked(FaultSource.CELL_RECEIVE)
             // THE TWO SILENT DROPS (#186).
             //
             // These were bare `?: continue`. No counter, no note, nothing - so a
@@ -842,25 +860,26 @@ class RelayService : Service() {
             val peer = guard.peer
             if (peer == null) {
                 downDroppedNoPeer.incrementAndGet()
-                noteRateLimited("down dropped: no router peer learned yet")
+                noteRateLimited("down dropped: no router peer learned yet", FaultSource.LAN_SEND)
                 continue
             }
             val lan = lanSocket
             if (lan == null) {
                 downDroppedNoSocket.incrementAndGet()
-                noteRateLimited("down dropped: LAN socket is gone")
+                noteRateLimited("down dropped: LAN socket is gone", FaultSource.LAN_SEND)
                 continue
             }
             try {
                 txPacket.setData(buffer, 0, rxPacket.length)
                 txPacket.socketAddress = peer
                 lan.send(txPacket)
+                faults.worked(FaultSource.LAN_SEND)
                 downDatagrams.incrementAndGet()
                 downBytes.addAndGet(rxPacket.length.toLong())
                 ledger.record(rxPacket.length.toLong())
             } catch (e: Exception) {
                 downDroppedSendError.incrementAndGet()
-                noteRateLimited("down: ${e.message}")
+                noteRateLimited("down: ${e.message}", FaultSource.LAN_SEND)
             }
         }
     }
@@ -917,9 +936,9 @@ class RelayService : Service() {
         }
     }
 
-    private fun note(message: String) {
+    private fun note(message: String, source: FaultSource) {
         errors.incrementAndGet()
-        lastError = message
+        faults.failed(source, message)
         Log.w(TAG, message)
         publish()
     }
@@ -930,14 +949,14 @@ class RelayService : Service() {
      * Packet-loop errors can fire thousands of times a second during a cellular
      * outage or socket fault, so an unconditional note() would bury the signal
      * in logs and status publishes. This counts every error while emitting at
-     * most one Log.w + publish() per RENOTE_MS.
+     * most one Log.w + publish() per RENOTE_MS for a repeated message.
      */
-    private fun noteRateLimited(message: String) {
-        dropNoteLimiter.record(message)
+    private fun noteRateLimited(message: String, source: FaultSource) {
+        dropNoteLimiters[source.ordinal].record(message)
     }
 
     private fun fail(message: String) {
-        lastError = message
+        faults.failed(FaultSource.RELAY, message)
         Log.e(TAG, message)
         publish()
     }
@@ -971,6 +990,7 @@ class RelayService : Service() {
 
     private fun snapshot(): RelayStats {
         val ledgerReady = ::ledger.isInitialized
+        val seenFaults = faults.snapshot()
         return RelayStats(
             listening = lanSocket != null,
             cellularReady = cellularReady,
@@ -985,7 +1005,8 @@ class RelayService : Service() {
             downDroppedNoSocket = downDroppedNoSocket.get(),
             downDroppedSendError = downDroppedSendError.get(),
             budgetExhausted = budgetExhausted,
-            lastError = lastError,
+            lastError = RelayFaults.current(seenFaults),
+            faults = seenFaults,
             dayUsedBytes = if (ledgerReady) ledger.dayUsed else 0,
             monthUsedBytes = if (ledgerReady) ledger.monthUsed else 0,
             budget = if (ledgerReady) ledger.budget else DataBudget.unlimited,
@@ -1194,8 +1215,7 @@ class RelayService : Service() {
 
 /**
  * Rate-limits repeating packet-loop error notifications (`Log.w` + `publish`)
- * to at most once per [renoteMs] while still counting every error and updating
- * `lastError`.
+ * to at most once per [renoteMs] while still counting and recording every error.
  */
 internal class DropNoteRateLimiter(
     private val renoteMs: Long = DEFAULT_RENOTE_MS,

@@ -223,9 +223,7 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
             // READ, never minted here. The relay service mints the name when it
             // first announces; showing a name the service has not used would put
             // a leg on this screen that the router has never heard of.
-            val legName = withContext(Dispatchers.IO) {
-                RelayConfiguration.prefs(context).getString(LegName.KEY, null)
-            }
+            val legName = withContext(Dispatchers.IO) { LegNameStore.read(context) }
             val (result, proximity) = BondStatusClient.probe(
                 config.consoleCandidates,
                 wifi = ConsoleTlsPin.route(SystemWifiRoute(context)) { config.consoleSpkiSha256 },

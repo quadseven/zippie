@@ -48,7 +48,19 @@ data class RelayStats(
      *  Deliberately not [lastError]: this is not a failure, it is the budget
      *  working, and the UI says so differently. */
     val budgetExhausted: String? = null,
+    /**
+     * The most important fault that is STILL HAPPENING, or null when none is.
+     * A fault that is over is in [faults] and never here, so nothing that reads
+     * this field can present an ended fault as a current one.
+     */
     val lastError: String? = null,
+    /**
+     * Everything that has failed since the relay started, whether or not it
+     * still does (see [RelayFaults]). For the Relay screen, which shares a
+     * process with the relay; not written to disk, where the widget reads only
+     * the verdict.
+     */
+    val faults: List<RelayFault> = emptyList(),
     val dayUsedBytes: Long = 0,
     val monthUsedBytes: Long = 0,
     val budget: DataBudget = DataBudget.unlimited,
