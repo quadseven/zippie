@@ -40,6 +40,7 @@ import errno
 import gzip
 import hashlib
 import http.client
+import itertools
 import json
 import logging
 import os
@@ -139,11 +140,14 @@ _KNOWN_ROUTES = frozenset(
         "/api/status",
         "/api/series",
         "/api/report",
+        "/api/leg-after-update",
         "/livez",
         "/readyz",
     }
 )
 _STATIC_ROUTE = "/static/*"
+# Answered about, or from, the first configured router. See serve_primary.
+_PRIMARY_ROUTES = frozenset({"/api/status", "/api/series", "/api/leg-after-update"})
 
 
 def request_route(path: str) -> str:
@@ -951,6 +955,339 @@ def _log_leg_lines(lines: list[str]) -> None:
         log.info("%s", line)
 
 
+# ---------------------------------------------------------------------------
+# DID A LEG COME BACK WELL AFTER ITS PHONE WAS UPDATED (#715).
+#
+# Two phones get a new build one after the other, and the second may have it only
+# when the first one's leg carries again. "Carries" cannot mean "in every
+# reading": the router drops a slow phone leg and takes it back all day. After an
+# update that went well one leg was up in 120 of 120 readings and carrying in 56,
+# and it had been about the same before.
+#
+# THE RULE, over any whole 15 minutes: up in 95% of the readings, carrying at
+# least once in every 3 minutes, bytes moved both ways, a round trip measured. The
+# 15 minutes before the update are measured the same way, and a leg that carries
+# in less than half as many readings as then is worse. "Carrying" is
+# carrying_legs, the hub's one definition.
+#
+# TWO VERDICTS STOP A BUILD FOR GOOD, `worse` and `lost again`, so nothing the hub
+# could not see may end in one of them:
+#   - while the router does not answer, or has stood the bond down, the clock
+#     stops: that time counts neither for the leg nor against it;
+#   - no window crosses a gap in which the router answered nobody because nobody
+#     asked. The 15 minutes start again after it;
+#   - a leg that has not carried yet is `not yet`, however long that lasts. The 15
+#     minutes for a verdict against it start when it first carries.
+#
+# IN MEMORY ONLY. After a restart the 15 minutes before an update that is already
+# out are gone, and the answer is `cannot judge`, never half a history.
+# ---------------------------------------------------------------------------
+
+LEG_RULE_WINDOW_S = 900.0
+LEG_RULE_UP_SHARE = 0.95
+LEG_RULE_QUIET_S = 180.0
+LEG_RULE_KEPT_SHARE = 0.5
+# Four hours. A phone may take two to check in, so the 15 minutes before its
+# update can be that old when the 15 minutes after it are over.
+LEG_HISTORY_READINGS = int(4 * 3600 / POLL_INTERVAL_S)
+# The router calls a slow leg `degraded`, and it carries all the same.
+LEG_UP_STATES = frozenset({"up", "degraded"})
+_LEG_QUERY_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+class LegSample(NamedTuple):
+    """One leg in one reading."""
+
+    up: bool = False
+    carrying: bool = False
+    sent: int | None = None
+    received: int | None = None
+    rtt_ms: float | None = None
+
+
+_LEG_NOT_THERE = LegSample()
+
+
+class RouterReading(NamedTuple):
+    """One poll. `legs` is None when it says nothing about any leg."""
+
+    at: float
+    legs: dict[str, LegSample] | None
+
+
+class LegPoint(NamedTuple):
+    """One leg in one judgeable reading, on a clock that stops while nobody can
+    judge. Points of different `run`s have a gap between them."""
+
+    run: int
+    clock: float
+    at: float
+    resumed: bool
+    sample: LegSample
+
+
+def _leg_count(row: dict, field: str) -> int | None:
+    """A byte counter of a row. The datapath's own where it has one: the plain
+    fields stay 0 in packet mode."""
+    for key in (f"link_{field}", field):
+        if type(row.get(key)) is int:
+            return row[key]
+    return None
+
+
+def _leg_sample(row: dict) -> LegSample:
+    reading = _leg_reading(row)
+    rtt = row.get("rtt_ms")
+    return LegSample(
+        reading.state in LEG_UP_STATES,
+        reading.carrying == 1,
+        _leg_count(row, "tx_bytes"),
+        _leg_count(row, "rx_bytes"),
+        float(rtt) if type(rtt) in (int, float) and 0 < rtt < 1e6 else None,
+    )
+
+
+class LegHistory:
+    """One router's readings, and whether it answers. Used under the registry lock."""
+
+    def __init__(self, now: float) -> None:
+        self.readings: deque[RouterReading] = deque(maxlen=LEG_HISTORY_READINGS)
+        self.answering_since = now
+        self.last_answer: float | None = None
+        # When the first of the polls failed that have failed in a row.
+        self.failing_since: float | None = now
+
+    def observe(self, status: dict | None, now: float) -> None:
+        if status is None:
+            if self.failing_since is None:
+                self.failing_since = now
+            self.readings.append(RouterReading(now, None))
+            return
+        if self.last_answer is None or not self.answers(now):
+            self.answering_since = now
+        self.last_answer, self.failing_since = now, None
+        legs = None
+        if status.get("bond_standdown") is not True:
+            rows = list(_leg_log_rows(status).items())[:CLIENT_LEG_MAX]
+            legs = {name: _leg_sample(row) for name, row in rows}
+        self.readings.append(RouterReading(now, legs))
+
+    def copy(self) -> LegHistory:
+        other = LegHistory(self.answering_since)
+        other.readings = self.readings.copy()
+        other.last_answer = self.last_answer
+        other.failing_since = self.failing_since
+        return other
+
+    def answers(self, now: float) -> bool:
+        """One missed poll is not a router that is away."""
+        if self.failing_since is None:
+            return True
+        return (
+            self.last_answer is not None and now - self.last_answer <= LEG_REPORT_GAP_S
+        )
+
+    def router(self, now: float) -> dict:
+        answering = self.answers(now)
+        since = self.answering_since if answering else self.failing_since
+        return {"answering": answering, "since": int(since)}
+
+
+def _leg_points(readings: list[RouterReading], leg: str) -> list[LegPoint]:
+    points: list[LegPoint] = []
+    paused = False
+    for reading in readings:
+        if reading.legs is None:
+            paused = True
+            continue
+        run, clock = (points[-1].run, points[-1].clock) if points else (0, 0.0)
+        if points and not paused:
+            step = reading.at - points[-1].at
+            # A wall clock that went back measures nothing either.
+            if 0 <= step <= LEG_REPORT_GAP_S:
+                clock += step
+            else:
+                run += 1
+        sample = reading.legs.get(leg, _LEG_NOT_THERE)
+        points.append(LegPoint(run, clock, reading.at, paused, sample))
+        paused = False
+    return points
+
+
+def _whole(first: LegPoint, last: LegPoint) -> bool:
+    return first.run == last.run and last.clock - first.clock >= LEG_RULE_WINDOW_S
+
+
+def _last_window(points: list[LegPoint]) -> list[LegPoint]:
+    """The last 15 minutes, or what there is of them since the last gap."""
+    start = len(points) - 1
+    while (
+        start > 0
+        and points[start - 1].run == points[-1].run
+        and not _whole(points[start], points[-1])
+    ):
+        start -= 1
+    return points[max(start, 0) :]
+
+
+def _moved(points: list[LegPoint], field: str) -> int:
+    """Bytes a counter gained. A step back is a counter that started again."""
+    total = 0
+    for before, after in itertools.pairwise(points):
+        old, new = getattr(before.sample, field), getattr(after.sample, field)
+        if old is not None and new is not None and not after.resumed:
+            total += max(0, new - old)
+    return total
+
+
+def _measure(points: list[LegPoint]) -> dict:
+    """The four parts of the rule for one window, and which of them failed."""
+    count = len(points)
+    carried = [p.clock for p in points if p.sample.carrying]
+    marks = [points[0].clock, *carried, points[-1].clock]
+    quiet = max(after - before for before, after in itertools.pairwise(marks))
+    rtts = sorted(p.sample.rtt_ms for p in points if p.sample.rtt_ms is not None)
+    sent, received = _moved(points, "sent"), _moved(points, "received")
+    up = sum(p.sample.up for p in points) / count
+    passed = {
+        "up": up >= LEG_RULE_UP_SHARE,
+        "carrying": bool(carried) and quiet <= LEG_RULE_QUIET_S,
+        "bytes": sent > 0 and received > 0,
+        "round_trip": bool(rtts),
+    }
+    return {
+        "from": int(points[0].at),
+        "to": int(points[-1].at),
+        "seconds": round(points[-1].clock - points[0].clock),
+        "readings": count,
+        "up": round(up, 3),
+        "carrying": round(len(carried) / count, 3),
+        "longest_quiet_s": round(quiet),
+        "bytes": sent + received,
+        "bytes_sent": sent,
+        "bytes_received": received,
+        "rtt_ms": round(rtts[len(rtts) // 2]) if rtts else None,
+        "failed": [part for part, ok in passed.items() if not ok],
+    }
+
+
+def _keeps_up(after: dict, before: dict) -> bool:
+    return after["carrying"] >= LEG_RULE_KEPT_SHARE * before["carrying"]
+
+
+def _good_window(points: list[LegPoint], before: dict) -> dict | None:
+    """The first whole 15 minutes that meet the rule and hold up to `before`."""
+    start = 0
+    for end, last in enumerate(points):
+        if not _whole(points[start], last):
+            if points[start].run != last.run:
+                start = end
+            continue
+        while _whole(points[start + 1], last):
+            start += 1
+        window = _measure(points[start : end + 1])
+        if not window["failed"] and _keeps_up(window, before):
+            return window
+    return None
+
+
+def _lost(points: list[LegPoint]) -> bool:
+    """Whether a leg that carried was quiet for too long in the last window.
+
+    `points` starts with a reading in which it carried.
+    """
+    window = _last_window(points)[0].clock
+    marks = [p.clock for p in points if p.sample.carrying] + [points[-1].clock]
+    return any(
+        after - before > LEG_RULE_QUIET_S and after > window
+        for before, after in itertools.pairwise(marks)
+    )
+
+
+def _judge_since(points: list[LegPoint], before: dict) -> tuple[str, str]:
+    """The verdict on a leg with no good window since its update, and why."""
+    if not points:
+        return "not yet", "no_readings_since_the_update"
+    recent = [p for p in points if p.run == points[-1].run]
+    if len(recent) < len(points) and not _whole(recent[0], recent[-1]):
+        return "unknown", "readings_missing_since_the_update"
+    first = next((n for n, p in enumerate(recent) if p.sample.carrying), None)
+    if first is None:
+        return "not yet", "has_not_carried"
+    proving = recent[first:]
+    if _lost(proving):
+        return "lost again", "carried_and_stopped"
+    if not _whole(proving[0], proving[-1]):
+        return "not yet", "15_minutes_not_over"
+    window = _measure(_last_window(proving))
+    if not before["failed"] or not window["failed"]:
+        return "worse", "not_as_good_as_before"
+    return "not yet", "no_better_than_before"
+
+
+def judge_leg(
+    history: LegHistory, leg: str, before: float, since: float, now: float
+) -> dict:
+    """The answer to "did this leg come back well after `since`"."""
+    points = _leg_points(list(history.readings), leg)
+    earlier = _last_window([p for p in points if p.at <= before])
+    later = [p for p in points if p.at >= since]
+    whole = bool(earlier) and _whole(earlier[0], earlier[-1])
+    compared = _measure(earlier) if whole else None
+    after = _measure(_last_window(later)) if later else None
+    last = history.readings[-1] if history.readings else None
+
+    if last is None or not history.answers(now):
+        verdict, why = "cannot judge", "router_does_not_answer"
+    elif now - last.at > LEG_REPORT_GAP_S:
+        verdict, why = "unknown", "hub_stopped_asking"
+    elif last.legs is None and history.failing_since is None:
+        verdict, why = "cannot judge", "bond_stood_down"
+    elif not any(leg in (reading.legs or ()) for reading in history.readings):
+        verdict, why = "unknown", "leg_never_seen"
+    elif compared is None and earlier and earlier[0].run > points[0].run:
+        verdict, why = "unknown", "readings_missing_before_the_update"
+    elif compared is None:
+        verdict, why = "cannot judge", "no_15_minutes_before_the_update"
+    elif good := _good_window(later, compared):
+        verdict, why, after = "carried", "met_the_rule", good
+    else:
+        verdict, why = _judge_since(later, compared)
+    return {
+        "leg": leg,
+        "verdict": verdict,
+        "reason": why,
+        "router": history.router(now),
+        "before": compared,
+        "after": after,
+    }
+
+
+def _leg_question(request_path: str) -> tuple[str, float, float] | None:
+    """(leg, before, since) of a request, or None when it makes no sense."""
+    query = parse_qs(request_path.partition("?")[2])
+    leg = query.get("leg", [""])[0]
+    try:
+        before, since = (float(query[key][0]) for key in ("before", "since"))
+    except (KeyError, ValueError):
+        return None
+    if not _LEG_QUERY_NAME.fullmatch(leg) or not 0 <= before <= since < float("inf"):
+        return None
+    return leg, before, since
+
+
+def serve_leg_after_update(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
+    question = _leg_question(handler.path)
+    if question is None:
+        return handler._send(
+            400,
+            b'{"error":"needs leg, and before <= since in Unix seconds"}',
+            "application/json",
+        )
+    answer = reg.leg_after_update(*question)
+    return handler._send(200, json.dumps(answer).encode(), "application/json")
+
+
 class FleetHistory:
     """Keep only display fields from old reports. Called under the registry lock."""
 
@@ -1091,6 +1428,8 @@ class Registry:
         self._clients: dict[str, dict] = {}
         self._live_at = float("-inf")
         self._leg_log = LegLog()
+        started = time.time()
+        self._leg_history = {name: LegHistory(started) for name in self._routers}
         self.series_cache = SeriesCache()
 
     def live_wait_s(self) -> float:
@@ -1125,6 +1464,8 @@ class Registry:
         leg_lines = []
         with self._lock:
             now = time.time()
+            if name in self._leg_history:
+                self._leg_history[name].observe(status, now)
             if status is not None and name in self._routers:
                 self._history["router", name].observe(status, now)
                 leg_lines = self._leg_log.observe(
@@ -1137,6 +1478,19 @@ class Registry:
                 "config_error": config_error,
             }
         _log_leg_lines(leg_lines)
+
+    def leg_after_update(self, leg: str, before: float, since: float) -> dict | None:
+        """judge_leg for the primary router, or None when there is no router.
+
+        A copy is judged, so the poll loop does not wait for it.
+        """
+        with self._lock:
+            history = next(iter(self._leg_history.values()), None)
+            if history is None:
+                return None
+            history = history.copy()
+            now = time.time()
+        return judge_leg(history, leg, before, since, now)
 
     def router_sample(
         self, name: str
@@ -1933,7 +2287,7 @@ def serve_cached_series(
 def serve_primary(
     handler: BaseHTTPRequestHandler, reg: Registry, routers: list[dict], path: str
 ) -> None:
-    """/api/status and /api/series, for the PRIMARY router.
+    """/api/status, /api/series and /api/leg-after-update, for the PRIMARY router.
 
     COMPATIBILITY, AND IT IS NOT OPTIONAL. The iOS and Android apps fetch
     /api/status and /api/series at this name, and the name now points here
@@ -1953,6 +2307,8 @@ def serve_primary(
         return handler._send(
             503, b'{"error":"no router configured"}', "application/json"
         )
+    if path == "/api/leg-after-update":
+        return serve_leg_after_update(handler, reg)
     # /api/status IS ANSWERED FROM THE POLLER'S SNAPSHOT (#70). poll_routers
     # already fetches this exact document from this exact router every
     # POLL_INTERVAL_S, so re-fetching it per request bought nothing and cost a
@@ -2180,7 +2536,7 @@ def make_handler(reg: Registry, routers: list[dict]):
             if path == "/api/nodes":
                 body = json.dumps({"nodes": reg.snapshot()}).encode()
                 return send_encoded(self, 200, body, "application/json")
-            if path in ("/api/status", "/api/series"):
+            if path in _PRIMARY_ROUTES:
                 return serve_primary(self, reg, routers, path)
             if path in ("/livez", "/readyz"):
                 return self._send(200, b"ok", "text/plain")
