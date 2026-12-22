@@ -307,8 +307,9 @@ environment reached gradle.
 
 **A merge releases** (operator decision of 2026-12-22; until then it never did).
 The release is tagged `companion-android-<versionCode>` and holds the APK, its
-SHA-256 (`.apk.sha256`) and its facts (`.apk.json`: package, version, signer,
-commit). The APK carries a build provenance attestation:
+SHA-256 (`.apk.sha256`), its facts (`.apk.json`: package, version, signer, commit)
+and its build provenance attestation (`.apk.sigstore.json`). To check the
+attestation:
 
 ```
 gh attestation verify <apk> --repo quadseven/zippie \

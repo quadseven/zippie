@@ -2,7 +2,8 @@
 
     publish-release.py check <dir>     read the one APK in <dir>, write its
                                        .sha256 and .json beside it
-    publish-release.py publish <dir>   create the release from those files
+    publish-release.py publish <dir>   create the release from those files and
+                                       the attestation in $ATTESTATION_BUNDLE
 
 Run by the `publish` job of app.companion-android.release.yml. That job is handed
 the APK by the job that signed it and trusts nothing it is told about it: the
@@ -22,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -145,6 +147,17 @@ def notes(record: dict, repo: str) -> str:
     )
 
 
+def attestation(apk: Path) -> Path:
+    """The APK's provenance bundle, copied to the name the device side looks for.
+
+    That side refuses a release without it, so a release is never made without it.
+    """
+    bundle = Path(os.environ.get("ATTESTATION_BUNDLE", ""))
+    if not bundle.is_file() or not bundle.stat().st_size:
+        raise Refused("the attest step left no attestation bundle")
+    return Path(shutil.copyfile(bundle, beside(apk, ".sigstore.json")))
+
+
 def publish(folder: Path) -> None:
     records = sorted(folder.glob("*.apk.json"))
     if len(records) != 1:
@@ -166,7 +179,7 @@ def publish(folder: Path) -> None:
         "--title": f"Android companion {record['versionName']}",
         "--notes-file": str(text),
     }
-    files = [apk, beside(apk, ".sha256"), records[0]]
+    files = [apk, beside(apk, ".sha256"), records[0], attestation(apk)]
     # gh creates a draft, uploads the files and only then publishes, so nobody
     # reads a release that has no APK yet.
     gh(

@@ -10,9 +10,9 @@ name: App - zippie companion android - signed release APK
 # machine, so the only code it may run is code that is already on main. `gate`
 # refuses every other event and ref, and the signing job checks again itself.
 #
-# WHAT A RELEASE IS: the APK, its SHA-256 and a small JSON file with the version,
-# the signer and the commit, under the tag companion-android-<version code>, with a
-# build provenance attestation on the APK. The device side pulls it and checks it.
+# WHAT A RELEASE IS: the APK, its SHA-256, a small JSON file with the version, the
+# signer and the commit, and the build provenance attestation on the APK, under the
+# tag companion-android-<version code>. The device side pulls it and checks it.
 # Nothing here can reach a phone, a store or a device policy.
 #
 # NEWEST WINS, AND NOTHING IS CUT OFF HALF WAY. Runs share one concurrency group
@@ -317,10 +317,12 @@ jobs:
         run: python3 companion-android/ci/publish-release.py check dist
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
         with:
           subject-path: ${{ steps.check.outputs.apk }}
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: python3 companion-android/ci/publish-release.py publish dist

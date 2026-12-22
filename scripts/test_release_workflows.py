@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import itertools
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -385,7 +386,7 @@ class ThePublisherTrustsNothingItIsTold(unittest.TestCase):
     def test_the_pinned_signer_is_read_from_the_build_script(self):
         self.assertRegex(self.pub.pinned_signer(), r"^[0-9a-f]{64}$")
 
-    def publish(self, tags: str) -> list:
+    def publish(self, tags: str, bundle: str = "{}") -> list:
         calls = []
 
         def gh(*args):
@@ -393,10 +394,12 @@ class ThePublisherTrustsNothingItIsTold(unittest.TestCase):
             return tags if args[0] == "api" else ""
 
         self.pub.gh = gh
-        env = unittest.mock.patch.dict(
-            "os.environ", {"GITHUB_REPOSITORY": "example/app"}
-        )
-        with tempfile.TemporaryDirectory() as tmp, env:
+        kept = unittest.mock.patch.dict("os.environ")
+        with tempfile.TemporaryDirectory() as tmp, kept:
+            made = Path(tmp, "attestation.json")
+            made.write_text(bundle, encoding="ascii")
+            os.environ["GITHUB_REPOSITORY"] = "example/app"
+            os.environ["ATTESTATION_BUNDLE"] = str(made)
             record = {
                 **self.facts,
                 "file": "a.apk",
@@ -407,12 +410,24 @@ class ThePublisherTrustsNothingItIsTold(unittest.TestCase):
             self.pub.publish(Path(tmp))
         return calls
 
-    def test_a_higher_version_is_published_with_its_three_files(self):
+    def test_a_higher_version_is_published_with_its_four_files(self):
         create = self.publish("companion-android-515\nsome-other-tag-900\n")[-1]
         self.assertEqual(create[:3], ("release", "create", "companion-android-516"))
         self.assertEqual(create[create.index("--target") + 1], self.commit)
-        files = [Path(a).name for a in create[-3:]]
-        self.assertEqual(files, ["a.apk", "a.apk.sha256", "a.apk.json"])
+        files = [Path(a).name for a in create[-4:]]
+        # The names the device side's fetch job looks for.
+        wanted = ["a.apk", "a.apk.sha256", "a.apk.json", "a.apk.sigstore.json"]
+        self.assertEqual(files, wanted)
+
+    def test_a_release_without_its_attestation_is_refused(self):
+        with self.assertRaises(self.pub.Refused):
+            self.publish("", bundle="")
+
+    def test_the_publish_step_is_given_the_attestation_that_was_just_made(self):
+        attest = job(ANDROID, "publish").split("actions/attest-build-provenance@")[1]
+        self.assertIn("        id: attest\n", attest)
+        passed_on = "ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}"
+        self.assertIn(passed_on, attest)
 
     def test_the_same_or_an_older_version_is_refused(self):
         for tags in (
