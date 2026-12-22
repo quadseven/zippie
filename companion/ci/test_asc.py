@@ -222,6 +222,18 @@ class InstalledBuildsTest(unittest.TestCase):
         self.assertIn("1 device(s) unreadable", failed)
         self.assertIn("testers UNKNOWN: 1", printed)
 
+    def test_devices_of_another_shape_are_unreadable_and_not_a_crash(self):
+        for shape in (
+            {"model": "Private iPhone"},
+            "Private iPhone",
+            ["Private iPhone"],
+        ):
+            with self.subTest(type(shape).__name__):
+                odd = self.person("25")
+                odd["attributes"]["appDevices"] = shape
+                failed, _ = self.run_command([self.person("25"), odd])
+                self.assertIn("1 device(s) unreadable", failed)
+
     def test_only_the_state_and_the_devices_are_asked_for(self):
         self.run_command([self.person("25")])
         params = self.sent.call_args_list[0].kwargs["params"]

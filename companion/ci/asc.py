@@ -284,8 +284,11 @@ def _installed() -> tuple[Counter, Counter, int]:
         facts = tester.get("attributes") or {}
         state = facts.get("state")
         states[state if state in TESTER_STATES else "UNKNOWN"] += 1
-        for device in facts.get("appDevices") or []:
-            number = _build_number(device.get("appBuildVersion"))
+        devices = facts.get("appDevices") or []
+        for device in devices if isinstance(devices, list) else [None]:
+            # Anything of another shape is a device whose build cannot be read.
+            shape = device if isinstance(device, dict) else {}
+            number = _build_number(shape.get("appBuildVersion"))
             if number is None:
                 unread += 1
             else:
