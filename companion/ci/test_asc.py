@@ -108,6 +108,23 @@ class AppStoreConnectErrorsTest(unittest.TestCase):
             ],
         )
 
+    def test_releasing_a_build_again_changes_nothing(self):
+        """A failed release job is started again, and Apple may be done by then."""
+        with (
+            patch.object(asc, "_find_build", return_value="build-id"),
+            patch.object(
+                asc,
+                "_get",
+                return_value={"data": {"attributes": {"processingState": "VALID"}}},
+            ),
+            patch.object(asc, "internal_build_state", return_value="IN_BETA_TESTING"),
+            patch.object(asc, "_request") as sent,
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            asc.distribute("1")
+        sent.assert_not_called()
+        self.assertIn("already released", stdout.getvalue())
+
     def test_distribution_422_still_verifies_release(self):
         refused = requests.Response()
         refused.status_code = 422

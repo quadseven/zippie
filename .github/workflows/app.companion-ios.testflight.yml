@@ -47,6 +47,16 @@ name: App - zippie companion - TestFlight (self-hosted mac mini) - build -> sign
 #     used up is counted by App Store Connect, and the next run gets the one after;
 #   - an old run that is started again is refused once main has newer app changes.
 #
+# THE MAC IS FREE AFTER THE UPLOAD (#719). It also builds the Android app, and Apple
+# takes 20 minutes or more to process a build. So `distribute` waits for Apple on a
+# hosted runner. The queue above still covers the whole run: the next iPhone release
+# starts when this one has reached the testers.
+#
+# WHEN `distribute` FAILS the run is red and the build is uploaded, on no phone.
+# Choose "Re-run failed jobs", not "all jobs": the build number is kept from the
+# first attempt, so the same build is released and none is made. Doing that to a
+# build that is released already changes nothing but its notes.
+#
 # WHAT TRIGGERS IT is the `paths` list below, and the build checks out those files
 # and nothing else it could be built from (`sparse-checkout`). A source the build
 # reads and the list does not name is missing from the build, which fails. It cannot
@@ -83,7 +93,6 @@ env:
   SCHEME: ZippieCompanion
   PROJECT: ZippieCompanion.xcodeproj
   BUNDLE_ID: app.zippie.companion
-  TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
   SIGN_IDENTITY: "Apple Distribution"
   PROFILE_NAME: "zippie companion AppStore"
   # Every embedded extension is a separate bundle id and signs with its own
@@ -124,12 +133,16 @@ jobs:
             || { echo "::error::a release is built from main only, not from $GITHUB_REF"; exit 1; }
 
   testflight:
-    name: Build + upload + distribute to TestFlight
+    name: Build + upload to App Store Connect
     needs: gate
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
     permissions:
       contents: read
     timeout-minutes: 60
+    env:
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    outputs:
+      build_number: ${{ steps.build_number.outputs.value }}
     defaults:
       run:
         working-directory: companion
@@ -144,12 +157,8 @@ jobs:
             *) echo "::error::this job signs a release and runs for main only"; exit 1 ;;
           esac
 
-      # fetch-depth: 0 because the release-notes step below filters history by
-      # PATH, and the default shallow checkout is depth 1 - `git log` would see a
-      # single commit and could only ever describe that one, whatever it touched.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          fetch-depth: 0
           # The trigger's own list, so an input it does not name fails the build.
           # The last two are not inputs. git needs .gitignore to ignore what the
           # build writes, or the archive is marked dirty and refused. The kit's
@@ -489,20 +498,65 @@ jobs:
           xcrun altool --upload-app -f "$IPA" -t ios \
             --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
 
+      - name: Cleanup staged key
+        if: always()
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: rm -f "$HOME/.private_keys/AuthKey_${ASC_KEY_ID}.p8"
+
+  distribute:
+    name: Release to the internal testers
+    needs: testflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # asc.py waits up to 30 minutes for the processing and 5 for the release.
+    timeout-minutes: 45
+    env:
+      BUILD_NUMBER: ${{ needs.testflight.outputs.build_number }}
+    steps:
+      - name: Refuse anything that is not main
+        # Again, in a job that reads the API key, so it does not rest on `needs`.
+        run: |
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+            "push refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
+            *) echo "::error::this job releases a build and runs for main only"; exit 1 ;;
+          esac
+
+      # fetch-depth: 0 because the notes step below filters history by PATH. The
+      # default checkout is one commit deep, and could only describe that one.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout: companion/ci
+
+      # Before the steps that have the key, so an installer never sees it.
+      - name: Python deps for the App Store Connect helper
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/asc"
+          "$RUNNER_TEMP/asc/bin/python" -m pip install --quiet --disable-pip-version-check \
+            -r companion/ci/requirements.txt
+
       - name: Distribute to internal testers (release the build)
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          BUILD_NUMBER: ${{ steps.build_number.outputs.value }}
-        run: /tmp/zippie-asc-venv/bin/python ci/asc.py distribute "$BUILD_NUMBER"
+        run: |
+          set -euo pipefail
+          # Asked with an empty version, App Store Connect could answer with some
+          # other build.
+          [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] \
+            || { echo "::error::the upload job gave no build number"; exit 1; }
+          "$RUNNER_TEMP/asc/bin/python" companion/ci/asc.py distribute "$BUILD_NUMBER"
 
       - name: Set TestFlight "What to Test" notes from the iOS history
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          BUILD_NUMBER: ${{ steps.build_number.outputs.value }}
         run: |
           set -euo pipefail
           # PATH-FILTERED, because this is an iOS build. Taking HEAD's commit
@@ -516,10 +570,5 @@ jobs:
           # cannot pick up either of them.
           NOTES="$(git log -10 --no-merges --pretty=format:'- %s' -- companion/)"
           [ -n "${NOTES//[[:space:]]/}" ] || NOTES="Routine update (build $BUILD_NUMBER)."
-          TESTFLIGHT_NOTES="$NOTES" /tmp/zippie-asc-venv/bin/python ci/asc.py set-notes "$BUILD_NUMBER"
-
-      - name: Cleanup staged key
-        if: always()
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-        run: rm -f "$HOME/.private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          TESTFLIGHT_NOTES="$NOTES" \
+            "$RUNNER_TEMP/asc/bin/python" companion/ci/asc.py set-notes "$BUILD_NUMBER"
