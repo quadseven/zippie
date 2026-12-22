@@ -87,6 +87,13 @@ def test_a_wiped_authorized_keys_reports_every_expected_key_missing(tmp_path: Pa
     assert out.stdout.splitlines() == ["ssh key missing: fx-one", "ssh key missing: fx-two"]
 
 
+def test_a_duplicated_key_still_counts_as_drift(tmp_path: Path) -> None:
+    """Nothing is missing or extra by name, so ssh_keys_drift prints nothing."""
+    exp, auth = _keys(tmp_path, ["fx-one", "fx-one"], ["fx-one"])
+    assert run(f"ssh_keys_drift {exp} {auth}").returncode == 1
+    assert run(f"ssh_keys_drift_count {exp} {auth}").stdout.strip() == "1"
+
+
 def test_no_recorded_expectation_is_drift_not_a_pass(tmp_path: Path) -> None:
     auth = tmp_path / "ak"
     auth.write_text(key("fx-one") + "\n")
@@ -239,11 +246,180 @@ def test_the_deploy_confirms_the_keys_over_a_new_connection() -> None:
     assert confirm < deploy.index("cat > /etc/zippie/ssh-key-comments")
 
 
-def test_the_deploy_refuses_to_finish_without_a_profile_or_a_key_set() -> None:
+# ----------------------------------------- the deploy's own key and profile code
+# These run the real blocks of scripts/deploy-openwrt.sh in bash. `ssh_run` is a
+# local shell whose /etc is a directory of the test's, so what the "router" ends
+# up holding can be read back.
+PREFLIGHT_START = 'say "checking the login keys and the resolver profile"'
+ARMING = 'say "arming the rollback"'
+KEYS_START = 'say "ssh login keys"'
+KEYS_END = 'say "resolver client: profile'
+
+HARNESS = r"""
+set -euo pipefail
+say() { echo "== $*"; }
+die() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
+HOST=router.invalid
+ssh_run() {
+  if [[ "$1" == "sh -s" ]]; then
+    sed "s#/etc/#${FAKE}/etc/#g" | sh -s
+  else
+    sh -c "$(printf '%s' "$1" | sed "s#/etc/#${FAKE}/etc/#g")"
+  fi
+}
+IDENTITY_LIB="${REPO_ROOT}/travel/gl-mt3000/identity-check.sh"
+"""
+
+
+class Box:
+    """A made-up router: a directory standing in for /etc, and a fake uci."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.root = tmp_path / "box"
+        self.live = self.root / "etc" / "dropbear" / "authorized_keys"
+        self.record = self.root / "etc" / "zippie" / "ssh-key-comments"
+        self.live.parent.mkdir(parents=True)
+        self.record.parent.mkdir(parents=True)
+        (self.record.parent / "identity-check.sh").write_text(HELPER.read_text())
+        self.bin = tmp_path / "boxbin"
+        self.bin.mkdir()
+        self.profile("fixtureprofile")
+
+    def profile(self, value: str) -> None:
+        body = f"echo '{value}'" if value else "exit 1"
+        (self.bin / "uci").write_text(f"#!/bin/sh\n{body}\n")
+        (self.bin / "uci").chmod(0o755)
+
+    def files(self) -> dict[str, str]:
+        return {str(p): p.read_text() for p in self.root.rglob("*") if p.is_file()}
+
+    def deploy(self, start: str, end: str, before: str = "", **env: str):
+        text = DEPLOY.read_text()
+        block = text[text.index(start) : text.index(end, text.index(start))]
+        return subprocess.run(
+            ["bash", "-c", HARNESS + before + block],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                "PATH": f"{self.bin}:/usr/bin:/bin",
+                "FAKE": str(self.root),
+                "REPO_ROOT": str(ROOT),
+                "SSH_KEYS_FILE": "",
+                **env,
+            },
+        )
+
+    def preflight(self, **env: str):
+        return self.deploy(PREFLIGHT_START, "ROLLBACK_MIN=", **env)
+
+
+@pytest.fixture()
+def box(tmp_path: Path) -> Box:
+    b = Box(tmp_path)
+    b.live.write_text(f"{key('fx-one')}\n{key('fx-two')}\n")
+    return b
+
+
+def _refused_untouched(box: Box, reason: str, **env: str) -> None:
+    before = box.files()
+    out = box.preflight(**env)
+    assert out.returncode == 1, out.stdout
+    assert reason in out.stderr
+    assert "NOTHING was sent" in out.stderr
+    assert box.files() == before
+
+
+def test_every_key_and_profile_refusal_comes_before_the_rollback_is_armed() -> None:
     deploy = DEPLOY.read_text()
-    assert "no resolver profile" in deploy
-    assert "no ssh key set" in deploy
-    assert "NEXTDNS_PROFILE" in deploy
+    arming = deploy.index(ARMING)
+    assert deploy.index(PREFLIGHT_START) < arming
+    for refusal in (
+        "no resolver profile",
+        "is not a plain profile id",
+        "key_set_problem",
+        "the login keys on the router are not the set it records",
+    ):
+        assert refusal in deploy[:arming], refusal
+        assert refusal not in deploy[arming:], refusal
+
+
+def test_a_router_with_a_recorded_set_and_a_profile_passes_the_checks(box: Box) -> None:
+    box.record.write_text("fx-one\nfx-two\n")
+    before = box.files()
+    out = box.preflight()
+    assert out.returncode == 0, out.stderr
+    assert box.files() == before
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [(None, "is missing"), ("# nothing\n", "holds no keys"), (key(None) + "\n", "invalid line 1")],
+)
+def test_a_bad_supplied_key_file_refuses(box: Box, tmp_path: Path, content, reason) -> None:
+    supplied = tmp_path / "supplied"
+    if content is not None:
+        supplied.write_text(content)
+    _refused_untouched(box, reason, SSH_KEYS_FILE=str(supplied))
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [(None, "is missing"), ("", "holds no keys"), (f"{key('fx')}\nnot a key\n", "invalid line 2")],
+)
+def test_a_live_file_that_cannot_be_adopted_refuses(box: Box, content, reason) -> None:
+    if content is None:
+        box.live.unlink()
+    else:
+        box.live.write_text(content)
+    _refused_untouched(box, reason)
+
+
+def test_live_keys_that_left_the_recorded_set_refuse_without_naming_a_key(box: Box) -> None:
+    box.record.write_text("fx-one\nfx-gone\n")
+    _refused_untouched(box, "the login keys on the router are not the set it records")
+    out = box.preflight()
+    assert "fx-" not in out.stdout + out.stderr
+
+
+def test_no_profile_anywhere_refuses(box: Box) -> None:
+    box.profile("")
+    _refused_untouched(box, "no resolver profile")
+
+
+@pytest.mark.parametrize("profile", ["two words", "abc;reboot"])
+def test_a_misshapen_profile_refuses_without_printing_it(box: Box, profile: str) -> None:
+    _refused_untouched(box, "is not a plain profile id", NEXTDNS_PROFILE=profile)
+    box.profile(profile)
+    _refused_untouched(box, "is not a plain profile id")
+    assert profile not in box.preflight().stderr
+
+
+def test_with_no_set_given_or_recorded_the_live_one_is_adopted(box: Box) -> None:
+    live, inode = box.live.read_text(), box.live.stat().st_ino
+    checked = box.preflight()
+    assert checked.returncode == 0, checked.stderr
+    assert not box.record.exists(), "the check itself must change nothing"
+
+    out = box.deploy(KEYS_START, KEYS_END, before="KEYS_MODE=adopt\n" + _remote_idc())
+    assert out.returncode == 0, out.stderr
+    assert box.record.read_text() == "fx-one\nfx-two\n"
+    assert (box.live.read_text(), box.live.stat().st_ino) == (live, inode)
+    assert sorted(p.name for p in box.live.parent.iterdir()) == ["authorized_keys"]
+    assert "WARNING" in out.stdout and "adopted" in out.stdout
+    assert "fx-" not in out.stdout + out.stderr, "a key comment names a machine"
+
+
+def _remote_idc() -> str:
+    line = next(ln for ln in DEPLOY.read_text().splitlines() if ln.startswith("remote_idc()"))
+    return line + "\n"
+
+
+def test_adopting_an_invalid_live_file_records_nothing(box: Box) -> None:
+    box.live.write_text("not a key\n")
+    out = run(f"keys_adopt {box.live} {box.record}")
+    assert out.returncode != 0
+    assert not box.record.exists()
 
 
 def test_first_boot_refuses_instead_of_falling_back_to_the_package_default() -> None:

@@ -42,11 +42,38 @@ ssh_keys_drift() {
     key_comments "$_auth" > "$_have"
     _want=$(mktemp 2>/dev/null || echo "/tmp/idc.w.$$")
     grep -v '^[[:space:]]*$' "$_exp" | LC_ALL=C sort > "$_want"
-    LC_ALL=C comm -23 "$_want" "$_have" | while IFS= read -r c; do echo "ssh key missing: $c"; done
-    LC_ALL=C comm -13 "$_want" "$_have" | while IFS= read -r c; do echo "ssh key extra: $c"; done
+    # awk, not comm: a router's busybox may be built without comm.
+    # shellcheck disable=SC2016
+    _not_in='BEGIN { while ((getline line < f) > 0) seen[line] = 1 } !($0 in seen) { print m $0 }'
+    awk -v f="$_have" -v m="ssh key missing: " "$_not_in" "$_want"
+    awk -v f="$_want" -v m="ssh key extra: " "$_not_in" "$_have"
     if ! cmp -s "$_want" "$_have"; then _rc=1; fi
     rm -f "$_have" "$_want"
     return "$_rc"
+}
+
+# ssh_keys_drift_count EXPECTED_COMMENTS AUTHORIZED_KEYS: how many problems
+# ssh_keys_drift finds, for a log that must not carry a comment. Never 0 when
+# ssh_keys_drift fails, even if it printed nothing.
+ssh_keys_drift_count() {
+    if _drift=$(ssh_keys_drift "$1" "$2"); then echo 0; else printf '%s\n' "$_drift" | wc -l; fi
+}
+
+# key_set_problem FILE: why FILE cannot be the router's login key set, in words
+# that name no key. Prints nothing and returns 0 when it can.
+key_set_problem() {
+    [ -f "$1" ] || { echo "is missing"; return 1; }
+    _all=$(key_comments "$1") || { echo "could not be read"; return 1; }
+    [ -n "$_all" ] || { echo "holds no keys"; return 1; }
+    _bad=$(printf '%s\n' "$_all" | grep '^(invalid line [0-9]*)$' | tr '\n' ' ')
+    [ -z "$_bad" ] || { echo "has a line that is not a key with a comment: $_bad"; return 1; }
+}
+
+# keys_adopt LIVE RECORD: record LIVE's own comments as the expected set. It
+# only reads LIVE. The record appears whole or not at all.
+keys_adopt() {
+    key_set_problem "$1" >&2 || return 1
+    (umask 077; key_comments "$1" > "$2.new") && mv "$2.new" "$2"
 }
 
 # keys_swap LIVE WAIT_S: put LIVE.new in place of LIVE, and put LIVE back after

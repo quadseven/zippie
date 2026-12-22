@@ -659,6 +659,65 @@ ssh_run "command -v python3 >/dev/null" \
   the vendor firmware has no usable Python and needs scripts/install-runtime.sh <host>.
   NOTHING has been changed."
 
+# ------------------------------------- what the identity steps below can refuse
+# EVERY KEY AND PROFILE INPUT IS JUDGED HERE, before the rollback is armed. The
+# steps that use them run after the agent has been restarted, so a refusal there
+# costs the bond two restarts: the deploy's own, and the rollback's ten minutes
+# later. A CI deploy passes neither input, so it would have paid that every time.
+#
+# Only counts and line numbers are printed. This output can land in a public CI
+# log, the key comments name the estate's machines and the profile id is an
+# account secret.
+IDENTITY_LIB="${REPO_ROOT}/travel/gl-mt3000/identity-check.sh"
+say "checking the login keys and the resolver profile"
+for src in identity-check.sh client-names.sh guest-deny.sh guest-deny.hotplug; do
+  [[ -f "${REPO_ROOT}/travel/gl-mt3000/${src}" ]] || die "missing travel/gl-mt3000/${src}. NOTHING was sent."
+done
+# This tree's helper, run on the router from standard input: the installed copy
+# may be older or absent, and nothing may be written there yet.
+probe_idc() { { cat "${IDENTITY_LIB}"; printf '%s\n' "$1"; } | ssh_run "sh -s"; }
+
+if [[ -n "${SSH_KEYS_FILE}" ]]; then
+  problem=$(sh -c '. "$1"; key_set_problem "$2"' _ "${IDENTITY_LIB}" "${SSH_KEYS_FILE}") \
+    || die "--ssh-keys ${SSH_KEYS_FILE} ${problem:-could not be checked}. NOTHING was sent."
+  KEYS_MODE=install
+  echo "  login keys: the supplied set will be installed"
+else
+  recorded=$(ssh_run "[ -s /etc/zippie/ssh-key-comments ] && echo yes || echo no") \
+    || die "could not read which login keys the router records. NOTHING was sent."
+  if [[ "${recorded}" == "yes" ]]; then
+    drift_lines=$(probe_idc "ssh_keys_drift_count /etc/zippie/ssh-key-comments /etc/dropbear/authorized_keys") \
+      || die "could not check the router's login keys. NOTHING was sent."
+    [[ "${drift_lines//[[:space:]]/}" == "0" ]] \
+      || die "the login keys on the router are not the set it records (${drift_lines//[[:space:]]/} differ).
+  /etc/zippie/drift-check.sh on the router names them. Pass --ssh-keys FILE with the
+  complete set to put it right. NOTHING was sent."
+    KEYS_MODE=recorded
+    echo "  login keys: the router still holds the set it records"
+  else
+    problem=$(probe_idc "key_set_problem /etc/dropbear/authorized_keys") \
+      || die "no --ssh-keys was given, the router records no set, and its own
+  /etc/dropbear/authorized_keys ${problem:-could not be checked}, so there is nothing to
+  adopt. Pass --ssh-keys FILE with the complete set. NOTHING was sent."
+    KEYS_MODE=adopt
+    echo "  login keys: none supplied or recorded; the router's own set will be adopted"
+  fi
+fi
+
+live_profile=$(ssh_run "uci -q get nextdns.main.config || true") \
+  || die "could not read the router's resolver profile. NOTHING was sent."
+want_profile="${NEXTDNS_PROFILE:-${live_profile}}"
+[[ -n "${want_profile}" ]] \
+  || die "no resolver profile. Set NEXTDNS_PROFILE from the secret store: without one no
+  query lands in any profile and no client is named. NOTHING was sent."
+[[ "${want_profile}" =~ ^[A-Za-z0-9]+$ ]] \
+  || die "the resolver profile (NEXTDNS_PROFILE, else the router's own) is not a plain profile id. NOTHING was sent."
+if [[ -n "${NEXTDNS_PROFILE:-}" ]]; then
+  echo "  resolver profile: supplied"
+else
+  echo "  resolver profile: NEXTDNS_PROFILE is not set, keeping the router's own"
+fi
+
 ROLLBACK_MIN="${ZIPPIE_ROLLBACK_MINUTES:-10}"
 # How far ahead the PRE-TEST schedules its deliberate firing. Two minutes, not
 # one: an entry written at hh:mm:59 for hh:mm+1 is a race, and losing it would
@@ -1225,18 +1284,15 @@ done
 # for the operator and a resolver with no profile, and every query landed in no
 # profile. The keep list now carries both; this block WRITES them from a secret
 # source and READS THEM BACK, and refuses to finish if either is not as wanted.
+# With no key set supplied or recorded it adopts the router's own, and says so.
 # The values never come from this repository: the key comments name the
-# estate's machines and the profile id is an account secret.
-IDENTITY_LIB="${REPO_ROOT}/travel/gl-mt3000/identity-check.sh"
+# estate's machines and the profile id is an account secret. Both inputs, and
+# KEYS_MODE, were settled before the rollback was armed.
 remote_idc() { ssh_run ". /etc/zippie/identity-check.sh; $1"; }
 
 say "ssh login keys"
-if [[ -n "${SSH_KEYS_FILE}" ]]; then
-  [[ -f "${SSH_KEYS_FILE}" ]] || die "--ssh-keys ${SSH_KEYS_FILE}: no such file."
+if [[ "${KEYS_MODE}" == "install" ]]; then
   want_comments=$(sh -c '. "$1"; key_comments "$2"' _ "${IDENTITY_LIB}" "${SSH_KEYS_FILE}")
-  [[ -n "${want_comments}" ]] || die "${SSH_KEYS_FILE} holds no keys. An empty set would lock everyone out."
-  [[ "${want_comments}" != *"(invalid line"* ]] \
-    || die "${SSH_KEYS_FILE} has a line that is not a key with a comment: ${want_comments//$'\n'/, }"
   # Staged beside the live file and checked by comment BEFORE it replaces it, so
   # a short write on the pipe cannot become the router's only login file.
   ssh_run "umask 077; mkdir -p /etc/dropbear && cat > /etc/dropbear/authorized_keys.new" < "${SSH_KEYS_FILE}" \
@@ -1254,27 +1310,22 @@ if [[ -n "${SSH_KEYS_FILE}" ]]; then
     || die "a fresh login with ${SSH_KEYS_FILE} in place failed. The router restores the previous keys within 60 s."
   printf '%s\n' "${want_comments}" | ssh_run "umask 077; cat > /etc/zippie/ssh-key-comments" \
     || die "could not record the key set"
-elif [[ -n "$(ssh_run "cat /etc/zippie/ssh-key-comments 2>/dev/null" || true)" ]]; then
-  echo "  no --ssh-keys: keeping the key set this router already records"
+elif [[ "${KEYS_MODE}" == "adopt" ]]; then
+  remote_idc "keys_adopt /etc/dropbear/authorized_keys /etc/zippie/ssh-key-comments" \
+    || die "could not record the router's own login keys"
+  echo "  WARNING: the router's own login key set was adopted, not supplied. Nothing has"
+  echo "  checked that it is complete or that every key belongs there. Pass --ssh-keys FILE"
+  echo "  (or ZIPPIE_AUTHORIZED_KEYS_FILE) once to install and record the intended set."
 else
-  die "no ssh key set. Pass --ssh-keys FILE (or ZIPPIE_AUTHORIZED_KEYS_FILE) with the router's complete authorized_keys from the secret store."
+  echo "  no --ssh-keys: keeping the key set this router already records"
 fi
-key_drift=$(remote_idc "ssh_keys_drift /etc/zippie/ssh-key-comments /etc/dropbear/authorized_keys" || true)
-[[ -z "${key_drift}" ]] || die "the login keys are not the recorded set:
-${key_drift}"
+key_drift=$(remote_idc "ssh_keys_drift_count /etc/zippie/ssh-key-comments /etc/dropbear/authorized_keys") \
+  || die "could not read the login keys back"
+[[ "${key_drift//[[:space:]]/}" == "0" ]] \
+  || die "the login keys differ from the recorded set (${key_drift//[[:space:]]/} by comment). /etc/zippie/drift-check.sh on the router names them."
 echo "  login keys: $(ssh_run "wc -l < /etc/zippie/ssh-key-comments" | tr -d ' ') recorded and present, by comment"
 
 say "resolver client: profile, client names, sole dnsmasq upstream"
-live_profile=$(ssh_run "uci -q get nextdns.main.config" || true)
-if [[ -n "${NEXTDNS_PROFILE:-}" ]]; then
-  [[ "${NEXTDNS_PROFILE}" =~ ^[A-Za-z0-9]+$ ]] || die "NEXTDNS_PROFILE is not a plain profile id."
-  want_profile="${NEXTDNS_PROFILE}"
-elif [[ -n "${live_profile}" ]]; then
-  echo "  NEXTDNS_PROFILE is not set: keeping the profile the router already has"
-  want_profile="${live_profile}"
-else
-  die "no resolver profile. Set NEXTDNS_PROFILE from the secret store: without one no query lands in any profile and no client is named."
-fi
 before=$(ssh_run "uci show nextdns.main 2>/dev/null | md5sum | cut -d' ' -f1")
 printf '%s\n' "${want_profile}" \
   | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci set nextdns.main.enabled=1 \
@@ -1305,7 +1356,6 @@ echo "  profile set, report_client_info=1, dnsmasq forwards only to the client w
 # minutes), is run once here, and the lease file is read back.
 say "client names"
 NAMES_SRC="${REPO_ROOT}/travel/gl-mt3000/client-names.sh"
-[[ -f "${NAMES_SRC}" ]] || die "missing ${NAMES_SRC}"
 ssh_run "cat > /usr/bin/zippie-client-names && chmod +x /usr/bin/zippie-client-names" < "${NAMES_SRC}" \
   || die "could not write /usr/bin/zippie-client-names"
 want=$(md5_of "${NAMES_SRC}")
