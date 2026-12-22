@@ -4,6 +4,12 @@ A merge to `main` that changes the iPhone app uploads a build and releases it to
 the internal testers (`.github/workflows/app.companion-ios.testflight.yml`). From
 there TestFlight has to install it on the phone.
 
+## When the release to the testers fails
+
+The upload and the release are two jobs. When only "Release to the internal testers"
+fails, the build is at Apple and on no phone. Open the run and choose Re-run failed
+jobs. That releases the same build. Re-run all jobs would build and upload a new one.
+
 ## Automatic updates
 
 TestFlight installs a new build by itself only when automatic updates are on for

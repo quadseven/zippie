@@ -10,6 +10,7 @@ What this holds together (#683):
 - A running release is not cancelled, and a throwaway build cannot replace a
   waiting release.
 - One job can write to the repository, and it holds no signing secret.
+- The signing Mac is not held while Apple processes an iPhone build.
 
 The path patterns are run through git itself, on this repository's own files.
 
@@ -44,6 +45,8 @@ NOT_SHIPPED = {
 # The job that signs, and the pull request job that builds the same app from the
 # same files.
 SIGNING_JOB = {ANDROID: "apk", IOS: "testflight"}
+# The jobs that hold a secret. Each refuses by itself what is not main.
+GUARDED_JOBS = {ANDROID: ("gate", "apk"), IOS: ("gate", "testflight", "distribute")}
 PR_BUILD = {
     ANDROID: ("check.android-signing.yml", "release-apk"),
     IOS: ("app.companion-ios.ci.yml", "app"),
@@ -64,6 +67,11 @@ def block(text: str, key: str, indent: int) -> str:
     if not found:
         raise AssertionError(f"no `{key}:` at indent {indent}")
     return found.group(1)
+
+
+def block_line(text: str, key: str) -> str:
+    """The value of a job's own `key: value`."""
+    return re.search(rf"^    {re.escape(key)}: (.+)$", text, re.M).group(1)
 
 
 def event_paths(name: str, event: str) -> list[str]:
@@ -226,7 +234,7 @@ class OnlyMainReleases(unittest.TestCase):
     def test_every_job_waits_for_the_gate(self):
         for name, order in (
             (ANDROID, ["gate", "apk", "publish"]),
-            (IOS, ["gate", "testflight"]),
+            (IOS, ["gate", "testflight", "distribute"]),
         ):
             with self.subTest(name):
                 self.assertEqual(jobs(name), order)
@@ -251,14 +259,14 @@ class OnlyMainReleases(unittest.TestCase):
             check=False,
         ).returncode
 
-    def test_the_gate_and_the_signing_job_refuse_what_is_not_main(self):
+    def test_the_gate_and_every_job_with_a_secret_refuse_what_is_not_main(self):
         main = "refs/heads/main"
         refused = [("push", r) for r in ("refs/heads/topic", "refs/tags/main", "")]
         refused += [("workflow_dispatch", "refs/heads/topic"), ("pull_request", main)]
         refused += [("pull_request", "refs/pull/1/merge"), ("schedule", main)]
         refused += [("workflow_run", main), ("pull_request_target", main)]
-        for name, signing in SIGNING_JOB.items():
-            for job_id in ("gate", signing):
+        for name, guarded in GUARDED_JOBS.items():
+            for job_id in guarded:
                 with self.subTest(f"{name}:{job_id}"):
                     for event in ("push", "workflow_dispatch"):
                         self.assertEqual(self.run_refusal(name, job_id, event, main), 0)
@@ -267,26 +275,28 @@ class OnlyMainReleases(unittest.TestCase):
                             self.run_refusal(name, job_id, event, ref), 0, ref
                         )
 
-    def test_the_gate_and_the_signing_job_accept_exactly_the_same(self):
+    def test_the_gate_and_every_job_with_a_secret_accept_exactly_the_same(self):
         events = ("push", "workflow_dispatch", "pull_request", "pull_request_target")
         events += ("schedule", "workflow_run", "release", "repository_dispatch", "")
         refs = ("refs/heads/main", "refs/heads/main2", "refs/tags/main", "")
-        for name, signing in SIGNING_JOB.items():
+        for name, guarded in GUARDED_JOBS.items():
             for event, ref in itertools.product(events, refs):
                 with self.subTest(f"{name} {event} {ref}"):
                     accepted = [
                         self.run_refusal(name, job_id, event, ref) == 0
-                        for job_id in ("gate", signing)
+                        for job_id in guarded
                     ]
                     expected = event in events[:2] and ref == refs[0]
-                    self.assertEqual(accepted, [expected, expected])
+                    self.assertEqual(accepted, [expected] * len(guarded))
 
-    def test_the_signing_job_refuses_before_it_checks_anything_out(self):
-        for name, job_id in SIGNING_JOB.items():
-            text = job(name, job_id)
-            self.assertLess(
-                text.index("Refuse anything that is not main"), text.index("uses: ")
-            )
+    def test_a_job_with_a_secret_refuses_before_it_checks_anything_out(self):
+        for name, guarded in GUARDED_JOBS.items():
+            for job_id in guarded[1:]:
+                text = job(name, job_id)
+                self.assertLess(
+                    text.index("Refuse anything that is not main"),
+                    text.index("uses: "),
+                )
 
 
 class NewestWins(unittest.TestCase):
@@ -357,6 +367,99 @@ class LeastPermission(unittest.TestCase):
     def test_a_throwaway_build_is_never_published(self):
         condition = "if: ${{ (inputs.keystore || 'release') == 'release' }}"
         self.assertIn(condition, job(ANDROID, "publish"))
+
+
+class TheMacIsFreeAfterTheUpload(unittest.TestCase):
+    def steps(self, job_id: str) -> list[str]:
+        return job(IOS, job_id).split("\n      - ")[1:]
+
+    def test_after_the_upload_the_mac_only_removes_the_key(self):
+        self.assertIn("self-hosted", block_line(job(IOS, "testflight"), "runs-on"))
+        upload, cleanup = self.steps("testflight")[-2:]
+        self.assertIn("altool --upload-app", upload)
+        # The key was written on this machine, so it is removed on this machine,
+        # also when the upload failed.
+        self.assertIn('"$HOME/.private_keys/AuthKey_', self.staged(cleanup))
+        self.assertIn("if: always()", cleanup)
+
+    def staged(self, step: str) -> str:
+        return next(line for line in step.splitlines() if "rm -f" in line)
+
+    def test_the_rest_runs_on_a_hosted_runner_with_the_api_key_alone(self):
+        text = job(IOS, "distribute")
+        self.assertEqual(block_line(text, "runs-on"), "ubuntu-latest")
+        for command in ("asc.py distribute", "asc.py set-notes"):
+            self.assertIn(command, text)
+        # What a job is given: its own secrets, and those of the whole workflow.
+        whole = block(code(IOS), "env", 0) + text
+        self.assertEqual(
+            set(re.findall(r"secrets\.(\w+)", whole)),
+            {"ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_P8"},
+        )
+
+    def test_a_step_that_installs_packages_is_not_given_the_key(self):
+        steps = self.steps("distribute")
+        installs = [step for step in steps if "pip install" in step]
+        self.assertEqual(len(installs), 1)
+        self.assertNotIn("secrets.", installs[0])
+        # Nor by the job, which would give it to every step.
+        self.assertNotIn("secrets.", job(IOS, "distribute").split("    steps:\n")[0])
+
+    def run_step(self, command: str, number: str) -> tuple[int, list[str]]:
+        """Run the step that holds `command`, and return what it called asc.py with."""
+        step = next(s for s in self.steps("distribute") if command in s)
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp, "asc", "bin", "python")
+            python.parent.mkdir(parents=True)
+            python.write_text(
+                '#!/bin/sh\necho "$@" >> "$RUNNER_TEMP/calls"\n', encoding="utf-8"
+            )
+            python.chmod(0o755)
+            done = subprocess.run(
+                ["bash", "-e", "-c", block(step + "\n", "run", 8)],
+                cwd=REPO,
+                env={
+                    "BUILD_NUMBER": number,
+                    "RUNNER_TEMP": tmp,
+                    "PATH": "/usr/bin:/bin",
+                },
+                stdout=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+            calls = Path(tmp, "calls")
+            made = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        return done.returncode, made.splitlines()
+
+    def test_it_releases_the_build_that_was_uploaded_and_no_other(self):
+        self.assertIn(
+            "      build_number: ${{ steps.build_number.outputs.value }}\n",
+            job(IOS, "testflight"),
+        )
+        text = job(IOS, "distribute")
+        self.assertIn(
+            "      BUILD_NUMBER: ${{ needs.testflight.outputs.build_number }}\n", text
+        )
+        self.assertNotIn("next-build-number", text)
+        self.assertEqual(
+            self.run_step("asc.py distribute", "26"),
+            (0, ["companion/ci/asc.py distribute 26"]),
+        )
+        self.assertEqual(
+            self.run_step("asc.py set-notes", "26"),
+            (0, ["companion/ci/asc.py set-notes 26"]),
+        )
+
+    def test_without_a_build_number_it_asks_for_nothing(self):
+        # An empty number would match some other build in App Store Connect.
+        for number in ("", " ", "26 27", "latest"):
+            with self.subTest(number):
+                status, calls = self.run_step("asc.py distribute", number)
+                self.assertNotEqual(status, 0)
+                self.assertEqual(calls, [])
+
+    def test_a_failure_is_not_hidden(self):
+        self.assertNotIn("continue-on-error", code(IOS))
 
 
 def load_publisher():
