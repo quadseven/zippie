@@ -35,12 +35,11 @@ def test_wifi_rejoin_scope_is_reviewed_and_checked_on_the_installed_profile():
     start = screen.split("private func startBackground()", 1)[1].split("private func persist(", 1)[
         0
     ]
-    assert start.index("!config.routerSSIDs.isEmpty || allowProbeOnlyStart") < start.index(
-        "pairing.confirm("
-    )
+    # A start needs no wifi name: the system finds the router by asking its
+    # console, over a probe it can complete (#691).
+    assert "routerSSIDs.isEmpty" not in start and "allowProbeOnlyStart" not in screen
     scan = screen.split("private func loadSetup(", 1)[1].split("\n    }", 1)[0]
     assert "setup.rejoinNetworks(existing: formRouterSSIDs, sameRouter: sameRouter)" in scan
-    assert "allowProbeOnlyStart = false" in scan
     assert "tunnel.armedRouterSSIDs" in screen
     controller = (APP / "TunnelController.swift").read_text()
     install = controller.split("func startTunnel(with", 1)[1].split("func stopTunnel()", 1)[0]
@@ -57,7 +56,8 @@ def test_rejected_wifi_scope_disarms_the_saved_profile_before_returning():
     refusal = controller.split("Set(armedRouterSSIDs) != Set(relay.routerSSIDs)", 1)[1].split(
         "\n            }", 1
     )[0]
-    assert refusal.index("await stopTunnel()") < refusal.index("return")
+    # Not stopTunnel(): that stores the stop as the owner's own choice.
+    assert refusal.index("await disarmAndStop()") < refusal.index("return")
     stop = controller.split("func stopTunnel()", 1)[1].split("// MARK: - supervision", 1)[0]
     assert (
         stop.index("TunnelProfile.disarmOnDemand(on: m)")
@@ -102,7 +102,10 @@ def test_status_and_relay_consult_the_same_profile_even_before_opening_relay():
     entry = (APP / "ZippieCompanionApp.swift").read_text()
     assert "let tunnel = TunnelController()" in model
     resume = model.split("case .resume:", 1)[1].split("case .pause:", 1)[0]
-    assert "await tunnel.refresh()" in resume
+    assert "await tunnel.rearmIfNeeded()" in resume
+    controller = (APP / "TunnelController.swift").read_text()
+    repair = controller.split("func rearmIfNeeded()", 1)[1].split("\n    }", 1)[0]
+    assert repair.index("await refresh()") < repair.index("RelayRearm.decide(")
     assert "RelayScreen(bond: bond, tunnel: bond.tunnel)" in entry
     assert "@ObservedObject var tunnel: TunnelController" in screen
     assert "TunnelController()" not in screen
