@@ -451,6 +451,23 @@ def test_resolver_drift_that_appears_after_the_restart_still_fails(box: Box) -> 
     assert "192.0.2.1" not in out.stderr
 
 
+def test_a_resolver_check_that_cannot_run_fails_and_is_not_read_as_healthy(box: Box) -> None:
+    """A dropped connection prints nothing, and so does a resolver as wanted."""
+    stub = "remote_idc() { return 255; }\n"
+    out = box.deploy('resolver_drift=""', "# CLIENT NAMES.", before=NO_WAIT + stub)
+    assert out.returncode == 1
+    assert "could not check the resolver" in out.stderr
+    assert "profile set" not in out.stdout
+
+
+def test_a_client_name_check_that_cannot_run_does_not_claim_every_client_is_named(box) -> None:
+    before = NO_WAIT + "remote_idc() { return 255; }\n"
+    out = box.deploy('names_drift=""', "# Web root guard", before=before)
+    assert out.returncode == 0, out.stderr
+    assert "could not be checked" in out.stdout
+    assert "no aliased client" not in out.stdout
+
+
 @pytest.mark.parametrize("leases", [0, 2])
 def test_an_unnamed_lease_is_a_warning_at_the_end_not_a_failure(box: Box, leases: int) -> None:
     line = "client names: lease for aliased mac ending aa:bb reads *"

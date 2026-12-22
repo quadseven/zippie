@@ -1410,13 +1410,16 @@ if [[ "${before}" != "${after}" ]]; then
   echo "  resolver client options changed: restarted"
 fi
 resolver_drift=""
+resolver_ok=0
+# Judged on the exit code, not on empty output: a connection that drops prints
+# nothing either, and that is not a resolver as wanted.
 for _ in $(seq 1 15); do
-  resolver_drift=$(remote_idc "resolver_drift" || true)
-  [[ -z "${resolver_drift}" ]] && break
+  if resolver_drift=$(remote_idc "resolver_drift"); then resolver_ok=1; break; fi
   sleep 2
 done
+[[ "${resolver_ok}" -eq 1 || -n "${resolver_drift}" ]] || die "could not check the resolver client"
 # An upstream is shown by its port only: this can land in a public CI log.
-[[ -z "${resolver_drift}" ]] || die "the resolver is not as wanted:
+[[ "${resolver_ok}" -eq 1 ]] || die "the resolver is not as wanted:
 $(sed -E 's/(second upstream) .*#/\1 on port /; s/(second upstream) [^ ]+$/\1 on port 53/' <<<"${resolver_drift}")"
 echo "  profile set, report_client_info=1, dnsmasq forwards only to the client with add-mac"
 
@@ -1452,9 +1455,9 @@ for pair in "guest-deny.sh:/usr/bin/zippie-guest-deny:755" "guest-deny.hotplug:/
 done
 ssh_run "/usr/bin/zippie-guest-deny" || die "zippie-guest-deny failed on its first run"
 names_drift=""
+names_ok=0
 for _ in $(seq 1 15); do
-  names_drift=$(remote_idc "client_names_drift" || true)
-  [[ -z "${names_drift}" ]] && break
+  if names_drift=$(remote_idc "client_names_drift"); then names_ok=1; break; fi
   sleep 2
 done
 # NOT A FAILURE. A device keeps its old lease until it renews, and one unnamed
@@ -1464,6 +1467,8 @@ UNNAMED=0
 if [[ -n "${names_drift}" ]]; then
   UNNAMED=$(wc -l <<<"${names_drift}" | tr -d ' ')
   echo "  client names mirrored; ${UNNAMED} aliased client(s) not named yet"
+elif [[ "${names_ok}" -eq 0 ]]; then
+  echo "  client names mirrored; the leases could not be checked"
 else
   echo "  client names mirrored; no aliased client's lease reads '*'"
 fi
