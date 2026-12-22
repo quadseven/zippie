@@ -104,6 +104,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
         /// Legacy single-value key, retained so existing installs migrate and
         /// older builds still see the first configured network after rollback.
         public static let routerSSID = "routerSSID"
+        public static let consolePinned = "consolePinned"
     }
 
     /// The home transport's public endpoint - the same host:port the travel router's own
@@ -127,6 +128,10 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
     /// the app being closed, and a leg whose lease expires when someone locks
     /// their phone would be worse than the static entry it replaces.
     public var consoleHost: String = ""
+    /// Whether the console is trusted by this app's own pin instead of a public
+    /// certificate. It decides the on-demand probe: the system makes that
+    /// request itself and does not know the pin (see `TunnelProfile`).
+    public var consolePinned = false
     public var announceToken: String = ""
     /// The router's key for this leg. Stable across address changes, which is
     /// what makes a moved phone an update rather than a second leg.
@@ -204,6 +209,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
             // leg only appears if someone also left a static entry in
             // zippie.toml, which is the thing announcing replaces.
             "consoleHost": consoleHost,
+            Key.consolePinned: consolePinned,
             "announceToken": announceToken,
             "legName": legName,
             "legLabel": legLabel,
@@ -227,6 +233,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
         self.init(homeHost: host.trimmed(), homePort: hp, listenPort: lp,
                   routerSSIDs: ssids)
         consoleHost = (d["consoleHost"] as? String) ?? ""
+        consolePinned = (d[Key.consolePinned] as? Bool) ?? false
         announceToken = (d["announceToken"] as? String) ?? ""
         legName = (d["legName"] as? String) ?? ""
         legLabel = (d["legLabel"] as? String) ?? ""

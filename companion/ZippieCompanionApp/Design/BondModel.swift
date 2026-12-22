@@ -96,7 +96,9 @@ final class BondModel: ObservableObject {
         case .resume:
             localAddressCache.invalidate()
             ConsoleWriteToken.shared.invalidateCache()
-            Task { await tunnel.refresh() }
+            // Reads the saved profile, and repairs one that cannot start the
+            // relay any more (#691).
+            Task { await tunnel.rearmIfNeeded() }
             startPolling()
             startPeerDiscovery()
             startPathMonitor()

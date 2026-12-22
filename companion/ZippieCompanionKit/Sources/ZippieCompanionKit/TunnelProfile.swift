@@ -50,14 +50,19 @@ public struct TunnelProfile: Sendable {
     /// The on-demand rules for this plan, or nil when the tunnel must be
     /// started by hand.
     ///
-    /// ON-DEMAND, SSID-SCOPED (#2250). Off, a jetsammed extension stays dead
-    /// until someone opens the app - "background" without "resilient". On
-    /// unconditionally is worse: the tunnel would run all day far from the
-    /// router, holding a cellular socket open for a bond that cannot hear it.
-    /// So the rule names the router's wifi and nothing else.
+    /// ON-DEMAND, SCOPED TO THE ROUTER (#2250). Off, a jetsammed extension
+    /// stays dead until someone opens the app - "background" without
+    /// "resilient". On unconditionally is worse: the tunnel would run all day
+    /// far from the router, holding a cellular socket open for a bond that
+    /// cannot hear it. So the rules name the router's wifi, or ask its console.
+    ///
+    /// A LIST THAT CAN ONLY STOP THE RELAY MUST NOT EXIST (#691). It did: with
+    /// no name saved and a probe that could never match, the one rule left for
+    /// wifi was Disconnect, on the router's own network. So a Disconnect rule
+    /// is added only beside a name rule, which matches without asking anyone.
     ///
     /// CONTRIBUTOR-SHAPED, AND THEREFORE PART OF THE MODE. Connect on the
-    /// router's wifi, disconnect everywhere else. Client mode wants the exact
+    /// router's network and not elsewhere. Client mode wants the exact
     /// inverse and one profile carries one rule set, so client mode runs with
     /// on-demand OFF until #30 builds the inverse - a rule that tears the
     /// tunnel down on every network it is needed on would be worse than none.
@@ -107,11 +112,10 @@ public struct TunnelProfile: Sendable {
         // "the packet beats the claim" (#252). A probe is that principle
         // pointed back at the phone.
         //
-        // interfaceTypeMatch = .any is deliberate and safe BECAUSE the probe
-        // is the real predicate: on a stranger's wifi or a hotel's ethernet
-        // the console does not answer, the rule does not match, and the
-        // disconnects below get their say.
-        if let probe = Self.consoleProbeURL(config.consoleHost) {
+        // interfaceTypeMatch = .any is deliberate BECAUSE the probe is the
+        // real predicate: on a stranger's wifi or a hotel's ethernet the
+        // console does not answer, and the rule does not match.
+        if let probe = Self.routerProbeURL(config) {
             let onRouterNetwork = NEOnDemandRuleConnect()
             onRouterNetwork.interfaceTypeMatch = .any
             onRouterNetwork.probeURL = probe
@@ -124,22 +128,33 @@ public struct TunnelProfile: Sendable {
         // to avoid.
         guard !rules.isEmpty else { return nil }
 
-        // Some OTHER wifi: the router is not here, stop.
-        let otherWifi = NEOnDemandRuleDisconnect()
-        otherWifi.interfaceTypeMatch = .wiFi
-        rules.append(otherWifi)
+        // Some OTHER wifi, or cellular: the router is not here, stop.
+        //
+        // ONLY WITH A NAME RULE ABOVE. Without one, a probe that fails is the
+        // only thing that says "not here", and it also fails for a minute each
+        // time the router's agent restarts. These rules would stop the relay
+        // then, on the router's own network. The Ignore below leaves it as it
+        // is, and the relay ends itself when it is away (`RouterPresence`).
+        // Cellular follows the same rule as wifi: a phone whose wifi drops for
+        // a moment is on cellular, and would be stopped the same way.
+        if policy.isEnabled {
+            let otherWifi = NEOnDemandRuleDisconnect()
+            otherWifi.interfaceTypeMatch = .wiFi
+            rules.append(otherWifi)
 
-        // .cellular IS iOS-ONLY - the mirror of .ethernet, which is macOS-only.
-        // This package compiles for MACOS under `swift test` and for IOS in the
-        // app, and only .any and .wiFi exist in both. Writing .ethernet here
-        // passed every local check and failed the iOS app build. Its presence
-        // is pinned by a source read in CallSiteWiringTests, because a macOS
-        // test run cannot compile this line to assert on it.
-        #if os(iOS)
-        let awayOnCellular = NEOnDemandRuleDisconnect()
-        awayOnCellular.interfaceTypeMatch = .cellular
-        rules.append(awayOnCellular)
-        #endif
+            // .cellular IS iOS-ONLY - the mirror of .ethernet, which is
+            // macOS-only. This package compiles for MACOS under `swift test`
+            // and for IOS in the app, and only .any and .wiFi exist in both.
+            // Writing .ethernet here passed every local check and failed the
+            // iOS app build. Its presence is pinned by a source read in
+            // CallSiteWiringTests, because a macOS test run cannot compile
+            // this line to assert on it.
+            #if os(iOS)
+            let awayOnCellular = NEOnDemandRuleDisconnect()
+            awayOnCellular.interfaceTypeMatch = .cellular
+            rules.append(awayOnCellular)
+            #endif
+        }
 
         // Explicit, not a fallthrough. An unmatched interface would be left to
         // "an implicit default that has changed between iOS releases", which
@@ -167,6 +182,34 @@ public struct TunnelProfile: Sendable {
         guard let url = URL(string: base + "/api/status"),
               url.scheme?.lowercased() == "https", url.host?.isEmpty == false else { return nil }
         return url
+    }
+
+    /// The router's plain HTTP console port, `dashboard_port` in its config.
+    ///
+    /// THE ROUTER MUST KEEP ANSWERING `/api/status` HERE, with 200 and no
+    /// credential, or phones with no saved wifi name stop starting their relay
+    /// (#691). The phone is told only the HTTPS port, so this is the default
+    /// and not a setting. A router set to another plain port is not matched.
+    static let plainConsolePort = 8787
+
+    /// What the SYSTEM asks to find out whether the router is here.
+    ///
+    /// PLAIN HTTP FOR A PINNED CONSOLE. The system makes this request itself.
+    /// It does not know this app's pin, so it refuses the console's self-signed
+    /// certificate, and an HTTPS probe can never match. #653 made it HTTPS,
+    /// which left phones with no saved name unable to start.
+    ///
+    /// The request carries no secret and its answer proves nothing about
+    /// trust. The announce, the token and every console call stay on the
+    /// pinned connection. A network that fakes the answer gets a relay that
+    /// cannot announce, and that ends itself (`RouterPresence`).
+    static func routerProbeURL(_ config: RelayConfiguration) -> URL? {
+        guard let trusted = consoleProbeURL(config.consoleHost) else { return nil }
+        guard config.consolePinned else { return trusted }
+        var parts = URLComponents(url: trusted, resolvingAgainstBaseURL: false)
+        parts?.scheme = "http"
+        parts?.port = plainConsolePort
+        return parts?.url
     }
 
     /// Put this plan on the manager, replacing whatever the last start left.
@@ -199,6 +242,27 @@ public struct TunnelProfile: Sendable {
         let rules = onDemandRules
         manager.onDemandRules = rules
         manager.isOnDemandEnabled = rules != nil
+    }
+
+    /// Whether the manager already carries the rules this profile would
+    /// install. Compared by what each rule matches and does, because the
+    /// system hands back new objects after a save.
+    func rulesMatch(_ manager: NETunnelProviderManager) -> Bool {
+        (manager.onDemandRules ?? []).map(RuleShape.init) == (onDemandRules ?? []).map(RuleShape.init)
+    }
+
+    private struct RuleShape: Equatable {
+        let action: Int
+        let interface: Int
+        let names: [String]
+        let probe: String?
+
+        init(_ rule: NEOnDemandRule) {
+            action = rule.action.rawValue
+            interface = rule.interfaceTypeMatch.rawValue
+            names = rule.ssidMatch ?? []
+            probe = rule.probeURL?.absoluteString
+        }
     }
 
     /// Read the Wi-Fi scope that the system profile actually has armed. A

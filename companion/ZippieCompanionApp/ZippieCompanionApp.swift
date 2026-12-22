@@ -1,4 +1,6 @@
+import BackgroundTasks
 import SwiftUI
+import ZippieCompanionKit
 
 /// Zippie companion (ADR 0020).
 ///
@@ -69,7 +71,29 @@ struct ZippieCompanionApp: App {
             }
             .onChange(of: scenePhase) { newPhase in
                 bond.setSceneActive(newPhase == .active)
+                if newPhase == .background { Self.scheduleRefresh() }
             }
+        }
+        // The profile repair with nobody holding the phone (#691). A build that
+        // was just installed has to run once before the system will do this.
+        .backgroundTask(.appRefresh(RelayRefresh.identifier())) {
+            // First, so a repair that runs out of time still has a successor.
+            await Self.scheduleRefresh()
+            await bond.tunnel.rearmIfNeeded()
+        }
+    }
+
+    /// One request is one run, and a new request replaces a waiting one.
+    @MainActor
+    private static func scheduleRefresh() {
+        let request = BGAppRefreshTaskRequest(identifier: RelayRefresh.identifier())
+        request.earliestBeginDate = Date(timeIntervalSinceNow: RelayRefresh.interval)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch {
+            // The owner can turn background refresh off, and the simulator has
+            // none. The repair then runs only when the app opens.
+            Observability.relayRefreshNotScheduled(error)
         }
     }
 }
