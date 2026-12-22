@@ -221,6 +221,9 @@ def parse_config(
         # here - 0 or below disables it, degrading toward the cross-leg ratio
         # alone, same direction every other knob in this block degrades.
         bufferbloat_spread_ratio=float(policy_raw.get("bufferbloat_spread_ratio", 1.5)),
+        # Clamped where they are read, in policy._slow_probe_window.
+        shed_slow_probes=int(policy_raw.get("shed_slow_probes", 3)),
+        shed_window_passes=int(policy_raw.get("shed_window_passes", 12)),
         sticky_primary_ms=int(policy_raw.get("sticky_primary_ms", 3000)),
         sticky_rtt_slack_ms=float(policy_raw.get("sticky_rtt_slack_ms", 40.0)),
         on_all_paths_down=str(policy_raw.get("on_all_paths_down", "degrade")),
