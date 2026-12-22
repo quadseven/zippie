@@ -17,6 +17,7 @@ SHARED = Path(__file__).resolve().parents[2] / "docs" / "leg-report"
 SCHEMA = json.loads((SHARED / "schema.json").read_text())
 FIXTURES = json.loads((SHARED / "fixtures.json").read_text())
 VALID = [(c["name"], c["report"]) for c in FIXTURES["valid"]]
+STOPPED = [(c["name"], c["report"]) for c in FIXTURES["stopped"]]
 INVALID = [(c["name"], c["report"]) for c in FIXTURES["invalid"]]
 
 
@@ -227,3 +228,84 @@ def test_an_unreachable_router_vouches_for_no_held_phone():
     registry = _hub({"paths": [], "withdrawn_legs": _held(HELD)})
     registry.note_router("r", None)
     assert "leg_report" not in _phone(registry)
+
+
+# ------------------------------------------- a relay that has stopped (#691)
+STOP = {"v": 1, "state": "stopped", "reason": "other_vpn_active"}
+
+
+@pytest.mark.parametrize("name,report", STOPPED, ids=[n for n, _ in STOPPED])
+@pytest.mark.parametrize("age_s", [2.0, 3 * 3600.0])
+def test_a_stopped_relay_says_why_hours_later_and_is_not_a_leg(name, report, age_s):
+    status = {"paths": [], "withdrawn_legs": _held(report, age_s=age_s)}
+    leg = _phone(_hub(status))
+    assert leg["relay_state"] == "stopped"
+    assert leg["leg_report"] == {**report, "age_s": age_s}
+    assert leg["missing"] is True and leg["in_bond"] is False
+    assert not leg.get("last_error")
+    assert hub.router_health("r", status, True)["carrying_legs"] == 0
+
+
+def test_a_stop_older_than_a_day_no_longer_explains_the_row():
+    old = _held(STOP, age_s=hub.STOPPED_REPORT_S + 1)
+    leg = _phone(_hub({"paths": [], "withdrawn_legs": old}))
+    assert leg.get("relay_state") != "stopped"
+
+
+def _idle(age_s=40.0, name="phone"):
+    return [{"name": name, "age_s": age_s}]
+
+
+@pytest.mark.parametrize("declared", [[], ["phone"]], ids=["undeclared", "declared"])
+def test_a_phone_the_router_sees_with_no_relay_is_named_so(declared):
+    status = {"paths": [], "declared_relays": declared, "idle_phones": _idle()}
+    leg = _phone(_hub(status))
+    assert leg["relay_state"] == "on_wifi_relay_stopped"
+    assert leg["idle_on_wifi_s"] == 40.0
+    assert leg["missing"] is True and leg["in_bond"] is False
+    assert hub.router_health("r", status, True)["carrying_legs"] == 0
+
+
+def test_where_the_phone_is_comes_first_and_its_reason_stays():
+    status = {
+        "paths": [],
+        "withdrawn_legs": _held(STOP, age_s=7200.0),
+        "idle_phones": _idle(),
+    }
+    leg = _phone(_hub(status))
+    assert leg["relay_state"] == "on_wifi_relay_stopped"
+    assert leg["leg_report"]["reason"] == "other_vpn_active"
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        None,
+        "phone",
+        [None, 3, {"name": "phone"}],
+        _idle(age_s=True),
+        _idle(age_s=-1),
+        _idle(age_s=float("inf")),
+        _idle(name="other"),
+    ],
+)
+def test_a_malformed_finding_changes_nothing(rows):
+    status = {"paths": [], "declared_relays": ["phone"], "idle_phones": rows}
+    assert _phone(_hub(status))["relay_state"] == "silent"
+
+
+def test_a_phone_with_a_leg_is_never_called_idle():
+    leg = _leg(rtt_ms=20, contributing=True, relay_endpoint="192.0.2.8:51999")
+    status = {"declared_relays": ["phone"], "paths": [leg], "idle_phones": _idle()}
+    row = _phone(_hub(status))
+    assert row["relay_state"] == "carrying" and "idle_on_wifi_s" not in row
+
+
+def test_a_held_bond_stays_bypassed_for_an_idle_phone_too():
+    status = {
+        "paths": [],
+        "declared_relays": ["phone"],
+        "bond_standdown": True,
+        "idle_phones": _idle(),
+    }
+    assert _phone(_hub(status))["relay_state"] == "bypassed"

@@ -33,15 +33,21 @@ const REPORT_WORDS = {
   dropped_upstream: 'dropped upstream',
   listener_not_ready: 'listener not ready',
   paused: 'paused',
+  stopped: 'relay stopped',
 };
 // Four missed 15 s renewals: older than this, the report is shown with its age
 // and never allowed to replace what the router measured.
 const REPORT_FRESH_S = 60;
+// A relay that stopped says so once and then nothing more. The router keeps
+// that for a day, and it stays true until the phone announces again.
+const STOPPED_REPORT_S = 24 * 3600;
 
 /** The leg's relay report if its state is a word we know, else null. The hub
  *  server already validates it; this only refuses to print what it cannot name. */
+const STOP_REASONS = ['stopped_by_owner', 'other_vpn_active', 'wifi_changed',
+  'configuration_changed', 'relay_failed', 'stopped_by_system'];
 const REPORT_REASONS = ['cellular_unusable', 'cellular_lost', 'dropped_upstream',
-  'listener_failed', 'budget_spent', 'other'];
+  'listener_failed', 'budget_spent', 'other', ...STOP_REASONS];
 
 function legReport(leg) {
   const r = leg && leg.leg_report;
@@ -49,7 +55,9 @@ function legReport(leg) {
   if (Object.keys(r).some((k) => !['v', 'state', 'reason', 'age_s'].includes(k))) return null;
   if (typeof r.state !== 'string' || !Object.hasOwn(REPORT_WORDS, r.state)) return null;
   if ('reason' in r && (!REPORT_REASONS.includes(r.reason)
-      || r.state === 'carrying' || r.state === 'ready_idle')) return null;
+      || r.state === 'carrying' || r.state === 'ready_idle'
+      || (r.reason !== 'other'
+          && STOP_REASONS.includes(r.reason) !== (r.state === 'stopped')))) return null;
   if (typeof r.age_s !== 'number' || !Number.isFinite(r.age_s) || r.age_s < 0) return null;
   return r;
 }
@@ -58,7 +66,8 @@ function legReport(leg) {
  *  router measured no reply. Otherwise null and the router's word stands. */
 function reportedFault(leg) {
   const r = legReport(leg);
-  if (!r || r.age_s > REPORT_FRESH_S || leg.rtt_ms != null) return null;
+  const limit = r && r.state === 'stopped' ? STOPPED_REPORT_S : REPORT_FRESH_S;
+  if (!r || r.age_s > limit || leg.rtt_ms != null) return null;
   return r.state === 'carrying' || r.state === 'ready_idle' ? null : REPORT_WORDS[r.state];
 }
 
@@ -443,6 +452,15 @@ function appendReport(row, leg) {
   row.append(note);
 }
 
+/** What the router sees for itself: the phone is here and its relay is not. */
+function appendIdle(row, leg) {
+  if (typeof leg.idle_on_wifi_s !== 'number') return;
+  const note = document.createElement('p');
+  note.className = 'note relay-idle';
+  note.textContent = `The router sees this phone with its relay port closed · ${duration(leg.idle_on_wifi_s)}`;
+  row.append(note);
+}
+
 function legRow(leg) {
   const row = document.createElement('div');
   row.className = 'leg';
@@ -452,7 +470,10 @@ function legRow(leg) {
   if (leg.missing) {
     // A HELD PHONE SAYS WHY IT IS ABSENT. With no bound cellular it does not
     // announce, so there is no leg, but its withdraw carries its own reason.
-    const why = reportedFault(leg);
+    // The router can also see a phone on its LAN with no relay running. That is
+    // where it is now, so it comes first; the phone's own reason is the note.
+    const why = typeof leg.idle_on_wifi_s === 'number'
+      ? 'on Wi-Fi, relay not running' : reportedFault(leg);
     row.querySelector('.word').textContent = why || 'DOWN';
     row.querySelector('.age').textContent = lastSeen(leg.lastSeen);
     if (!why) {
@@ -462,6 +483,7 @@ function legRow(leg) {
         || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
       row.append(note);
     }
+    appendIdle(row, leg);
     appendReport(row, leg);
     return row;
   }

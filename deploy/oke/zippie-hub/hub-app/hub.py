@@ -258,6 +258,15 @@ LEG_REPORT_STATES = (
     "dropped_upstream",
     "listener_not_ready",
     "paused",
+    "stopped",
+)
+LEG_REPORT_STOP_REASONS = (
+    "stopped_by_owner",
+    "other_vpn_active",
+    "wifi_changed",
+    "configuration_changed",
+    "relay_failed",
+    "stopped_by_system",
 )
 LEG_REPORT_REASONS = (
     "cellular_unusable",
@@ -266,10 +275,14 @@ LEG_REPORT_REASONS = (
     "listener_failed",
     "budget_spent",
     "other",
+    *LEG_REPORT_STOP_REASONS,
 )
 # A relay renews every 15 s. Four missed renewals is a stale report: shown with
 # its age, never allowed to override what the router measured.
 LEG_REPORT_FRESH_S = 60.0
+# A relay that stopped says so once and then nothing more, so its report stays
+# true for as long as the router keeps it.
+STOPPED_REPORT_S = 24 * 3600.0
 
 
 def _leg_report(leg: dict) -> dict | None:
@@ -291,6 +304,10 @@ def _leg_report(leg: dict) -> dict | None:
             not isinstance(reason, str)
             or reason not in LEG_REPORT_REASONS
             or state in ("carrying", "ready_idle")
+            or (
+                reason != "other"
+                and (reason in LEG_REPORT_STOP_REASONS) != (state == "stopped")
+            )
         ):
             return None
     return report
@@ -310,13 +327,10 @@ def _reported_fault(leg: dict) -> str | None:
     only about a leg the router cannot hear.
     """
     report = _leg_report(leg)
-    if (
-        report is None
-        or report["age_s"] > LEG_REPORT_FRESH_S
-        or report["state"] in ("carrying", "ready_idle")
-    ):
+    if report is None or report["state"] in ("carrying", "ready_idle"):
         return None
-    return report["state"]
+    limit = STOPPED_REPORT_S if report["state"] == "stopped" else LEG_REPORT_FRESH_S
+    return report["state"] if report["age_s"] <= limit else None
 
 
 def withdrawn_reports(status: dict | None) -> dict[str, dict]:
@@ -335,6 +349,25 @@ def withdrawn_reports(status: dict | None) -> dict[str, dict]:
         if isinstance(row, dict)
         and isinstance(row.get("name"), str)
         and _leg_report(row) is not None
+    }
+
+
+def idle_phones(status: dict | None) -> dict[str, float]:
+    """Phones the router found on its LAN with no relay running, by name.
+
+    The router's own finding, so it covers a phone whose app says nothing when
+    it stops. The value is how many seconds that has been so.
+    """
+    rows = status.get("idle_phones") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["name"]: row["age_s"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and type(row.get("age_s")) in (int, float)
+        and 0 <= row["age_s"] < float("inf")
     }
 
 
@@ -840,6 +873,7 @@ class FleetHistory:
             }
         if router:
             self._observe_withdrawals(status.get("withdrawn_legs"))
+            self._observe_withdrawals(status.get("idle_phones"))
 
     def _observe_withdrawals(self, withdrawn):
         """A withdrawal supplies a reason without advancing lastSeen."""
@@ -864,14 +898,21 @@ class FleetHistory:
             return "stopped reporting"
         return "agent stopped" if node["reachable"] else "not answering"
 
-    def complete(self, node: dict, reports: dict[str, dict] | None = None) -> dict:
+    def complete(
+        self,
+        node: dict,
+        reports: dict[str, dict] | None = None,
+        idle: dict[str, float] | None = None,
+    ) -> dict:
         """Keep the node's poll age separate from successful observations.
 
         `reports` is what held phones say in the router's current document, so
-        a known leg that is absent can say why. It is never kept here: once the
-        router stops repeating it, the row is a plain absence again.
+        a known leg that is absent can say why. `idle` is what the router found
+        on its LAN with no relay running. Neither is kept here: once the router
+        stops repeating it, the row is a plain absence again.
         """
         reports = reports or {}
+        idle = idle or {}
         node["lastSeen"] = self.last_seen
         node["state"] = "down" if node["unreachable"] else "reporting"
         node["reason"] = self._down_reason(node) if node["unreachable"] else None
@@ -910,6 +951,20 @@ class FleetHistory:
                     # The phone's own account replaces the guess, not both.
                     leg.update(relay_state=fault, last_error=None)
             node["legs"].append(leg)
+        for leg in node["legs"]:
+            name = _leg_name(leg)
+            if (
+                leg.get("missing")
+                and name in idle
+                and leg.get("relay_state") != "bypassed"
+            ):
+                # Where the phone is now outranks what it said when it stopped.
+                # Its own report stays on the row, as the reason.
+                leg.update(
+                    relay_state="on_wifi_relay_stopped",
+                    idle_on_wifi_s=idle[name],
+                    last_error=None,
+                )
         return node
 
 
@@ -1038,7 +1093,7 @@ class Registry:
                 status = (self._router_state.get(name) or {}).get("status")
                 out.append(
                     self._history["router", name].complete(
-                        node, withdrawn_reports(status)
+                        node, withdrawn_reports(status), idle_phones(status)
                     )
                 )
             for name, seen in self._clients.items():

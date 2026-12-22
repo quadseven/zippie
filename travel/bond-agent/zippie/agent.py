@@ -43,6 +43,7 @@ from zippie.counters import (
 from zippie.console import encode_json_body as encode_json_body
 from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
 from zippie.dynamic import RELAY_FILE, DynamicLegs, relay_bindings
+from zippie.phone_presence import PhonePresence
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
     AgentConfig,
@@ -673,6 +674,14 @@ class BondAgent:
         if roster is None:
             roster = self.__dict__["_leg_roster"] = LegRoster(leg_store=None)
         return roster
+
+    @property
+    def phone_presence(self) -> PhonePresence:
+        """Known phones here with no relay running. Lazy, as leg_roster is."""
+        presence = self.__dict__.get("_phone_presence")
+        if presence is None:
+            presence = self.__dict__["_phone_presence"] = PhonePresence()
+        return presence
 
     @property
     def resolver_watchdog(self):
@@ -1975,6 +1984,9 @@ class BondAgent:
         change = self.leg_roster.reconcile_dynamic(self.paths)
         for name in change.released:
             self._drop_transport_path(name)
+        self.phone_presence.observe(self.dynamic.live())
+        if not net.dry_run():
+            self.phone_presence.start_check_if_due()
         self.invalidate_status_cache()
         return change
 
@@ -3096,6 +3108,9 @@ class BondAgent:
                     item
                     for item in sorted(self.dynamic.withdrawn_reports().items())
                     if item[0] not in names
+                ),
+                "idle_phones": tuple(
+                    item for item in self.phone_presence.idle().items() if item[0] not in names
                 ),
                 "datapath": self.config.policy.datapath.value,
                 "transport_stats": stats,

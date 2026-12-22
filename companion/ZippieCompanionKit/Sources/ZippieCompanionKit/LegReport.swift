@@ -14,10 +14,9 @@ import Foundation
 ///
 /// MIRRORS companion-android LegReport.kt, same order, same labels. Order, first
 /// that applies: paused, listener_not_ready, cellular_not_ready,
-/// dropped_upstream, carrying, ready_idle. Version 1 has no stopping or
-/// not-configured state: the relay withdraws when it stops and cannot announce
-/// without its settings, so nothing could send them. They return with the change
-/// that lets an app send them.
+/// dropped_upstream, carrying, ready_idle. A relay that has stopped sends
+/// `stopped` on its goodbye instead (`RelayStopReason`). There is no
+/// not-configured state: without its settings a phone can send nothing.
 public struct LegReport: Equatable, Sendable {
     public static let version = 1
 

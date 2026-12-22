@@ -356,6 +356,28 @@ for (const { name, published } of reportFixtures.withdraw.filter((c) => c.publis
          !!row.querySelector('.bad')],
         ['cellular not ready', `Relay reports: cellular not ready (${published.reason.replaceAll('_', ' ')}) · 4 s ago`, false]);
 }
+// A STOPPED RELAY (#691) says why once and then nothing more, so its report
+// still explains the row hours later.
+for (const { name, report } of reportFixtures.stopped) {
+  const row = legRow(heldLeg({ ...report }));
+  const old = legRow({ ...heldLeg({}), leg_report: { ...report, age_s: 3 * 3600 } });
+  check(`stopped fixture ${name}: the row says the relay stopped, and why`,
+        [row.querySelector('.word').textContent, old.querySelector('.word').textContent,
+         old.querySelector('.relay-report')?.textContent],
+        ['relay stopped', 'relay stopped',
+         `Relay reports: relay stopped (${report.reason.replaceAll('_', ' ')}) · 3 h ago`]);
+}
+const idlePhone = { ...heldLeg({}), idle_on_wifi_s: 40,
+  leg_report: { v: 1, state: 'stopped', reason: 'stopped_by_owner', age_s: 7200 } };
+check('a phone on the LAN with no relay is named so, with its own reason below',
+      [legRow(idlePhone).querySelector('.word').textContent,
+       legRow(idlePhone).querySelector('.relay-idle')?.textContent,
+       legRow(idlePhone).querySelector('.relay-report')?.textContent],
+      ['on Wi-Fi, relay not running', 'The router sees this phone with its relay port closed · 40 s',
+       'Relay reports: relay stopped (stopped by owner) · 2 h ago']);
+check('an older app that says nothing is covered by the router alone',
+      legRow({ ...idlePhone, leg_report: undefined }).querySelector('.word').textContent,
+      'on Wi-Fi, relay not running');
 const absent = legRow({ ...heldLeg({}), leg_report: undefined });
 check('an absent phone with no report still reads DOWN',
       [absent.querySelector('.word').textContent, absent.querySelector('.bad').textContent],

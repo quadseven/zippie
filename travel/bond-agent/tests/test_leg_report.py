@@ -16,7 +16,12 @@ from pathlib import Path
 import pytest
 
 from zippie import telemetry
-from zippie.dynamic import DEFAULT_LEASE_S, MAX_WITHDRAWN_REPORTS, DynamicLegs
+from zippie.dynamic import (
+    DEFAULT_LEASE_S,
+    MAX_WITHDRAWN_REPORTS,
+    STOPPED_REPORT_S,
+    DynamicLegs,
+)
 from tests.test_console_seam import PHONE_HOST, _agent, _call
 
 FIXTURES = json.loads(
@@ -24,6 +29,7 @@ FIXTURES = json.loads(
 )
 VALID = [(c["name"], c["report"]) for c in FIXTURES["valid"]]
 INVALID = [(c["name"], c["report"]) for c in FIXTURES["invalid"]]
+STOPPED = [(c["name"], c["report"]) for c in FIXTURES["stopped"]]
 WITHDRAW = [pytest.param(c["body"], c["published"], id=c["name"]) for c in FIXTURES["withdraw"]]
 HELD = {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}
 
@@ -210,6 +216,60 @@ def test_a_held_phone_is_logged_once_not_every_pass(served, caplog):
     lines = [r for r in caplog.records if "leg withdrawn" in r.getMessage()]
     assert len(lines) == 1
     assert "cellular_not_ready" in lines[0].getMessage()
+
+
+# ------------------------------------------- a relay that has stopped (#691)
+# It says why once, on its goodbye, and then nothing more.
+@pytest.mark.parametrize("name,report", STOPPED, ids=[n for n, _ in STOPPED])
+def test_a_goodbye_says_why_the_relay_stopped_and_leaves_no_leg(served, name, report):
+    agent, base = served
+    _announce(base, agent)
+    status, answer = _withdraw(base, agent, {"name": "phone", "leg_report": report})
+    assert (status, answer["withdrawn"]) == (200, True)
+    agent.reconcile_dynamic_legs()
+    seen = _published(agent)["phone"]
+    assert seen.pop("age_s") >= 0
+    assert seen == report
+    assert agent.dynamic.live() == []
+    assert all(p.name != "phone" for p in agent.paths)
+    assert "phone" not in agent._transport_ids
+
+
+@pytest.mark.parametrize("name,report", STOPPED, ids=[n for n, _ in STOPPED])
+def test_a_phone_that_announces_cannot_say_it_has_stopped(served, name, report):
+    agent, base = served
+    assert _announce(base, agent, leg_report=report)[0] == 200
+    assert "leg_report" not in _row(agent)
+
+
+@pytest.mark.parametrize("name,report", INVALID, ids=[n for n, _ in INVALID])
+def test_an_unusable_goodbye_report_is_dropped(served, name, report):
+    agent, base = served
+    status, _ = _withdraw(base, agent, {"name": "phone", "leg_report": report})
+    assert status == 200 and _published(agent) == {}
+
+
+def test_a_stop_is_kept_until_the_phone_announces_and_at_most_a_day():
+    now = [0.0]
+    legs = DynamicLegs(clock=lambda: now[0])
+    stopped = dict(STOPPED[0][1])
+    legs.withdraw("phone", leg_report=stopped)
+    now[0] = STOPPED_REPORT_S - 1
+    assert legs.withdrawn_reports() == {"phone": {**stopped, "age_s": STOPPED_REPORT_S - 1}}
+    now[0] += 1
+    assert legs.withdrawn_reports() == {}
+
+    legs.withdraw("phone", leg_report=stopped)
+    legs.announce(name="phone", host=PHONE_HOST, port=51999)
+    assert legs.withdrawn_reports() == {}
+
+
+def test_a_bare_goodbye_does_not_erase_the_reason():
+    legs = DynamicLegs(clock=lambda: 0.0)
+    stopped = dict(STOPPED[0][1])
+    legs.withdraw("phone", leg_report=stopped)
+    legs.withdraw("phone")
+    assert legs.withdrawn_reports()["phone"]["reason"] == stopped["reason"]
 
 
 def test_telemetry_counts_a_held_phone_too():

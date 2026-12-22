@@ -42,6 +42,10 @@ DEFAULT_LEASE_S = 45.0
 # lease, so nothing else bounds how many names this can remember.
 MAX_WITHDRAWN_REPORTS = 64
 
+# Why a relay stopped is said once, by a phone that then says nothing more. It
+# is kept until that phone announces again, or for this long.
+STOPPED_REPORT_S = 24 * 3600.0
+
 # Deliberately strict. This name becomes a path name, a metric tag, and a
 # dict key, and it arrives over the network.
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$")
@@ -210,6 +214,17 @@ LEG_REPORT_STATES = (
     "dropped_upstream",
     "listener_not_ready",
     "paused",
+    "stopped",
+)
+# Said only with "stopped", and only on a goodbye: a phone that announces has
+# not stopped.
+LEG_REPORT_STOP_REASONS = (
+    "stopped_by_owner",
+    "other_vpn_active",
+    "wifi_changed",
+    "configuration_changed",
+    "relay_failed",
+    "stopped_by_system",
 )
 LEG_REPORT_REASONS = (
     "cellular_unusable",
@@ -218,11 +233,18 @@ LEG_REPORT_REASONS = (
     "listener_failed",
     "budget_spent",
     "other",
+    *LEG_REPORT_STOP_REASONS,
 )
 _LEG_REPORT_QUIET_STATES = ("carrying", "ready_idle")
 
 
-def _leg_report(value: object) -> dict | None:
+def _reason_fits(state: str, reason: str) -> bool:
+    if state in _LEG_REPORT_QUIET_STATES:
+        return False
+    return reason == "other" or (reason in LEG_REPORT_STOP_REASONS) == (state == "stopped")
+
+
+def _leg_report(value: object, *, goodbye: bool = False) -> dict | None:
     """The report, or None when any part of it is not in the vocabulary.
 
     Only the REPORT is dropped; the caller keeps the lease, so a newer app
@@ -236,13 +258,15 @@ def _leg_report(value: object) -> dict | None:
     state = value.get("state")
     if not isinstance(state, str) or state not in LEG_REPORT_STATES:
         return None
+    if state == "stopped" and not goodbye:
+        return None
     result: dict = {"v": version, "state": state}
     if "reason" in value:
         reason = value["reason"]
         if (
             not isinstance(reason, str)
             or reason not in LEG_REPORT_REASONS
-            or state in _LEG_REPORT_QUIET_STATES
+            or not _reason_fits(state, reason)
         ):
             return None
         result["reason"] = reason
@@ -364,10 +388,12 @@ class DynamicLegs:
         not linger for a whole lease.
 
         `leg_report` is why, from a phone that is held and so does not announce
-        (#603). It is kept for one lease for display only; the leg goes either
-        way, and a report that is not in the vocabulary is dropped.
+        (#603), or from one whose relay has stopped (#691). It is kept for
+        display only, for one lease or, for a stop, until the phone announces
+        again and at most a day. The leg goes either way, and a report that is
+        not in the vocabulary is dropped.
         """
-        report = _leg_report(leg_report) if is_leg_name(name) else None
+        report = _leg_report(leg_report, goodbye=True) if is_leg_name(name) else None
         with self._lock:
             self._waiting.pop(name, None)
             if report is not None:
@@ -379,13 +405,14 @@ class DynamicLegs:
             return self._legs.pop(name, None) is not None
 
     def withdrawn_reports(self) -> dict[str, dict]:
-        """Each held phone's latest report with its age, for one lease after it came."""
+        """Each absent phone's latest report with its age, while it is still kept."""
         with self._lock:
             now = self._clock()
             self._withdrawn_reports = {
                 name: (report, at)
                 for name, (report, at) in self._withdrawn_reports.items()
-                if now - at < DEFAULT_LEASE_S
+                if now - at
+                < (STOPPED_REPORT_S if report["state"] == "stopped" else DEFAULT_LEASE_S)
             }
             return {
                 name: {**report, "age_s": round(max(0.0, now - at), 1)}

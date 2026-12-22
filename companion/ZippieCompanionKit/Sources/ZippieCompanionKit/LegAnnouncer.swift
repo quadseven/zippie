@@ -105,11 +105,14 @@ public actor LegAnnouncer {
     }
 
     /// An explicit goodbye, so a phone that stops relaying on purpose does not
-    /// linger for a whole lease.
+    /// linger for a whole lease. `report` says why, for the router to keep and
+    /// the hub to show. It never makes a leg.
     @discardableResult
-    public func withdraw(_ config: Config) async -> Outcome {
+    public func withdraw(_ config: Config, report: LegReport? = nil) async -> Outcome {
         guard config.isUsable else { return .refused("announcer is not configured") }
-        return await post("/api/legs/withdraw", ["name": config.name], config)
+        var body: [String: Any] = ["name": config.name]
+        if let report { body["leg_report"] = report.json }
+        return await post("/api/legs/withdraw", body, config)
     }
 
     private func post(_ path: String, _ body: [String: Any], _ config: Config) async -> Outcome {
@@ -167,9 +170,25 @@ public actor LegAnnouncer {
         }
     }
 
-    public func stop(_ config: Config) async {
+    /// How long a stopping relay waits for its goodbye. On the router's LAN
+    /// the answer takes milliseconds. A router that is gone never answers, and
+    /// the system is waiting for the extension to finish.
+    public static let goodbyeLimit: TimeInterval = 2
+
+    /// Stop renewing, and say goodbye. RETURNS WHEN THE GOODBYE IS DONE or the
+    /// limit is up, so the caller can hold the process open for it. Sent from
+    /// a task nobody waited for, it was lost whenever the system ended the
+    /// extension first.
+    public func stop(_ config: Config, report: LegReport? = nil,
+                     within limit: TimeInterval = LegAnnouncer.goodbyeLimit) async {
         renewTask?.cancel()
         renewTask = nil
-        await withdraw(config)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { _ = await self.withdraw(config, report: report) }
+            group.addTask { try? await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000)) }
+            await group.next()
+            // Cancels the request, or the sleep, whichever is left.
+            group.cancelAll()
+        }
     }
 }

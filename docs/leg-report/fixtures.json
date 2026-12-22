@@ -20,7 +20,17 @@
     {"name": "reason on a carrying leg", "report": {"v": 1, "state": "carrying", "reason": "other"}},
     {"name": "extra field", "report": {"v": 1, "state": "carrying", "ssid": "x"}},
     {"name": "state is not text", "report": {"v": 1, "state": 3}},
-    {"name": "bool version", "report": {"v": true, "state": "carrying"}}
+    {"name": "bool version", "report": {"v": true, "state": "carrying"}},
+    {"name": "stop reason on another state", "report": {"v": 1, "state": "paused", "reason": "stopped_by_owner"}},
+    {"name": "fault reason on a stop", "report": {"v": 1, "state": "stopped", "reason": "cellular_lost"}}
+  ],
+  "stopped": [
+    {"name": "stopped_by_owner", "report": {"v": 1, "state": "stopped", "reason": "stopped_by_owner"}},
+    {"name": "other_vpn_active", "report": {"v": 1, "state": "stopped", "reason": "other_vpn_active"}},
+    {"name": "wifi_changed", "report": {"v": 1, "state": "stopped", "reason": "wifi_changed"}},
+    {"name": "configuration_changed", "report": {"v": 1, "state": "stopped", "reason": "configuration_changed"}},
+    {"name": "relay_failed", "report": {"v": 1, "state": "stopped", "reason": "relay_failed"}},
+    {"name": "stopped_by_system", "report": {"v": 1, "state": "stopped", "reason": "stopped_by_system"}}
   ],
   "withdraw": [
     {

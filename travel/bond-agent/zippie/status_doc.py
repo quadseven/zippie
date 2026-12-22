@@ -157,6 +157,9 @@ class StatusSnapshot:
     pid: int
     # Phones that are held and say why. Not legs: never counted, never routed.
     withdrawn_legs: tuple[tuple[str, dict], ...] = ()
+    # Known phones that are on the LAN with their relay port closed, and for how
+    # long. The router's own finding (phone_presence.py), and not legs either.
+    idle_phones: tuple[tuple[str, float], ...] = ()
     config_meta: dict[str, Any] = field(default_factory=dict)
     resolver_watchdog_last_check: bool | None = None
     resolver_watchdog_restarts: int = 0
@@ -366,6 +369,7 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "active_paths": [leg.base["name"] for leg in snap.legs if leg.effective_weight > 0],
         "paths": path_dicts,
         "withdrawn_legs": [{"name": n, "leg_report": r} for n, r in snap.withdrawn_legs],
+        "idle_phones": [{"name": n, "age_s": age} for n, age in snap.idle_phones],
         # THE DISCREPANCY, MADE LEGIBLE, NOT IMPLIED (#26's third
         # acceptance criterion). A reader was left to notice by hand
         # that a bond "2 of 4 carrying" also listed 4 legs as
