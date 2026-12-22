@@ -64,5 +64,8 @@ jobs:
       # that breaks it can be anywhere.
       - name: The app releases trigger on what the apps are built from
         run: python3 scripts/test_release_workflows.py
+      # Here too, because the Android job does not start for a change to this file.
+      - name: The Android job tells no tests from passed tests
+        run: python3 scripts/test_android_test_guard.py
       - name: No Datadog intake reference in either companion tree
         run: bash scripts/check-no-datadog-intake.sh

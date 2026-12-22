@@ -22,7 +22,6 @@ on:
     paths:
       - 'companion-android/**'
       - '.github/workflows/check.android.yml'
-      - 'scripts/test_android_test_guard.py'
   # EVERY pull request, no path filter, on purpose: `android verdict` (the last
   # job) is meant to be a required check, and a required check whose workflow
   # never starts stays "pending" forever on every PR that touches none of the
@@ -74,7 +73,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
           GH_TOKEN: ${{ github.token }}
-          ANDROID_RE: '^(companion-android/|\.github/workflows/check\.android\.yml$|scripts/test_android_test_guard\.py$)'
+          ANDROID_RE: '^(companion-android/|\.github/workflows/check\.android\.yml$)'
         run: |
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then
