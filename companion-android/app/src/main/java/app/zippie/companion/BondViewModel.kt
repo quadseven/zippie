@@ -93,6 +93,18 @@ data class BondUiState(
         routerReachable = consoleUrl == null || bondReachable,
         optOut = optOut,
     )
+
+    /**
+     * [measured] with its Bond row filled in from [relayVerdict], the judgement
+     * the Relay screen shows, so the two screens cannot disagree about whether
+     * this phone is carrying.
+     *
+     * Taken from this state each time the screen is drawn, not once with the
+     * other measurements: a relay that starts or stops while Diagnostics is open
+     * changes both screens at the same moment.
+     */
+    fun diagnostics(measured: Diagnostics, optOut: OptOut?): Diagnostics =
+        measured.copy(carrying = relayVerdict(optOut) is RelayVerdict.Carrying)
 }
 
 class BondViewModel(app: Application) : AndroidViewModel(app) {
