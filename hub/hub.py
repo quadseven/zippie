@@ -183,7 +183,8 @@ def request_route(path: str) -> str:
 #
 #   reachable      1 if anything answered at the router's address at all
 #   answering      1 if the agent returned a usable status document
-#   carrying_legs  how many legs are carrying, as last reported
+#   carrying_legs  how many legs are carrying, or `unknown` when the router did
+#                  not answer (answering=0), so nobody could count them
 #   config_error   1 if the hub had no usable address to poll at all (#17)
 #
 # reachable=1 answering=0 is the router PARKED AT HOME with the agent
@@ -351,6 +352,10 @@ def log_value(value: str) -> str:
     return _LOG_VALUE_UNSAFE.sub("_", value)[:_LOG_VALUE_MAX]
 
 
+# What `carrying_legs` says when nobody could count: a value, not an absence.
+UNKNOWN_LEGS = "unknown"
+
+
 def router_health(
     name: str, status: dict | None, reachable: bool, config_error: bool = False
 ) -> dict:
@@ -366,14 +371,13 @@ def router_health(
         "router": log_value(name),
         "reachable": 1 if reachable else 0,
         "answering": 1 if status is not None else 0,
-        # ZERO WHEN THE ROUTER IS NOT ANSWERING, deliberately. The hub
-        # cannot count legs it cannot ask about, and "the hub can see
-        # nothing carrying" is the true and useful statement to make about
-        # a box that has vanished. Omitting the value instead would put
-        # the outage back where it started - a gap in the record, which a
-        # deploy, a restart or a correctly parked router produces just as
-        # readily. `answering` beside it is what says which of those it is.
-        "carrying_legs": carrying_legs(legs),
+        # UNKNOWN WHEN THE ROUTER IS NOT ANSWERING, and never 0 (#707). The hub
+        # cannot count legs it cannot ask about: on 2026-12-22 it lost its own
+        # path to the router and logged 0 for two minutes while the bond was
+        # carrying. The key still stays on the line, because a missing one
+        # cannot be told from a hub that has stopped. A word and not -1, so a
+        # reader that expects a number fails where it can be seen.
+        "carrying_legs": UNKNOWN_LEGS if status is None else carrying_legs(legs),
         # #17. 1 means the hub never had a usable address to poll THIS
         # cycle - a fact about the hub's own configuration, not about the
         # router. A reader working from `reachable` alone cannot separate
@@ -392,7 +396,7 @@ def log_router_health(reading: dict) -> None:
     """
     log.info(
         "router_health router=%s reachable=%d answering=%d "
-        "carrying_legs=%d config_error=%d",
+        "carrying_legs=%s config_error=%d",
         reading["router"],
         reading["reachable"],
         reading["answering"],
