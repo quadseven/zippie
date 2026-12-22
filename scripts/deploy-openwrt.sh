@@ -718,6 +718,30 @@ else
   echo "  resolver profile: NEXTDNS_PROFILE is not set, keeping the router's own"
 fi
 
+# WHAT DNSMASQ ALREADY FORWARDS TO. The deploy sets the resolver client's
+# options, and restarting the client then writes its own dnsmasq drop-in. It
+# removes nobody else's upstream, so a second one is refused whatever happens
+# below. When every option is already as wanted the client is not restarted at
+# all, so any other drift would still be there after the restart too.
+ports=$(probe_idc "second_upstream_ports") \
+  || die "could not read what dnsmasq forwards to. NOTHING was sent."
+[[ -z "${ports}" ]] \
+  || die "dnsmasq already has another upstream (port ${ports//$'\n'/, }), so some queries would
+  go around the resolver client. This deploy does not remove it: take it out of
+  dhcp.@dnsmasq[0].server or the dnsmasq drop-in that sets it. NOTHING was sent."
+options=$(ssh_run "for o in enabled setup_router report_client_info; do uci -q get nextdns.main.\$o || echo unset; done") \
+  || die "could not read the resolver client's options. NOTHING was sent."
+if [[ "${want_profile}" == "${live_profile}" && "${options}" == $'1\n1\n1' ]]; then
+  already=$(probe_idc "resolver_drift || true") \
+    || die "could not check the resolver client. NOTHING was sent."
+  [[ -z "${already}" ]] || die "the resolver is already not as wanted, and this deploy would not fix it:
+${already}
+  NOTHING was sent."
+  echo "  resolver client: already as wanted"
+else
+  echo "  resolver client: its options will be set and it will be restarted"
+fi
+
 ROLLBACK_MIN="${ZIPPIE_ROLLBACK_MINUTES:-10}"
 # How far ahead the PRE-TEST schedules its deliberate firing. Two minutes, not
 # one: an entry written at hh:mm:59 for hh:mm+1 is a race, and losing it would
@@ -1345,8 +1369,9 @@ for _ in $(seq 1 15); do
   [[ -z "${resolver_drift}" ]] && break
   sleep 2
 done
+# An upstream is shown by its port only: this can land in a public CI log.
 [[ -z "${resolver_drift}" ]] || die "the resolver is not as wanted:
-${resolver_drift}"
+$(sed -E 's/(second upstream) .*#/\1 on port /; s/(second upstream) [^ ]+$/\1 on port 53/' <<<"${resolver_drift}")"
 echo "  profile set, report_client_info=1, dnsmasq forwards only to the client with add-mac"
 
 # CLIENT NAMES. The resolver client names clients only from the dnsmasq lease
@@ -1386,9 +1411,16 @@ for _ in $(seq 1 15); do
   [[ -z "${names_drift}" ]] && break
   sleep 2
 done
-[[ -z "${names_drift}" ]] || die "an aliased client still leases as '*':
-${names_drift}"
-echo "  client names mirrored; no aliased client's lease reads '*'"
+# NOT A FAILURE. A device keeps its old lease until it renews, and one unnamed
+# client is no reason to roll the router back. It is said at the very end, where
+# it is read, and drift-check.sh keeps reporting it until it clears.
+UNNAMED=0
+if [[ -n "${names_drift}" ]]; then
+  UNNAMED=$(wc -l <<<"${names_drift}" | tr -d ' ')
+  echo "  client names mirrored; ${UNNAMED} aliased client(s) not named yet"
+else
+  echo "  client names mirrored; no aliased client's lease reads '*'"
+fi
 
 # Web root guard against TESTKEY / throwaway APKs (zippie#241).
 # A TESTKEY APK in /www previously reached production handsets over HTTP.
@@ -1748,3 +1780,8 @@ echo
 echo "Deploy stamp on the router: ${STAMP}"
 echo "matches_deploy is absent when no stamp exists yet, and false when the"
 echo "running copy was edited after this deploy."
+if [[ "${UNNAMED}" -gt 0 ]]; then
+  echo
+  echo "WARNING: ${UNNAMED} aliased client(s) still lease as '*', so the resolver reports"
+  echo "them with no name until they renew. /etc/zippie/drift-check.sh lists them."
+fi

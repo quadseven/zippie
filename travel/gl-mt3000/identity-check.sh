@@ -106,14 +106,38 @@ keys_confirm() {
     rm -f "$1.kept" "$1.prev"
 }
 
-# resolver_drift: the resolver CLI client's desired state.
+# dnsmasq_upstreams: everything dnsmasq is told to forward to, from its files
+# and from uci, one per line.
 #   ZIPPIE_UCI             uci command (default: uci)
 #   ZIPPIE_DNSMASQ_FILES   files and globs holding dnsmasq's live config
+dnsmasq_upstreams() {
+    {
+        # shellcheck disable=SC2086
+        cat ${ZIPPIE_DNSMASQ_FILES:-$DNSMASQ_FILES_DEFAULT} 2>/dev/null | sed -n 's/^[[:space:]]*server=//p'
+        for _s in $(${ZIPPIE_UCI:-uci} -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null); do echo "$_s"; done
+    } | sort -u
+}
+DNSMASQ_FILES_DEFAULT="/tmp/etc/dnsmasq.conf.* /tmp/dnsmasq.d/* /etc/dnsmasq.conf"
+
+# second_upstream_ports: the port of every upstream that is not the resolver
+# client, one per line, for a log that must not carry an address.
+second_upstream_ports() {
+    dnsmasq_upstreams | while IFS= read -r _s; do
+        case "$_s" in
+            "127.0.0.1#${ZIPPIE_RESOLVER_PORT:-5342}") ;;
+            *"#"*) echo "${_s##*#}" ;;
+            *) echo 53 ;;
+        esac
+    done
+}
+
+# resolver_drift: the resolver CLI client's desired state. Takes the variables
+# above, and:
 #   ZIPPIE_RESOLVER_PORT   the client's local listener (default 5342)
 resolver_drift() {
     _uci="${ZIPPIE_UCI:-uci}"
     _port="${ZIPPIE_RESOLVER_PORT:-5342}"
-    _files="${ZIPPIE_DNSMASQ_FILES:-/tmp/etc/dnsmasq.conf.* /tmp/dnsmasq.d/* /etc/dnsmasq.conf}"
+    _files="${ZIPPIE_DNSMASQ_FILES:-$DNSMASQ_FILES_DEFAULT}"
     _out=""
     _nl='
 '
@@ -125,14 +149,7 @@ resolver_drift() {
             || _add "resolver $_opt: is not 1"
     done
 
-    # Everything dnsmasq is told to forward to, from its files and from uci.
-    _servers=$(
-        {
-            # shellcheck disable=SC2086
-            cat $_files 2>/dev/null | sed -n 's/^[[:space:]]*server=//p'
-            for _s in $($_uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null); do echo "$_s"; done
-        } | sort -u
-    )
+    _servers=$(dnsmasq_upstreams)
     if [ -z "$_servers" ]; then
         _add "dnsmasq: forwards nowhere, the resolver client is not its upstream"
     else

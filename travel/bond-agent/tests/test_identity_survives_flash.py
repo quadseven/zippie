@@ -283,21 +283,22 @@ class Box:
         (self.record.parent / "identity-check.sh").write_text(HELPER.read_text())
         self.bin = tmp_path / "boxbin"
         self.bin.mkdir()
-        self.profile("fixtureprofile")
+        self.resolver(GOOD_UCI, GOOD_DNSMASQ)
+
+    def resolver(self, uci: dict[str, str], dnsmasq: str) -> None:
+        self.env = _router(self.bin, uci, dnsmasq)
 
     def profile(self, value: str) -> None:
-        body = f"echo '{value}'" if value else "exit 1"
-        (self.bin / "uci").write_text(f"#!/bin/sh\n{body}\n")
-        (self.bin / "uci").chmod(0o755)
+        self.resolver({**GOOD_UCI, "nextdns.main.config": value}, GOOD_DNSMASQ)
 
     def files(self) -> dict[str, str]:
         return {str(p): p.read_text() for p in self.root.rglob("*") if p.is_file()}
 
-    def deploy(self, start: str, end: str, before: str = "", **env: str):
+    def deploy(self, start: str, end: str, before: str = "", after: str = "", **env: str):
         text = DEPLOY.read_text()
         block = text[text.index(start) : text.index(end, text.index(start))]
         return subprocess.run(
-            ["bash", "-c", HARNESS + before + block],
+            ["bash", "-c", HARNESS + before + block + after],
             capture_output=True,
             text=True,
             check=False,
@@ -306,6 +307,7 @@ class Box:
                 "FAKE": str(self.root),
                 "REPO_ROOT": str(ROOT),
                 "SSH_KEYS_FILE": "",
+                **self.env,
                 **env,
             },
         )
@@ -339,6 +341,8 @@ def test_every_key_and_profile_refusal_comes_before_the_rollback_is_armed() -> N
         "is not a plain profile id",
         "key_set_problem",
         "the login keys on the router are not the set it records",
+        "dnsmasq already has another upstream",
+        "the resolver is already not as wanted",
     ):
         assert refusal in deploy[:arming], refusal
         assert refusal not in deploy[arming:], refusal
@@ -393,6 +397,72 @@ def test_a_misshapen_profile_refuses_without_printing_it(box: Box, profile: str)
     box.profile(profile)
     _refused_untouched(box, "is not a plain profile id")
     assert profile not in box.preflight().stderr
+
+
+# The router as read on 2026-12-22: the resolver client on 5342, and a second
+# proxy on 5453 that the deploy does not remove. It used to find out after the
+# restart, with the rollback armed.
+@pytest.mark.parametrize(
+    ("uci", "dnsmasq", "port"),
+    [
+        ({"dhcp.@dnsmasq[0].server": "127.0.0.1#5342 127.0.0.1#5453"}, "", "5453"),
+        ({}, "server=127.0.0.1#5453\n", "5453"),
+        ({"dhcp.@dnsmasq[0].server": "192.0.2.1"}, "", "53"),
+    ],
+    ids=["in uci", "in a drop-in", "no port given"],
+)
+# With an option still to set, the client restarts. That does not remove it either.
+@pytest.mark.parametrize("reporting", ["1", "0"])
+def test_a_second_upstream_refuses_and_names_only_its_port(box, uci, dnsmasq, port, reporting):
+    options = {**GOOD_UCI, "nextdns.main.report_client_info": reporting}
+    box.resolver({**options, **uci}, GOOD_DNSMASQ + dnsmasq)
+    _refused_untouched(box, f"dnsmasq already has another upstream (port {port})")
+    assert "192.0.2.1" not in box.preflight().stderr
+
+
+def test_drift_the_deploy_would_not_fix_refuses(box: Box) -> None:
+    """Every option is already set, so the client is not restarted and add-mac stays off."""
+    box.resolver(GOOD_UCI, "no-resolv\nserver=127.0.0.1#5342\n")
+    _refused_untouched(box, "add-mac is off")
+
+
+@pytest.mark.parametrize("option", ["enabled", "setup_router", "report_client_info"])
+def test_drift_the_client_restart_can_fix_does_not_refuse(box: Box, option: str) -> None:
+    """A fresh router: the deploy sets the option, and the client then configures dnsmasq."""
+    box.resolver({**GOOD_UCI, f"nextdns.main.{option}": "0"}, "")
+    out = box.preflight()
+    assert out.returncode == 0, out.stderr
+
+
+def test_a_new_profile_restarts_the_client_so_missing_wiring_does_not_refuse(box: Box) -> None:
+    box.resolver(GOOD_UCI, "")
+    assert box.preflight(NEXTDNS_PROFILE="anotherprofile").returncode == 0
+
+
+NO_WAIT = "sleep() { :; }\n"
+
+
+def test_resolver_drift_that_appears_after_the_restart_still_fails(box: Box) -> None:
+    stub = "remote_idc() { echo 'dnsmasq: second upstream 192.0.2.1#5453'; return 1; }\n"
+    out = box.deploy('resolver_drift=""', "# CLIENT NAMES.", before=NO_WAIT + stub)
+    assert out.returncode == 1
+    assert "the resolver is not as wanted" in out.stderr
+    assert "second upstream on port 5453" in out.stderr
+    assert "192.0.2.1" not in out.stderr
+
+
+@pytest.mark.parametrize("leases", [0, 2])
+def test_an_unnamed_lease_is_a_warning_at_the_end_not_a_failure(box: Box, leases: int) -> None:
+    line = "client names: lease for aliased mac ending aa:bb reads *"
+    body = f"printf '%s\\n' {' '.join([repr(line)] * leases)}; return 1" if leases else "return 0"
+    text = DEPLOY.read_text()
+    last = text[text.index('say "deployed and verified"') :]
+    before = NO_WAIT + f"LOCAL_FP=fp COMMIT=abc STAMP=stamp\nremote_idc() {{ {body}; }}\n"
+    out = box.deploy('names_drift=""', "# Web root guard", before=before, after=last)
+    assert out.returncode == 0, out.stderr
+    ending = out.stdout[out.stdout.index("== deployed and verified") :]
+    assert (f"WARNING: {leases} aliased client(s)" in ending) is bool(leases)
+    assert "aa:bb" not in out.stdout + out.stderr
 
 
 def test_with_no_set_given_or_recorded_the_live_one_is_adopted(box: Box) -> None:
