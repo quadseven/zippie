@@ -251,9 +251,11 @@ case "$result" in
         ;;
     refused)
         # muster answered and the answer was unusable. The cached key is
-        # untouched (musterwrt guarantees that on every failing path) so nothing
+        # untouched (musterwrt validates before it writes a key) so nothing
         # is broken yet - but a rotation the operator believes has happened has
         # not, and the two ends will disagree the moment the far end moves.
+        # The one exception names console.token in the detail: the key landed
+        # and only the console token would not write. The next poll retries it.
         log "REFUSED: $detail"
         dd_event "zippie: the travel router refused muster's answer" "$detail" error
         exit 2

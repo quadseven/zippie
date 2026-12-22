@@ -163,8 +163,8 @@ _PLACEHOLDER = re.compile(r"^<.*>$")
 # whatever else lives in keys.json.
 CURRENT = "key.current"
 PREVIOUS = "key.previous"
-CONSOLE_TOKEN = "console.token"  # noqa: S105 - a policy key name, not a credential
-_KNOWN_KEYS = (CURRENT, PREVIOUS, CONSOLE_TOKEN)
+CONSOLE = "console.token"
+_KNOWN_KEYS = (CURRENT, PREVIOUS, CONSOLE)
 
 
 class Refused(Exception):
@@ -291,12 +291,18 @@ def datapath_keys(files: dict[str, str]) -> dict[str, str]:
             )
         keys[PREVIOUS] = mine[PREVIOUS]
 
-    if CONSOLE_TOKEN in mine:
-        token = mine[CONSOLE_TOKEN]
-        # A bearer token has its own syntax and must never share a bond key.
-        if not re.fullmatch(r"[A-Za-z0-9._~+/-]{16,256}={0,2}", token) or token in keys.values():
-            raise Refused(f"Invalid {CONSOLE_TOKEN}. The cached credentials stay in force.")
-        keys[CONSOLE_TOKEN] = token
+    if CONSOLE in mine:
+        token = mine[CONSOLE]
+        # A bearer token has its own syntax and must never share a bond key. Nor
+        # may it be a relay's announce token: that one only renews its own leg,
+        # and the same value here would let that phone make any console write.
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._~+/-]{16,256}={0,2}", token)
+            or token in keys.values()
+            or token in files.get("relay-roster", "")
+        ):
+            raise Refused(f"Invalid {CONSOLE}. The cached credentials stay in force.")
+        keys[CONSOLE] = token
     return keys
 
 
@@ -402,6 +408,7 @@ def write_secret(path: Path, secret: str) -> None:
 
 
 def _repair_console_token(path: Path, token: str) -> None:
+    """Make the file the console reads hold `token` at 0600, or leave it alone."""
     try:
         mode = path.lstat().st_mode
         if (
@@ -668,8 +675,11 @@ def refresh(
     They are different credentials with different jobs and are deliberately not
     the same argument.
 
-    Refused or Unreachable leaves the cache untouched. Each file is replaced
-    atomically. The summary reports only the status of the datapath keys.
+    Returns a one-line human summary of the datapath keys. Unreachable, or an
+    answer that fails validation, leaves the keys and the console token exactly
+    as they were. The console token is written LAST, so a disk that will not
+    take it cannot stop a key rotation: that raises Refused with the keys already
+    settled, and the next poll tries the token again.
     """
     files, revision = fetch_configuration(base_url, identity_key, certificate_pem)
     keys = datapath_keys(files)
@@ -677,12 +687,27 @@ def refresh(
     # An unchanged transport key does not imply an unchanged phone roster.
     state = state_dir or keys_path.parent / "state"
     _sync_bindings(files, state)
-    held = existing.get(KEYS_SECTION, {})
-
-    # The console reads this on every request, even between key rotations.
-    token = keys.pop(CONSOLE_TOKEN, None)
+    # Not a datapath key, so it must not reach keys.json with them.
+    token = keys.pop(CONSOLE, None)
+    summary = _apply_datapath_keys(existing, keys, revision, keys_path, bond_key_path)
     if token is not None:
-        _repair_console_token(state / "console_token", token)
+        # Checked on every poll: an unchanged datapath key does not imply an
+        # unchanged console token file.
+        try:
+            _repair_console_token(state / "console_token", token)
+        except OSError as failed:
+            raise Refused(
+                f"{CONSOLE} could not be written ({type(failed).__name__}: "
+                f"{failed.strerror}). The datapath key is settled: {summary}"
+            ) from failed
+    return summary
+
+
+def _apply_datapath_keys(
+    existing: dict, keys: dict[str, str], revision: str, keys_path: Path, bond_key_path: Path
+) -> str:
+    """Write the validated keys if they changed, and say what happened."""
+    held = existing.get(KEYS_SECTION, {})
 
     # COMPARED BY DIGEST AGAINST THE RECORD, and then confirmed against the FILE.
     # The record alone would say "unchanged" for a key file somebody deleted or

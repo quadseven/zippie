@@ -384,6 +384,46 @@ def test_bad_console_token_refuses_the_whole_answer(tmp_path, monkeypatch, bad):
     assert not keys.exists() and not bond.exists()
 
 
+def test_a_relay_announce_token_is_refused_as_the_console_token(tmp_path, monkeypatch):
+    """An announce token may only renew its own leg. The same value as the
+    console token would turn it into write access to every console route."""
+    token = "example_" * 4
+    files = app_config(datapath_line("key.current", GOOD), datapath_line("console.token", token))
+    files["relay-roster"] = json.dumps(
+        [{"name": "phone-a", "listen_port": 51999, "announce_token": token}]
+    )
+    _fake_muster(monkeypatch, files)
+    keys = tmp_path / "keys.json"
+    with pytest.raises(musterwrt.Refused, match="console.token"):
+        musterwrt.refresh(
+            "https://example.com", tmp_path / "k.pem", "cert", keys, tmp_path / "bond.key"
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_console_token_that_will_not_write_does_not_stop_a_rotation(tmp_path, monkeypatch):
+    """The bond key is the router's only uplink, so it lands first. The failure
+    is still reported, and the next poll retries the token."""
+    keys = tmp_path / "keys.json"
+    bond = tmp_path / "bond.key"
+    blocked = tmp_path / "state" / "console_token"
+    blocked.mkdir(parents=True)  # a file cannot be renamed over a directory
+    token = "example_" * 4
+    args = ("https://example.com", tmp_path / "k.pem", "cert", keys, bond)
+    line = datapath_line("console.token", token)
+    _fake_muster(monkeypatch, app_config(datapath_line("key.current", OTHER), line))
+    with pytest.raises(musterwrt.Refused, match="console.token could not be written") as refused:
+        musterwrt.refresh(*args)
+    assert bond.read_text() == OTHER
+    assert "updated (revision rev1" in str(refused.value)
+    assert token not in str(refused.value) + keys.read_text()
+    assert [p.name for p in blocked.parent.iterdir()] == ["console_token"]
+
+    blocked.rmdir()
+    assert musterwrt.refresh(*args).startswith("unchanged")
+    assert blocked.read_text() == token
+
+
 def test_a_good_answer_does_update_the_cache(tmp_path, monkeypatch):
     """The refusals are only trustworthy if the accept path demonstrably works;
     a module that refused everything would pass every test above."""

@@ -176,7 +176,7 @@ def test_mt3000_readme_uses_pinned_runtime_instead_of_eol_python39() -> None:
 
 def _write_vendor_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     argv_log = tmp_path / "ssh_argv.log"
     stdin_capture = tmp_path / "ssh_stdin.json"
     stub = bin_dir / "ssh"
@@ -200,47 +200,55 @@ def _write_vendor_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
     return bin_dir, argv_log, stdin_capture
 
 
-def test_first_boot_merges_refresh_and_telemetry(tmp_path: Path) -> None:
+ENV_BASE = "https://example.com/refresh"
+ENV_TELEMETRY = {
+    "DD_API_KEY": "example_" * 3,
+    "DD_SITE": "example.com",
+    "ZIPPIE_TAGS": "role:router,group:it's $HOME",
+}
+
+
+def _install_router_env(tmp_path: Path, **settings: str) -> dict[str, str]:
+    """Run the secrets phase against a stub router; return what its env exports."""
     bin_dir, argv_log, _ = _write_vendor_ssh_stub(tmp_path)
-    target = bin_dir / "env"
-    base = "https://example.com/refresh"
-    key = "example_" * 3
-    tags = "role:router,group:it's $HOME"
-    telemetry = {"DD_API_KEY": key, "DD_SITE": "example.com", "ZIPPIE_TAGS": tags}
+    result = subprocess.run(
+        ["bash", str(FIRST_BOOT), "secrets", "192.0.2.1"],
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", **settings},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    public = argv_log.read_text() + result.stdout + result.stderr
+    for value in (ENV_BASE, ENV_TELEMETRY["DD_API_KEY"], ENV_TELEMETRY["ZIPPIE_TAGS"]):
+        assert value not in public
+    assert stat.S_IMODE((bin_dir / "env").stat().st_mode) == 0o600
+    output = subprocess.check_output(["sh", "-c", ". ./env && env"], cwd=bin_dir, env={}, text=True)
+    return dict(line.split("=", 1) for line in output.splitlines())
 
-    def install(**settings):
-        result = subprocess.run(
-            ["bash", str(FIRST_BOOT), "secrets", "192.0.2.1"],
-            env={"PATH": f"{bin_dir}:{os.environ['PATH']}", **settings},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        for value in (key, base, tags):
-            assert value not in argv_log.read_text() + result.stdout + result.stderr
-        assert stat.S_IMODE(target.stat().st_mode) == 0o600
-        output = subprocess.check_output(
-            ["sh", "-c", ". ./env && env"], cwd=bin_dir, env={}, text=True
-        )
-        return dict(line.split("=", 1) for line in output.splitlines())
 
-    assert install(MUSTER_BASE_URL=base)["MUSTER_BASE_URL"] == base
+def test_first_boot_merges_refresh_and_telemetry(tmp_path: Path) -> None:
+    assert _install_router_env(tmp_path, MUSTER_BASE_URL=ENV_BASE)["MUSTER_BASE_URL"] == ENV_BASE
+    values = _install_router_env(tmp_path, **ENV_TELEMETRY)
+    assert values["MUSTER_BASE_URL"] == ENV_BASE
+    assert ENV_TELEMETRY.items() <= values.items()
+
+
+def test_first_boot_env_update_replaces_only_the_names_it_was_given(tmp_path: Path) -> None:
+    _install_router_env(tmp_path, MUSTER_BASE_URL=ENV_BASE, **ENV_TELEMETRY)
+    target = next(tmp_path.rglob("env"))
     with target.open("a") as handle:
         handle.write("export KEEP=present\n")
     target.chmod(0o644)
-    assert install(**telemetry)["MUSTER_BASE_URL"] == base
-    changed = base + "/new"
-    values = install(MUSTER_BASE_URL=changed)
+    changed = ENV_BASE + "/new"
+    values = _install_router_env(tmp_path, MUSTER_BASE_URL=changed)
     assert values["MUSTER_BASE_URL"] == changed
-    assert telemetry.items() <= values.items()
     assert values["KEEP"] == "present"
-    values = install(MUSTER_BASE_URL=base, **telemetry)
-    assert values["MUSTER_BASE_URL"] == base
-    assert telemetry.items() <= values.items()
-    for name in (*telemetry, "MUSTER_BASE_URL"):
+    assert ENV_TELEMETRY.items() <= values.items()
+    for name in (*ENV_TELEMETRY, "MUSTER_BASE_URL"):
         assert target.read_text().count(f"export {name}=") == 1
+
     before = target.read_bytes()
-    install()
+    _install_router_env(tmp_path)
     assert target.read_bytes() == before
 
 
