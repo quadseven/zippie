@@ -22,6 +22,7 @@ on:
     paths:
       - 'companion-android/**'
       - '.github/workflows/check.android.yml'
+      - 'scripts/test_android_test_guard.py'
   # EVERY pull request, no path filter, on purpose: `android verdict` (the last
   # job) is meant to be a required check, and a required check whose workflow
   # never starts stays "pending" forever on every PR that touches none of the
@@ -73,7 +74,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
           GH_TOKEN: ${{ github.token }}
-          ANDROID_RE: '^(companion-android/|\.github/workflows/check\.android\.yml$)'
+          ANDROID_RE: '^(companion-android/|\.github/workflows/check\.android\.yml$|scripts/test_android_test_guard\.py$)'
         run: |
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then
@@ -141,6 +142,9 @@ jobs:
         working-directory: companion-android
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+
+      - name: The unit test step tells no tests from passed tests
+        run: python3 ../scripts/test_android_test_guard.py
 
       - name: Verify the SDK is actually present
         # BEFORE gradle, not after. A missing SDK surfaces from gradle as a
@@ -216,7 +220,11 @@ jobs:
           # same guard the Swift kit job carries. Gradle reports "BUILD
           # SUCCESSFUL" for a module with no tests at all, so the exit code
           # alone cannot tell the two apart.
-          if ! find app/build/test-results/testDebugUnitTest -name '*.xml' 2>/dev/null | read -r _; then
+          # No pipe here: under pipefail, a reader that ends early fails the writer,
+          # and passed tests were then reported as missing (#679).
+          shopt -s nullglob
+          REPORTS=(app/build/test-results/testDebugUnitTest/*.xml)
+          if [ "${#REPORTS[@]}" -eq 0 ]; then
             echo "::error::no test result XML produced - no tests actually ran"
             exit 1
           fi
@@ -225,7 +233,7 @@ jobs:
           # an XML parser here would be a dependency (and an XXE surface) for
           # what is one integer on the testsuite element.
           TOTAL=$(sed -n 's/.*<testsuite [^>]*tests="\([0-9]*\)".*/\1/p' \
-                  app/build/test-results/testDebugUnitTest/*.xml \
+                  "${REPORTS[@]}" \
                   | awk '{s+=$1} END {print s+0}')
           echo "executed $TOTAL tests"
           if [ "$TOTAL" -eq 0 ]; then
