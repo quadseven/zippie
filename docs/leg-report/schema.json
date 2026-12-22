@@ -30,6 +30,8 @@
       ]
     }
   },
+  "if": {"properties": {"state": {"enum": ["carrying", "ready_idle"]}}, "required": ["state"]},
+  "then": {"not": {"required": ["reason"]}},
   "x-state-order": "Both apps pick the first that applies: paused, listener_not_ready, cellular_not_ready, dropped_upstream (the router is sending and nothing has been forwarded), carrying, ready_idle.",
   "x-hub-words": {
     "carrying": "carrying",

@@ -44,6 +44,28 @@ def test_the_hub_vocabulary_is_the_shared_schema():
     assert set(hub.LEG_REPORT_REASONS) == set(SCHEMA["properties"]["reason"]["enum"])
 
 
+def test_the_schema_itself_forbids_a_reason_on_a_leg_with_no_fault():
+    quiet = SCHEMA["if"]["properties"]["state"]["enum"]
+    assert SCHEMA["then"] == {"not": {"required": ["reason"]}}
+    for state in SCHEMA["properties"]["state"]["enum"]:
+        report = {"v": 1, "state": state, "reason": "other", "age_s": 1.0}
+        shown = "leg_report" in hub.bond_legs({"paths": [_leg(leg_report=report)]})[0]
+        assert shown is (state not in quiet), state
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, *({"leg_report": dict(r, age_s=3.0)} for _, r in VALID)]
+)
+def test_an_ordinary_leg_passes_the_report_check_unchanged(extra):
+    leg = _leg(label="Phone | b", note="carrying", **extra)
+    assert hub._with_clean_report(dict(leg)) == leg
+
+
+def test_a_bad_report_costs_the_leg_only_its_report():
+    leg = _leg(label="Phone | b")
+    assert hub._with_clean_report({**leg, "leg_report": {"v": 9}}) == leg
+
+
 @pytest.mark.parametrize("name,report", VALID, ids=[n for n, _ in VALID])
 def test_a_valid_report_reaches_the_leg_row(name, report):
     sent = dict(report, age_s=3.0)
