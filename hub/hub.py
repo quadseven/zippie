@@ -1225,6 +1225,29 @@ def _judge_since(points: list[LegPoint], before: dict) -> tuple[str, str]:
     return "not yet", "no_better_than_before"
 
 
+def _cannot_see(history: LegHistory, leg: str, now: float) -> tuple[str, str] | None:
+    """The verdict when the hub does not see the leg now, or never did."""
+    last = history.readings[-1] if history.readings else None
+    if last is None or not history.answers(now):
+        return "cannot judge", "router_does_not_answer"
+    if now - last.at > LEG_REPORT_GAP_S:
+        return "unknown", "hub_stopped_asking"
+    if last.legs is None and history.failing_since is None:
+        return "cannot judge", "bond_stood_down"
+    if not any(leg in (reading.legs or ()) for reading in history.readings):
+        return "unknown", "leg_never_seen"
+    return None
+
+
+def _nothing_to_compare(
+    points: list[LegPoint], earlier: list[LegPoint]
+) -> tuple[str, str]:
+    """The verdict when there are no whole 15 minutes before the update."""
+    if earlier and earlier[0].run > points[0].run:
+        return "unknown", "readings_missing_before_the_update"
+    return "cannot judge", "no_15_minutes_before_the_update"
+
+
 def judge_leg(
     history: LegHistory, leg: str, before: float, since: float, now: float
 ) -> dict:
@@ -1235,20 +1258,11 @@ def judge_leg(
     whole = bool(earlier) and _whole(earlier[0], earlier[-1])
     compared = _measure(earlier) if whole else None
     after = _measure(_last_window(later)) if later else None
-    last = history.readings[-1] if history.readings else None
 
-    if last is None or not history.answers(now):
-        verdict, why = "cannot judge", "router_does_not_answer"
-    elif now - last.at > LEG_REPORT_GAP_S:
-        verdict, why = "unknown", "hub_stopped_asking"
-    elif last.legs is None and history.failing_since is None:
-        verdict, why = "cannot judge", "bond_stood_down"
-    elif not any(leg in (reading.legs or ()) for reading in history.readings):
-        verdict, why = "unknown", "leg_never_seen"
-    elif compared is None and earlier and earlier[0].run > points[0].run:
-        verdict, why = "unknown", "readings_missing_before_the_update"
+    if blind := _cannot_see(history, leg, now):
+        verdict, why = blind
     elif compared is None:
-        verdict, why = "cannot judge", "no_15_minutes_before_the_update"
+        verdict, why = _nothing_to_compare(points, earlier)
     elif good := _good_window(later, compared):
         verdict, why, after = "carried", "met_the_rule", good
     else:
