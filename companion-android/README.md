@@ -219,6 +219,9 @@ bridge and left DOWN with no interface. Announcing is the only route in.
   that fails it is a 400 and a phone that can never join. The hex is what keeps
   two phones of the same model apart: `Build.MODEL` is a model name, not a
   device name.
+- The service mints the name and the Relay and Diagnostics screens show it, all
+  through `LegNameStore`. It is kept in device-protected storage, which is a
+  different store from `RelayConfiguration.prefs` once the phone is unlocked.
 - The label carries the REAL carrier (`LegLabel` + `CarrierInfo`). This is the
   thing iOS cannot do, and it is why the two iPhone legs are hand-labelled in
   the router config and keep saying "Verizon" after a SIM swap.
@@ -236,6 +239,22 @@ permissions. On the **Relay** tab, paste it into **Console write token** under
 "This phone"; it is masked, never read back onto the screen, and never logged.
 Saving an empty field clears it. Without a token the phone still relays and
 simply does not announce, which the screen says in as many words.
+
+## Faults on the Relay screen
+
+`RelayFaults` keeps one record per operation: the send and the receive on each
+side, the cellular bind and the Wi-Fi pin. Only the operation that failed can end
+its own fault, so a LAN send that works says nothing about cellular.
+
+- **Red** is a fault that is still happening. A send or receive stays red until it
+  has worked again and 30 seconds have passed since it last failed, so a fault
+  that comes and goes is one steady red line with a rising count. A fault with no
+  success since it stays red however old it is.
+- **"Earlier: ..."** in the supporting colour is a fault that is over, with how
+  many times it happened since the relay started and how long ago.
+
+`RelayStats.lastError` is the most important fault that is still happening, and
+null when none is.
 
 ## Data budget
 
