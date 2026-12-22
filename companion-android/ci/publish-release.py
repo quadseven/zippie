@@ -31,6 +31,22 @@ from pathlib import Path
 CI_DIR = Path(__file__).resolve().parent
 PACKAGE = "app.zippie.companion"
 TAG_PREFIX = "companion-android-"
+# The last build released by hand (version 516), before releases had tags. The
+# first tagged release is compared with it.
+LAST_BY_HAND = "7c98573c1dc96e9b888e28fce552f8b6a9c74858"
+# What a phone's managed settings mean to the app: the settings it declares, the
+# code that reads them, and the rules for reaching and trusting the console. A
+# change here can need a change in the device policy before the build works.
+_XML = "companion-android/app/src/main/res/xml/"
+_KOTLIN = "companion-android/app/src/main/java/app/zippie/companion/"
+SETTINGS_FILES = (
+    _XML + "app_restrictions.xml",
+    _XML + "network_security_config.xml",
+    _KOTLIN + "AndroidManagedConfig.kt",
+    _KOTLIN + "ConsoleTlsPin.kt",
+    _KOTLIN + "ManagedConfig.kt",
+    _KOTLIN + "RelayConfiguration.kt",
+)
 GH_TIMEOUT_S = 300
 
 
@@ -90,6 +106,50 @@ def beside(apk: Path, ending: str) -> Path:
     return apk.with_name(apk.name + ending)
 
 
+def newest_release() -> int:
+    """The highest version code released so far, or 0."""
+    repo = os.environ["GITHUB_REPOSITORY"]
+    published = ".[] | select(.draft | not) | .tag_name"
+    tags = gh("api", "--paginate", f"repos/{repo}/releases", "--jq", published)
+    return max(released_codes(tags.split()), default=0)
+
+
+def settings_changed(base: str, commit: str, repo: Path) -> bool:
+    """Whether a commit after `base`, up to `commit`, touched the managed settings.
+
+    Commits and not the net difference: a change that was taken back again is
+    still one a person should look at.
+    """
+    done = subprocess.run(
+        # From the root, because the paths are.
+        [
+            "git",
+            "rev-list",
+            f"{base}..{commit}",
+            "--",
+            *(f":/{p}" for p in SETTINGS_FILES),
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+        cwd=repo,
+        timeout=GH_TIMEOUT_S,
+    )
+    return bool(done.stdout.strip())
+
+
+def needs_device_settings(commit: str, newest: int, repo: Path) -> bool:
+    """Whether the device policy may have to change before a phone takes this build.
+
+    The device side stops at True, and treats a release without the field as True.
+    A person can set it on a run by hand, and cannot unset it.
+    """
+    if os.environ.get("NEEDS_DEVICE_SETTINGS") == "true":
+        return True
+    base = f"refs/tags/{TAG_PREFIX}{newest}" if newest else LAST_BY_HAND
+    return settings_changed(base, commit, repo)
+
+
 def check(folder: Path) -> Path:
     apks = sorted(folder.glob("*.apk"))
     if len(apks) != 1:
@@ -107,6 +167,9 @@ def check(folder: Path) -> Path:
         "versionName": facts["versionName"],
         "signerSha256": facts["signerSha256"],
         "commit": commit,
+        "needs_device_settings": needs_device_settings(
+            commit, newest_release(), CI_DIR
+        ),
     }
     beside(apk, ".sha256").write_text(f"{sha256}  {apk.name}\n", encoding="ascii")
     beside(apk, ".json").write_text(
@@ -165,9 +228,7 @@ def publish(folder: Path) -> None:
     record = json.loads(records[0].read_text(encoding="ascii"))
     repo = os.environ["GITHUB_REPOSITORY"]
     code = record["versionCode"]
-    published = ".[] | select(.draft | not) | .tag_name"
-    tags = gh("api", "--paginate", f"repos/{repo}/releases", "--jq", published).split()
-    newest = max(released_codes(tags), default=0)
+    newest = newest_release()
     if code <= newest:
         raise Refused(f"version code {code} is not higher than the released {newest}")
     apk = folder / record["file"]
@@ -209,7 +270,7 @@ def main(argv: list[str]) -> int:
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8") as fh:
-            fh.write(f"apk={apk}\n")
+            fh.write(f"apk={apk}\nrecord={beside(apk, '.json')}\n")
     return 0
 
 

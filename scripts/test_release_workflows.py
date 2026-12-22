@@ -132,6 +132,12 @@ def selected(patterns: list[str]) -> set[str]:
     return {line[2:] for line in listed if not line.startswith("S ")}
 
 
+def commit_all(repo: Path, message: str) -> None:
+    git("add", ".", cwd=repo)
+    who = ("-c", "user.name=test", "-c", "user.email=test@example.com")
+    git(*who, "-c", "commit.gpgsign=false", "commit", "-qm", message, cwd=repo)
+
+
 class TriggerIsWhatTheBuildReads(unittest.TestCase):
     def test_the_release_checks_out_its_trigger_list_and_only_named_extras(self):
         for name, job_id in SIGNING_JOB.items():
@@ -249,7 +255,8 @@ class OnlyMainReleases(unittest.TestCase):
         main = "refs/heads/main"
         refused = [("push", r) for r in ("refs/heads/topic", "refs/tags/main", "")]
         refused += [("workflow_dispatch", "refs/heads/topic"), ("pull_request", main)]
-        refused += [("pull_request", "refs/pull/1/merge")]
+        refused += [("pull_request", "refs/pull/1/merge"), ("schedule", main)]
+        refused += [("workflow_run", main), ("pull_request_target", main)]
         for name, signing in SIGNING_JOB.items():
             for job_id in ("gate", signing):
                 with self.subTest(f"{name}:{job_id}"):
@@ -259,6 +266,20 @@ class OnlyMainReleases(unittest.TestCase):
                         self.assertNotEqual(
                             self.run_refusal(name, job_id, event, ref), 0, ref
                         )
+
+    def test_the_gate_and_the_signing_job_accept_exactly_the_same(self):
+        events = ("push", "workflow_dispatch", "pull_request", "pull_request_target")
+        events += ("schedule", "workflow_run", "release", "repository_dispatch", "")
+        refs = ("refs/heads/main", "refs/heads/main2", "refs/tags/main", "")
+        for name, signing in SIGNING_JOB.items():
+            for event, ref in itertools.product(events, refs):
+                with self.subTest(f"{name} {event} {ref}"):
+                    accepted = [
+                        self.run_refusal(name, job_id, event, ref) == 0
+                        for job_id in ("gate", signing)
+                    ]
+                    expected = event in events[:2] and ref == refs[0]
+                    self.assertEqual(accepted, [expected, expected])
 
     def test_the_signing_job_refuses_before_it_checks_anything_out(self):
         for name, job_id in SIGNING_JOB.items():
@@ -308,9 +329,7 @@ class NewestWins(unittest.TestCase):
     def commit(self, repo: Path, path: str, text: str) -> None:
         (repo / path).parent.mkdir(exist_ok=True)
         (repo / path).write_text(text, encoding="utf-8")
-        git("add", ".", cwd=repo)
-        who = ("-c", "user.name=test", "-c", "user.email=test@example.com")
-        git(*who, "-c", "commit.gpgsign=false", "commit", "-qm", text, cwd=repo)
+        commit_all(repo, text)
 
 
 class LeastPermission(unittest.TestCase):
@@ -346,6 +365,95 @@ def load_publisher():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class ANewDeviceSettingIsAnnounced(unittest.TestCase):
+    """needs_device_settings: true stops the device side until a person has looked."""
+
+    def setUp(self):
+        self.pub = load_publisher()
+        kept = unittest.mock.patch.dict("os.environ")
+        kept.start()
+        self.addCleanup(kept.stop)
+        os.environ.pop("NEEDS_DEVICE_SETTINGS", None)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.repo = Path(folder.name)
+        git("init", "-q", "-b", "main", ".", cwd=self.repo)
+        for path in self.pub.SETTINGS_FILES:
+            self.commit(path, "one")
+        self.tag(516)
+
+    def commit(self, path: str, text: str) -> str:
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(text, encoding="utf-8")
+        commit_all(self.repo, text)
+        return git("rev-parse", "HEAD", cwd=self.repo).strip()
+
+    def tag(self, code: int) -> None:
+        git("tag", f"companion-android-{code}", cwd=self.repo)
+
+    def needs(self, commit: str, newest: int = 516) -> bool:
+        # From below the root, where the real script stands.
+        folder = self.repo / "companion-android" / "app"
+        return self.pub.needs_device_settings(commit, newest, folder)
+
+    OTHER = "companion-android/app/Other.kt"
+
+    def test_false_when_only_other_code_changed(self):
+        self.assertIs(self.needs(self.commit(self.OTHER, "two")), False)
+
+    def test_true_when_any_settings_file_changed(self):
+        for number, path in enumerate(self.pub.SETTINGS_FILES, start=600):
+            with self.subTest(path):
+                self.tag(number)
+                commit = self.commit(path, f"at {number}")
+                self.assertIs(self.needs(commit, number), True)
+
+    def test_a_change_in_a_commit_that_was_never_released_still_counts(self):
+        self.commit(self.pub.SETTINGS_FILES[0], "two")
+        self.assertIs(self.needs(self.commit(self.OTHER, "two")), True)
+
+    def test_a_change_that_was_taken_back_still_counts(self):
+        # The ticket asks about commits since the last release, not the net result.
+        self.commit(self.pub.SETTINGS_FILES[0], "two")
+        self.assertIs(self.needs(self.commit(self.pub.SETTINGS_FILES[0], "one")), True)
+
+    def test_false_again_in_the_release_after_that(self):
+        self.commit(self.pub.SETTINGS_FILES[0], "two")
+        self.tag(517)
+        self.assertIs(self.needs(self.commit(self.OTHER, "three"), 517), False)
+
+    def test_a_person_can_set_it_and_not_unset_it(self):
+        other = self.commit(self.OTHER, "two")
+        os.environ["NEEDS_DEVICE_SETTINGS"] = "true"
+        self.assertIs(self.needs(other), True)
+        os.environ["NEEDS_DEVICE_SETTINGS"] = "false"
+        self.assertIs(self.needs(other), False)
+        settings = self.commit(self.pub.SETTINGS_FILES[0], "three")
+        self.assertIs(self.needs(settings), True)
+
+    def test_a_release_it_cannot_compare_with_is_an_error_and_not_a_no(self):
+        head = git("rev-parse", "HEAD", cwd=self.repo).strip()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.needs(head, 999)
+
+    def test_the_list_names_real_files_and_every_reader_of_the_restrictions(self):
+        for path in self.pub.SETTINGS_FILES:
+            self.assertTrue((REPO / path).is_file(), f"{path} moved; follow it there")
+        sources = REPO / "companion-android" / "app" / "src" / "main"
+        for source in sources.rglob("*.kt"):
+            if "applicationRestrictions" in source.read_text(encoding="utf-8"):
+                self.assertIn(str(source.relative_to(REPO)), self.pub.SETTINGS_FILES)
+
+    def test_the_attestation_covers_the_file_that_says_so(self):
+        attest = job(ANDROID, "publish").split("actions/attest-build-provenance@")[1]
+        subjects = block(attest, "subject-path", 10).split("\n")
+        wanted = ["apk", "record"]
+        named = [
+            f"            ${{{{ steps.check.outputs.{name} }}}}" for name in wanted
+        ]
+        self.assertEqual(subjects[:2], named)
 
 
 class ThePublisherTrustsNothingItIsTold(unittest.TestCase):

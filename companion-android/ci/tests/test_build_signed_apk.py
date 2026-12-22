@@ -277,7 +277,15 @@ def test_the_digest_of_the_shipped_file_is_printed_and_handed_on(
     result = _run_build_script(ws, bundle_env=None)
     assert result.returncode == 0, result.stderr
     (apk,) = (ws["project_dir"] / "app/build/dist").glob("*.apk")
-    digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+    # Oracle: the system's own tool on the shipped file, not the hash the script uses.
+    tool = shutil.which("sha256sum") or shutil.which("shasum")
+    assert tool, "no system SHA-256 tool"
+    flags = ["-a", "256"] if tool.endswith("shasum") else []
+    listed = subprocess.run(
+        [tool, *flags, str(apk)], capture_output=True, text=True, check=True
+    )
+    digest = listed.stdout.split()[0]
+    assert len(digest) == 64
     assert f"  file        SHA-256 {digest}" in result.stdout.splitlines()
     assert ws["output"].read_text(encoding="utf-8") == f"sha256={digest}\n"
 

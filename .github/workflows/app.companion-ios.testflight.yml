@@ -139,8 +139,10 @@ jobs:
         # Before the checkout, so not in the job's default directory.
         working-directory: ${{ runner.temp }}
         run: |
-          [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ] \
-            || { echo "::error::this job signs a release and runs for main only"; exit 1; }
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+            "push refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
+            *) echo "::error::this job signs a release and runs for main only"; exit 1 ;;
+          esac
 
       # fetch-depth: 0 because the release-notes step below filters history by
       # PATH, and the default shallow checkout is depth 1 - `git log` would see a
@@ -179,7 +181,7 @@ jobs:
           set -euo pipefail
           git fetch --quiet origin main
           if ! git diff --quiet HEAD FETCH_HEAD -- companion travel/datapath-go; then
-            echo "::error::main has newer app changes than this run; the release of the newest commit replaces it"
+            echo "::error::main has newer changes under the app than this run; release the newest commit, by hand from main if no run for it exists"
             exit 1
           fi
 

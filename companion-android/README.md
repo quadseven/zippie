@@ -307,9 +307,18 @@ environment reached gradle.
 
 **A merge releases** (operator decision of 2026-12-22; until then it never did).
 The release is tagged `companion-android-<versionCode>` and holds the APK, its
-SHA-256 (`.apk.sha256`), its facts (`.apk.json`: package, version, signer, commit)
-and its build provenance attestation (`.apk.sigstore.json`). To check the
-attestation:
+SHA-256 (`.apk.sha256`), its facts (`.apk.json`: package, version, signer, commit
+and `needs_device_settings`) and the build provenance attestation on the APK and
+its facts (`.apk.sigstore.json`).
+
+`needs_device_settings` is true when the managed settings changed since the last
+release: the settings the app declares, the code that reads them, or how it reaches
+and trusts the console (`SETTINGS_FILES` in `ci/publish-release.py`). A person can
+also set it on a run by hand. The device policy may then have to change before a
+phone takes the build. It compares with the last release, not with the build a phone
+runs, so for a phone that skipped a release, read the field of every release since.
+
+To check the attestation:
 
 ```
 gh attestation verify <apk> --repo quadseven/zippie \
