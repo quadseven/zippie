@@ -49,6 +49,15 @@ jobs:
       # (#342). Plain python3, no pytest, so it needs nothing on the runner.
       - name: README follows the public README standard
         run: python3 travel/bond-agent/tests/test_readme_standard.py
+      # Here because this job runs on every pull request. No key is involved: the
+      # tests answer for the API themselves.
+      - name: The App Store Connect helper's own tests
+        working-directory: companion/ci
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/asc"
+          "$RUNNER_TEMP/asc/bin/python" -m pip install --quiet --disable-pip-version-check -r requirements.txt
+          "$RUNNER_TEMP/asc/bin/python" -m unittest test_asc
       - name: Docs stay consistent with code defaults and build targets
         run: python3 travel/bond-agent/tests/test_doc_consistency.py
       # A merge to main releases both apps. On every pull request, because the file
