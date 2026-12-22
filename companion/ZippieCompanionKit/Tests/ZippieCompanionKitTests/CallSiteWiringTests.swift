@@ -28,6 +28,14 @@ import XCTest
 /// Written 2026-08-10 for #48.
 final class CallSiteWiringTests: XCTestCase {
 
+    func testNearbyRowCallsTheKitSelection() throws {
+        let screen = try source("ZippieCompanionApp/Design/BondScreen.swift")
+        let model = try source("ZippieCompanionApp/Design/BondModel.swift")
+        XCTAssertTrue(screen.contains("ForEach(model.nearbyPeers"))
+        XCTAssertTrue(screen.contains("Task { await model.chooseNearby(peer) }"))
+        XCTAssertTrue(model.contains("await NearbyLeg.choose(peer,"))
+    }
+
     func testRelayTunnelNeverCapturesPhoneTraffic() throws {
         let provider = try source("ZippieCompanionTunnel/PacketTunnelProvider.swift")
         let inert = provider.components(separatedBy: "static func inertNetworkSettings()").last?
@@ -220,6 +228,64 @@ final class CallSiteWiringTests: XCTestCase {
         XCTAssertTrue(save.lowerBound < stopCall.lowerBound,
                       "the save has to land before the stop, or the rule is still armed when "
                     + "the tunnel goes down and the system restarts it")
+    }
+
+    /// #691: an owner's Stop is a stored choice. The button records it, a start
+    /// clears it, and a stop the app makes for its own reasons does neither.
+    func testAnOwnersStopIsStoredByTheButtonAndClearedByAStart() throws {
+        let app = codeOnly(try source("ZippieCompanionApp/TunnelController.swift"), commentPrefix: "//")
+        XCTAssertEqual(app.components(separatedBy: "RelayOwnerStop.record(").count - 1, 1,
+                       "only the owner's own Stop may be recorded as one")
+        let stop = try XCTUnwrap(app.range(of: "func stopTunnel()"))
+        let helper = try XCTUnwrap(app.range(of: "func disarmAndStop()"))
+        let record = try XCTUnwrap(app.range(of: "RelayOwnerStop.record("))
+        XCTAssertTrue(stop.lowerBound < record.lowerBound && record.lowerBound < helper.lowerBound)
+        let start = try XCTUnwrap(app.range(of: "func startTunnel("))
+        let cleared = try XCTUnwrap(app.range(of: "RelayOwnerStop.clear("))
+        XCTAssertTrue(start.lowerBound < cleared.lowerBound && cleared.lowerBound < stop.lowerBound)
+        // A restart by supervision stops the tunnel through the same call the
+        // system reports as user initiated, so it has to take that back.
+        let restart = try XCTUnwrap(app.range(of: "await waitForDisconnect("))
+        XCTAssertNotNil(app.range(of: "RelayOwnerStop.clear(", range: restart.upperBound..<app.endIndex))
+
+        let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
+        assertCalls(ext, "RelayOwnerStop.record(", "a Stop from the system settings is overruled at the next launch")
+        assertCalls(ext, "RelayOwnerStop.clear(", "a relay that is running still counts as stopped by its owner")
+    }
+
+    /// #691: the repair is worth nothing if nobody runs it.
+    func testTheProfileIsRepairedWhenTheAppOpensAndInTheBackground() throws {
+        let model = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        assertCalls(model, "await tunnel.rearmIfNeeded()", "opening the app leaves a broken profile broken")
+
+        let app = codeOnly(try source("ZippieCompanionApp/ZippieCompanionApp.swift"), commentPrefix: "//")
+        assertCalls(app, ".backgroundTask(.appRefresh(RelayRefresh.identifier()))",
+                    "nothing handles the background refresh")
+        assertCalls(app, "await bond.tunnel.rearmIfNeeded()", "the background refresh repairs nothing")
+        assertCalls(app, "BGTaskScheduler.shared.submit(", "no refresh is ever requested")
+
+        let controller = try source("ZippieCompanionApp/TunnelController.swift")
+        assertCalls(controller, "RelayRearm.decide(", "the app decides on a repair where no test reaches it")
+        assertCalls(controller, "OtherVPN.isActive(", "a repair can cut off another VPN")
+
+        // The system refuses a task whose identifier is not in Info.plist.
+        let project = try source("project.yml")
+        assertCalls(project, "BGTaskSchedulerPermittedIdentifiers:", "the refresh is not permitted")
+        assertCalls(project, "\"$(ZIPPIE_APP_BUNDLE_ID).\(RelayRefresh.suffix)\"",
+                    "the permitted identifier is not the one the app registers")
+        assertCalls(project, "UIBackgroundModes:", "the refresh needs the fetch mode")
+    }
+
+    /// #691: with no Disconnect rule, this is the only thing that ends the
+    /// relay on somebody else's network.
+    func testTheExtensionEndsItselfAwayFromTheRouterAndLeavesTheRulesAlone() throws {
+        let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
+        assertCalls(ext, "RouterPresence.applies(to:", "the relay never checks whether it is away")
+        assertCalls(ext, "RouterPresence.consoleAnswers(", "the check does not use the trusted connection")
+        assertCalls(ext, "await presence.record(answered:", "the answers are not counted")
+        assertCalls(ext, "endTunnel(.awayFromRouter)", "the check never ends the tunnel")
+        assertCalls(ext, "presence.wouldReconnect(", "a stuck relay is cancelled with nothing to bring it back")
+        assertDoesNotContain(ext, "NETunnelProviderManager", "the extension can now change the on-demand rules")
     }
 
     /// The consumer. The extension used to read the raw key itself and, when it
@@ -538,4 +604,3 @@ final class CallSiteWiringTests: XCTestCase {
     }
 
 }
-

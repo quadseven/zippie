@@ -584,3 +584,49 @@ def test_console_writes_invalidate_cached_status(served, monkeypatch):
 
 def assert_status_200(result: tuple[int, Any]) -> None:
     assert result[0] == 200, result
+
+
+def test_relay_stats_follow_only_the_current_lease(served):
+    agent, base = served
+
+    def renew(**extra):
+        status, _ = _call(
+            base,
+            "POST",
+            "/api/legs/announce",
+            {"name": "phone", "host": PHONE_HOST, "port": 51999, **extra},
+            token=agent.console_token(),
+        )
+        assert status == 200
+        agent.reconcile_dynamic_legs()
+        path = next(p for p in agent.paths if p.name == "phone")
+        return agent._path_status(path).get("relay_stats")
+
+    silent = dict(listener="ready", from_router=0, refused=0, errors=0)
+    receiving = dict(
+        silent,
+        from_router=3,
+        first_ms=1000,
+        last_ms=2000,
+        refused=1,
+        refused_source="ipv6-mapped",
+        errors=1,
+        last_error="up",
+    )
+    assert renew(relay_stats=silent) == silent
+    assert renew(relay_stats={**receiving, "extra": "private"}) == receiving
+    assert renew() is None
+    for bad in (
+        [],
+        dict(silent, errors=True),
+        dict(silent, from_router=-1),
+        dict(silent, listener="private"),
+        dict(silent, last_error="private"),
+        dict(silent, refused_source="private"),
+        dict(silent, first_ms=42),
+    ):
+        assert renew(relay_stats=bad) is None
+    assert renew(relay_stats=receiving) == receiving
+    path = next(p for p in agent.paths if p.name == "phone")
+    assert agent.dynamic.withdraw("phone")
+    assert "relay_stats" not in agent._path_status(path)

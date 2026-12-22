@@ -94,6 +94,7 @@ class LegFacts:
     link_id: int | None
     linked: bool
     link_bytes: tuple[int, int] | None
+    relay_stats: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,7 @@ class StatusSnapshot:
     resolver_watchdog_consecutive_failures: int = 0
     resolver_watchdog_last_result: str | None = None
     resolver_watchdog_last_failure: str | None = None
+    bearer_rollback: dict[str, object] = field(default_factory=dict)
 
 
 def path_status(leg: LegFacts) -> dict[str, Any]:
@@ -230,6 +232,8 @@ def path_status(leg: LegFacts) -> dict[str, Any]:
     d["dynamic"] = leg.lease_s is not None
     if leg.lease_s is not None:
         d["lease_s"] = round(leg.lease_s, 1)
+        if leg.relay_stats is not None:
+            d["relay_stats"] = leg.relay_stats
     # A usable uplink this leg's pattern matched and nobody took (#212).
     # Empty for every correctly-configured leg, so a non-empty list is
     # always a real finding.
@@ -425,6 +429,10 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "shaper_auto_rate": snap.shaper_auto_rate,
         "shaper_download_kbit": kbit[0] if kbit else None,
         "shaper_upload_kbit": kbit[1] if kbit else None,
+        # Bearer-token rollback state during certificate migration (#344).
+        # Published so an operator can see whether bearer acceptance has been
+        # re-enabled locally, and whether it has expired.
+        "bearer_rollback": snap.bearer_rollback,
         "pid": snap.pid,
         "config_path": snap.config_meta.get("path"),
         "config_sha256": snap.config_meta.get("sha256"),

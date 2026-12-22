@@ -71,12 +71,13 @@ final class TunnelController: ObservableObject {
     /// the first evaluation, or when there is no installed tunnel to judge.
     @Published private(set) var supervision: SupervisionPass?
     /// Whether the installed profile will start the tunnel by itself on the
-    /// router's wifi. True after a contributor start with router SSIDs set;
-    /// false after `stopTunnel`, which is the one place it is switched off
-    /// deliberately (trap 8). Read from the manager, never assumed from the
+    /// router's network. True after a contributor start and false after
+    /// `stopTunnel`, which is the one place it is switched off deliberately
+    /// (trap 8). Read from the manager, never assumed from the
     /// settings form: the form says what the NEXT start will arm, this says
     /// what is armed now.
     @Published private(set) var onDemandArmed = false
+    @Published private(set) var armedRouterSSIDs: [String] = []
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -84,6 +85,21 @@ final class TunnelController: ObservableObject {
     /// and a restart takes several, so without this the second tick would stop
     /// a tunnel the first tick had just started.
     private var restarting = false
+
+    /// Read the same profile as the extension. Saving a token in the app
+    /// cannot retroactively add it to a running tunnel.
+    var activeRelay: RelayConfiguration? {
+        guard status == .connected || status == .connecting || status == .reasserting,
+              let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol else {
+            return nil
+        }
+        let installed = TunnelPlan.installed(
+            providerConfiguration: proto.providerConfiguration,
+            appGroupRelay: RelayConfiguration.sharedDefaults
+                .flatMap { RelayConfiguration.stored(in: $0) })
+        guard case let .contribute(config, _) = installed else { return nil }
+        return config
+    }
 
     // MARK: - discovery
 
@@ -99,7 +115,8 @@ final class TunnelController: ObservableObject {
             }
             installed = manager != nil
             status = manager?.connection.status ?? .invalid
-            onDemandArmed = manager?.isOnDemandEnabled ?? false
+            onDemandArmed = manager.map { $0.isEnabled && $0.isOnDemandEnabled } ?? false
+            armedRouterSSIDs = manager.map { TunnelProfile.armedRouterSSIDs(on: $0) } ?? []
             observeStatus()
         } catch {
             lastError = Self.describe(error)
@@ -162,6 +179,12 @@ final class TunnelController: ObservableObject {
             relay.write(to: shared)
         }
 
+        // A start by hand takes back an earlier Stop. Cleared before the save,
+        // so a start that fails is still one the app may repair.
+        if let shared = RelayConfiguration.sharedDefaults {
+            RelayOwnerStop.clear(from: shared)
+        }
+
         let m = manager ?? NETunnelProviderManager()
         // Bundle id, display address, provider dictionary and the SSID-scoped
         // on-demand rule (#2250), all replaced rather than merged - see
@@ -176,7 +199,16 @@ final class TunnelController: ObservableObject {
             manager = m
             installed = true
             onDemandArmed = m.isOnDemandEnabled
+            armedRouterSSIDs = TunnelProfile.armedRouterSSIDs(on: m)
             observeStatus()
+            if case let .contribute(relay, _) = plan, !relay.routerSSIDs.isEmpty,
+               Set(armedRouterSSIDs) != Set(relay.routerSSIDs) {
+                let refusal = "The system did not retain the automatic Wi-Fi rejoin rules. Check the router wifi names and start again."
+                // Not the owner's Stop, so it must not be stored as one.
+                await disarmAndStop()
+                lastError = lastError.map { refusal + " " + $0 } ?? refusal
+                return
+            }
             // #76: marks the moment a connect is REQUESTED, before iOS has
             // necessarily delivered even one `.connecting` notification - see
             // `Observability.tunnelConnectRequested`. Ordered right before the
@@ -199,7 +231,17 @@ final class TunnelController: ObservableObject {
     /// stop is issued - the save is what the system acts on, an in-memory
     /// flag changes nothing. The next start goes through `TunnelProfile.install`,
     /// which arms it again from the plan.
+    ///
+    /// THE CHOICE IS STORED FIRST (#691), or `rearmIfNeeded` would find a
+    /// disarmed profile, take it for a fault, and overrule the owner.
     func stopTunnel() async {
+        if let shared = RelayConfiguration.sharedDefaults {
+            RelayOwnerStop.record(to: shared)
+        }
+        await disarmAndStop()
+    }
+
+    private func disarmAndStop() async {
         // A COOLDOWN LEFT BY AN AUTOMATIC RESTART MUST NOT SUPPRESS THE FIRST
         // SUPERVISION OF A RELAY A PERSON JUST STARTED. The extension clears it
         // too, on `.userInitiated`, which covers a stop from iOS Settings; this
@@ -217,7 +259,11 @@ final class TunnelController: ObservableObject {
                 // Trap 2 again: the manager is stale the instant it is saved,
                 // and the next thing that touches it may be a start.
                 try await m.loadFromPreferences()
-                onDemandArmed = false
+                onDemandArmed = m.isOnDemandEnabled
+                armedRouterSSIDs = TunnelProfile.armedRouterSSIDs(on: m)
+                if onDemandArmed {
+                    lastError = "The system left on-demand enabled. Turn it off in system VPN settings."
+                }
             } catch {
                 // Still stop. The tunnel may well come straight back, and
                 // the sentence says so rather than leaving a badge that
@@ -227,6 +273,38 @@ final class TunnelController: ObservableObject {
             }
         }
         m.connection.stopVPNTunnel()
+    }
+
+    // MARK: - repair
+
+    /// Put back a saved profile that can no longer start the relay (#691).
+    ///
+    /// Run each time the app opens and from the background refresh. The system
+    /// keeps the rules it was last given, so an update changes nothing on the
+    /// phone until the app saves the profile again. `RelayRearm` decides, in
+    /// the Kit. This never starts the tunnel. It arms the rules, and the
+    /// system starts it.
+    func rearmIfNeeded() async {
+        await refresh()
+        let decision = RelayRearm.decide(
+            manager: manager,
+            defaults: RelayConfiguration.sharedDefaults,
+            otherVPNActive: OtherVPN.isActive(LiveInterfaces.snapshot()))
+        Observability.relayProfileChecked(decision.name)
+        // No `await` between the decision and `install`, so a Stop cannot land
+        // in the middle and be undone.
+        guard case let .rearm(profile, _) = decision, let m = manager else { return }
+        profile.install(on: m)
+        do {
+            try await m.saveToPreferences()
+            // Trap 2: the manager is stale once saved.
+            try await m.loadFromPreferences()
+            onDemandArmed = m.isEnabled && m.isOnDemandEnabled
+            armedRouterSSIDs = TunnelProfile.armedRouterSSIDs(on: m)
+        } catch {
+            lastError = "Could not repair the automatic start: " + Self.describe(error)
+            Observability.relayProfileRepairFailed(error)
+        }
     }
 
     // MARK: - supervision
@@ -305,6 +383,11 @@ final class TunnelController: ObservableObject {
         // still up and quietly does nothing - which would leave the wedged
         // extension exactly where it was, having spent the cooldown.
         await waitForDisconnect(manager.connection)
+        // The system reports `stopVPNTunnel()` to the extension as user
+        // initiated, so the extension has just stored an owner's Stop. This
+        // was not one. Without this, a failed start below would leave the
+        // relay stopped for good.
+        if let shared { RelayOwnerStop.clear(from: shared) }
         do {
             try manager.connection.startVPNTunnel()
         } catch {
@@ -345,9 +428,10 @@ final class TunnelController: ObservableObject {
     /// A missing token is NOT an error. The phone can still relay, and its leg
     /// can still exist as a static entry in the router's config; announcing is
     /// the thing that makes the static entry unnecessary. `announceConfig`
-    /// returns nil and the extension simply does not announce.
+    /// returns nil and the relay screen explains which setting is missing.
     private func announceSettings(into config: inout RelayConfiguration) {
         config.consoleHost = Settings.consoleLANHost
+        config.consolePinned = !Settings.console.pin.isEmpty
         config.announceToken = ConsoleWriteToken.shared.read() ?? ""
 
         // SINCE iOS 16 THIS IS THE MODEL, NOT THE OWNER'S NAME. Apple made
@@ -376,6 +460,8 @@ final class TunnelController: ObservableObject {
             try await m.removeFromPreferences()
             manager = nil
             installed = false
+            onDemandArmed = false
+            armedRouterSSIDs = []
             status = .invalid
             report = nil
             supervision = nil

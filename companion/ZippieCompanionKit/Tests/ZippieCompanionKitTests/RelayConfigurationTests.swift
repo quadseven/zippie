@@ -8,7 +8,7 @@ import XCTest
 final class RelayConfigurationTests: XCTestCase {
 
     func testProviderConfigurationRoundTrips() throws {
-        let original = RelayConfiguration(homeHost: "dns-e.example-home.invalid", homePort: 51902, listenPort: 51999)
+        let original = RelayConfiguration(homeHost: "home.invalid", homePort: 51902, listenPort: 51999)
         // Through a real plist round trip, because that is what NetworkExtension
         // does to `providerConfiguration` on its way into the system VPN
         // preferences - a value that survives a Swift dictionary copy but not a

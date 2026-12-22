@@ -104,6 +104,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
         /// Legacy single-value key, retained so existing installs migrate and
         /// older builds still see the first configured network after rollback.
         public static let routerSSID = "routerSSID"
+        public static let consolePinned = "consolePinned"
     }
 
     /// The home transport's public endpoint - the same host:port the travel router's own
@@ -127,20 +128,29 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
     /// the app being closed, and a leg whose lease expires when someone locks
     /// their phone would be worse than the static entry it replaces.
     public var consoleHost: String = ""
+    /// Whether the console is trusted by this app's own pin instead of a public
+    /// certificate. It decides the on-demand probe: the system makes that
+    /// request itself and does not know the pin (see `TunnelProfile`).
+    public var consolePinned = false
     public var announceToken: String = ""
     /// The router's key for this leg. Stable across address changes, which is
     /// what makes a moved phone an update rather than a second leg.
     public var legName: String = ""
     public var legLabel: String = ""
 
-    /// Everything the announcer needs, or nil when this build is not
-    /// configured to announce. Nil is normal today: the leg can still exist as
-    /// a static entry.
+    public var hasAnnouncementToken: Bool { !announceToken.trimmed().isEmpty }
+
+    private var announcement: LegAnnouncer.Config {
+        LegAnnouncer.Config(consoleHost: consoleHost, token: announceToken,
+                            name: legName, label: legLabel, listenPort: listenPort)
+    }
+
+    /// A static relay may forward while its announcement is disabled.
+    public var announcementIssue: RelayAnnouncementIssue? { announcement.issue }
+
     public var announceConfig: LegAnnouncer.Config? {
-        let c = LegAnnouncer.Config(consoleHost: consoleHost, token: announceToken,
-                                    name: legName, label: legLabel,
-                                    listenPort: listenPort)
-        return c.isUsable ? c : nil
+        let config = announcement
+        return config.isUsable ? config : nil
     }
 
     public init(homeHost: String, homePort: UInt16 = 51902, listenPort: UInt16 = 51999,
@@ -199,6 +209,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
             // leg only appears if someone also left a static entry in
             // zippie.toml, which is the thing announcing replaces.
             "consoleHost": consoleHost,
+            Key.consolePinned: consolePinned,
             "announceToken": announceToken,
             "legName": legName,
             "legLabel": legLabel,
@@ -222,6 +233,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
         self.init(homeHost: host.trimmed(), homePort: hp, listenPort: lp,
                   routerSSIDs: ssids)
         consoleHost = (d["consoleHost"] as? String) ?? ""
+        consolePinned = (d[Key.consolePinned] as? Bool) ?? false
         announceToken = (d["announceToken"] as? String) ?? ""
         legName = (d["legName"] as? String) ?? ""
         legLabel = (d["legLabel"] as? String) ?? ""
@@ -305,62 +317,11 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
         }
     }
 
-    /// Whether `host` is a private-use IP literal or `localhost`, matching
-    /// Android's `ManagedConfig.isPrivateHostLiteral`.
-    ///
-    /// Refuses public IPs and hostnames so the phone never sends the router's
-    /// console write token over cleartext HTTP to the public internet.
     public static func isPrivateHostLiteral(_ host: String) -> Bool {
-        var h = host.trimmed().lowercased()
-        if h.hasPrefix("["), h.hasSuffix("]") {
-            h = String(h.dropFirst().dropLast())
-        }
-        guard !h.isEmpty else { return false }
-        if h == "localhost" { return true }
-
-        let octets = h.split(separator: ".", omittingEmptySubsequences: false)
-        if octets.count == 4 {
-            var vals: [Int] = []
-            vals.reserveCapacity(4)
-            for part in octets {
-                guard !part.isEmpty, part.allSatisfy(\.isASCII), let n = Int(part), (0...255).contains(n) else {
-                    return false
-                }
-                vals.append(n)
-            }
-            return isPrivateIPv4(vals)
-        }
-
-        if h.contains(":") {
-            return isPrivateIPv6(h)
-        }
-        return false
+        ConsoleSettings.isPrivateHostLiteral(host)
     }
 
-    private static func isPrivateIPv4(_ o: [Int]) -> Bool {
-        if o[0] == 10 || o[0] == 127 { return true }
-        if o[0] == 172, (16...31).contains(o[1]) { return true }
-        if o[0] == 192, o[1] == 168 { return true }
-        if o[0] == 169, o[1] == 254 { return true }
-        return false
-    }
-
-    private static func isPrivateIPv6(_ h: String) -> Bool {
-        if h == "::1" { return true }
-        return h.hasPrefix("fc") || h.hasPrefix("fd") || h.hasPrefix("fe8")
-            || h.hasPrefix("fe9") || h.hasPrefix("fea") || h.hasPrefix("feb")
-    }
-
-    /// Validates `host:port` for the router's LAN console, returning the trimmed
-    /// string only when both the port is in `1...65535` and the host is a
-    /// private IP literal or `localhost`.
     public static func validConsoleLANHost(_ value: String?) -> String? {
-        guard let raw = value?.trimmed(), !raw.isEmpty else { return nil }
-        guard let colon = raw.lastIndex(of: ":") else { return nil }
-        let host = String(raw[..<colon])
-        let portStr = String(raw[raw.index(after: colon)...])
-        guard !host.isEmpty, port(portStr) != nil else { return nil }
-        guard isPrivateHostLiteral(host) else { return nil }
-        return raw
+        ConsoleSettings.validLANHost(value)
     }
 }

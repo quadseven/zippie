@@ -4,6 +4,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.Assert.assertThrows
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * The Nearby list, driven through the real NsdPeerDiscovery and a fake NSD
@@ -75,5 +82,69 @@ class NearbyListTest {
         )
         assertEquals(manual, NearbyLeg.edit(chosen))
         assertTrue(LegName.isValid(NearbyLeg.edit(chosen).legName))
+    }
+
+    private class Connection(url: String, val reply: String) : HttpURLConnection(URL(url)) {
+        val sent = ByteArrayOutputStream()
+        override fun connect() {}
+        override fun disconnect() {}
+        override fun usingProxy() = false
+        override fun getResponseCode() = 200
+        override fun getOutputStream() = sent
+        override fun getInputStream() = reply.byteInputStream()
+    }
+
+    @Test
+    fun `choosing a verified row sends the authenticated leg edit over wifi`() {
+        val requests = mutableListOf<Connection>()
+        val wifi = WifiRoute { url ->
+            val reply = if (requests.isEmpty()) "[]" else
+                """{"leg":"peer-1","applied":{"label":"Nearby peer 1","enabled":true}}"""
+            Connection(url, reply).also { requests.add(it) }
+        }
+        val console = NearbyConsole(wifi, "router.invalid:8787", "test-token")
+        assertEquals("[]", console.roster())
+        source.announce("peer-1", goodTxt)
+        assertEquals("Added peer-1.", console.choose(nearby.peers.single()))
+
+        assertEquals(2, requests.size)
+        val (read, write) = requests
+        assertEquals("GET", read.requestMethod)
+        assertEquals("https://router.invalid:8787/api/discovery/roster", read.url.toString())
+        assertEquals("PUT", write.requestMethod)
+        assertEquals("https://router.invalid:8787/api/legs/peer-1", write.url.toString())
+        requests.forEach { assertEquals("Bearer test-token", it.getRequestProperty("Authorization")) }
+        val body = JSONObject(write.sent.toString("UTF-8"))
+        assertEquals(2, body.length())
+        assertEquals("Nearby peer 1", body.get("label"))
+        assertEquals(true, body.get("enabled"))
+    }
+
+    @Test
+    fun `an incomplete receipt cannot confirm a leg`() {
+        val wifi = WifiRoute { Connection(it, """{"leg":"peer-1","applied":{"enabled":true}}""") }
+        val console = NearbyConsole(wifi, "router.invalid", "test-token")
+        assertThrows(IOException::class.java) { console.choose(peerOne) }
+    }
+
+    @Test
+    fun `one peer advertised twice remains until both services disappear`() {
+        source.announce("first", goodTxt)
+        source.announce("second", goodTxt)
+        assertEquals(listOf(peerOne), nearby.peers)
+        source.lost("first")
+        assertEquals(listOf(peerOne), nearby.peers)
+        source.lost("second")
+        assertTrue(nearby.peers.isEmpty())
+    }
+
+    @Test
+    fun `status row calls the tested console action`() {
+        val dir = File("src/main/java/app/zippie/companion")
+        val screen = File(dir, "StatusScreen.kt").readText()
+        assertTrue(screen.contains("state.nearbyPeers.forEach"))
+        assertTrue(screen.contains("onClick = { onAddNearby(peer) }"))
+        assertTrue(File(dir, "MainActivity.kt").readText().contains("onAddNearby = model::chooseNearby"))
+        assertTrue(File(dir, "BondViewModel.kt").readText().contains("current.choose(peer)"))
     }
 }

@@ -31,6 +31,7 @@ object ManagedConfig {
 
     const val KEY_TOKEN = "announceToken"
     const val KEY_CONSOLE_LAN_HOST = "consoleLanHost"
+    const val KEY_CONSOLE_PIN = "consoleSpkiSha256"
     const val KEY_CONSOLE_URL = "consoleUrl"
     const val KEY_HOME_HOST = "homeHost"
     const val KEY_HOME_PORT = "homePort"
@@ -47,7 +48,7 @@ object ManagedConfig {
     /** Every key an MDM may set. Kept beside the parser so a key added to one
      *  and not the other is visible in review rather than at runtime. */
     val KEYS = listOf(
-        KEY_TOKEN, KEY_CONSOLE_LAN_HOST, KEY_CONSOLE_URL, KEY_HOME_HOST,
+        KEY_TOKEN, KEY_CONSOLE_LAN_HOST, KEY_CONSOLE_URL, KEY_CONSOLE_PIN, KEY_HOME_HOST,
         KEY_HOME_PORT, KEY_LISTEN_PORT, KEY_AUTO_START,
         KEY_HOME_SCREEN_MODE, KEY_RELAY,
     )
@@ -83,6 +84,7 @@ object ManagedConfig {
             // failing later - sends the write token somewhere it should never go.
             consoleLanHost = validConsoleLanHost(str(KEY_CONSOLE_LAN_HOST))
                 ?: stored.consoleLanHost,
+            consoleSpkiSha256 = str(KEY_CONSOLE_PIN) ?: stored.consoleSpkiSha256,
             consoleUrl = validConsoleUrl(str(KEY_CONSOLE_URL)) ?: stored.consoleUrl,
             homeHost = str(KEY_HOME_HOST) ?: stored.homeHost,
             homePort = int(KEY_HOME_PORT) ?: stored.homePort,
@@ -110,24 +112,8 @@ object ManagedConfig {
     /**
      * Is this host a private-use address this phone may send the WRITE TOKEN to?
      *
-     * THIS IS A CREDENTIAL BOUNDARY, NOT A TYPO CHECK. consoleLanHost is two
-     * things at once: the address cleartext HTTP is permitted to, and the address
-     * announceConfig() sends the router's write token to. An operator who
-     * fat-fingers a public address into the MDM console - or an MDM that is
-     * compromised - would have this phone post that token, in the clear, to a
-     * stranger's server, while every comment in this app calls that path "the
-     * trusted LAN channel".
-     *
-     * So the app refuses. A console lives on a private network by definition;
-     * there is no legitimate deployment where this value is routable on the
-     * internet.
-     *
-     * AN IP LITERAL, NOT A HOSTNAME. A hostname cannot be judged without
-     * resolving it, which is not something a pure function can do and not
-     * something worth trusting anyway - a hostname that resolves privately today
-     * can resolve publicly tomorrow. The cleartext exemption in
-     * network_security_config.xml matches literals too, so this costs nothing
-     * that was actually available.
+     * A private literal avoids a DNS lookup that could resolve to a public
+     * address. Only the local console receives the announcement token.
      */
     fun isPrivateHostLiteral(host: String): Boolean {
         val h = host.trim().removeSurrounding("[", "]").lowercase()
@@ -168,20 +154,32 @@ object ManagedConfig {
         val port = v.substring(idx + 1).toIntOrNull() ?: return null
         if (port !in 1..65535) return null
         if (!isPrivateHostLiteral(host)) return null
+        val uri = parseUri("https://$v") ?: return null
+        if (uri.host == null || uri.rawAuthority != v || uri.userInfo != null || uri.port != port) return null
         return v
+    }
+
+    private fun parseUri(value: String) = try {
+        java.net.URI(value)
+    } catch (_: java.net.URISyntaxException) {
+        null
     }
 
     /**
      * The tailnet console URL, which must be https.
      *
-     * Unlike consoleLanHost there is no "trusted LAN" argument available here:
+     * The remote endpoint cannot establish proximity:
      * this address answers from anywhere on earth, which is the entire reason it
      * exists. Plain http would put the same write token on the open internet.
      */
     fun validConsoleUrl(value: String?): String? {
         val v = value?.trim().orEmpty()
         if (v.isEmpty()) return null
-        return if (v.startsWith("https://", ignoreCase = true) && v.length > "https://".length) v else null
+        val uri = parseUri(v) ?: return null
+        return v.takeIf {
+            uri.scheme.equals("https", ignoreCase = true) && uri.host != null &&
+                uri.userInfo == null && (uri.port == -1 || uri.port in 1..65535)
+        }
     }
 
     /** For the diagnostics screen: which keys the MDM actually set. Says

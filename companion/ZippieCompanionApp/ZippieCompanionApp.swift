@@ -1,4 +1,6 @@
+import BackgroundTasks
 import SwiftUI
+import ZippieCompanionKit
 
 /// Zippie companion (ADR 0020).
 ///
@@ -56,7 +58,7 @@ struct ZippieCompanionApp: App {
                 // and the profile the Relay tab installs come from it - a
                 // second probe here would let the two screens disagree about
                 // which network this phone is on (#48).
-                RelayScreen(bond: bond)
+                RelayScreen(bond: bond, tunnel: bond.tunnel)
                     .tabItem { Label("Relay", systemImage: "arrow.left.arrow.right") }
                     .tag(Tab.relay)
                 ProbeScreen()
@@ -69,7 +71,29 @@ struct ZippieCompanionApp: App {
             }
             .onChange(of: scenePhase) { newPhase in
                 bond.setSceneActive(newPhase == .active)
+                if newPhase == .background { Self.scheduleRefresh() }
             }
+        }
+        // The profile repair with nobody holding the phone (#691). A build that
+        // was just installed has to run once before the system will do this.
+        .backgroundTask(.appRefresh(RelayRefresh.identifier())) {
+            // First, so a repair that runs out of time still has a successor.
+            await Self.scheduleRefresh()
+            await bond.tunnel.rearmIfNeeded()
+        }
+    }
+
+    /// One request is one run, and a new request replaces a waiting one.
+    @MainActor
+    private static func scheduleRefresh() {
+        let request = BGAppRefreshTaskRequest(identifier: RelayRefresh.identifier())
+        request.earliestBeginDate = Date(timeIntervalSinceNow: RelayRefresh.interval)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch {
+            // The owner can turn background refresh off, and the simulator has
+            // none. The repair then runs only when the app opens.
+            Observability.relayRefreshNotScheduled(error)
         }
     }
 }

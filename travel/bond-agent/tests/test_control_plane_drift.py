@@ -87,6 +87,7 @@ def test_every_configured_device_is_checked():
     assert fetch.call_count == 2
     assert "UNREACHABLE device-1" in output.getvalue()
     assert "DRIFT device-2" in output.getvalue()
+    assert "Compared 1 of 2 configured targets" in output.getvalue()
 
 
 def test_router_without_token_exits_quietly(tmp_path):
@@ -153,3 +154,23 @@ def test_skip_unset_still_fails_on_drift():
 def test_the_scheduled_workflow_passes_skip_unset():
     text = (ROOT / ".github/workflows/check.device-drift.yml").read_text()
     assert "check-device-drift.py --skip-unset" in text
+
+
+def test_scheduled_comparison_coverage(monkeypatch, capsys):
+    urls = [f"https://device-{i}.example.com/api/status" for i in range(3)]
+    monkeypatch.setenv("ZIPPIE_STATUS_URLS", f" {urls[0]}\n{urls[1]}\t{urls[2]} ")
+    module = load_checker()
+    responses = [
+        io.BytesIO(json.dumps(matching_status()).encode()),
+        URLError("offline"),
+        io.BytesIO(b"{}"),
+    ]
+    with patch.object(module, "urlopen", side_effect=responses) as fetch:
+        assert module.main(["--skip-unset"]) == 2
+    assert [call.args[0] for call in fetch.call_args_list] == urls
+    output = capsys.readouterr().out
+    assert "MATCH device-1" in output
+    assert "UNREACHABLE device-2" in output
+    assert "INVALID device-3" in output
+    assert "Compared 1 of 3 configured targets" in output
+    assert "example.com" not in output

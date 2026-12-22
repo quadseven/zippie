@@ -242,6 +242,12 @@ def test_console_authorizes_only_active_home_certificates(tmp_path, openssl_p256
         http = f"http://127.0.0.1:{agent._http.server_address[1]}"
         no_cert = _client_context()
         bearer = agent.console_token()
+        control = "/api/console/bearer-rollback"
+        operator = _client_context(active)
+        assert _announce(https, token=bearer, context=no_cert) == 401
+        assert _write(https, control, {"enable": True}, context=no_cert) == 401
+        assert _announce(https, token=bearer, context=no_cert) == 401
+        assert _write(https, control, {"enable": True}, context=operator) == 200
 
         assert _get_json(https + "/api/status", no_cert)[0] == 200
         assert _get_json(http + "/api/status")[0] == 200
@@ -261,6 +267,9 @@ def test_console_authorizes_only_active_home_certificates(tmp_path, openssl_p256
         https_bearer = _announce(https, token=bearer, context=no_cert)
         http_bearer = _announce(http, token=bearer)
         assert https_bearer == http_bearer == 200
+        assert _write(https, control, {"enable": False}, context=operator) == 200
+        assert _announce(https, token=bearer, context=no_cert) == 401
+        assert _announce(https, context=operator) == 200
     finally:
         agent.stop_dashboard()
 
@@ -459,3 +468,107 @@ def test_a_client_that_never_handshakes_cannot_stall_the_tls_listener(served):
     finally:
         for conn in stalled:
             conn.close()
+
+
+@pytest.fixture
+def managed_phones(served, tmp_path, monkeypatch):
+    """Refresh authenticated policy while keeping the home key stable."""
+    import secrets
+
+    from zippie import musterwrt
+
+    tokens = {name: secrets.token_hex(20) for name in ("phone-a", "phone-b")}
+    files = {
+        "app-config": f"set {musterwrt.DATAPATH_SUBJECT} key.current "
+        + base64.b64encode(secrets.token_bytes(32)).decode()
+        + "\n"
+    }
+    monkeypatch.setattr(musterwrt, "fetch_configuration", lambda *_: (files, "rev1"))
+
+    def refresh():
+        files["relay-roster"] = json.dumps(
+            [
+                {"name": name, "listen_port": 51999, "announce_token": token}
+                for name, token in tokens.items()
+            ]
+        )
+        return musterwrt.refresh(
+            "https://example.com",
+            tmp_path / "device.key",
+            "fixture",
+            tmp_path / "keys.json",
+            tmp_path / "bond.key",
+            state_dir=tmp_path,
+        )
+
+    refresh()
+    return served, tokens, refresh
+
+
+def test_two_declared_phones_rejoin_after_refresh(managed_phones):
+    """A policy replay with a new credential affects only that phone."""
+    import secrets
+
+    (agent, _, https, context), tokens, refresh = managed_phones
+    for name, token in tokens.items():
+        assert _announce(https, context=context, token=token, name=name) == 200
+    assert {leg.name for leg in agent.dynamic.live()} == {"phone-a", "phone-b"}
+    prior = tokens["phone-a"]
+    tokens["phone-a"] = secrets.token_hex(20)
+    assert prior not in refresh()
+    assert _announce(https, context=context, token=prior, name="phone-a") == 401
+    assert _announce(https, context=context, token=tokens["phone-a"], name="phone-a") == 200
+    assert _announce(https, context=context, token=tokens["phone-b"], name="phone-b") == 200
+    status = agent.status_dict()
+    assert status["declared_relays"] == ["phone-a", "phone-b"]
+    assert not any(token in json.dumps(status) for token in tokens.values())
+
+
+def test_managed_credentials_are_scoped_to_one_listener(managed_phones):
+    """A managed phone can only maintain its own leg over HTTPS."""
+    (_, http, https, context), tokens, _ = managed_phones
+    assert _announce(https, context=context, token=tokens["phone-a"], name="phone-b") == 403
+    assert _announce(http, token=tokens["phone-a"], name="phone-a") == 401
+    assert (
+        _write(
+            https,
+            "/api/legs/announce",
+            {"name": "phone-b", "port": 52000},
+            context=context,
+            token=tokens["phone-b"],
+        )
+        == 403
+    )
+    assert (
+        _write(
+            https,
+            "/api/legs/pair/approve",
+            {"code": "123456"},
+            context=context,
+            token=tokens["phone-b"],
+        )
+        == 401
+    )
+    assert (
+        _write(
+            https,
+            "/api/legs/withdraw",
+            {"name": "phone-a"},
+            context=context,
+            token=tokens["phone-b"],
+        )
+        == 403
+    )
+
+
+def test_removing_a_declaration_withdraws_its_credential(managed_phones):
+    """Both partial and complete roster withdrawal take effect on refresh."""
+    (_, _, https, context), tokens, refresh = managed_phones
+    prior = tokens["phone-a"]
+    old = tokens.pop("phone-b")
+    refresh()
+    assert _announce(https, context=context, token=old, name="phone-b") == 401
+    assert _announce(https, context=context, token=tokens["phone-a"], name="phone-a") == 200
+    tokens.clear()
+    refresh()
+    assert _announce(https, context=context, token=prior, name="phone-a") == 401

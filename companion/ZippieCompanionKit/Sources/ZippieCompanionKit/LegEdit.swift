@@ -374,7 +374,7 @@ public struct LegEditClient: Sendable {
     private let timeout: TimeInterval
 
     public init(timeout: TimeInterval = 8,
-                transport: @escaping Transport = { try await URLSession.shared.data(for: $0) }) {
+                transport: @escaping Transport = { try await ConsoleTransport.data(for: $0) }) {
         self.transport = transport
         self.timeout = timeout
     }

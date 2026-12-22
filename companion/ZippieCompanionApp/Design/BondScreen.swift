@@ -37,10 +37,6 @@ struct BondScreen: View {
                     }
                     ToolbarItem(placement: .topBarTrailing) {
                         NavigationLink {
-                            // The router's HOST, not its URL. This name is
-                            // shown to a human as "via travel-router", so a full
-                            // http://10.20.0.1:8787 would be noise in the one
-                            // sentence that has to be read quickly.
                             DiagnosticsScreen(
                                 consoleHost: Settings.consoleCandidates
                                     .compactMap { URL(string: $0.url)?.host }
@@ -69,6 +65,7 @@ struct BondScreen: View {
                                    labels: model.legLabels)
                 }
                 legs
+                nearby
                 if model.budget != nil { budget }
                 footer
             }
@@ -150,6 +147,42 @@ struct BondScreen: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+        }
+    }
+
+    private var nearby: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !model.nearbyPeers.isEmpty {
+                SectionHead(title: "Nearby",
+                            note: "Add a verified device on this network as a leg.")
+                ForEach(model.nearbyPeers, id: \.clientID) { peer in
+                    Button {
+                        Task { await model.chooseNearby(peer) }
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: Space.base) {
+                            VStack(alignment: .leading, spacing: Space.hair) {
+                                Text("Peer \(peer.clientID)")
+                                    .font(Kind.label())
+                                    .foregroundStyle(Ink.primary)
+                                Text(peer.endpoint)
+                                    .font(Kind.figure(13))
+                                    .foregroundStyle(Ink.tertiary)
+                            }
+                            Spacer(minLength: Space.snug)
+                            Text("Add")
+                                .font(Kind.label())
+                                .foregroundStyle(Ink.live)
+                        }
+                        .padding(.vertical, Space.snug)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.addingPeer)
+                }
+            }
+            if let outcome = model.nearbyOutcome {
+                Note(text: outcome)
             }
         }
     }

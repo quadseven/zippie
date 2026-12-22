@@ -137,8 +137,14 @@ Run it locally with `python3 scripts/check-device-drift.py <status-url> ...`.
 Exit 2 means drift or an invalid status response. An unreachable device is
 reported as `UNREACHABLE` and does not fail the comparison. The scheduled
 workflow passes `--skip-unset`: with no URL configured it prints `NOT
-CONFIGURED`, raises a warning annotation and exits 0, because nothing was
-compared and nothing drifted.
+CONFIGURED`, raises a warning annotation and exits 0, because no comparison was
+possible.
+
+To verify setup, check the next scheduled run. In `Compared X of Y configured
+targets`, both numbers should equal the number of entries in the approved
+list. Only `MATCH` and `DRIFT` count as comparisons. A successful run can
+still skip unreachable targets. Check each numbered result against the list
+in order and share only the run link, keeping the URLs private.
 
 `travel/gl-mt3000/drift-check.sh` remains installed for optional off-tailnet
 self-reporting. Without `ZIPPIE_GH_TOKEN`, it logs one quiet line and exits 0.

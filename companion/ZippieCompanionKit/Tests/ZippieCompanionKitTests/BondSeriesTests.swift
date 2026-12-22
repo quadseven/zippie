@@ -296,8 +296,8 @@ final class BondSeriesTests: XCTestCase {
             BondSeriesClient.seriesURL(forStatusURL: URL(string: "http://10.99.0.1:8787/api/status")!),
             URL(string: "http://10.99.0.1:8787/api/series"))
         XCTAssertEqual(
-            BondSeriesClient.seriesURL(forStatusURL: URL(string: "https://zippie.ts.example-home.invalid/api/status")!),
-            URL(string: "https://zippie.ts.example-home.invalid/api/series"))
+            BondSeriesClient.seriesURL(forStatusURL: URL(string: "https://console.invalid/api/status")!),
+            URL(string: "https://console.invalid/api/series"))
         // Already pointed at the history, or pointed at the console root.
         XCTAssertEqual(
             BondSeriesClient.seriesURL(forStatusURL: URL(string: "http://host:8787/api/series")!),

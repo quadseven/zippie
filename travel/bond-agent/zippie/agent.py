@@ -33,6 +33,7 @@ from zippie import (
     # real host adapter reads that same module at call time.
     wifi_uci,  # noqa: F401
 )
+from zippie.bearer_rollback import BearerRollback
 from zippie.config import load_config
 from zippie.counters import (
     DEFAULT_SERIES_MAX_RESPONSE_POINTS,
@@ -41,7 +42,7 @@ from zippie.counters import (
 )
 from zippie.console import encode_json_body as encode_json_body
 from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
-from zippie.dynamic import DynamicLegs
+from zippie.dynamic import RELAY_FILE, DynamicLegs, relay_bindings
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
     AgentConfig,
@@ -105,6 +106,7 @@ SQM_UCI_ENABLED = f"sqm.{PACKET_IFACE}.enabled"
 # same reason RESOLVER_KICK_TIMEOUT_S exists in net.py. On expiry the bond is
 # left up and unshaped, which is the state it was in before this ran.
 SQM_RESTART_TIMEOUT_S = 15.0
+SHAPER_CHECK_INTERVAL_S = 30.0
 # sqm-scripts' OWN naming convention for the ingress redirect - confirmed live
 # on the travel router (2026-09-12, `ip -o link show`), not assumed: `tc`
 # cannot shape ingress on a real interface directly, so sqm mirrors PACKET_
@@ -485,6 +487,10 @@ class BondAgent:
         # Phones on ethernet asking for the console token before they can
         # announce. In memory only - see zippie/pairing.py.
         self.pairing = PairingRequests()
+        # Bearer-token rollback during certificate migration (#344). Persisted
+        # in the state directory so it survives a restart; bounded by a TTL so
+        # it cannot be left on forever and forgotten.
+        self.bearer_rollback = BearerRollback(self.config.state_dir)
         # Each paired phone's own discovery secret and stable client id.
         # Persisted, unlike the two above - see zippie/device_keys.py.
         self.device_keys = DeviceKeys(self.config.state_dir)
@@ -521,6 +527,7 @@ class BondAgent:
             hysteresis_pct=self.config.policy.shaper_reapply_hysteresis_pct,
             decay_s=self.config.policy.shaper_capacity_decay_s,
         )
+        self._next_shaper_check: float | None = None
         # Last rate this agent actually applied via `tc`, published in status
         # so "what did the shaper pick" is answerable without SSHing in and
         # running `tc qdisc show` by hand - the same reason path.weight and
@@ -626,6 +633,7 @@ class BondAgent:
         # an empty list of hops and is what _install_default_route compares
         # against to decide whether the route really moved.
         self._last_hops: list | None = None
+        self._management_gateway: tuple[str, str] | None = None
         # Router DNS must survive a route flip (#21). See
         # _install_default_route for where this fires and net.ResolverKicker
         # for the 2026-08-02 incident it exists for.
@@ -1079,7 +1087,7 @@ class BondAgent:
             self._packet_nexthop = nexthop
 
     def _ensure_bond_shaped(self) -> None:
-        """Put the operator's cake qdisc back on pbz0 after creating it.
+        """Put the operator's cake qdisc back on pbz0 after creation or a flush.
 
         WHY THIS LIVES HERE AND NOT IN THE BOOT ORDER. Read on the travel
         router 2026-09-01, 9h33m after a cold boot: `uci` said
@@ -1094,8 +1102,8 @@ class BondAgent:
         created by a long-running process, not at a point in the boot
         sequence, and it is re-created every time a wrecked tunnel is
         rebuilt. A qdisc is attached to the link, so every re-creation loses
-        it. The only place that knows the link is new is the code that made
-        it, which is where this is called from.
+        it. Check at creation and periodically while adapting the rate, since
+        an external flush also removes the qdisc without rebuilding the link.
 
         THREE RULES, all from #41:
 
@@ -1147,6 +1155,8 @@ class BondAgent:
             # Read the qdisc back. A restart that exits 0 and applies nothing
             # is exactly the failure that was found on the router.
             if self._bond_qdisc_is_cake():
+                # SQM restored its configured rates, even if traffic is unchanged.
+                self._shaper.force_reapply()
                 log.info("%s shaped: cake re-applied by %s restart", PACKET_IFACE, SQM_INIT_SCRIPT)
             else:
                 log.warning(
@@ -1217,21 +1227,10 @@ class BondAgent:
         scope" note: route mode has no single interface both the flows and
         the whole bond are visible on for cake to shape.
 
-        GATED ON CAKE ALREADY BEING THE ROOT QDISC. `_ensure_bond_shaped`
-        attaches it when `pbz0` first comes up; this runs every tick
-        regardless, so a bond that has not been shaped yet - or was never
-        enabled in uci - is silently skipped rather than logged as a
-        failure. `_ensure_bond_shaped` already owns announcing that state.
-
-        `tc qdisc change`, NOT `uci set` + a restart. This never writes uci,
-        so `sqm.pbz0.download`/`.upload` stay exactly what the operator (or
-        the deploy script, once) put there - the value a reboot falls back
-        to - and a live change here does not race `_ensure_bond_shaped`'s own
-        restart-based re-attachment, which only ever runs right after the
-        interface is (re)created, never on a steady tick. Confirmed live on
-        the travel router (2026-09-12): `change` updates the running qdisc's
-        `bandwidth` in place - same handle, every other cake parameter
-        untouched, no gap in an already-carrying tunnel.
+        Only change rates on an existing root CAKE qdisc. Once shaping
+        starts, periodically let `_ensure_bond_shaped` check for a flush
+        and restore CAKE if SQM is enabled. Rate changes themselves use
+        `tc qdisc change` in place and never write the operator's uci rates.
 
         BEST-EFFORT, LIKE `_ensure_bond_shaped`. A failed `tc` call leaves
         the rate exactly where it was, which is always a previously-applied
@@ -1250,12 +1249,20 @@ class BondAgent:
             if self._leg_activity_facts(path, pid)["contributing"]:
                 carrying[path.name] = (path.rx_bps, path.tx_bps)
 
-        result = self._shaper.update(carrying)
+        # Rate hysteresis can suppress updates indefinitely. Check independently
+        # on a slow cadence so ordinary steady ticks still spawn no tc process.
+        now = time.monotonic()
+        if self._next_shaper_check is not None and now >= self._next_shaper_check:
+            self._next_shaper_check = now + SHAPER_CHECK_INTERVAL_S
+            self._ensure_bond_shaped()
+
+        result = self._shaper.update(carrying, now=now)
         if result is None:
             return
         if not self._bond_qdisc_is_cake():
             self._shaper.force_reapply()
             return
+        self._next_shaper_check = now + SHAPER_CHECK_INTERVAL_S
         download_kbit, upload_kbit = result
         self._apply_shaper_rate(download_kbit, upload_kbit)
 
@@ -1965,11 +1972,26 @@ class BondAgent:
         links are the transport's, so they are dropped here, before the next
         step reads the leg list (LegRoster.reconcile_dynamic).
         """
+        if any(leg.managed for leg in self.dynamic.live()):
+            self._repair_managed_legs()
         change = self.leg_roster.reconcile_dynamic(self.paths)
         for name in change.released:
             self._drop_transport_path(name)
         self.invalidate_status_cache()
         return change
+
+    def _repair_managed_legs(self) -> None:
+        answered = {p.name for p in self.paths if p.rtt_ms is not None and p.rtt_ms > 0}
+        paused = self._standdown.standing_down or self.config.policy.datapath is not Datapath.PACKET
+        retry = self.dynamic.require_rejoin(answered, paused=paused)
+        if retry and not net.dry_run():
+            # The existing policy job does network I/O outside the control loop.
+            try:
+                state = Path(self.config.state_dir)
+                state.mkdir(parents=True, exist_ok=True)
+                (state / "relay-refresh.request").touch(mode=0o600)
+            except OSError as exc:
+                log.warning("could not schedule relay policy refresh: %s", exc)
 
     def _allocate_transport_pid(self, name: str) -> int:
         """The transport id for this leg, stable for as long as the leg exists.
@@ -2225,6 +2247,17 @@ class BondAgent:
         # them distinct would make every all-paths-down pass look like a flip.
         target: list | None = list(hops) or None
         changed = target != previous
+        if self.config.management_uplinks:
+            try:
+                self._management_gateway = net.sync_management_route(
+                    self.config.management_uplinks,
+                    previous=self._management_gateway,
+                    force=force,
+                )
+            except net.NetError as exc:
+                # Never let a failure here prevent withdrawal of a dead bond.
+                self._management_gateway = None
+                log.warning("management uplink reconciliation failed: %s", exc)
         if hops:
             if changed or force:
                 net.ip_route_replace_multipath(hops)
@@ -2537,6 +2570,9 @@ class BondAgent:
         # held out DESPITE looking usable; a leg that just read DOWN is not
         # looking usable, and a timer must not outvote a measurement.
         p.on_probation = False
+        p.hold_sample = None
+        p.hold_progress = 0
+        p.hold_reply = None
 
     def _end_hold(self, p: PathRuntime) -> None:
         """This leg is no longer being held out by the gate (#61).
@@ -2549,8 +2585,61 @@ class BondAgent:
         moment it failed again, skipping the anti-flap wait entirely.
         """
         p.held_out_since_ms = None
+        p.hold_sample = None
+        p.hold_progress = 0
+        p.hold_reply = None
         p.on_probation = False
         self._probation_logged.discard(p.name)
+
+    def _progress_source(self, p: PathRuntime) -> str | None:
+        if (
+            self.config.policy.datapath is not Datapath.PACKET
+            or not p.interface
+            or not p.has_ever_answered
+        ):
+            return None
+        endpoint = p.config.relay_endpoint
+        if endpoint and not self.dynamic.active_at(p.name, endpoint):
+            return None
+        return endpoint or p.interface
+
+    def _matched_probe(self, p: PathRuntime) -> int | None:
+        # link_rtt_ms caches the last answer. Seeing that number again
+        # cannot establish a second successful round trip.
+        pid = self._transport_ids.get(p.name)
+        read = getattr(self._transport, "link_reply_id", None)
+        return read(pid) if pid is not None and read is not None else None
+
+    def _sustained_progress(self, p: PathRuntime, now: int) -> bool:
+        """Earn only the floor after two intervals of sustained packet progress.
+
+        A phone can keep renewing a lease even if forwarding is broken. In
+        addition to fresh sends and payload, require one measured reply in
+        each interval on the same leased endpoint. A single missed probe
+        at the end of an interval need not erase a reply inside it.
+        """
+        source = self._progress_source(p)
+        sample = p.hold_sample
+        reply = self._matched_probe(p) if p.config.relay_endpoint else None
+        if source is None or sample is None or sample[3] != source:
+            p.hold_sample = (now, p.tx_bytes, p.rx_bytes, source) if source else None
+            p.hold_progress = 0
+            p.hold_reply = reply
+            return False
+        previous, tx, rx, _ = sample
+        span = max(2000, 2 * self.config.policy.probe_interval_ms)
+        elapsed = now - previous
+        if 0 <= elapsed < span and p.tx_bytes >= tx and p.rx_bytes >= rx:
+            return p.hold_progress >= 2
+        advanced = p.tx_bytes > tx and p.rx_bytes - rx > p.config.mtu
+        answered = not p.config.relay_endpoint or (reply is not None and reply != p.hold_reply)
+        if span <= elapsed <= 2 * span and advanced and answered:
+            p.hold_progress = min(2, p.hold_progress + 1)
+        else:
+            p.hold_progress = 0
+        p.hold_sample = (now, p.tx_bytes, p.rx_bytes, source)
+        p.hold_reply = reply
+        return p.hold_progress >= 2
 
     def _hold_out(self, p: PathRuntime, streak: float, threshold: float) -> None:
         """Hold one leg out of the bond, or put it on probation (#61).
@@ -2592,7 +2681,8 @@ class BondAgent:
         # prevent (see its own docstring). This gate had kept reading rtt_ms
         # anyway.
         ever_answered = p.has_ever_answered
-        if ever_answered and held_ms >= self.config.policy.probation_after_ms:
+        progress = self._sustained_progress(p, now)
+        if ever_answered and (progress or held_ms >= self.config.policy.probation_after_ms):
             # A REAL BUT MINIMAL SHARE, the same slice the all-legs valve
             # hands out, for the same reason: it is carrying because something
             # must, not because it has been judged fit. Full weight still
@@ -2622,9 +2712,10 @@ class BondAgent:
             p.no_reply_probes = 0
             p.no_reply_since_ms = None
             p.last_error = (
-                f"on probation - carrying a small share while it proves itself "
-                f"({streak:g}/{threshold:g}, held out {held_ms / 1000:.0f}s)"
-            )
+                "on probation after sustained packet progress "
+                if progress
+                else "on probation - carrying a small share while it proves itself "
+            ) + f"({streak:g}/{threshold:g}, held out {held_ms / 1000:.0f}s)"
             p.held_out_message_active = True
             return
         p.effective_weight = 0
@@ -2793,7 +2884,9 @@ class BondAgent:
         """
         verdict = leg_verdict.judge(
             leg_verdict.LegFacts(
-                linked=pid is not None and pid in self._transport_links,
+                linked=pid is not None
+                and pid in self._transport_links
+                and not self._withdrawn_for_loss(path),
                 shed_for_latency=path.shed_for_latency,
                 weight=path.effective_weight,
                 rx_age_s=self._leg_rx_age_s(pid),
@@ -2847,19 +2940,22 @@ class BondAgent:
         else:
             has_gateway = False
         all_overrides = overrides_by_leg if overrides_by_leg is not None else self._leg_store.load()
+        endpoint = (path.config.relay_endpoint or "").strip()
+        lease_s, relay_stats = self.dynamic.lease_snapshot(path.name, endpoint)
         return status_doc.LegFacts(
             base=path.to_dict(),
             effective_weight=path.effective_weight,
             effective_cost_class=path.effective_cost_class,
             peer_endpoint=peer_endpoint,
             has_gateway=has_gateway,
-            relay_endpoint=(path.config.relay_endpoint or "").strip(),
+            relay_endpoint=endpoint,
             dialled=self._leg_remote(path, ("", 0)),
             lan_home_address=lan.address if lan else None,
             local_ip=path.local_ip or "",
             activity=self._leg_activity_facts(path, pid),
             overrides=dict(all_overrides.get(path.name) or {}),
-            lease_s=self.dynamic.remaining(path.name),
+            lease_s=lease_s,
+            relay_stats=relay_stats,
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
             linked=pid is not None and pid in self._transport_links,
@@ -3021,6 +3117,7 @@ class BondAgent:
         """
         build_data = build.build_info(config_sha256=self.config_meta.get("sha256"))
         fields, captured_legs = self._capture_status_memory()
+        fields["bearer_rollback"] = self.bearer_rollback.state()
         watchdog = self._watchdog_facts()
         overrides_by_leg = self._leg_store.load() if captured_legs else {}
         gateways = net.wan_gateways() if any(iface for _, iface, _, _ in captured_legs) else {}
@@ -3046,7 +3143,17 @@ class BondAgent:
 
     def status_dict(self) -> dict[str, Any]:
         """The published status document (#374: built by status_doc)."""
-        return status_doc.build(self.status_snapshot())
+        status = status_doc.build(self.status_snapshot())
+        roster = Path(self.config.state_dir) / RELAY_FILE
+        try:
+            names = sorted(relay_bindings(roster.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return status
+        except (OSError, ValueError):
+            log.warning("declared relay names unavailable")
+            return status
+        status["declared_relays"] = names
+        return status
 
     def _status_cache_ttl_s(self) -> float:
         probe_interval_s = self.config.policy.probe_interval_ms / 1000.0
@@ -3641,6 +3748,40 @@ class BondAgent:
         transport.send_keepalives()
         self._last_transport_probe_at = now
 
+    def _withdrawn_for_loss(self, path: PathRuntime) -> bool:
+        # A stale link has no measured RTT. Keep that withdrawal unchanged.
+        return (
+            path.state is PathState.DOWN
+            and path.rtt_ms is not None
+            and path.loss_pct >= self.config.policy.failover_loss_pct
+        )
+
+    def _keep_loss_probe(
+        self, path: PathRuntime, pid: int, remote: tuple[str, int], tier: int | None
+    ) -> bool:
+        """Keep measuring a loss withdrawal without allowing payload.
+
+        Closing an answering socket discards its RTT. The next pass then
+        sees a new link awaiting transport and awards recovery credit even
+        while the loss window is still over the failover threshold.
+        """
+        if not self._withdrawn_for_loss(path) or path.config.tier != tier:
+            return False
+        if (
+            not path.config.enabled
+            or not path.interface
+            or pid not in self._transport_links
+            or self._link_devices.get(pid) != path.interface
+            or self._link_remotes.get(pid) != remote
+        ):
+            return False
+        endpoint = path.config.relay_endpoint
+        if not endpoint:
+            return True
+        return any(
+            leg.name == path.name and leg.relay_endpoint == endpoint for leg in self.dynamic.live()
+        )
+
     def sync_transport(self) -> None:
         """Push the control loop's view of the links into the transport.
 
@@ -3672,6 +3813,7 @@ class BondAgent:
         carrying = policy.carrying_legs(gated)
         gated_names = {p.name for p in gated}
         active = {p.name for p in carrying}
+        tier = next((p.config.tier for p in carrying if p.effective_weight > 0), None)
         self._log_leg_exclusions(gated, active)
         # Resolved ONCE per pass, not once per path: it is the same endpoint for
         # every leg, and the whole point of caching it is to keep name lookups
@@ -3685,18 +3827,16 @@ class BondAgent:
             # Per PATH, not hoisted: the fallback chain ends in path.port, so a
             # leg with its own port keeps it.
             default_remote = (home, self.config.policy.home_port or path.port or 51820)
+            # A phone leg dials its own LAN endpoint. The same destination
+            # check applies to a link retained only for keepalives.
+            remote = self._leg_remote(path, default_remote)
+            member = path.name in gated_names and path.interface is not None
             self._reconcile_link(
                 path,
                 pid,
-                # Tier membership decides whether it is a link at all; the
-                # latency verdict decides only whether it carries.
-                usable=path.name in gated_names and path.interface is not None,
+                usable=member or self._keep_loss_probe(path, pid, remote, tier),
                 carrying=path.name in active,
-                # A companion leg dials the PHONE on the LAN, not home: the
-                # phone is the hop that owns the cellular, and sending straight
-                # to home would just be this router's own uplink again under a
-                # different name. Everything else keeps the shared endpoint.
-                remote=self._leg_remote(path, default_remote),
+                remote=remote,
             )
 
         # AFTER membership is reconciled, so a leg adopted this pass is probed
@@ -3825,7 +3965,12 @@ class BondAgent:
         # The console reaches the agent only through console.ConsoleSeam, which
         # this class satisfies as it stands (#374).
         _install_dashboard_listeners(
-            self, console.make_handler(self, device_records=self.config.dashboard_device_records)
+            self,
+            console.make_handler(
+                self,
+                device_records=self.config.dashboard_device_records,
+                state_dir=self.config.state_dir,
+            ),
         )
 
     def stop_dashboard(self) -> None:

@@ -195,6 +195,9 @@ monthly_cap_gb = 50
 match = { type = "interface", interface = "apcli0" }
 
 [agent]
+# Local management transport has its own IPv4 route. Only physical defaults
+# via these devices qualify. A phone relay needs the bond and cannot qualify.
+management_uplinks = ["eth0", "apclix0", "apcli0"]
 # /var is a symlink to tmpfs on OpenWrt, so the default state_dir loses the
 # console token AND the usage counters on every reboot. See store.py.
 state_dir = "/etc/zippie/state"

@@ -45,6 +45,18 @@ enum Observability {
         log.warning("console unreachable: \(reason.logName, privacy: .public)")
     }
 
+    static func relayProfileChecked(_ outcome: String) {
+        log.info("relay profile \(outcome, privacy: .public)")
+    }
+
+    static func relayProfileRepairFailed(_ error: Error) {
+        log.error("relay profile repair failed: \(error.localizedDescription, privacy: .public)")
+    }
+
+    static func relayRefreshNotScheduled(_ error: Error) {
+        log.error("background refresh not scheduled: \(error.localizedDescription, privacy: .public)")
+    }
+
     static func relayControlTapped(control: String, action: String) {
         log.debug("relay control=\(control, privacy: .public) action=\(action, privacy: .public)")
     }

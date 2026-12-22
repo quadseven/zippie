@@ -219,10 +219,10 @@ The bar holds at every stage. A spec for a deployed service states replicas, spr
 
 <!-- Everything above the next line is synced from quadseven/infra-public and replaced on every sync. Put this repo's own content below it. -->
 <!-- repo-specific below -->
-<!-- BEGIN fleet-rules v1.4.0 (managed by Pulumi): this block is replaced on every provisioning run. Edit below the END line. -->
+<!-- BEGIN fleet-rules v1.22.19 (managed by Pulumi): this block is replaced on every provisioning run. Edit below the END line. -->
 ## Fleet rules
 
-This repo follows the fleet rules, version 1.4.0. Sessions with the fleet plugin load them; any other engine reads the fleet's `FLEET.md` at that version.
+This repo follows the fleet rules, version 1.22.19. Sessions with the fleet plugin load them; any other engine reads the fleet's `FLEET.md` at that version.
 
 When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` below in the same PR, plus a regression test or check where code can catch it. When this file or `README.md` is wrong, stale or missing a needed step (a wrong name, a dead path, a command that fails, a status no longer true), fix it in the same PR and update its "Last checked against the code" date when it has one. File an improvement outside the task as a ticket under the repo's epic.
 <!-- END fleet-rules -->
@@ -418,3 +418,4 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 - Pinning a new `zippie-clienthome` digest because the build guard names it, when the loader changed the client record shape: the pod crash-loops on the live out-of-band Secret and the scheduled deploy goes red at `Verify rollouts` (#555, #573); update the Secret to the example in the manifest header first, then pin (`main_test.go` keeps that example loadable, #592).
 - Reading the router's DHCP resolver only from an explicit `dhcp-option=lan,6,` line: on a stock config dnsmasq advertises its own address with no such line, so `lan-health.sh` reported a working LAN as `dhcp-advertises-no-dns` and `lan-guard.sh` reverted the config twice (#602); the implicit default is the LAN address, and `test_lan_health_resolver.py` holds it.
 - A test that waits on a worker thread's POST counter and then asserts state the same thread writes only in its callback AFTER the POST: `SupervisionRecoveryTest` went red on main once on bytes that had passed the same PR run 27 minutes earlier (run 49305069207); wait on the callback's outcome, bounded, so the later assertions judge behavior and never the window.
+- Android unit tests compile against the SDK surface of `JSONObject`. Calling `toMap()` failed at `compileDebugUnitTestKotlin` even with the JVM JSON dependency. Assert the field count with `length()` and literal values with `get(key)`, as in `NearbyListTest.kt`.

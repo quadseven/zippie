@@ -50,7 +50,7 @@ final class RelayInboundEvidenceTests: XCTestCase {
         // asynchronous and a fixed wait is either flaky or slow.
         let deadline = Date().addingTimeInterval(5)
         var stats = await relay.currentStats()
-        while stats.lastRouterInboundAt == nil, Date() < deadline {
+        while stats.fromRouter == 0, Date() < deadline {
             try await Task.sleep(nanoseconds: 50_000_000)
             stats = await relay.currentStats()
         }
@@ -58,6 +58,9 @@ final class RelayInboundEvidenceTests: XCTestCase {
         XCTAssertNotNil(stats.lastRouterInboundAt,
                         "a datagram reached the relay and left no evidence, so "
                             + "the screen would report the router as never having dialled")
+        XCTAssertEqual(stats.fromRouter, 1)
+        XCTAssertNotNil(stats.firstDatagramAt)
+        XCTAssertEqual(stats.firstDatagramAt, stats.lastDatagramAt)
         XCTAssertEqual(stats.rejectedSources, 0)
 
         var reported = await published.last

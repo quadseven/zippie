@@ -508,3 +508,75 @@ def test_client_bundle_and_identity_flags_are_mutually_exclusive(tmp_path):
     )
     assert res.returncode == 2
     assert "cannot pass both --identity and --client-bundle" in res.stderr
+
+
+def test_secure_console_survives_render(renderer, tmp_path):
+    """Use the same certificate, bind and trust records after a package update."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
+    live = (
+        LIVE
+        + """
+[agent]
+dashboard_host = "127.0.0.1"
+dashboard_port = 8000
+dashboard_tls_port = 8443
+dashboard_tls_cert = "/etc/zippie/tls/console.crt"
+dashboard_tls_key = "/etc/zippie/tls/console.key"
+dashboard_client_ca = "/etc/zippie/tls/ca.pem"
+dashboard_device_records = "/etc/zippie/state/devices.json"
+"""
+    )
+    for _ in range(2):
+        code, output, rendered = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), live, tmp_path)
+        assert code == 0, output
+        agent = tomllib.loads(rendered)["agent"]
+        assert agent["dashboard_tls_port"] == 8443
+        assert agent["dashboard_port"] == 8000
+        assert agent["dashboard_host"] == "127.0.0.1"
+        assert agent["dashboard_tls_cert"] == "/etc/zippie/tls/console.crt"
+        assert agent["dashboard_tls_key"] == "/etc/zippie/tls/console.key"
+        assert agent["dashboard_client_ca"] == "/etc/zippie/tls/ca.pem"
+        assert agent["dashboard_device_records"] == "/etc/zippie/state/devices.json"
+        live = rendered
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "dashboard_tls_port = 8788",
+        'dashboard_client_ca = "/etc/zippie/tls/ca.pem"',
+        'dashboard_tls_port = 8787\ndashboard_tls_cert = "/cert"\ndashboard_tls_key = "/key"',
+        'dashboard_tls_port = true\ndashboard_tls_cert = "/cert"\ndashboard_tls_key = "/key"',
+        'dashboard_tls_port = 8788\ndashboard_tls_cert = "/cert"\ndashboard_tls_key = " "',
+        'dashboard_tls_port = 8788\ndashboard_tls_cert = "/cert"\ndashboard_tls_key = "/key"\n'
+        'dashboard_device_records = "/records"',
+    ],
+)
+def test_invalid_secure_console_stops_render(renderer, tmp_path, settings):
+    live = LIVE + "[agent]\n" + settings
+    code, _, rendered = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), live, tmp_path)
+    assert code != 0
+    assert rendered is None
+
+
+def test_home_refresh_keeps_installed_secure_console(renderer, tmp_path, monkeypatch):
+    current = tmp_path / "installed.toml"
+    current.write_text(
+        '[agent]\ndashboard_host = "127.0.0.1"\ndashboard_tls_port = 8788\n'
+        'dashboard_tls_cert = "/cert"\ndashboard_tls_key = "/key"\n'
+    )
+    monkeypatch.setenv("ZIPPIE_INSTALLED_CONFIG", str(current))
+    code, output, rendered = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), LIVE, tmp_path)
+    assert code == 0, output
+    assert "\ndashboard_tls_port = 8788\n" in rendered
+    assert '\ndashboard_host = "127.0.0.1"\n' in rendered
+
+
+def test_unconfigured_console_keeps_default(renderer, tmp_path):
+    code, output, rendered = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), LIVE, tmp_path)
+    assert code == 0, output
+    assert "\ndashboard_tls_port" not in rendered

@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 /**
  * What the status screen renders.
@@ -32,7 +33,7 @@ data class BondUiState(
     /** The router answered with a shape that carried no `paths` key at all -
      *  different from a bond with no links, and worth saying out loud. */
     val pathsMissing: Boolean = false,
-    /** Verbatim, because it is usually the only clue: a cleartext-policy refusal
+    /** Verbatim, because it is usually the only clue: a certificate error
      *  and a router that is switched off produce very different messages and the
      *  same blank screen. */
     val consoleError: String? = null,
@@ -76,10 +77,23 @@ data class BondUiState(
      *  count while showing a single fallback row would be wrong in the
      *  flattering direction. */
     val bondReachable: Boolean = false,
+    val nearbyPeers: List<VerifiedPeer> = emptyList(),
+    val nearbyNote: String? = null,
+    val addingPeer: Boolean = false,
     /** The heading above the connection rows, pre-computed by [BondLegs] so
      *  the screen never has to guess at scope on its own. */
     val legsHeading: String = "What this phone carried",
-)
+) {
+    fun relayVerdict(optOut: OptOut?): RelayVerdict = RelayVerdict.evaluate(
+        relay,
+        nowMs,
+        // Match this phone by endpoint even when its leg has been renamed.
+        routerSeesNothing = legs.any { it.isYou && it.neverAnswered },
+        // A missing URL means no poll has completed against a configured console.
+        routerReachable = consoleUrl == null || bondReachable,
+        optOut = optOut,
+    )
+}
 
 class BondViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -126,7 +140,71 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
      * triggers an immediate [refresh].
      */
     fun setForeground(foreground: Boolean) {
+        browsing = foreground
+        if (!foreground) stopNearby()
         poller.setForeground(foreground)
+    }
+
+    private var browsing = false
+    private var console: NearbyConsole? = null
+    private var rosterJob: Job? = null
+    private val discovery = NsdPeerDiscovery(AndroidNsdSource(app), GoPeerCryptoImpl())
+
+    private fun stopNearby() {
+        rosterJob?.cancel()
+        console = null
+        discovery.stop()
+        _state.value = _state.value.copy(nearbyPeers = emptyList())
+    }
+
+    // Refresh already reads managed settings on each foreground poll. Retry a
+    // failed roster read there, and retire the old browse if settings change.
+    private fun browseNearby(config: RelayConfiguration) {
+        if (!browsing) return
+        if (console?.matches(config) == true &&
+            (discovery.isRunning || rosterJob?.isActive == true)
+        ) return
+        stopNearby()
+        if (config.consoleLanHost.isBlank() || config.announceToken.isBlank()) return
+        val current = NearbyConsole(
+            SystemWifiRoute(getApplication<Application>()), config.consoleLanHost,
+            config.announceToken, config.consoleSpkiSha256,
+        )
+        console = current
+        rosterJob = viewModelScope.launch {
+            val roster = try {
+                withContext(Dispatchers.IO) { current.roster() }
+            } catch (e: IOException) {
+                Log.w("Nearby", "Could not read the discovery roster", e)
+                return@launch
+            }
+            val list = NearbyList()
+            fun publish() {
+                viewModelScope.launch {
+                    if (console === current) _state.value = _state.value.copy(nearbyPeers = list.peers)
+                }
+            }
+            discovery.start(
+                roster,
+                onVerified = { name, peer -> list.onVerified(name, peer); publish() },
+                onRefused = { _, reason -> Log.i("Nearby", "Peer refused: $reason") },
+                onLost = { name -> list.onLost(name); publish() },
+            )
+        }
+    }
+
+    fun chooseNearby(peer: VerifiedPeer) {
+        val current = console ?: return
+        if (_state.value.addingPeer || peer !in _state.value.nearbyPeers) return
+        _state.value = _state.value.copy(addingPeer = true, nearbyNote = "Adding peer ${peer.clientId}…")
+        viewModelScope.launch {
+            val note = try {
+                withContext(Dispatchers.IO) { current.choose(peer) }
+            } catch (e: IOException) {
+                e.message ?: "Could not confirm the leg edit."
+            }
+            _state.value = _state.value.copy(addingPeer = false, nearbyNote = note)
+        }
     }
 
     fun refresh() {
@@ -138,6 +216,7 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
             val config = withContext(Dispatchers.IO) {
                 ManagedConfig.merge(RelayConfiguration.load(context), managed)
             }
+            browseNearby(config)
             val managedKeys = ManagedConfig.managedKeys(managed).toSet()
             val localIp = withContext(Dispatchers.IO) { LocalAddress.wifiIPv4(context) }
             val carrier = withContext(Dispatchers.IO) { CarrierInfo.read(context) }
@@ -149,7 +228,7 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
             }
             val (result, proximity) = BondStatusClient.probe(
                 config.consoleCandidates,
-                wifi = SystemWifiRoute(context),
+                wifi = ConsoleTlsPin.route(SystemWifiRoute(context)) { config.consoleSpkiSha256 },
             )
             val now = System.currentTimeMillis()
 
@@ -227,12 +306,16 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                     _state.value = _state.value.copy(
                         decision = decision,
                         legs = fallback,
-                        headline = if (decision.reason == UnreachableReason.NO_TAILNET_ROUTE) {
+                        headline = if (config.consoleCandidates.isEmpty()) {
+                            "Console not configured"
+                        } else if (decision.reason == UnreachableReason.NO_TAILNET_ROUTE) {
                             "Not on the tailnet"
                         } else {
                             "The router is not answering"
                         },
-                        subhead = "Nothing on this screen can be trusted to be current.",
+                        subhead = if (config.consoleCandidates.isEmpty()) {
+                            "Set the HTTPS console in Relay or through managed configuration."
+                        } else "Nothing on this screen can be trusted to be current.",
                         bondReachable = false,
                         legsHeading = BondLegs.legsHeading(fallback, bondReachable = false),
                         datapath = null,
@@ -371,7 +454,7 @@ internal sealed interface EndpointValidation {
  * Pure validator for in-app endpoint fields.
  *
  * Enforces [ManagedConfig.validConsoleLanHost] so phones never send the router
- * write token over cleartext HTTP to public IPs or hostnames.
+ * write token to public IPs or arbitrary hostnames.
  */
 internal fun validateEndpointSettings(
     homeHost: String,

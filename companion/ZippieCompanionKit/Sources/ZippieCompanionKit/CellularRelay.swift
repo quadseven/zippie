@@ -113,9 +113,57 @@ public actor CellularRelay {
         /// report at all for the whole upgrade window.
         public var lastRouterInboundAt: Date?
 
+        // Peer adoption also updates lastRouterInboundAt. Count actual messages
+        // separately, before a budget or unavailable uplink can drop them.
+        var listenerState = "starting"
+        var fromRouter = 0
+        var firstDatagramAt: Date?
+        var lastDatagramAt: Date?
+        var refusedSource: String?
+
+        mutating func receivedRouterDatagram(at now: Date) {
+            fromRouter += 1
+            if firstDatagramAt == nil { firstDatagramAt = now }
+            lastDatagramAt = now
+        }
+
+        mutating func refusedRouter(_ endpoint: NWEndpoint) {
+            rejectedSources += 1
+            switch endpoint {
+            case .hostPort(.ipv4, _): refusedSource = "ipv4"
+            case let .hostPort(.ipv6(address), _):
+                // IPv4-mapped IPv6 has the fixed ::ffff:0:0/96 prefix.
+                let mapped = address.rawValue.starts(with: [UInt8](repeating: 0, count: 10) + [255, 255])
+                refusedSource = mapped ? "ipv6-mapped" : "ipv6"
+            case .hostPort(.name, _): refusedSource = "name"
+            default: refusedSource = "other"
+            }
+        }
+
+        // Never send addresses, localized system messages or configuration.
+        var relayFields: [String: Any] {
+            var fields: [String: Any] = [
+                "listener": listenerState, "from_router": fromRouter,
+                "refused": rejectedSources, "errors": errors,
+            ]
+            fields["first_ms"] = firstDatagramAt.map { Int64($0.timeIntervalSince1970 * 1000) }
+            fields["last_ms"] = lastDatagramAt.map { Int64($0.timeIntervalSince1970 * 1000) }
+            fields["refused_source"] = refusedSource
+            if let error = lastError {
+                let categories = ["wifi listener restart failed", "wifi listener not usable yet",
+                                  "wifi listener", "cellular retry failed", "cellular not usable yet",
+                                  "cellular", "dropped upstream", "up", "down", "router receive",
+                                  "refused a non-local source"]
+                fields["last_error"] = categories.first {
+                    error == $0 || error.hasPrefix($0 + ":")
+                } ?? "other"
+            }
+            return fields
+        }
+
         public init() {}
 
-        /// CUSTOM DECODE, ONE FIELD ONLY: `cellularRetries` (#92) is newer
+        /// CUSTOM DECODE FOR OLDER REPORTS: `cellularRetries` (#92) is newer
         /// than this struct's other counters, so an extension binary from
         /// before this shipped writes a report with no such key - the same
         /// upgrade window `lastRouterInboundAt`'s own doc describes. The
@@ -137,6 +185,11 @@ public actor CellularRelay {
             lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
             cellularRetries = try c.decodeIfPresent(Int.self, forKey: .cellularRetries) ?? 0
             listenerRetries = try c.decodeIfPresent(Int.self, forKey: .listenerRetries) ?? 0
+            listenerState = try c.decodeIfPresent(String.self, forKey: .listenerState) ?? "unknown"
+            fromRouter = try c.decodeIfPresent(Int.self, forKey: .fromRouter) ?? 0
+            firstDatagramAt = try c.decodeIfPresent(Date.self, forKey: .firstDatagramAt)
+            lastDatagramAt = try c.decodeIfPresent(Date.self, forKey: .lastDatagramAt)
+            refusedSource = try c.decodeIfPresent(String.self, forKey: .refusedSource)
             lastRouterInboundAt = try c.decodeIfPresent(Date.self, forKey: .lastRouterInboundAt)
         }
     }
@@ -358,17 +411,20 @@ private final class RelayCore: @unchecked Sendable {
     func listenerState(_ state: NWListener.State) {
         switch state {
         case .ready:
+            stats.listenerState = "ready"
             listenerWaitingRetry.leftWaiting()
         case let .failed(e):
+            stats.listenerState = "failed"
             stats.errors += 1
             stats.lastError = "wifi listener: \(e.localizedDescription)"
             listenerWaitingRetry.leftWaiting()
         case let .waiting(reason):
+            stats.listenerState = "waiting"
             stats.lastError = "wifi listener not usable yet: " + CellularRelay.describe(reason)
             let generation = listenerWaitingRetry.enteredWaiting(now: Date())
             scheduleListenerWaitingRetry(generation: generation)
-        default:
-            break
+        case .cancelled: stats.listenerState = "cancelled"
+        default: break
         }
         publish()
     }
@@ -393,6 +449,7 @@ private final class RelayCore: @unchecked Sendable {
         do {
             try startListener()
         } catch {
+            stats.listenerState = "failed"
             stats.lastError = "wifi listener restart failed: \(error.localizedDescription)"
             publish()
         }
@@ -429,8 +486,10 @@ private final class RelayCore: @unchecked Sendable {
             conn.start(queue: self.queue)
             self.adoptRouter(conn)
         }
-        l.stateUpdateHandler = { [weak self] state in
-            self?.listenerState(state)
+        stats.listenerState = "starting"
+        l.stateUpdateHandler = { [weak self, weak l] state in
+            guard let self, let l, self.listener === l else { return }
+            self.listenerState(state)
         }
         l.start(queue: queue)
         listener = l
@@ -438,7 +497,7 @@ private final class RelayCore: @unchecked Sendable {
 
     private func adoptRouter(_ conn: NWConnection) {
         guard CellularRelay.isLocalEndpoint(conn.endpoint) else {
-            stats.rejectedSources += 1
+            stats.refusedRouter(conn.endpoint)
             stats.lastError = "refused a non-local source"
             conn.cancel()
             publish()
@@ -447,7 +506,7 @@ private final class RelayCore: @unchecked Sendable {
         if routerPeer != nil,
            Date().timeIntervalSince(lastRouterActivity) < Self.routerTakeoverIdle {
             // A router is live. Do NOT let a second source displace it.
-            stats.rejectedSources += 1
+            stats.refusedRouter(conn.endpoint)
             conn.cancel()
             publish()
             return
@@ -473,9 +532,12 @@ private final class RelayCore: @unchecked Sendable {
             guard let self else { return }
             if let data, !data.isEmpty {
                 self.noteRouterActivity()
+                self.stats.receivedRouterDatagram(at: self.lastRouterActivity)
                 self.forwardToHome(data)
             }
-            if error == nil {
+            if let error {
+                self.noteRateLimited(error: "router receive: \(error.localizedDescription)")
+            } else {
                 self.receiveFromRouter(conn)
             }
         }

@@ -41,15 +41,11 @@ create `companion-android/local.properties` (gitignored):
 sdk.dir=/path/to/your/Android/Sdk
 ```
 
-### 2. Verify your router LAN IP in `network_security_config.xml`
+### 2. Configure the HTTPS console
 
-Cleartext HTTP is permitted only to the literal router LAN IPs compiled into
-`companion-android/app/src/main/res/xml/network_security_config.xml` (standard
-travel router LAN addresses plus `localhost` / `127.0.0.1` for `adb`
-forwarding; global cleartext remains disabled). If your travel router uses a
-different `<router-lan-ip>`, add a `<domain>` entry in
-`app/src/main/res/xml/network_security_config.xml` before building; otherwise
-Android refuses console requests with `Cleartext HTTP traffic not permitted`.
+Set `consoleLanHost` to `<router-lan-ip>:<https-port>` through managed configuration or enter the address in Relay. Leave it empty to disable LAN polling. For a self-signed listener, provision `consoleSpkiSha256` with the Base64 SHA-256 digest of the certificate's SubjectPublicKeyInfo. The certificate must cover the LAN IP. Without a pin the platform must trust the certificate.
+
+The optional `consoleUrl` is the full HTTPS status URL over the tailnet. It uses platform trust. An HTTP-only deployment needs a TLS listener before upgrading.
 
 ### 3. Bind the Go datapath library
 
@@ -84,7 +80,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 On the phone, grant the notification permission when asked (so the foreground
 relay notification stays visible), open the **Relay** tab, enter **Home host**,
-**Home port**, and **Router console (host:port)** (`<router-lan-ip>:8787`), and
+**Home port**, and **Router console (host:port)** (`<router-lan-ip>:<https-port>`), and
 follow [docs/phone-setup.md](../docs/phone-setup.md) to configure
 `<state_dir>/console_token`.
 
@@ -152,11 +148,7 @@ nothing - worth fixing there.
   how iOS arms its on-demand rule. This app decides contribute vs client by
   asking the router's LOCAL console (`RouterProximity`) - evidence, rather than a
   name any cafe could also use - so the scary prompt buys nothing.
-- **Cleartext is permitted to the router's LAN address only**
-  (`res/xml/network_security_config.xml`), not globally.
-  `usesCleartextTraffic="true"` would also permit plain HTTP to a captive portal
-  answering every DNS query with its own address. Move the console and this file
-  must move with `RelayConfiguration.consoleLanHost`.
+- **Cleartext stays disabled** in `network_security_config.xml`. Changing the console address requires no rebuild.
 - **The carrier name is surfaced** (`TelephonyManager`, no permission needed).
   iOS cannot: Apple removed `CTCarrier`'s name in iOS 16, which is why the two
   iPhone legs are labelled by hand in the router config and keep saying
@@ -603,9 +595,7 @@ itself, so the phone and the filename agree about which commit and which key:
 Then, on the phone: grant the notification permission when asked (the relay runs
 without it, but its notification - the only visible sign it is spending cellular,
 and the only way to stop it from the shade - is hidden), and confirm the router
-console address matches the `<router-lan-ip>:8787` configured in
-`companion-android/app/src/main/res/xml/network_security_config.xml` before
-building.
+console address matches the configured HTTPS listener.
 
 ## Verified on hardware (2026-09-01, build 157, two Pixel 6a)
 

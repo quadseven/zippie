@@ -50,12 +50,13 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 log = logging.getLogger("zippie.hub")
 
@@ -75,32 +76,13 @@ ROUTER_POLL_TIMEOUT_S = 4.0
 STATUS_STALE_CYCLES = 3
 # A client that has not pushed in this long is reported stale rather than
 # dropped. Disappearing from the list would read as "not a problem".
-CLIENT_STALE_S = 120.0
-# ...but it is not remembered FOREVER, which is what it used to be (#85).
-#
-# STALE AND RETAINED ARE DIFFERENT IDEAS and the gap between them is the design.
-# Stale is a STATE the reader should see: a phone that went quiet an hour into a
-# drive is exactly what the fleet page exists to show. Retention is membership:
-# a phone that relayed once in April is not news, it is history, and it was a
-# permanent row on a page whose job is "what is carrying right now".
-#
-# 24 hours because the unit of use is a trip or a day - a phone that relayed
-# this morning is worth a row this evening; one from last week is not. Kept far
-# above CLIENT_STALE_S on purpose, and asserted to be: bringing them together
-# would turn every brief silence into a disappearance, which is the failure
-# CLIENT_STALE_S exists to prevent.
-#
-# Why this matters beyond tidiness: /api/nodes is polled every 5 s by every open
-# console and by the Companion app, and #43 was an entire issue about an
-# endpoint too large to fetch over the tailnet. Unbounded growth here is that
-# same failure arriving slowly. It was masked only by pod restarts clearing the
-# in-memory registry, which is an accident rather than a policy.
-CLIENT_RETAIN_S = 86400.0
+CLIENT_STALE_S = 30.0
 # A report name longer than this is refused, and so is a new name once this many
 # distinct clients are retained. Without both, one token holder could grow the
 # registry by name alone (#392). A household's phones number in single digits.
 CLIENT_NAME_MAX = 64
 CLIENT_MAX = 256
+CLIENT_LEG_MAX = 64
 # An unauthenticated request that makes the hub fetch from the router (/api/series,
 # or /api/status?live=1) is let through at most once per this many seconds, hub
 # wide. Each one spends the bond's data (a bare series is about 366 KB), and the
@@ -278,11 +260,56 @@ def bond_legs(status: dict) -> list[dict]:
     paths = status.get("paths")
     if not isinstance(paths, list):
         return []
-    return [
+    legs = [
         p
         for p in paths
         if isinstance(p, dict) and (p.get("interface") or p.get("relay_endpoint"))
     ]
+    declared = status.get("declared_relays")
+    if not isinstance(declared, list):
+        return legs
+    names = {
+        name
+        for name in declared[:64]
+        if isinstance(name, str)
+        and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}[a-z0-9]", name)
+    }
+    held = status.get("bond_standdown") is True
+    result = []
+    for leg in legs:
+        name = _leg_name(leg)
+        if name not in names:
+            result.append(leg)
+            continue
+        names.remove(name)
+        result.append(_relay_status(leg, held))
+    for name in sorted(names):
+        result.append(_relay_status({"name": name, "missing": True}, held))
+    return result
+
+
+def _relay_status(leg: dict, held: bool) -> dict:
+    """A lease proves proximity. Require a measured reply to count a relay."""
+    rtt = leg.get("rtt_ms")
+    if held:
+        verdict = "bypassed"
+    elif leg.get("missing"):
+        verdict = "silent"
+    elif type(rtt) not in (float, int) or not 0 < rtt < float("inf"):
+        verdict = "heartbeat_only"
+    elif leg.get("contributing") is True:
+        return dict(leg, relay_state="carrying")
+    else:
+        return dict(leg, relay_state="idle")
+    return dict(
+        leg,
+        relay_state=verdict,
+        state="down",
+        in_bond=False,
+        contributing=False,
+        effective_weight=0,
+        activity="out",
+    )
 
 
 def carrying_legs(legs: list[dict]) -> int:
@@ -639,15 +666,427 @@ class SeriesCache:
         return flight.status_code, flight.snapshot, flight.error_body
 
 
+def _leg_name(path: dict) -> str:
+    name = path.get("name")
+    if isinstance(name, str) and name:
+        return name
+    link = path.get("link_id")
+    if isinstance(link, (int, str)):
+        return f"link-{link}"
+    return str(path.get("interface") or path.get("relay_endpoint") or "")
+
+
+# ---------------------------------------------------------------------------
+# EVERY CHANGE OF EVERY LEG, BY NAME (#690).
+#
+# A phone leg carried for 22 minutes and left, and all this log held was
+# `carrying_legs=3`. A count cannot say which leg came up, when it dropped or
+# how long it lasted, and the router's own log is gone within the hour. The
+# hub already reads every report, so it says what changed between two of them:
+#
+#   leg_baseline  one line per leg for a node's first report after a hub start
+#   leg_change    one line per change; held_s is how long the last reading held
+#   leg_flapping  the cap was reached; no line per change until it settles
+#   leg_settled   where the leg ended up, and how many changes there were
+#
+# A CHANGE is a different state, carrying or in_bond. `from` and `to` are the
+# router's word for the leg's health, so from=up to=up is a leg that is well
+# and has started or stopped carrying. A round trip that moves is not a change.
+#
+# NO REPORT IS NOT A CHANGE. A poll that fails says nothing about any leg, and
+# router_health already says answering=0. The time nobody saw is left out of
+# held_s rather than credited to whatever the leg was last seen doing.
+# ---------------------------------------------------------------------------
+
+LEG_FLAP_CHANGES = 10
+LEG_FLAP_WINDOW_S = 300.0
+# A flapping leg has settled once the window holds this few changes. Well under
+# the cap, so a leg hovering at the cap does not flap between the two lines.
+LEG_FLAP_SETTLED = 2
+# Two reports further apart than this had a gap between them. The same span
+# after which a client is called stale.
+LEG_REPORT_GAP_S = CLIENT_STALE_S
+_LEG_STATES = frozenset({"up", "degraded", "probing", "down"})
+_LEG_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+# What the router writes in last_error, and the fixed word each becomes. The
+# text itself carries addresses and interface names, so it is matched and
+# never copied. A test holds every phrase to the router's source.
+LEG_REASON_PHRASES = (
+    ("lost its address", "lost_address"),
+    ("lost its default route", "lost_default_route"),
+    ("no interface matched", "no_interface"),
+    ("no matching uplink interface", "no_interface"),
+    ("another leg already relays", "duplicate_relay"),
+    ("awaiting transport", "awaiting_transport"),
+    ("no tunnel interface", "no_tunnel"),
+    ("tunnel down", "tunnel_down"),
+    ("no route in table", "no_route"),
+    ("missing per-path WireGuard key", "no_key"),
+    ("on probation", "on_probation"),
+    ("held out of bond until proven", "proving"),
+    ("released to carry", "released_to_carry"),
+    ("leg silent", "silent"),
+    ("silent for", "silent"),
+    ("not answering", "no_reply"),
+    ("no reply yet", "no_reply"),
+    ("probe failed", "probe_failed"),
+)
+
+
+class LegReading(NamedTuple):
+    """What has to differ for a leg to have changed."""
+
+    state: str
+    carrying: int
+    in_bond: int
+
+
+_LEG_ABSENT = LegReading("absent", 0, 0)
+
+
+class _LegTrace:
+    """One leg's last reading, since when, and its recent changes."""
+
+    def __init__(self, since: float) -> None:
+        self.reading = _LEG_ABSENT
+        self.since = since
+        self.leased = False
+        # One more than the cap is all it takes to know the cap was passed.
+        self.changed_at: deque[float] = deque(maxlen=LEG_FLAP_CHANGES + 1)
+        # Changes counted since the flapping began; 0 when it is not flapping.
+        self.flaps = 0
+
+
+class _NodeTrace:
+    """One node's legs, and when it was first and last heard."""
+
+    def __init__(self, now: float) -> None:
+        self.first_at = now
+        self.last_at = now
+        self.legs: dict[str, _LegTrace] = {}
+
+
+def _leg_log_name(row: dict) -> str:
+    """The leg's own name, never the address _leg_name can fall back to."""
+    name = row.get("name")
+    if not isinstance(name, str) or not name:
+        link = row.get("link_id")
+        name = f"link-{link}" if type(link) is int else "unnamed"
+    return _LEG_NAME_UNSAFE.sub("_", name)[:CLIENT_NAME_MAX]
+
+
+def _leg_log_rows(status: dict) -> dict[str, dict]:
+    """The rows of one report by name, without the ones it only expected.
+
+    WIDER THAN bond_legs. A leg that loses its uplink keeps its row and loses
+    its `interface`, and bond_legs drops such a row. Read that way, "down, it
+    lost its address" would be logged as a leg that left.
+    """
+    rows = {
+        _leg_log_name(leg): leg for leg in bond_legs(status) if not leg.get("missing")
+    }
+    paths = status.get("paths")
+    for row in paths if isinstance(paths, list) else []:
+        if isinstance(row, dict) and not (
+            row.get("interface") or row.get("relay_endpoint")
+        ):
+            rows[_leg_log_name(row)] = row
+    return rows
+
+
+def _leg_reading(row: dict | None) -> LegReading:
+    if row is None:
+        return _LEG_ABSENT
+    state = row.get("state")
+    # carrying_legs decides, as it does for the count in router_health.
+    carrying = carrying_legs([row])
+    return LegReading(
+        state if isinstance(state, str) and state in _LEG_STATES else "unknown",
+        carrying,
+        1 if row.get("in_bond", carrying == 1) is True else 0,
+    )
+
+
+def _leg_reason(row: dict | None, leased: bool) -> str:
+    """One fixed word for why, from what the router sent. `none` if it did not say."""
+    if row is None:
+        return "lease_ended" if leased else "not_reported"
+    if row.get("relay_state") == "bypassed":
+        return "bond_standdown"
+    error = row.get("last_error")
+    if isinstance(error, str):
+        for phrase, word in LEG_REASON_PHRASES:
+            if phrase in error:
+                return word
+    if row.get("shed_for_latency") is True:
+        return "shed_for_latency"
+    if row.get("relay_state") == "heartbeat_only":
+        return "no_round_trip"
+    return "other" if error else "none"
+
+
+def _leg_rtt(row: dict | None) -> str:
+    """A measured round trip in whole ms, or `none`. Zero would be a claim."""
+    rtt = (row or {}).get("rtt_ms")
+    if type(rtt) not in (int, float) or not 0 < rtt < 1e6:
+        return "none"
+    return str(max(1, round(rtt)))
+
+
+class LegLog:
+    """Turns consecutive reports from a node into the lines above.
+
+    Called under the registry lock, so it returns the lines instead of writing
+    them. It must not raise: a router's report arrives here on the poll loop.
+    """
+
+    def __init__(self) -> None:
+        self._nodes: dict[tuple[str, str], _NodeTrace] = {}
+
+    def observe(self, kind: str, name: str, status: dict, now: float) -> list[str]:
+        """The lines one report is worth. `now` is monotonic."""
+        rows = _leg_log_rows(status)
+        node = self._nodes.get((kind, name))
+        if node is None:
+            node = self._nodes[kind, name] = _NodeTrace(now)
+            return self._baseline(node, log_value(name), status, rows, now)
+        gap = now - node.last_at
+        node.last_at = now
+        if gap > LEG_REPORT_GAP_S:
+            node.first_at += gap
+            for trace in node.legs.values():
+                trace.since += gap
+        lines = []
+        for leg in dict.fromkeys([*node.legs, *rows]):
+            trace = self._trace(node, leg, rows)
+            if trace is None:
+                continue
+            line = self._step(trace, rows.get(leg), now)
+            if line:
+                event, _, rest = line.partition(" ")
+                lines.append(f"{event} router={log_value(name)} leg={leg} {rest}")
+        return lines
+
+    @staticmethod
+    def _baseline(
+        node: _NodeTrace, router: str, status: dict, rows: dict, now: float
+    ) -> list[str]:
+        # A relay the router expects and does not report is absent from the
+        # start, which is worth a line while its state is the question.
+        expected = [_leg_log_name(p) for p in bond_legs(status) if p.get("missing")]
+        lines = []
+        for leg in list(dict.fromkeys([*rows, *expected]))[:CLIENT_LEG_MAX]:
+            row = rows.get(leg)
+            trace = node.legs[leg] = _LegTrace(now)
+            trace.reading = _leg_reading(row)
+            trace.leased = row is not None and row.get("dynamic") is True
+            lines.append(
+                f"leg_baseline router={router} leg={leg} "
+                f"state={trace.reading.state} carrying={trace.reading.carrying} "
+                f"in_bond={trace.reading.in_bond} rtt_ms={_leg_rtt(row)} "
+                f"reason={_leg_reason(row, trace.leased)}"
+            )
+        return lines
+
+    @staticmethod
+    def _trace(node: _NodeTrace, leg: str, rows: dict) -> _LegTrace | None:
+        """This leg's trace. A new name past the limit takes the place of the
+        leg that has been gone longest, or goes unlogged if none is gone."""
+        if leg in node.legs:
+            return node.legs[leg]
+        if len(node.legs) >= CLIENT_LEG_MAX:
+            gone = [name for name in node.legs if name not in rows]
+            if not gone:
+                return None
+            del node.legs[min(gone, key=lambda name: node.legs[name].since)]
+        trace = node.legs[leg] = _LegTrace(node.first_at)
+        return trace
+
+    @staticmethod
+    def _step(trace: _LegTrace, row: dict | None, now: float) -> str | None:
+        """Take one reading. The line it is worth, without the names, or None."""
+        before, after = trace.reading, _leg_reading(row)
+        held_s = round(now - trace.since)
+        changed = after != before
+        if changed:
+            trace.reading, trace.since = after, now
+            trace.changed_at.append(now)
+        while trace.changed_at and now - trace.changed_at[0] > LEG_FLAP_WINDOW_S:
+            trace.changed_at.popleft()
+        reason = _leg_reason(row, trace.leased)
+        if row is not None:
+            trace.leased = row.get("dynamic") is True
+        facts = (
+            f"carrying={after.carrying} in_bond={after.in_bond} "
+            f"rtt_ms={_leg_rtt(row)} held_s="
+        )
+        if trace.flaps:
+            trace.flaps += changed
+            if len(trace.changed_at) > LEG_FLAP_SETTLED:
+                return None
+            changes, trace.flaps = trace.flaps, 0
+            return (
+                f"leg_settled state={after.state} {facts}{round(now - trace.since)} "
+                f"changes={changes} reason={reason}"
+            )
+        if len(trace.changed_at) > LEG_FLAP_CHANGES:
+            trace.flaps = len(trace.changed_at)
+            return (
+                f"leg_flapping changes={trace.flaps} window_s={LEG_FLAP_WINDOW_S:.0f}"
+            )
+        if not changed:
+            return None
+        return (
+            f"leg_change from={before.state} to={after.state} "
+            f"{facts}{held_s} reason={reason}"
+        )
+
+
+def _log_leg_lines(lines: list[str]) -> None:
+    for line in lines:
+        log.info("%s", line)
+
+
+class FleetHistory:
+    """Keep only display fields from old reports. Called under the registry lock."""
+
+    def __init__(self, config: dict):
+        self.last_seen = None
+        self.reason = None
+        self.legs = {}
+        for name in config.get("expected_legs", []):
+            self.legs[name] = {"name": name, "lastSeen": None}
+        # Private names pin a slot to one installation. Otherwise the first
+        # announcement with the matching model prefix fills it until restart.
+        pins = os.environ.get("HUB_RELAY_NAMES", "").split(",")
+        slots = config.get("relay_slots", [])
+        self.slots = []
+        for index, slot in enumerate(slots):
+            name = pins[index].strip() if index < len(pins) else ""
+            # Match the relay announcement grammar in zippie.dynamic.is_leg_name.
+            # A bad pin must never hide a static path or another relay slot.
+            if (
+                re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}[a-z0-9]", name)
+                and name not in self.legs
+                and (name == slot or name not in slots)
+            ):
+                self.legs[name] = {"name": name, "lastSeen": None}
+            else:
+                self.slots.append(slot)
+
+    def bind_relay(self, name: str):
+        """Replace one matching cold-start slot with the observed identity."""
+        if name in self.legs:
+            return
+        if name in self.slots:
+            self.slots.remove(name)
+            return
+        for slot in self.slots:
+            family = slot.split("-")[0]
+            if name == family or name.startswith(family + "-"):
+                self.slots.remove(slot)
+                return
+
+    def observe(self, status: dict, now: float, *, router: bool = True):
+        """Advance observation times only for paths in this report."""
+        self.last_seen = _iso(now)
+        self.reason = status.get("last_error") or status.get("reason")
+        for path in bond_legs(status):
+            name = _leg_name(path)
+            if path.get("missing"):
+                self.legs.setdefault(name, {"name": name, "lastSeen": None})
+                continue
+            if path.get("relay_endpoint"):
+                self.bind_relay(name)
+            reason = (
+                path.get("withdraw_reason")
+                or path.get("last_error")
+                or path.get("reason")
+            )
+            self.legs[name] = {
+                "name": name,
+                "label": str(path.get("label") or name)[:128],
+                "lastSeen": self.last_seen,
+                "last_error": str(reason)[:512] if reason else None,
+            }
+        if router:
+            self._observe_withdrawals(status.get("withdrawn_legs"))
+
+    def _observe_withdrawals(self, withdrawn):
+        """A withdrawal supplies a reason without advancing lastSeen."""
+        if isinstance(withdrawn, dict):
+            withdrawn = [{"name": k, "reason": v} for k, v in withdrawn.items()]
+        if isinstance(withdrawn, list):
+            for entry in withdrawn:
+                if isinstance(entry, dict) and (name := _leg_name(entry)):
+                    self.bind_relay(name)
+                    record = self.legs.setdefault(
+                        name, {"name": name, "lastSeen": None}
+                    )
+                    if isinstance(entry.get("reason"), str):
+                        record["last_error"] = entry["reason"]
+
+    def _down_reason(self, node: dict) -> str:
+        if node["configError"]:
+            return node["configError"]
+        if self.reason:
+            return self.reason
+        if node["kind"] == "client":
+            return "stopped reporting"
+        return "agent stopped" if node["reachable"] else "not answering"
+
+    def complete(self, node: dict) -> dict:
+        """Keep the node's poll age separate from successful observations."""
+        node["lastSeen"] = self.last_seen
+        node["state"] = "down" if node["unreachable"] else "reporting"
+        node["reason"] = self._down_reason(node) if node["unreachable"] else None
+        node["legs"] = [
+            dict(
+                p,
+                lastSeen=self.legs.get(_leg_name(p), {}).get("lastSeen")
+                if p.get("missing")
+                else self.last_seen,
+            )
+            for p in node["legs"]
+        ]
+        present = {_leg_name(p) for p in node["legs"]}
+        records = {slot: {"name": slot, "lastSeen": None} for slot in self.slots}
+        records.update(self.legs)
+        for name, record in records.items():
+            if name in present:
+                continue
+            # A failed poll describes the node, not a leg it has never reported.
+            fallback = (
+                "awaiting first report"
+                if record["lastSeen"] is None
+                else node["reason"] or "absent from report"
+            )
+            node["legs"].append(
+                {
+                    **record,
+                    "state": "down",
+                    "missing": True,
+                    "in_bond": False,
+                    "effective_weight": 0,
+                    "last_error": record.get("last_error") or fallback,
+                }
+            )
+        return node
+
+
 class Registry:
     """Every node the hub knows about, and when it last spoke."""
 
     def __init__(self, routers: list[dict]) -> None:
         self._lock = threading.Lock()
         self._routers = {r["name"]: r for r in routers}
+        self._history = {
+            ("router", name): FleetHistory(cfg) for name, cfg in self._routers.items()
+        }
         self._router_state: dict[str, dict] = {}
         self._clients: dict[str, dict] = {}
         self._live_at = float("-inf")
+        self._leg_log = LegLog()
         self.series_cache = SeriesCache()
 
     def live_wait_s(self) -> float:
@@ -679,13 +1118,21 @@ class Registry:
         """
         if reachable is None:
             reachable = status is not None
+        leg_lines = []
         with self._lock:
+            now = time.time()
+            if status is not None and name in self._routers:
+                self._history["router", name].observe(status, now)
+                leg_lines = self._leg_log.observe(
+                    "router", name, status, time.monotonic()
+                )
             self._router_state[name] = {
                 "status": status,
-                "at": time.time(),
+                "at": now,
                 "reachable": reachable,
                 "config_error": config_error,
             }
+        _log_leg_lines(leg_lines)
 
     def router_sample(
         self, name: str
@@ -720,53 +1167,49 @@ class Registry:
         )
 
     def note_client(self, name: str, payload: dict) -> bool:
-        """Record a report. False when a new name would exceed CLIENT_MAX."""
+        """Record a report. False when client or leg capacity would be exceeded."""
         now = time.time()
         with self._lock:
             if name not in self._clients and len(self._clients) >= CLIENT_MAX:
-                self._evict_forgotten_clients(now)
-                if len(self._clients) >= CLIENT_MAX:
-                    return False
-            self._clients[name] = {"status": payload, "at": now}
-            return True
-
-    def _evict_forgotten_clients(self, now: float) -> None:
-        """Drop clients nobody has heard from in CLIENT_RETAIN_S. Lock held.
-
-        Done on the READ path rather than in the poller so the response can
-        never contain an entry the policy says is gone, whatever the poller is
-        doing. The set is small enough - a household's phones - that walking it
-        per request costs nothing worth measuring.
-
-        Routers are untouched: they come from config, and omitting a dead one
-        would make it look like a router nobody added.
-        """
-        gone = [
-            name
-            for name, seen in self._clients.items()
-            if now - seen["at"] > CLIENT_RETAIN_S
-        ]
-        for name in gone:
-            log.info(
-                "forgetting client %s, silent for over %.0f h",
-                name,
-                CLIENT_RETAIN_S / 3600,
-            )
-            del self._clients[name]
+                return False
+            history = self._history.get(("client", name)) or FleetHistory({})
+            # An authenticated client can rotate names across many small
+            # reports. Bound retained identities as well as each HTTP body.
+            names = {_leg_name(path) for path in bond_legs(payload)}
+            if (
+                any(len(n) > 128 for n in names)
+                or len(names | history.legs.keys()) > CLIENT_LEG_MAX
+            ):
+                return False
+            history.observe(payload, now, router=False)
+            self._history["client", name] = history
+            self._clients[name] = {
+                "status": payload,
+                "at": now,
+                "label": payload.get("label") or name,
+            }
+            leg_lines = self._leg_log.observe("client", name, payload, time.monotonic())
+        _log_leg_lines(leg_lines)
+        return True
 
     def snapshot(self) -> list[dict]:
-        now = time.time()
-        out: list[dict] = []
+        out = []
         with self._lock:
-            self._evict_forgotten_clients(now)
+            now = time.time()
             for name, cfg in self._routers.items():
-                seen = self._router_state.get(name)
-                out.append(
-                    self._node(name, cfg.get("label") or name, "router", seen, now)
+                node = self._node(
+                    name,
+                    cfg.get("label") or name,
+                    "router",
+                    self._router_state.get(name),
+                    now,
                 )
+                out.append(self._history["router", name].complete(node))
             for name, seen in self._clients.items():
-                label = (seen.get("status") or {}).get("label") or name
-                out.append(self._node(name, label, "client", seen, now))
+                if now - seen["at"] > CLIENT_STALE_S:
+                    seen["status"] = None
+                node = self._node(name, seen["label"], "client", seen, now)
+                out.append(self._history["client", name].complete(node))
         return out
 
     @staticmethod

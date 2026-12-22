@@ -44,9 +44,12 @@ final class BondModel: ObservableObject {
     /// Verified peers discovered on the local network. Updated from
     /// PeerDiscoveryService events; only verified peers are published.
     @Published private(set) var nearbyPeers: [VerifiedPeer] = []
-    /// Maps the Bonjour service name to the verified peer, so a vanished
-    /// event (which only carries the service name) can remove the right peer.
-    private var nearbyPeerByServiceName: [String: VerifiedPeer] = [:]
+    @Published private(set) var nearbyOutcome: String?
+    @Published private(set) var addingPeer = false
+
+    // Status opens first. Both tabs must see the profile installed at
+    // startup, even if the user never visits Relay.
+    let tunnel = TunnelController()
 
     private let defaults: UserDefaults
     private var ticker: AnyCancellable?
@@ -93,6 +96,9 @@ final class BondModel: ObservableObject {
         case .resume:
             localAddressCache.invalidate()
             ConsoleWriteToken.shared.invalidateCache()
+            // Reads the saved profile, and repairs one that cannot start the
+            // relay any more (#691).
+            Task { await tunnel.rearmIfNeeded() }
             startPolling()
             startPeerDiscovery()
             startPathMonitor()
@@ -136,8 +142,12 @@ final class BondModel: ObservableObject {
         peerDiscovery = service
         service.start()
         peerDiscoveryTask = Task { [weak self] in
-            for await event in await service.events {
-                await self?.handlePeerEvent(event)
+            for await _ in await service.events {
+                let peers = await service.peers
+                guard !Task.isCancelled else { return }
+                // A device may advertise under several service names.
+                var seen = Set<UInt32>()
+                self?.nearbyPeers = peers.filter { seen.insert($0.clientID).inserted }
             }
         }
     }
@@ -147,6 +157,7 @@ final class BondModel: ObservableObject {
         peerDiscoveryTask = nil
         peerDiscovery?.stop()
         peerDiscovery = nil
+        nearbyPeers = []
     }
 
     private func startPathMonitor() {
@@ -166,18 +177,24 @@ final class BondModel: ObservableObject {
         pathMonitor = nil
     }
 
-    private func handlePeerEvent(_ event: PeerEvent) async {
-        switch event {
-        case .discovered(let peer, let serviceName):
-            if !nearbyPeers.contains(where: { $0.clientID == peer.clientID }) {
-                nearbyPeers.append(peer)
-                nearbyPeers.sort { $0.clientID < $1.clientID }
-            }
-            nearbyPeerByServiceName[serviceName] = peer
-        case .vanished(let name):
-            if let peer = nearbyPeerByServiceName.removeValue(forKey: name) {
-                nearbyPeers.removeAll { $0.clientID == peer.clientID }
-            }
+    func chooseNearby(_ peer: VerifiedPeer) async {
+        guard !addingPeer, nearbyPeers.contains(peer) else { return }
+        guard let console = DefaultRosterClient.console else {
+            nearbyOutcome = "Set a router address before adding a peer."
+            return
+        }
+        guard let token = ConsoleWriteToken.shared.read() else {
+            nearbyOutcome = LegEditError.tokenMissing.message
+            return
+        }
+        addingPeer = true
+        defer { addingPeer = false }
+        nearbyOutcome = "Adding peer \(peer.clientID)…"
+        switch await NearbyLeg.choose(peer, console: console, token: token) {
+        case .success(let receipt):
+            nearbyOutcome = "Added \(receipt.leg)."
+        case .failure(let error):
+            nearbyOutcome = error.message
         }
     }
 
@@ -303,11 +320,13 @@ final class BondModel: ObservableObject {
     /// leg, this phone sees only itself. So the bond's sentence wins, and the
     /// local relay report is what fills in the "is it me" detail underneath.
     var headline: String {
+        if Settings.consoleCandidates.isEmpty { return "Console not configured" }
         if let b = bond { return BondLegs.headline(for: b, rows: legs) }
         return localVerdict.headline
     }
 
     var subhead: String {
+        if Settings.consoleCandidates.isEmpty { return "Set the router console in Relay." }
         if let b = bond { return BondLegs.subhead(for: b, rows: legs) }
         // Named when known, so "the router" is never left to be read as the
         // wifi router this phone is joined to (#44 operator follow-up,
@@ -328,9 +347,18 @@ final class BondModel: ObservableObject {
     /// CLEARED on a clean stop, so absent means nothing is running, while a
     /// present-but-old report means something died holding it.
     private var localVerdict: RelayVerdict {
-        RelayVerdict.evaluate(run: report == nil ? .off : .running,
-                              report: report, now: now,
-                              hasToken: ConsoleWriteToken.shared.read() != nil)
+        relayVerdict(run: report == nil ? .off : .running, report: report, now: now)
+    }
+
+    /// Both screens use the last console probe. An unconfigured console or
+    /// a pending first probe supplies no evidence that the router failed.
+    /// Only the active profile can establish that this relay has a token.
+    /// A credential saved in the app takes effect on the next start.
+    func relayVerdict(run: RelayRun, report: RelayStatus?, now: Date = Date()) -> RelayVerdict {
+        let checkFailed = decision.unreachableReason != nil && !Settings.consoleCandidates.isEmpty
+        return RelayVerdict.evaluate(run: run, report: report, now: now,
+                                     hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? false,
+                                     routerReachable: !checkFailed)
     }
 
     /// The mode or released-route warning, said plainly. A client tunnel can

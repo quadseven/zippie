@@ -10,7 +10,19 @@ which actually got imported is the one next to this file, because "the tests
 passed against a different checkout" is not a result.
 """
 
+import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+@pytest.fixture
+def deployed_routers(monkeypatch):
+    monkeypatch.delenv("HUB_RELAY_NAMES", raising=False)
+    manifest = Path(__file__).parents[2] / "deploy/oke/zippie-hub/zippie-hub.yaml"
+    return json.loads(manifest.read_text().split("hub.json: |")[1].split("---")[0])[
+        "routers"
+    ]

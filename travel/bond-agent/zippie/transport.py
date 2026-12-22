@@ -812,6 +812,7 @@ class Transport:
         # waiting rather than nothing at all.
         self._started_at = self._clock()
         self._link_rtt: dict[int, float] = {}
+        self._link_reply_id: dict[int, int] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
         self._peer_rtt_dirty = False
         # path_id -> {probe_id: sent_at}. Per PROBE, not per leg: a reply has
@@ -906,6 +907,7 @@ class Transport:
         self._link_rtt.pop(path_id, None)
         with self._adaptive_lock:
             self._ka_sent.pop(path_id, None)
+            self._link_reply_id.pop(path_id, None)
             self._clear_adaptive_evidence(path_id)
         # _ka_loss is DELIBERATELY NOT CLEARED HERE (#115), unlike every dict
         # above it. A bad-enough leg is dropped from the transport and
@@ -1094,6 +1096,11 @@ class Transport:
     def link_rtt_ms(self, path_id: int) -> float | None:
         """RTT of the last ANSWERED keepalive on this leg, if there was one."""
         return self._link_rtt.get(path_id)
+
+    def link_reply_id(self, path_id: int) -> int | None:
+        """The last matched probe, independent of its cached round trip."""
+        with self._adaptive_lock:
+            return self._link_reply_id.get(path_id)
 
     def link_loss_pct(self, path_id: int) -> float | None:
         """Fraction of this leg's last _KA_LOSS_WINDOW keepalive probes that
@@ -1547,6 +1554,7 @@ class Transport:
                 | set(self._links)
             )
             self._ka_sent.clear()
+            self._link_reply_id.clear()
             for pid in affected:
                 self._clear_adaptive_evidence(pid)
             if keep_probe is not None and preserved is not None:
@@ -1674,6 +1682,7 @@ class Transport:
             if sent is None:
                 return
             self._link_rtt[path_id] = (self._clock() - sent) * 1000.0
+            self._link_reply_id[path_id] = probe
             self._note_ka_outcome(path_id, lost=False, probe=probe)
             if self._home_downstream:
                 self._home_probe_answered = True
@@ -1812,6 +1821,7 @@ class Transport:
         self._links[path_id] = replace(link, remote=addr)
         with self._adaptive_lock:
             self._ka_sent.pop(path_id, None)
+            self._link_reply_id.pop(path_id, None)
             self._clear_adaptive_evidence(path_id)
         log.debug("link %s roamed to %s", link.name, addr)
 

@@ -1422,3 +1422,114 @@ def test_a_silent_ordinary_leg_still_reports_the_plain_message(tmp_path):
     assert path.state is PathState.DOWN
     assert "leg silent" in (path.last_error or ""), path.last_error
     assert "relay" not in (path.last_error or "").lower(), path.last_error
+
+
+class _ProbeTransport(_FakeT):
+    """Record socket lifetime independently from permission to carry payload."""
+
+    def __init__(self):
+        super().__init__(rtt=76, loss=77.5)
+        self.added = []
+        self.removed = []
+        self.weights = {}
+        self.healthy = {}
+        self.probes = 0
+
+    def add_link(self, ep):
+        self.added.append(ep.path_id)
+
+    def remove_link(self, pid):
+        self.removed.append(pid)
+
+    def set_link_weight(self, pid, weight):
+        self.weights[pid] = weight
+
+    def set_link_health(self, pid, healthy):
+        self.healthy[pid] = healthy
+
+    def send_keepalives(self):
+        self.probes += 1
+
+
+def _answering_pair(tmp_path, monkeypatch, *, phone):
+    from zippie import dynamic
+
+    agent = _agent(tmp_path)
+    agent._transport = _ProbeTransport()
+    monkeypatch.setattr(agent, "_resolve_home_ip", lambda: "203.0.113.1")
+    peer, leg = agent.paths
+    peer.loss_pct = 0.0
+    peer.rtt_ms = 30
+    if phone:
+        monkeypatch.setattr(
+            dynamic, "is_private_v4", lambda host: host in {"192.0.2.7", "192.0.2.8"}
+        )
+        leg.config.relay_endpoint = agent.dynamic.announce(
+            name=leg.name, host="192.0.2.7", port=51999
+        ).relay_endpoint
+        leg.interface = "br-lan"
+    agent.sync_transport()
+    return agent, leg, agent._transport_ids[leg.name]
+
+
+def _loss_pass(agent, leg):
+    agent._probe_packet_leg(leg)
+    policy.recompute(agent.paths, agent.config.policy)
+    agent._gate_flapped_paths()
+    agent.sync_transport()
+
+
+def test_a_loss_failure_keeps_the_same_probe_socket_but_sends_no_payload(tmp_path, monkeypatch):
+    for phone in (True, False):
+        agent, leg, pid = _answering_pair(tmp_path, monkeypatch, phone=phone)
+        transport = agent._transport
+        for _ in range(5):
+            _loss_pass(agent, leg)
+            assert leg.state is PathState.DOWN
+            assert leg.rtt_ms == 76 and leg.loss_pct == 77.5
+            assert pid in agent._transport_links
+            assert transport.weights[pid] == 0 and not transport.healthy[pid]
+            assert leg not in policy.packet_mode_legs(agent.paths)
+        assert transport.probes == 6
+        assert transport.added.count(pid) == 1
+        assert not transport.removed
+
+
+def test_a_kept_socket_is_out_of_the_bond_until_it_earns_readmission(tmp_path, monkeypatch):
+    agent, leg, pid = _answering_pair(tmp_path, monkeypatch, phone=True)
+    _loss_pass(agent, leg)
+    status = agent._leg_activity_facts(leg, pid)
+    assert not status["in_bond"] and status["activity"] == "out"
+    assert not status["contributing"]
+    agent._transport.loss = 0.0
+    for _ in range(int(agent.config.policy.join_streak_min) - 1):
+        _loss_pass(agent, leg)
+        assert leg.effective_weight == 0
+    _loss_pass(agent, leg)
+    assert leg.effective_weight > 0 and agent._transport.healthy[pid]
+    assert agent._transport.added.count(pid) == 1
+
+
+def test_retaining_measurements_never_supersedes_a_real_withdrawal(tmp_path, monkeypatch):
+    for fault in ("expired", "withdrawn", "address", "device", "disabled", "tier", "silence"):
+        agent, leg, pid = _answering_pair(tmp_path, monkeypatch, phone=True)
+        _loss_pass(agent, leg)
+        assert pid in agent._transport_links
+        if fault == "expired":
+            monkeypatch.setattr(agent.dynamic, "_clock", lambda: float("inf"))
+        if fault == "withdrawn":
+            agent.dynamic.withdraw(leg.name)
+        if fault == "address":
+            agent.dynamic.announce(name=leg.name, host="192.0.2.8", port=51999)
+        if fault == "device":
+            leg.interface = "another"
+        if fault == "disabled":
+            leg.config.enabled = False
+        if fault == "tier":
+            leg.config.tier = 2
+        if fault == "silence":
+            agent._transport.age = PACKET_LINK_STALE_S + 1
+        _loss_pass(agent, leg)
+        assert pid not in agent._transport_links, fault
+        assert agent._transport.removed == [pid]
+        assert agent._transport.added.count(pid) == 1

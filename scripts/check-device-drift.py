@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -25,23 +26,26 @@ def expected_values(repo: Path) -> tuple[str, str]:
     return code, config
 
 
-def check_device(label: str, url: str, code: str, config: str) -> bool:
+Outcome = Literal["MATCH", "DRIFT", "INVALID", "UNREACHABLE"]
+
+
+def check_device(label: str, url: str, code: str, config: str) -> Outcome:
     if urlparse(url).scheme not in {"http", "https"}:
         print(f"INVALID {label}: status URL must use HTTP or HTTPS")
-        return True
+        return "INVALID"
     try:
         with urlopen(url, timeout=10) as response:  # noqa: S310 - operator-supplied URL
             status = json.load(response)
     except (HTTPError, URLError, TimeoutError, OSError) as exc:
         print(f"UNREACHABLE {label}: {type(exc).__name__}")
-        return False
+        return "UNREACHABLE"
     except (ValueError, UnicodeError) as exc:
         print(f"INVALID {label}: malformed status ({type(exc).__name__})")
-        return True
+        return "INVALID"
 
     if not isinstance(status, dict):
         print(f"INVALID {label}: status is not an object")
-        return True
+        return "INVALID"
     reported_build = status.get("build")
     reported_code = (
         reported_build.get("fingerprint") if isinstance(reported_build, dict) else None
@@ -49,7 +53,7 @@ def check_device(label: str, url: str, code: str, config: str) -> bool:
     reported_config = status.get("config_repo_sha256")
     if not reported_code or not reported_config:
         print(f"INVALID {label}: missing build.fingerprint or config_repo_sha256")
-        return True
+        return "INVALID"
 
     differences = []
     if reported_code != code:
@@ -58,9 +62,9 @@ def check_device(label: str, url: str, code: str, config: str) -> bool:
         differences.append(f"config device={reported_config} main={config}")
     if differences:
         print(f"DRIFT {label}: {', '.join(differences)}")
-        return True
+        return "DRIFT"
     print(f"MATCH {label}: code={code} config={config}")
-    return False
+    return "MATCH"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -89,10 +93,13 @@ def main(argv: list[str] | None = None) -> int:
         code, config = expected_values(Path(__file__).resolve().parents[1])
     except (OSError, ValueError) as exc:
         parser.error(f"cannot read checkout: {exc}")
-    drifted = False
-    for index, url in enumerate(urls, 1):
-        drifted = check_device(f"device-{index}", url, code, config) or drifted
-    return 2 if drifted else 0
+    outcomes = [
+        check_device(f"device-{index}", url, code, config)
+        for index, url in enumerate(urls, 1)
+    ]
+    compared = outcomes.count("MATCH") + outcomes.count("DRIFT")
+    print(f"Compared {compared} of {len(urls)} configured targets")
+    return 2 if "DRIFT" in outcomes or "INVALID" in outcomes else 0
 
 
 if __name__ == "__main__":

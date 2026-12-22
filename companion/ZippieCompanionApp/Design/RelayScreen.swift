@@ -1,5 +1,6 @@
 import NetworkExtension
 import SwiftUI
+import VisionKit
 import ZippieCompanionKit
 
 private struct RouterSSIDRow: Identifiable {
@@ -7,24 +8,8 @@ private struct RouterSSIDRow: Identifiable {
     var name: String
 }
 
-/// Relay, rebuilt on the design system.
-///
-/// WHAT CHANGED AND WHY. The old screen was five stock `List` sections in
-/// declaration order: background, settings, status, foreground, wiring. That
-/// order is the order the features were BUILT in, not the order anyone needs
-/// them. Opening it, the first thing you met was a control; the thing you
-/// actually came for - is this phone contributing - was three sections down in
-/// grey `LabeledContent`.
-///
-/// It now opens with the state, then the single control that changes it, then
-/// the numbers backing it, and only then the endpoint fields and the fallback
-/// that almost nobody should touch. Same capabilities, same behaviour, ordered
-/// by what the reader needs first.
-///
-/// The foreground relay is still here and still last. It is the only relay that
-/// works on a build whose extension cannot be signed yet (ADR 0020), and
-/// deleting a proven capability because it is unglamorous would leave the
-/// operator with nothing.
+/// First use leads with setup. Once paired, keep the live control and
+/// counters at the top. The foreground diagnostic stays in Advanced.
 struct RelayScreen: View {
     /// The LIVE mode decision, not a second copy of the reasoning.
     ///
@@ -35,14 +20,19 @@ struct RelayScreen: View {
     /// start button below could only ever install a contributor profile.
     @ObservedObject var bond: BondModel
 
-    @StateObject private var tunnel = TunnelController()
+    @ObservedObject var tunnel: TunnelController
 
     @State private var homeHost = Settings.homeHost
     @State private var homePort = String(Settings.homePort)
     @State private var listenPort = String(Settings.listenPort)
     @State private var consoleLANHost = Settings.consoleLANHost
+    @State private var remoteURL = Settings.consoleURL
+    @State private var pin = Settings.console.pin
+    @State private var scanning = false
     @State private var consoleSaveError: String?
-    @State private var consoleSaved = false
+    @State private var tokenEntry = ""
+    @State private var hasStoredToken = ConsoleWriteToken.shared.read() != nil
+    @State private var reviewingCode = false
     @State private var routerSSIDRows: [RouterSSIDRow] = {
         let configured = Settings.routerSSIDs
         return (configured.isEmpty ? [""] : configured).map(RouterSSIDRow.init(name:))
@@ -56,7 +46,7 @@ struct RelayScreen: View {
     @State private var showsAdvanced = false
 
     private var editingLocked: Bool {
-        foregroundRunning || tunnel.status == .connected || tunnel.status == .connecting
+        foregroundRunning || running
     }
 
     private var running: Bool {
@@ -64,17 +54,50 @@ struct RelayScreen: View {
             || tunnel.status == .reasserting
     }
 
+    private var pairing: RelayPairing {
+        RelayPairing(host: consoleLANHost, pin: pin, remote: remoteURL)
+    }
+
+    private var needsToken: Bool {
+        pairing.needsToken(saved: Settings.console, hasToken: hasStoredToken)
+    }
+
+    private var showPairing: Bool {
+        !editingLocked && (reviewingCode || Settings.consoleLANHost.isEmpty || !hasStoredToken)
+    }
+
+    private var startTitle: String {
+        if showPairing || needsToken { return "Pair and start" }
+        return tunnel.installed ? "Start relaying" : "Install and start"
+    }
+
     var body: some View {
         Page {
             header
-            control
-            numbers
-            endpoint
-            routerConsole
-            routerNetworks
+            if showPairing {
+                routerConsole
+                endpoint
+                routerNetworks
+                control
+                numbers
+            } else {
+                if !editingLocked { routerNetworks }
+                control
+                numbers
+                endpoint
+                routerConsole
+                if editingLocked { routerNetworks }
+            }
             advanced
         }
-        .task { await tunnel.refresh() }
+        .sheet(isPresented: $scanning) {
+            ConsoleSetupScanner(onPayload: loadSetup, onFailure: { message in
+                scanning = false
+                consoleSaveError = message
+            })
+        }
+        .onAppear { hasStoredToken = ConsoleWriteToken.shared.read() != nil }
+        .onDisappear { tokenEntry = "" }
         .task {
             while !Task.isCancelled {
                 currentSSID = await NetworkFacts.current().ssid
@@ -103,8 +126,9 @@ struct RelayScreen: View {
 
     private var header: some View {
         let currentVerdict = verdict
+        let issue = tunnel.activeRelay?.announcementIssue
         return VStack(alignment: .leading, spacing: Space.snug) {
-            Text(currentVerdict.headline)
+            Text(issue?.headline ?? currentVerdict.headline)
                 .font(Kind.display())
                 .tracking(-0.8)
                 .foregroundStyle(Ink.primary)
@@ -112,7 +136,7 @@ struct RelayScreen: View {
             // Named when known, so "the router" is never left to be read as
             // the wifi router this phone is joined to (#44 operator
             // follow-up, 2026-08-08). See Settings.routerDisplayName.
-            Text(currentVerdict.detail(router: Settings.routerDisplayName))
+            Text(issue?.detail ?? currentVerdict.detail(router: Settings.routerDisplayName))
                 .font(Kind.body())
                 .foregroundStyle(Ink.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -138,15 +162,13 @@ struct RelayScreen: View {
     /// 2026-08-07) - derived from `cellularReady`, which is a fact about this
     /// phone's own radio and says nothing whatsoever about the far end.
     private var verdict: RelayVerdict {
-        let hasToken = ConsoleWriteToken.shared.read() != nil
         if foregroundRunning {
             // In-process counters, so they are current by construction: there
             // is no second binary here that could have died holding them, which
             // is the entire reason RelayStatus carries a timestamp at all.
-            return RelayVerdict.evaluate(
+            return bond.relayVerdict(
                 run: .running,
-                report: RelayStatus(stats: foregroundStats, updatedAt: Date()),
-                hasToken: hasToken)
+                report: RelayStatus(stats: foregroundStats, updatedAt: Date()))
         }
         let run: RelayRun
         switch tunnel.status {
@@ -155,7 +177,7 @@ struct RelayScreen: View {
         case .disconnecting:            run = .stopping
         default:                        run = .off
         }
-        return RelayVerdict.evaluate(run: run, report: tunnel.report, hasToken: hasToken)
+        return bond.relayVerdict(run: run, report: tunnel.report)
     }
 
     // MARK: - the one control
@@ -168,7 +190,7 @@ struct RelayScreen: View {
                     Task { await tunnel.stopTunnel() }
                 }
             } else {
-                ActionButton(title: tunnel.installed ? "Start relaying" : "Install and start",
+                ActionButton(title: startTitle,
                              enabled: !foregroundRunning) {
                     Observability.relayControlTapped(control: "background", action: "start")
                     startBackground()
@@ -180,7 +202,7 @@ struct RelayScreen: View {
                + "none of this phone's own traffic. Keep the phone charging - "
                + "relaying over cellular runs the radio hot.")
 
-            if let e = tunnel.lastError ?? startError {
+            if let e = startError ?? tunnel.lastError {
                 Note(text: e, tone: .warning)
             }
             // WHAT SUPERVISION MADE OF IT, shown only when it found a fault.
@@ -288,8 +310,7 @@ struct RelayScreen: View {
             FieldRow(label: "Port", text: $homePort, keyboard: .numberPad)
             Hairline()
             FieldRow(label: "Listen on", text: $listenPort, keyboard: .numberPad)
-            Note(text: "Point the router's leg at this phone's wifi address on port "
-               + "\(listenPort).")
+            Note(text: "The phone announces its Wi-Fi address and listen port to the router.")
         }
         .disabled(editingLocked)
         .opacity(editingLocked ? 0.5 : 1)
@@ -298,36 +319,57 @@ struct RelayScreen: View {
     private var routerConsole: some View {
         VStack(alignment: .leading, spacing: 0) {
             SectionHead(
-                title: "Router console",
-                note: "The travel router's LAN console (host:port) used for status "
-                    + "polling and leg announcements. Private IP literals or localhost only."
+                title: showPairing ? "Pair this phone" : "Router console",
+                note: "Join the router’s Wi-Fi. Ask its administrator for the setup code "
+                    + "and a separate write token. You can also enter the settings by hand."
             )
+            if DataScannerViewController.isSupported {
+                ActionButton(title: "Scan router QR code", role: .quiet, enabled: !editingLocked) {
+                    scanning = true
+                }
+            }
             FieldRow(label: "Router console", text: $consoleLANHost)
+            Note(text: "Use the router’s private address with its HTTPS port (usually 8788).")
+            FieldRow(label: "LAN SPKI pin", text: $pin)
+            Note(text: "Match the pin to your setup record. Leave it blank only for a trusted certificate.")
+            if needsToken {
+                SecureField("Router write token", text: $tokenEntry)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .privacySensitive()
+                    .padding(.vertical, Space.snug)
+                Note(text: "Paste the token here. Pair and start saves it in the phone’s Keychain.")
+            } else {
+                Note(text: "Write token stored for this router.")
+            }
+            FieldRow(label: "Remote URL (optional)", text: $remoteURL)
             if let error = consoleSaveError {
                 Note(text: error, tone: .warning)
-            } else if consoleSaved {
-                Note(text: "Router console saved. Polling updated.")
             }
-            ActionButton(title: "Save router console", role: .quiet, enabled: !editingLocked) {
-                saveConsoleLANHost()
-            }
-            .padding(.top, Space.snug)
         }
         .disabled(editingLocked)
         .opacity(editingLocked ? 0.5 : 1)
     }
 
-    private func saveConsoleLANHost() {
-        guard let valid = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
-            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
-            consoleSaved = false
+    private func loadSetup(_ payload: String) {
+        scanning = false
+        guard let setup = ConsoleSettings.Bootstrap(payload) else {
+            consoleSaveError = "Invalid router setup code. The form has not changed."
             return
         }
-        consoleSaveError = nil
-        consoleLANHost = valid
-        Settings.consoleLANHost = valid
-        consoleSaved = true
-        Task { await bond.refresh(forceBond: true) }
+        tokenEntry = ""
+        reviewingCode = true
+        let sameRouter = Settings.consoleLANHost == setup.consoleLanHost
+            && Settings.console.pin == setup.consoleSpkiSha256
+        let names = setup.rejoinNetworks(existing: formRouterSSIDs, sameRouter: sameRouter)
+        routerSSIDRows = (names.isEmpty ? [""] : names).map(RouterSSIDRow.init(name:))
+        consoleLANHost = setup.consoleLanHost
+        remoteURL = setup.consoleUrl ?? ""
+        pin = setup.consoleSpkiSha256
+        homeHost = setup.homeHost
+        homePort = String(setup.homePort)
+        listenPort = String(setup.listenPort)
+        consoleSaveError = "Verify the addresses and pin before you pair."
     }
 
     private var routerNetworks: some View {
@@ -335,8 +377,9 @@ struct RelayScreen: View {
         return VStack(alignment: .leading, spacing: 0) {
             SectionHead(
                 title: "Router wifi",
-                note: "The contributor tunnel starts on any network listed here. "
-                    + "Add every wifi name the router broadcasts. Matching is exact."
+                note: "Optional. The relay starts on any wifi listed here without asking "
+                    + "the router's console first. If you list one, list every name the "
+                    + "router broadcasts. Matching is exact."
             )
             ForEach($routerSSIDRows) { $row in
                 let index = routerSSIDRows.firstIndex { $0.id == row.id } ?? 0
@@ -363,22 +406,36 @@ struct RelayScreen: View {
                     .padding(.top, Space.tight)
             }
             .buttonStyle(.plain)
-            // AFTER A STOP BY HAND THE RULE IS OFF, and the sentence has to
-            // say so (#55): the policy describes what the next start will
-            // arm, not what is armed now, and "the tunnel starts on X" beside
-            // a relay that was just stopped on X reads as a broken button.
-            if tunnel.installed, !tunnel.onDemandArmed, policy.isEnabled, !running {
-                Note(text: "Stopped by hand. The tunnel will not start itself again "
-                   + "until you start it - then it comes back on "
-                   + policy.connectSSIDs.joined(separator: " or ") + " by itself.",
-                     tone: .plain)
-            } else {
-                Note(text: policy.explain(currentSSID: currentSSID),
-                     tone: policy.shouldRun(onSSID: currentSSID) ? .plain : .warning)
+            // Plain when the name is unknown: that is every phone today, and
+            // it is not a fault. A warning is for a wifi known to be another.
+            Note(text: policy.explain(currentSSID: currentSSID, asksConsole: asksConsole),
+                 tone: canStartItself(policy) ? .plain : .warning)
+            if tunnel.installed {
+                if !tunnel.onDemandArmed {
+                    Note(text: "Automatic start is off. Start the relay to arm it.",
+                         tone: .warning)
+                } else if tunnel.armedRouterSSIDs.isEmpty {
+                    Note(text: "Automatic start is armed for any network where the router's "
+                        + "console answers.",
+                         tone: .plain)
+                } else {
+                    Note(text: "Automatic start is armed for "
+                        + tunnel.armedRouterSSIDs.joined(separator: " or ") + ".",
+                         tone: .plain)
+                }
             }
         }
         .disabled(editingLocked)
         .opacity(editingLocked ? 0.5 : 1)
+    }
+
+    private var asksConsole: Bool {
+        RelayConfiguration.validConsoleLANHost(consoleLANHost) != nil
+    }
+
+    private func canStartItself(_ policy: OnDemandPolicy) -> Bool {
+        guard policy.isEnabled else { return asksConsole }
+        return currentSSID == nil || policy.shouldRun(onSSID: currentSSID)
     }
 
     private var formRouterSSIDs: [String] {
@@ -440,7 +497,7 @@ struct RelayScreen: View {
         }
     }
 
-    // MARK: - actions (unchanged behaviour)
+    // MARK: - actions
 
     /// Reads the form, and refuses rather than substituting a default. A relay
     /// pointed at the wrong host looks identical to a working one from here.
@@ -455,20 +512,31 @@ struct RelayScreen: View {
 
     private func startBackground() {
         guard let config = configFromForm() else {
-            startError = "Check the host and ports below."
+            startError = "Check the home host and both ports."
             return
         }
-        guard let validConsole = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
-            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
-            consoleSaved = false
-            startError = "Check the router console address below."
-            return
+        hasStoredToken = ConsoleWriteToken.shared.read() != nil
+        do {
+            try pairing.confirm(
+                saved: Settings.console, entry: needsToken ? tokenEntry : "",
+                hasToken: hasStoredToken,
+                saveToken: { ConsoleWriteToken.shared.save($0) },
+                start: {
+                    tokenEntry = ""
+                    hasStoredToken = true
+                    reviewingCode = false
+                    consoleSaveError = nil
+                    startError = nil
+                    persist(config)
+                    startPairedRelay(config)
+                }
+            )
+        } catch {
+            startError = error.localizedDescription
         }
-        consoleSaveError = nil
-        consoleLANHost = validConsole
-        Settings.consoleLANHost = validConsole
-        startError = nil
-        persist(config)
+    }
+
+    private func startPairedRelay(_ config: RelayConfiguration) {
         Task { await bond.refresh(forceBond: true) }
         Task {
             // `client: nil` is the honest value, not a placeholder. Nothing can
@@ -478,7 +546,7 @@ struct RelayScreen: View {
             // byte the one that ships today.
             //
             // A refusal arrives as `tunnel.lastError`, which the header above
-            // already prefers over `startError` - so the plan's own sentence
+            // shows after the form validates, so the plan's own sentence
             // reaches the screen without a second copy of it here.
             await tunnel.startTunnel(with: config, decision: bond.decision, client: nil)
             // #76: ONLY the failure case, and only because
@@ -514,18 +582,10 @@ struct RelayScreen: View {
             return
         }
         guard let config = configFromForm() else {
-            startError = "Check the host and ports below."
+            startError = "Check the home host and both ports."
             return
         }
-        guard let validConsole = RelayConfiguration.validConsoleLANHost(consoleLANHost) else {
-            consoleSaveError = "Enter a private IP literal or localhost with a valid port (host:port)."
-            consoleSaved = false
-            startError = "Check the router console address below."
-            return
-        }
-        consoleSaveError = nil
-        consoleLANHost = validConsole
-        Settings.consoleLANHost = validConsole
+        // This local diagnostic does not announce or replace router trust.
         persist(config)
         Task { await bond.refresh(forceBond: true) }
         startError = nil

@@ -1,129 +1,93 @@
-"""A client the fleet has not heard from in a day stops being fleet.
-
-FOUND 2026-08-09 (#85), while trying to verify #56's last acceptance criterion
-and discovering it could not happen: `Registry.note_client` writes
-`self._clients[name]` and NOTHING ever removes an entry. No pop, no del, no
-prune, no sweep. So every client that has ever POSTed /api/report is in
-/api/nodes for the lifetime of the process.
-
-TWO DIFFERENT IDEAS, AND THE FIRST ONE MUST SURVIVE THIS CHANGE.
-
-  STALE      - heard from recently enough to still be the fleet, but not just
-               now. CLIENT_STALE_S, 120 s. Deliberately NOT removal: a phone
-               that stopped reporting an hour into a drive is exactly what the
-               page exists to show, and "disappearing would read as not a
-               problem".
-  RETAINED   - remembered at all. CLIENT_RETAIN_S. A phone that relayed once in
-               April is not news, it is history, and it is a permanent row on a
-               page whose job is "what is carrying right now".
-
-The gap between them is the whole design: stale is a STATE the reader should
-see, retention is about when a thing stops being a member of the fleet. Setting
-them close together would turn every brief silence into a disappearance, which
-is the failure CLIENT_STALE_S was written to avoid.
-
-WHY IT IS WORTH FIXING RATHER THAN SHRUGGING AT. /api/nodes is polled every 5 s
-by every open console and by the Companion app, and #43 was an entire issue
-about an endpoint too large to fetch over the tailnet. This is the same failure
-arriving slowly. It is currently masked by pod restarts clearing the in-memory
-registry, which is an accident, not a retention policy.
-"""
-
-from __future__ import annotations
-
-import time
+"""Fleet membership survives report loss, including beyond the former day limit."""
 
 import hub
 import pytest
 
 
+def path(name, **extra):
+    return dict(name=name, interface="wan", effective_weight=2, **extra)
+
+
+# The old expiry boundary remains a regression case even though it is no
+# longer a configuration knob. Only the last sample may expire.
+DAY = 24 * 60 * 60
+
+
 @pytest.fixture()
 def reg():
-    """A registry with one configured router and no clients yet."""
-    return hub.Registry([{"name": "travel-router", "url": "http://10.99.0.1:8787"}])
+    return hub.Registry([{"name": "travel-router"}])
+
+
+@pytest.fixture()
+def advance(monkeypatch):
+    now = 100
+    monkeypatch.setattr(hub.time, "time", lambda: now)
+
+    def elapse(seconds):
+        nonlocal now
+        now += seconds
+
+    return elapse
 
 
 def _names(registry) -> set[str]:
     return {n["name"] for n in registry.snapshot()}
 
 
-def _age_client(registry, name: str, seconds: float) -> None:
-    """Backdate a client's last report by `seconds`.
-
-    Reaches into the registry deliberately: the alternative is sleeping for a
-    day, and monkeypatching time.time would also move `now` inside snapshot,
-    which is the very comparison under test.
-    """
-    with registry._lock:
-        registry._clients[name]["at"] = time.time() - seconds
-
-
-# ----------------------------------------------------------------- the defect
-def test_a_client_past_the_retention_window_leaves_the_fleet(reg) -> None:
-    """THE ONE THAT MATTERS. Fails against the code as it stood on 2026-08-09,
-    where nothing was ever removed."""
-    reg.note_client("old-phone", {"name": "old-phone"})
+def test_a_client_past_the_retention_window_stays_in_the_fleet(reg, advance):
+    reg.note_client("old-phone", {"paths": [path("wan")]})
     assert "old-phone" in _names(reg)
+    advance(DAY + 60)
+    assert "old-phone" in _names(reg)
+    node = next(n for n in reg.snapshot() if n["name"] == "old-phone")
+    assert node["state"] == "down"
+    assert node["reason"] == "stopped reporting"
+    assert node["lastSeen"] == hub._iso(100)
+    assert node["legs"][0]["lastSeen"] == node["lastSeen"]
 
-    _age_client(reg, "old-phone", hub.CLIENT_RETAIN_S + 60)
-    assert "old-phone" not in _names(reg), (
-        "a client silent for longer than the retention window is still listed; "
-        "every phone that ever reported is a permanent row"
-    )
 
-
-def test_eviction_is_permanent_not_just_hidden(reg) -> None:
-    """The point is UNBOUNDED GROWTH, so the entry has to actually go. A
-    snapshot that merely filters would leave the dict growing forever and the
-    page would still be fine, which is how this would get missed."""
-    reg.note_client("old-phone", {"name": "old-phone"})
-    _age_client(reg, "old-phone", hub.CLIENT_RETAIN_S + 60)
+def test_eviction_is_permanent_not_just_hidden(reg, advance):
+    """Evict bulky stale samples, keeping only the fleet identity and history."""
+    reg.note_client("old-phone", {"paths": [path("wan")], "samples": [1, 2]})
+    advance(DAY + 60)
     reg.snapshot()
     with reg._lock:
-        assert "old-phone" not in reg._clients, (
-            "the client was filtered out of the response but kept in memory, so "
-            "the registry still grows without bound"
-        )
+        assert reg._clients["old-phone"]["status"] is None
+    assert "old-phone" in _names(reg)
 
 
-# ------------------------------------------- and STALE must keep its meaning
-def test_a_merely_stale_client_is_still_listed(reg) -> None:
-    """THE REGRESSION GUARD. CLIENT_STALE_S must keep meaning "shown, and shown
-    as stale". If eviction creeps down to the stale threshold, a phone that goes
-    quiet for three minutes vanishes - which is the exact thing the stale state
-    was invented to prevent."""
+def test_a_merely_stale_client_is_still_listed(reg, advance):
     reg.note_client("phone", {"name": "phone"})
-    _age_client(reg, "phone", hub.CLIENT_STALE_S * 2)
+    advance(hub.CLIENT_STALE_S * 2)
     assert "phone" in _names(reg), "a stale client was dropped instead of shown"
 
 
-def test_the_two_windows_are_far_apart(reg) -> None:
-    """Asserted rather than left to a reader's judgement. They are different
-    ideas and a future edit that brings them together silently changes what
-    'stale' means on the page."""
-    assert hub.CLIENT_RETAIN_S > hub.CLIENT_STALE_S * 10, (
-        f"retention {hub.CLIENT_RETAIN_S}s is too close to stale "
-        f"{hub.CLIENT_STALE_S}s; brief silences would become disappearances"
-    )
+def test_staleness_changes_state_without_expiring_membership(reg, advance):
+    reg.note_client("phone", {"paths": [path("a")]})
+    advance(hub.CLIENT_STALE_S)
+    assert reg.snapshot()[-1]["state"] == "reporting"
+    advance(1)
+    stale = reg.snapshot()[-1]
+    assert stale["name"] == "phone"
+    assert stale["state"] == "down"
+    assert stale["carrying"] == 0
 
 
-def test_a_client_just_inside_the_window_stays(reg) -> None:
+def test_a_client_just_inside_the_window_stays(reg, advance):
     reg.note_client("phone", {"name": "phone"})
-    _age_client(reg, "phone", hub.CLIENT_RETAIN_S - 60)
+    advance(DAY - 60)
     assert "phone" in _names(reg)
 
 
-def test_reporting_again_renews_a_client(reg) -> None:
-    """Retention is measured from the LAST report, not the first sighting - a
-    phone that relays every day must never age out."""
+def test_reporting_again_renews_a_client(reg, advance):
     reg.note_client("phone", {"name": "phone"})
-    _age_client(reg, "phone", hub.CLIENT_RETAIN_S - 60)
+    advance(DAY - 60)
     reg.note_client("phone", {"name": "phone"})
-    _age_client(reg, "phone", hub.CLIENT_RETAIN_S - 60)
+    assert reg.snapshot()[-1]["lastSeen"] == hub._iso(100 + DAY - 60)
+    advance(DAY - 60)
     assert "phone" in _names(reg), "a regularly-reporting client aged out"
 
 
-# --------------------------------------------------------- routers are not this
 def test_a_router_is_never_evicted(reg) -> None:
     """Routers come from config and are always listed, unreachable or not -
     "omitting the node would make a dead router look like a router nobody
@@ -137,10 +101,291 @@ def test_a_router_is_never_evicted(reg) -> None:
     )
 
 
-def test_evicting_one_client_leaves_the_others(reg) -> None:
-    reg.note_client("old", {"name": "old"})
-    reg.note_client("current", {"name": "current"})
-    _age_client(reg, "old", hub.CLIENT_RETAIN_S + 60)
+def test_evicting_one_client_leaves_the_others(reg, advance):
+    reg.note_client("old", {"paths": [path("a")]})
+    advance(DAY + 60)
+    reg.note_client("current", {"paths": [path("a")]})
     names = _names(reg)
-    assert "old" not in names
+    assert "old" in names
     assert {"current", "travel-router"} <= names
+    nodes = {n["name"]: n for n in reg.snapshot()}
+    assert nodes["old"]["state"] == "down"
+    assert nodes["current"]["carrying"] == 1
+    assert nodes["current"]["state"] == "reporting"
+    assert nodes["travel-router"]["unreachable"]
+
+
+def test_first_client_report_has_complete_node_fields(advance):
+    reg = hub.Registry([])
+    assert reg.snapshot() == []
+    assert reg.note_client("new", {"paths": []})
+    (node,) = reg.snapshot()
+    assert node["staleMs"] == 0
+    assert node["lastSeen"] == hub._iso(100)
+    assert node["state"] == "reporting"
+    assert node["reason"] is None
+    assert node["legs"] == []
+
+
+def test_never_seen_and_omitted_legs_have_distinct_reasons(advance):
+    reg = hub.Registry([{"name": "r", "expected_legs": ["spare"]}])
+    (cold,) = reg.snapshot()
+    assert cold["lastSeen"] is None and cold["staleMs"] is None
+    assert cold["state"] == "down" and cold["reason"] == "not answering"
+    assert cold["legs"][0]["last_error"] == "awaiting first report"
+    reg.note_router("r", {"paths": [path("a")]})
+    advance(5)
+    reg.note_router("r", {"paths": []})
+    (node,) = reg.snapshot()
+    assert node["state"] == "reporting" and node["reason"] is None
+    assert node["staleMs"] == 0 and node["lastSeen"] == hub._iso(105)
+    legs = {p["name"]: p for p in node["legs"]}
+    assert legs["spare"]["lastSeen"] is None
+    assert legs["spare"]["last_error"] == "awaiting first report"
+    assert legs["a"]["lastSeen"] == hub._iso(100)
+    assert legs["a"]["last_error"] == "absent from report"
+
+
+def test_partial_failure_and_recovery(monkeypatch):
+    monkeypatch.setattr(hub.time, "time", lambda: 100)
+    reg = hub.Registry([{"name": "r"}])
+    reg.note_router("r", {"paths": [path("a"), path("b", last_error="no signal")]})
+    monkeypatch.setattr(hub.time, "time", lambda: 105)
+    reg.note_router("r", {"paths": [path("a")]})
+    (node,) = reg.snapshot()
+    assert node["carrying"] == 1
+    missing = node["legs"][1]
+    assert missing["state"] == "down" and missing["lastSeen"] == hub._iso(100)
+    assert missing["last_error"] == "no signal"
+    reg.note_router("r", None)
+    (node,) = reg.snapshot()
+    assert node["lastSeen"] == hub._iso(105)
+    assert node["state"] == "down" and node["carrying"] == 0
+    assert [leg["state"] for leg in node["legs"]] == ["down", "down"]
+    reg.note_router("r", {"paths": [path("b"), path("a")]})
+    (node,) = reg.snapshot()
+    assert node["carrying"] == 2 and len(node["legs"]) == 2
+    assert not any(leg.get("missing") for leg in node["legs"])
+
+
+def test_client_silence_and_return(monkeypatch):
+    reg = hub.Registry([])
+    monkeypatch.setattr(hub.time, "time", lambda: 100)
+    reg.note_client("c", {"paths": [path("a")]})
+    monkeypatch.setattr(hub.time, "time", lambda: 100000)
+    (node,) = reg.snapshot()
+    assert node["unreachable"] and node["carrying"] == 0
+    assert node["legs"][0]["state"] == "down"
+    assert reg.note_client("c", {"paths": [path("a")]})
+    assert reg.snapshot()[0]["carrying"] == 1
+
+
+def test_deployed_roster(monkeypatch, deployed_routers):
+    routers = deployed_routers
+    reg = hub.Registry(routers)
+    (node,) = reg.snapshot()
+    assert len(node["legs"]) == 6
+    assert all(p["state"] == "down" and p["lastSeen"] is None for p in node["legs"])
+    reg.note_router(
+        node["name"], {"paths": [path("iphone-demo", relay_endpoint="relay")]}
+    )
+    assert len(reg.snapshot()[0]["legs"]) == 6
+    assert {
+        p["name"]
+        for p in reg.snapshot()[0]["legs"]
+        if p.get("missing") and p["name"].startswith("pixel")
+    } == {"pixel-1", "pixel-2"}
+    monkeypatch.setenv("HUB_RELAY_NAMES", "mobile,backup,spare")
+    reg = hub.Registry(routers)
+    assert {p["name"] for p in reg.snapshot()[0]["legs"]} == {
+        "ethernet",
+        "hotspot",
+        "hotspot-2ghz",
+        "mobile",
+        "backup",
+        "spare",
+    }
+
+
+def test_withdrawal_survives_an_empty_report_and_clears_on_return():
+    reg = hub.Registry([{"name": "r"}])
+    leg = path("mobile", relay_endpoint="relay")
+    reg.note_router("r", {"paths": [leg]})
+    reg.note_router(
+        "r", {"withdrawn_legs": [{"name": "mobile", "reason": "budget_exhausted"}]}
+    )
+    reg.note_router("r", {"paths": []})
+    (missing,) = reg.snapshot()[0]["legs"]
+    assert missing["last_error"] == "budget_exhausted"
+    reg.note_router("r", {"paths": [leg]})
+    assert "last_error" not in reg.snapshot()[0]["legs"][0]
+
+
+def test_link_id_without_name_survives_interface_change():
+    reg = hub.Registry([{"name": "r"}])
+    for interface in ["a", "b"]:
+        reg.note_router("r", {"paths": [{"link_id": 4, "interface": interface}]})
+    reg.note_router("r", None)
+    (leg,) = reg.snapshot()[0]["legs"]
+    assert leg["name"] == "link-4"
+
+
+def test_leg_capacity_refuses_churn_without_losing_history(monkeypatch):
+    monkeypatch.setattr(hub, "CLIENT_LEG_MAX", 1)
+    reg = hub.Registry([])
+    assert reg.note_client("c", {"paths": [path("a")]})
+    assert not reg.note_client("c", {"paths": [path("b")]})
+    assert reg.note_client("c", {"paths": []})
+    assert reg.snapshot()[0]["legs"][0]["name"] == "a"
+
+
+def test_router_roster_does_not_consume_client_leg_capacity():
+    reg = hub.Registry(
+        [{"name": "r", "expected_legs": ["spare"], "relay_slots": ["relay"]}]
+    )
+    full = [path(f"wan-{i}") for i in range(hub.CLIENT_LEG_MAX)]
+    # A refused first report cannot leave a client without history.
+    assert not reg.note_client("c", {"paths": full + [path("extra")]})
+    assert _names(reg) == {"r"}
+    assert reg.note_client("c", {"paths": full})
+    assert not reg.note_client("c", {"paths": [path("extra")]})
+    assert reg.note_client("c", {"paths": [full[0]]})
+    router, client = reg.snapshot()
+    assert router["unreachable"] is True
+    assert client["unreachable"] is False
+    assert len(client["legs"]) == hub.CLIENT_LEG_MAX
+    assert client["carrying"] == 1
+    assert all(p["missing"] for p in client["legs"][1:])
+
+
+def test_malformed_path_list_preserves_last_observation(advance):
+    reg = hub.Registry([{"name": "r"}])
+    reg.note_router("r", {"paths": [path("a")]})
+    advance(5)
+    for paths in (None, "invalid", [None, 12, {}, "invalid"]):
+        reg.note_router("r", {"paths": paths})
+        (node,) = reg.snapshot()
+        (leg,) = node["legs"]
+        assert leg["state"] == "down" and leg["lastSeen"] == hub._iso(100)
+        assert node["carrying"] == 0
+
+
+def test_returning_relay_reuses_its_slot_with_partial_pins(monkeypatch, advance):
+    """DESIGN-hub.md, first example. Only primary has a pin."""
+    # The blank second position and the omitted third one both stay available.
+    monkeypatch.setenv("HUB_RELAY_NAMES", "fixed, ")
+    reg = hub.Registry(
+        [{"name": "r", "relay_slots": ["primary", "phone-1", "phone-2"]}]
+    )
+    (cold,) = reg.snapshot()
+    assert {p["name"] for p in cold["legs"]} == {"fixed", "phone-1", "phone-2"}
+
+    relay = path("phone-demo", relay_endpoint="relay")
+    for _ in range(3):
+        advance(5)
+        reg.note_router("r", {"paths": [relay]})
+        (live,) = reg.snapshot()
+        assert live["carrying"] == 1
+        assert len(live["legs"]) == 3
+        assert {p["name"] for p in live["legs"] if p.get("missing")} == {
+            "fixed",
+            "phone-2",
+        }
+        advance(5)
+        reg.note_router("r", {"paths": []})
+        (quiet,) = reg.snapshot()
+        assert len(quiet["legs"]) == 3
+        (missing,) = [p for p in quiet["legs"] if p["name"] == "phone-demo"]
+        assert missing["state"] == "down"
+        assert missing["lastSeen"] == live["lastSeen"]
+
+
+def test_down_reason_survives_all_router_poll_outcomes(reg):
+    (cold,) = reg.snapshot()
+    assert cold["reachable"] is False and cold["configError"] is None
+    assert cold["reason"] == "not answering"
+    reg.note_router("travel-router", None, reachable=True)
+    (stopped,) = reg.snapshot()
+    assert stopped["reason"] == "agent stopped"
+    reg.note_router("travel-router", None, config_error="invalid address")
+    (invalid,) = reg.snapshot()
+    assert invalid["reason"] == "invalid address"
+    assert invalid["lastSeen"] is None
+
+
+def test_client_cap_still_applies_after_a_day(monkeypatch, advance):
+    monkeypatch.setattr(hub, "CLIENT_MAX", 2)
+    reg = hub.Registry([])
+    assert reg.note_client("a", {})
+    assert reg.note_client("b", {})
+    advance(DAY + 1)
+    assert all(n["state"] == "down" for n in reg.snapshot())
+    assert not reg.note_client("c", {})
+    assert reg.note_client("a", {})
+    assert {n["name"]: n["state"] for n in reg.snapshot()} == {
+        "a": "reporting",
+        "b": "down",
+    }
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "bad/name",
+        "../bad",
+        r"bad\name",
+        "a.b",
+        "UPPER",
+        "two words",
+        "x",
+        "-bad",
+        "a" * 33,
+        "wan",
+        "fixed",
+        "phone-3",
+    ],
+)
+def test_invalid_or_conflicting_pins_leave_the_slot_visible(monkeypatch, invalid):
+    """DESIGN-hub.md, second example. The static path cannot be displaced."""
+    monkeypatch.setenv("HUB_RELAY_NAMES", f"fixed,{invalid},")
+    reg = hub.Registry(
+        [
+            {
+                "name": "r",
+                "expected_legs": ["wan"],
+                "relay_slots": ["phone-1", "phone-2", "phone-3"],
+            }
+        ]
+    )
+    (node,) = reg.snapshot()
+    assert {p["name"] for p in node["legs"]} == {"wan", "fixed", "phone-2", "phone-3"}
+    assert all(p["state"] == "down" and p["lastSeen"] is None for p in node["legs"])
+
+
+def test_observed_leg_identities_follow_the_documented_priority():
+    reg = hub.Registry([{"name": "r"}])
+    paths = [
+        {"name": "main", "link_id": 1, "interface": "a"},
+        {"name": None, "link_id": 4, "interface": "b"},
+        {"interface": "c", "relay_endpoint": "other"},
+        {"interface": None, "relay_endpoint": "relay"},
+        {"name": None, "interface": None, "relay_endpoint": None},
+    ]
+    reg.note_router("r", {"paths": paths})
+    assert len(reg.snapshot()[0]["legs"]) == 4
+    reg.note_router("r", None)
+    (node,) = reg.snapshot()
+    assert [p["name"] for p in node["legs"]] == ["main", "link-4", "c", "relay"]
+    assert all(p["missing"] and p["state"] == "down" for p in node["legs"])
+
+
+def test_pin_matching_own_slot_reserves_it_for_that_relay(monkeypatch):
+    """A new relay takes the free slot even when the pinned name looks generic."""
+    monkeypatch.setenv("HUB_RELAY_NAMES", "phone-1,")
+    reg = hub.Registry([{"name": "r", "relay_slots": ["phone-1", "phone-2"]}])
+    reg.note_router("r", {"paths": [path("phone-new", relay_endpoint="relay")]})
+    (node,) = reg.snapshot()
+    assert node["carrying"] == 1
+    assert {p["name"] for p in node["legs"]} == {"phone-1", "phone-new"}
+    (reserved,) = [p for p in node["legs"] if p.get("missing")]
+    assert reserved["name"] == "phone-1" and reserved["lastSeen"] is None

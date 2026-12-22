@@ -88,7 +88,7 @@ public enum RelayVerdict: Equatable, Sendable {
         let stats = report.stats
         if let reason = stats.budgetExhausted { return .paused(reason: reason) }
         guard stats.cellularReady else { return .noCellular(detail: stats.lastError) }
-        if stats.upDatagrams > 0 && !routerReachable { return .routerUnreachable }
+        if !routerReachable && (stats.lastRouterInboundAt == nil || stats.upDatagrams > 0) { return .routerUnreachable }
 
         guard let inbound = stats.lastRouterInboundAt else {
             // No timestamp. Either nothing has ever arrived - the #44 case - or
@@ -124,11 +124,11 @@ public enum RelayVerdict: Equatable, Sendable {
         // NOT "Standing by", which was the old word for this state and reads as
         // "in position, ready to go" - a claim about the pair. This phone is
         // listening and has heard nothing; that is all.
-        case .listening:           return "Ready"
+        case .listening:           return "Waiting for router"
         case .notForwarding:       return "Not relaying"
         case .routerQuiet:         return "Router quiet"
         case .routerSeesNothing:   return "Sending, nothing coming back"
-        case .routerUnreachable:  return "Sending, router not reachable"
+        case .routerUnreachable:  return "Router not reachable"
         case .carrying:            return "Carrying"
         }
     }

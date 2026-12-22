@@ -169,10 +169,10 @@ globalThis.setInterval = () => 0;
 // scope. Rewriting it to add exports would mean testing a file that is not the
 // one the hub serves.
 const src = fs.readFileSync(SRC, 'utf8');
-const probe = '\nglobalThis.__probe = { render, tick, expanded, worry, stateWord, legClass };\n';
+const probe = '\nglobalThis.__probe = { render, tick, expanded, worry, stateWord, legClass, legRow, duration };\n';
 await import('data:text/javascript;base64,'
   + Buffer.from(src + probe).toString('base64'));
-const { render, tick, expanded, worry, stateWord, legClass } = globalThis.__probe;
+const { render, tick, expanded, worry, stateWord, legClass, legRow, duration } = globalThis.__probe;
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
 const node = (name, extra = {}) => ({
@@ -269,6 +269,52 @@ check('the headline counts only what needs attention',
 render([node('quiet'), node('degraded', { degraded: true })]);
 await settle();
 check('degraded alone does not raise the headline', byId.headline.textContent, 'All quiet');
+
+// 2026-12-20: "All quiet" sat over a phone leg that had not answered for two
+// hours. A silent leg is named in the headline, by name and for how long.
+const fiSilent = { name: 'phone-b', label: 'Phone B', relay_endpoint: '192.0.2.36:51999',
+  state: 'degraded', in_bond: true, effective_weight: 0, rtt_ms: null, rx_bytes: 0, no_reply_elapsed_s: 7668 };
+const starlink = { name: 'hotspot', label: 'Wi-Fi Repeater', state: 'up', in_bond: true, effective_weight: 160, rtt_ms: 27 };
+render([node('travel-router', { degraded: true, legs: [starlink, fiSilent] })]);
+await settle();
+check('a silent leg is named in the headline, with how long',
+      byId.headline.textContent, 'Phone B silent for 2 h 8 min');
+check('the subhead says the node still carries on its other legs',
+      byId.subhead.textContent.startsWith('1 node carrying on its other legs.'), true);
+render([node('travel-router', { legs: [starlink, { ...fiSilent, no_reply_elapsed_s: 30 }] })]);
+await settle();
+check('a leg that missed a few replies does not raise the headline', byId.headline.textContent, 'All quiet');
+render([node('travel-router', { legs: [starlink, fiSilent, { ...fiSilent, name: 'p2', label: 'P2', no_reply_elapsed_s: 600 }] })]);
+await settle();
+check('two silent legs are counted', byId.headline.textContent, '2 legs silent');
+render([node('dead', { unreachable: true }), node('travel-router', { legs: [starlink, fiSilent] })]);
+await settle();
+check('a node that cannot be seen outranks a silent leg', byId.headline.textContent, '1 needing attention');
+check('a silent leg is drawn as down, not idle', legClass(fiSilent), 'down');
+check('a silent leg says so, with the duration',
+      legRow(fiSilent).querySelector('.word').textContent, 'silent for 2 h 8 min');
+const silentStats = { listener: 'ready', from_router: 0, refused: 0, errors: 0 };
+check('legacy legs have no phone counters', !!legRow(fiSilent).querySelector('.relay-stats'), false);
+check('show zero without inventing a receive time',
+      legRow({ ...fiSilent, relay_stats: silentStats }).querySelector('.relay-stats')?.textContent,
+      'Listener ready · From router 0 · Refused senders 0 · Errors 0');
+const received = { ...silentStats, from_router: 3, first_ms: 1000, last_ms: 2000,
+  refused: 1, refused_source: 'ipv6-mapped', errors: 1, last_error: 'up' };
+check('phone counters remain distinct from router counters',
+      legRow({ ...fiSilent, relay_stats: received }).querySelector('.relay-stats')?.textContent,
+      'Listener ready · From router 3 · First 1970-01-01T00:00:01.000Z · Last 1970-01-01T00:00:02.000Z · Refused senders 1 (ipv6-mapped) · Errors 1 (up)');
+check('a leg held out for latency reads as standby, not a failure',
+      legRow({ name: 'p', state: 'up', in_bond: false, effective_weight: 24, shed_for_latency: true, rtt_ms: 337,
+        relay_endpoint: '192.0.2.8:51999', rx_bytes: 5 }).querySelector('.word').textContent,
+      'standby, slower than the others');
+check('a leg on a later tier reads as failover standby',
+      legRow({ name: 'p', state: 'up', in_bond: false, effective_weight: 0, tier: 2, rtt_ms: 300,
+        relay_endpoint: '192.0.2.8:51999', rx_bytes: 5 }).querySelector('.word').textContent,
+      'standby, used if the others fail');
+check('a stopped agent on a reachable router is not "not answering"',
+      stateWord(node('x', { unreachable: true, reachable: true })), 'agent stopped');
+check('durations read as a person would say them', [duration(75), duration(840), duration(7668), duration(7200)],
+      ['75 s', '14 min', '2 h 8 min', '2 h']);
 
 // A leg with weight but ejected from the bond is NOT carrying. Weight alone is
 // not membership: a tier-gated leg keeps whatever weight it last had.
@@ -469,6 +515,32 @@ function checkLegTickAccessibility() {
         legsEmpty.getAttribute('aria-label'), 'No legs');
 }
 
+const missing = { name: 'backup', missing: true, state: 'down', lastSeen: null, last_error: 'no signal' };
+const sibling = { name: 'main', state: 'up', effective_weight: 1, in_bond: true };
+render([node('partial', { legs: [sibling, missing], carrying: 1 })]);
+check('working sibling still carries', summaryFor('partial').querySelector('.word').textContent, 'carrying · 1 DOWN');
+check('missing leg needs attention', document.getElementById('headline').textContent, '1 needing attention');
+check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
+check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
+check('missing leg keeps the reported reason', legRow(missing).querySelector('.note').textContent, 'no signal');
+check('blank reason on a missing leg', legRow({ ...missing, last_error: '' }).querySelector('.note').textContent,
+      'awaiting first report');
+check('unknown reason before first report', legRow({ ...missing, last_error: null }).querySelector('.note').textContent,
+      'awaiting first report');
+check('unknown reason on previously reported leg',
+      legRow({ ...missing, lastSeen: '2026-01-01T00:00:00Z', last_error: undefined }).querySelector('.note').textContent,
+      'absent from report');
+check('lost node is DOWN', stateWord({state: 'down', unreachable: true}), 'DOWN · not answering');
+render([node('cold', { state: 'down', reason: 'not answering', unreachable: true,
+  lastSeen: null, staleMs: null, carrying: 0, legs: [missing] })]);
+check('leg reason stays visible under the router reason',
+      byId.nodes.children[0].querySelector('.detail').querySelector('.note').textContent, 'no signal');
+check('cold router has no observation', summaryFor('cold').querySelector('.age').textContent, 'never seen');
+check('cold router reason', summaryFor('cold').querySelector('.word').textContent, 'DOWN · not answering');
+render([node('first', { kind: 'client', state: 'reporting', reason: null,
+  staleMs: 0, carrying: 0, legs: [] })]);
+check('first client report has an age', summaryFor('first').querySelector('.age').textContent, 'just now');
+check('first report can have no paths', summaryFor('first').querySelector('.word').textContent, 'carrying nothing');
 await checkHubLiveTransitions();
 await checkHubOutageAndRecovery();
 checkLegTickAccessibility();
