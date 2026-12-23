@@ -10,9 +10,14 @@ and reorder, and nothing small can produce one.
 
 These tests drive the REAL prover loop over a scripted ping (a bounded
 stand-in for the agent's stop Event runs the loop inline, one round per
-script entry) and pin the three verdicts the ticket asks for: the route
-waits for an answered large ping, one lost ping on a lossy link costs
-nothing, and no volume of small client traffic can hide a bulk failure.
+script entry) and pin the verdicts the ticket asks for: the route waits
+for an answered large ping, one lost ping on a lossy link costs nothing,
+and no volume of small client traffic can hide a bulk failure. The route
+is earned only by an answer, so a stream no large ping ever answered
+holds no route at ANY miss streak and however much it delivers, an
+answered stream holds the route through one and two misses and loses it
+at three, and a stream that starts after stop_transport begins from zero
+and re-earns the route only with its own first answered large ping.
 """
 
 from __future__ import annotations
@@ -74,6 +79,9 @@ class _CarryingT:
     def carry(self, payloads: int, bytes_: int) -> None:
         self.reassembler.stats.delivered += payloads
         self.reassembler.stats.delivered_bytes += bytes_
+
+    def close(self):
+        pass
 
 
 class _ScriptedPing:
@@ -198,5 +206,108 @@ def test_one_lost_bulk_ping_does_not_withdraw_the_route(tmp_path, monkeypatch):
 
     ping = _ScriptedPing([False, True])
     _run_prover_rounds(a, monkeypatch, ping, rounds=2)
+    assert a._packet_datapath_delivering() is True
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+
+def test_a_stream_that_was_never_answered_never_earns_the_route(tmp_path, monkeypatch):
+    """No answer, no route - at ANY miss streak, and whatever the small
+    client traffic piles up. A miss streak is not proof: it records that
+    the large ping asked and nobody answered, which is the opposite, and
+    delivered volume was never proof either. So a stream no large ping has
+    been answered on holds no route before the first verdict, after one
+    miss and after two, however much small traffic delivers in between."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    # Streak 0: no verdict on the stream at all, while 150 bytes a second
+    # of small client traffic delivers past both floors the old count gate
+    # read - 30 payloads and 4500 bytes inside its own 30 s window.
+    t.carry(15, 2_250)  # 15 s at the incident's 150 B/s
+    a._packet_datapath_delivering()  # the old count gate's baseline read
+    t.carry(15, 2_250)
+    t.carry(15, 2_250)
+    assert a._packet_datapath_delivering() is False, (
+        "delivered volume alone earned the route with no large ping answered"
+    )
+    assert a._nexthops() == []
+
+    # The large ping asks and nobody answers, the small client traffic
+    # still arriving at the incident's 150 B/s: one miss, then a second.
+    for _ in range(2):
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1)
+        t.carry(15, 2_250)
+        assert a._packet_datapath_delivering() is False, (
+            "a stream no large ping was ever answered on kept the route on its miss streak"
+        )
+    assert a._nexthops() == []
+
+
+def test_misses_one_and_two_after_an_answer_keep_the_route(tmp_path, monkeypatch):
+    """An answered large ping is the stream's proof of bulk, and one lost
+    ping does not spend it (the ticket's lossy-link box): the withdraw
+    needs three in a row, so a first miss and then a second leave the
+    route in place."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
+    assert a._packet_datapath_delivering() is True
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1)
+    assert a._packet_datapath_delivering() is True, "one unanswered large ping withdrew the route"
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1)
+    assert a._packet_datapath_delivering() is True, "two unanswered large pings withdrew the route"
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+
+def test_three_misses_after_an_answer_withdraw_the_route(tmp_path, monkeypatch):
+    """Three unanswered large pings in a row spend the proof and the route
+    goes with it - the same 15 s a failing tunnel took to lose the route
+    under the old count gate. With small client traffic still arriving
+    across the three misses, that withdrawal is the 2026-08-02 box above
+    (test_small_client_traffic_does_not_hide_a_bulk_failure)."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
+    assert a._packet_datapath_delivering() is True
+
+    for _ in range(3):
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1)
+    assert a._packet_datapath_delivering() is False, (
+        "three unanswered large pings in a row kept the route"
+    )
+    assert a._nexthops() == []
+
+
+def test_a_new_stream_starts_from_zero(tmp_path, monkeypatch):
+    """stop_transport ends a stream and its proof ends with it: the next
+    stream earns nothing from the last one's answered large ping, however
+    much small traffic it delivers, until one of its own large pings is
+    answered."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
+    assert a._packet_datapath_delivering() is True
+
+    a.stop_transport()
+    t2 = _CarryingT()
+    a._transport = t2
+    t2.carry(15, 2_250)
+    a._packet_datapath_delivering()  # the old count gate's baseline read
+    t2.carry(15, 2_250)
+    t2.carry(15, 2_250)
+    assert a._packet_datapath_delivering() is False, (
+        "the old stream's answered ping vouched for a new one"
+    )
+    assert a._nexthops() == []
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
     assert a._packet_datapath_delivering() is True
     assert a._nexthops() == [(PACKET_IFACE, 1)]

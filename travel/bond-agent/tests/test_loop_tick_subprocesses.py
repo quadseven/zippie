@@ -443,7 +443,13 @@ def test_loop_once_steady_state_subprocess_counts(tmp_path):
         mock.patch.object(ag, "_sync_bootstrap_probe"),
         mock.patch.object(ag, "_sync_idle_cadence"),
     ):
-        # Warm-up ticks establish the route, shaper, and tunnel memos.
+        # Warm-up ticks establish the route, shaper, and tunnel memos. This
+        # harness drives loop_once without the prover thread, so the stream
+        # gets its answered large ping first, through _record_bulk_ping - the
+        # write the prover makes for an answered round (#704). Without it a
+        # stream no large ping was answered on has proven nothing, and every
+        # tick withdraws the route the fake table reports installed.
+        ag._record_bulk_ping(True)
         for _ in range(3):
             tr.reassembler.stats.delivered += 20
             tr.reassembler.stats.delivered_bytes += 50_000
@@ -681,6 +687,13 @@ def test_loop_once_gl_mt3000_skips_ap_radios_and_unassociated_station(tmp_path):
         mock.patch.object(ag, "_sync_bootstrap_probe"),
         mock.patch.object(ag, "_sync_idle_cadence"),
     ):
+        # Warm-up ticks establish the route, shaper, and tunnel memos, with
+        # the stream's answered large ping primed first: this harness drives
+        # loop_once without the prover thread, so _record_bulk_ping makes the
+        # write a real prover's answered round would have made (#704), and
+        # without it every tick withdraws the route the fake table reports
+        # installed.
+        ag._record_bulk_ping(True)
         for _ in range(3):
             tr.reassembler.stats.delivered += 20
             tr.reassembler.stats.delivered_bytes += 50_000
