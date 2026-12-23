@@ -9,7 +9,6 @@ import secrets
 import signal
 import threading
 import time
-from collections import deque
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,11 +85,6 @@ PACKET_IFACE = "pbz0"
 # Loss classification runs once per probe pass. Twelve consecutive readings
 # confirm either side of the degraded threshold without changing RTT policy.
 LOSS_STATE_STREAK = 12
-# How long since the reassembler last handed a payload up before the packet
-# default route is withdrawn. Generous relative to the 1s control loop: a quiet
-# tunnel with no client traffic is not a broken one, and WireGuard's own
-# keepalive alone will keep this fed.
-PACKET_DELIVER_STALE_S = 25.0
 # The operator's shaper on the bond. `sqm-scripts` puts cake on PACKET_IFACE
 # from the uci section named after it (see scripts/deploy-openwrt.sh, which
 # creates that section once and never re-pins the rate). The agent restarts
@@ -117,22 +111,26 @@ SHAPER_CHECK_INTERVAL_S = 30.0
 # (besteffort, triple-isolate, ...) survives untouched - the bandwidth alone
 # moves, with no drop in an already-carrying tunnel (#41).
 PACKET_IFACE_INGRESS = f"ifb4{PACKET_IFACE}"
-# THE ROUTE MUST BE EARNED WITH BULK, NOT WITH HELLO. Within this window the
-# datapath has to deliver both a minimum number of payloads AND a minimum byte
-# volume before the default route is installed. Counts alone cannot do it: the
-# handshake exchange is ~6 payloads and on 2026-08-02 that was enough to take
-# the LAN onto a tunnel that then never moved a full-size frame - while the
-# same night every hop was proven to carry 1340-byte packets when actually
-# asked to. The byte floor is what forces that question to be asked.
-PACKET_PROVE_WINDOW_S = 30.0
-PACKET_PROVE_MIN_PAYLOADS = 8
-PACKET_PROVE_MIN_BYTES = 4096
+# THE ROUTE MUST BE EARNED WITH BULK, NOT WITH HELLO. On 2026-08-02 the
+# handshake exchange alone was enough to take the LAN onto a tunnel that then
+# never moved a full-size frame - while the same night every hop was proven
+# to carry 1340-byte packets when actually asked to. The gate asks that
+# question directly now (#704): the prover's large ping, judged by its own
+# answer. The route waits for one answered large ping and is withdrawn after
+# PACKET_PROVE_BULK_MISS_STREAK in a row go unanswered - an answered large
+# ping is a full-size frame round-tripped through leg, home transport and
+# reorder, and no volume of small traffic can stand in for it.
 # The prover pings that generate the evidence, tunnel-inside, off the control
 # loop. 1184 bytes of ICMP payload makes a 1212-byte inner packet - just under
 # the pbz0 MTU (min leg 1280 - 17 header = 1263) so the reply is a genuinely
 # bulk-sized frame without ever fragmenting.
 PACKET_PROVE_INTERVAL_S = 5.0
 PACKET_PROVE_BULK_PAYLOAD = 1184
+# Unanswered large pings in a row that withdraw the route. Three at the 5 s
+# interval is the 15 s a failing tunnel took to lose the route under the old
+# byte-count gate with no client traffic, and one lost ping on a lossy link
+# costs nothing.
+PACKET_PROVE_BULK_MISS_STREAK = 3
 # How long a resolved home address is trusted. The endpoint is dynamic DNS, so
 # it can move; five minutes bounds how long the bond dials a dead address while
 # keeping resolution far away from the per-packet path.
@@ -550,11 +548,13 @@ class BondAgent:
         self._home_ip_at = float("-inf")
         self._home_ip_retry_at = float("-inf")
         self._home_ip_fail_streak = 0
-        self._delivered_seen = 0
-        self._delivered_at = 0.0
-        # (monotonic, delivered, delivered_bytes) samples for the route gate's
-        # rolling window. Appended once per gate evaluation (~1s).
-        self._deliver_samples: deque[tuple[float, int, int]] = deque()
+        # The route gate's evidence, written by the prover thread once per
+        # round (see _record_bulk_ping) and reset by stop_transport so a new
+        # transport stream re-earns the route from zero: whether a large ping
+        # has ever been answered on this stream, and how many in a row have
+        # gone unanswered since the last answer.
+        self._bulk_ping_answered = False
+        self._bulk_ping_miss_streak = 0
         # What each transport link is currently dialling and bound to, so a
         # changed home address or interface swap can be detected and the link
         # rebuilt.
@@ -796,7 +796,7 @@ class BondAgent:
             log.warning("could not pin %s via %s", home_ip, best.interface)
 
     def _packet_datapath_delivering(self) -> bool:
-        """Is the datapath actually handing payloads up, right now?
+        """Is the datapath carrying BULK, right now?
 
         THE ROUTE GATE, and the reason packet mode used to take the internet
         down with it. It was gated on net.tunnel_is_carrying, which is satisfied
@@ -807,9 +807,17 @@ class BondAgent:
         watchdog spent the afternoon tearing the bond down three minutes at a
         time.
 
-        Delivery is the honest signal: the reassembler handing a payload to
-        WireGuard means the whole chain worked - leg, home transport, reorder,
-        the lot. Nothing short of that proves the tunnel can carry traffic.
+        THE JUDGMENT IS THE LARGE PING'S OWN ANSWER (#704). Delivery counts
+        were the first fix and they were still gameable: the gate summed
+        delivered payloads and bytes, so 150 bytes a second of small client
+        packets kept a failing bulk path's route in place for hours - the
+        exact fault the check was built to catch. So the prover's large ping
+        is judged by the answer net.ping_rtt_ms already returned and the
+        prover used to throw away: an answer means one full-size frame
+        round-tripped through leg, home transport and reorder, and nothing
+        small can fake it. The route is earned only after a large ping was
+        answered and withdrawn after PACKET_PROVE_BULK_MISS_STREAK in a row go
+        unanswered, so the check no longer has to fill a byte count.
 
         No deadlock, because the datapath does not need the default route to
         work. Its sockets dial out with SO_BINDTODEVICE, so they can carry
@@ -826,45 +834,11 @@ class BondAgent:
         The failure mode this buys is the right one: a packet datapath that
         cannot deliver simply never gets the route, LAN clients keep using the
         physical WAN, and the bond can be debugged with the internet up.
-
-        AND THE BAR IS BULK, NOT PRESENCE. Delivery alone was still too easy:
-        the handshake exchange is itself ~6 delivered payloads, so a tunnel
-        that had only ever said hello earned the route on 2026-08-02 and then
-        moved nothing. The gate now requires PACKET_PROVE_MIN_PAYLOADS and
-        PACKET_PROVE_MIN_BYTES within PACKET_PROVE_WINDOW_S - a volume no
-        handshake or keepalive traffic can fake, fed by the prover thread's
-        bulk-sized pings through the tunnel (see _packet_prover).
         """
-        t = getattr(self, "_transport", None)
-        if t is None:
+        if getattr(self, "_transport", None) is None:
             return False
-        stats = t.reassembler.stats
-        delivered = stats.delivered
-        delivered_bytes = getattr(stats, "delivered_bytes", 0)
-        now = time.monotonic()
-
-        if delivered < self._delivered_seen:
-            # The transport (or its stream) restarted and the counters reset.
-            # A fresh stream re-earns the route from zero; carrying stale
-            # samples across would let the OLD stream's volume vouch for a
-            # NEW one that has proven nothing.
-            self._deliver_samples.clear()
-            self._delivered_at = 0.0
-        if delivered > self._delivered_seen:
-            self._delivered_at = now
-        self._delivered_seen = delivered
-
-        self._deliver_samples.append((now, delivered, delivered_bytes))
-        cutoff = now - PACKET_PROVE_WINDOW_S
-        while len(self._deliver_samples) > 1 and self._deliver_samples[0][0] < cutoff:
-            self._deliver_samples.popleft()
-        _, count0, bytes0 = self._deliver_samples[0]
-
-        fresh = self._delivered_at > 0 and (now - self._delivered_at) < PACKET_DELIVER_STALE_S
         return (
-            fresh
-            and (delivered - count0) >= PACKET_PROVE_MIN_PAYLOADS
-            and (delivered_bytes - bytes0) >= PACKET_PROVE_MIN_BYTES
+            self._bulk_ping_answered and self._bulk_ping_miss_streak < PACKET_PROVE_BULK_MISS_STREAK
         )
 
     def _nexthops(self) -> list[tuple[str, int]]:
@@ -3286,22 +3260,24 @@ class BondAgent:
         threading.Thread(target=self._packet_prover, name="zippie-prover", daemon=True).start()
 
     def _packet_prover(self) -> None:
-        """Generate the bulk-delivery evidence the route gate demands.
+        """Ask the bulk question the route gate judges by.
 
         Without the route, no client traffic crosses the tunnel, so a gate
         that waits for bulk delivery would wait forever - unless someone asks
         the tunnel a bulk-sized question. Every interval this pings the home
         tunnel address through the packet interface twice: once small, once at
-        PACKET_PROVE_BULK_PAYLOAD. The replies come back as ordinary tunnel
-        payloads, the reassembler counts them, and the gate reads the counts;
-        this thread never talks to the gate directly.
+        PACKET_PROVE_BULK_PAYLOAD. The large ping's own answer is the gate's
+        whole evidence (see _record_bulk_ping): an answer means a full-size
+        frame round-tripped through leg, home transport and reorder, and three
+        in a row unanswered withdraw the route (#704). The small ping still
+        rides every round; the check no longer has to fill a byte count.
 
         Runs on its own thread for the same reason telemetry does (the
         2026-08-02 lesson): a subprocess with a timeout has NO place on the
         control loop, because it blocks longest exactly when the bond is at
         its sickest. Failures are ignored wholesale - an unanswered ping IS
         the prover working, reporting a tunnel that cannot carry bulk by
-        simply not feeding the gate.
+        simply not answering.
         """
         while not self._stop.wait(PACKET_PROVE_INTERVAL_S):
             if self.config.policy.datapath is not Datapath.PACKET:
@@ -3312,7 +3288,7 @@ class BondAgent:
                 continue
             for size in (None, PACKET_PROVE_BULK_PAYLOAD):
                 try:
-                    net.ping_rtt_ms(
+                    rtt, _loss = net.ping_rtt_ms(
                         self.config.home.tunnel_ip,
                         interface=PACKET_IFACE,
                         count=1,
@@ -3321,11 +3297,35 @@ class BondAgent:
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.debug("prover ping failed: %s", exc)
+                    rtt = None
+                if size == PACKET_PROVE_BULK_PAYLOAD:
+                    self._record_bulk_ping(rtt is not None)
+
+    def _record_bulk_ping(self, answered: bool) -> None:
+        """One large ping's verdict, into the state the route gate reads.
+
+        Called from the prover thread only, once per round. An answer marks
+        this transport stream as having proven bulk and clears the miss
+        streak; a miss grows it, and the gate withdraws the route at
+        PACKET_PROVE_BULK_MISS_STREAK. Judging by the ping's own answer is
+        what closes the 2026-08-02 gap: small client traffic can no longer
+        fill a byte count and hide a bulk failure, because no count is read
+        at all.
+        """
+        if answered:
+            self._bulk_ping_miss_streak = 0
+            self._bulk_ping_answered = True
+        else:
+            self._bulk_ping_miss_streak += 1
 
     def stop_transport(self) -> None:
         self._packet_wg_params = None
         self._packet_tunnel_route = None
         self._pinned_packet_endpoint = None
+        # A stopped stream has proven nothing; the next one re-earns the route
+        # from zero, the same restart rule the delivered counters used to give.
+        self._bulk_ping_answered = False
+        self._bulk_ping_miss_streak = 0
         if getattr(self, "_transport", None) is None:
             return
         self._transport.close()
