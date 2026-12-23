@@ -555,6 +555,13 @@ class BondAgent:
         # gone unanswered since the last answer.
         self._bulk_ping_answered = False
         self._bulk_ping_miss_streak = 0
+        # One prover per stream (#704): the stop Event and the stream token of
+        # the prover now live. stop_transport moves the token, which makes any
+        # verdict the old prover still had in flight count for nothing, and
+        # sets the Event, which ends the prover itself; start_transport binds
+        # the next prover to a fresh pair (see _new_prover_binding).
+        self._prover_stop = threading.Event()
+        self._prover_stream = 0
         # What each transport link is currently dialling and bound to, so a
         # changed home address or interface swap can be detected and the link
         # rebuilt.
@@ -3257,9 +3264,30 @@ class BondAgent:
             "per-packet datapath ACTIVE on 127.0.0.1:%s - point WireGuard here",
             self.config.policy.transport_port,
         )
-        threading.Thread(target=self._packet_prover, name="zippie-prover", daemon=True).start()
+        # ONE PROVER PER STREAM (#704): the prover is bound to the stream this
+        # transport begins, so stop_transport ends exactly it and a verdict
+        # from any other stream counts for nothing (see _new_prover_binding).
+        stop, stream = self._new_prover_binding()
+        threading.Thread(
+            target=self._packet_prover, args=(stop, stream), name="zippie-prover", daemon=True
+        ).start()
 
-    def _packet_prover(self) -> None:
+    def _new_prover_binding(self) -> tuple[threading.Event, int]:
+        """Bind one prover to the stream now live (#704).
+
+        A fresh stop Event and a fresh stream token, the pair a prover is
+        started with and keeps for its whole life. The set() first ends any
+        prover an earlier stream left running, for a start that arrives
+        without the stop that should precede it; the token move makes that
+        ended prover's verdicts count for nothing even before its thread
+        notices (see _record_bulk_ping).
+        """
+        self._prover_stop.set()
+        self._prover_stop = threading.Event()
+        self._prover_stream += 1
+        return self._prover_stop, self._prover_stream
+
+    def _packet_prover(self, stop: threading.Event, stream: int) -> None:
         """Ask the bulk question the route gate judges by.
 
         Without the route, no client traffic crosses the tunnel, so a gate
@@ -3272,6 +3300,15 @@ class BondAgent:
         in a row unanswered withdraw the route (#704). The small ping still
         rides every round; the check no longer has to fill a byte count.
 
+        BOUND TO THE STREAM IT PROVES (#704). The prover runs until the stop
+        Event it was handed is set - stop_transport sets it when the stream
+        ends - and every verdict it records names the stream token it was
+        started for, so a round it had in flight when the stream ended counts
+        for nothing (see _record_bulk_ping). Until this the thread ended only
+        at agent shutdown while start_transport started another, so one
+        restart left two provers writing the same miss count and a late
+        answer for the old stream marking the new one.
+
         Runs on its own thread for the same reason telemetry does (the
         2026-08-02 lesson): a subprocess with a timeout has NO place on the
         control loop, because it blocks longest exactly when the bond is at
@@ -3279,7 +3316,7 @@ class BondAgent:
         the prover working, reporting a tunnel that cannot carry bulk by
         simply not answering.
         """
-        while not self._stop.wait(PACKET_PROVE_INTERVAL_S):
+        while not stop.wait(PACKET_PROVE_INTERVAL_S):
             if self.config.policy.datapath is not Datapath.PACKET:
                 continue
             if getattr(self, "_transport", None) is None:
@@ -3299,19 +3336,29 @@ class BondAgent:
                     log.debug("prover ping failed: %s", exc)
                     rtt = None
                 if size == PACKET_PROVE_BULK_PAYLOAD:
-                    self._record_bulk_ping(rtt is not None)
+                    self._record_bulk_ping(rtt is not None, stream)
 
-    def _record_bulk_ping(self, answered: bool) -> None:
+    def _record_bulk_ping(self, answered: bool, stream: int | None = None) -> None:
         """One large ping's verdict, into the state the route gate reads.
 
-        Called from the prover thread only, once per round. An answer marks
-        this transport stream as having proven bulk and clears the miss
-        streak; a miss grows it, and the gate withdraws the route at
-        PACKET_PROVE_BULK_MISS_STREAK. Judging by the ping's own answer is
-        what closes the 2026-08-02 gap: small client traffic can no longer
-        fill a byte count and hide a bulk failure, because no count is read
-        at all.
+        Called from the prover thread once per round, with the stream token
+        the prover was started for. A verdict from any other stream counts
+        for nothing (#704): stop_transport ends the old prover, but the round
+        it had in flight when the stream ended can land its answer after the
+        next stream has begun, and an answer for the OLD stream must not
+        mark the NEW one. No token means the stream now live, the write a
+        real prover's answered round makes, for a harness that drives the
+        gate without one.
+
+        An answer marks this transport stream as having proven bulk and
+        clears the miss streak; a miss grows it, and the gate withdraws the
+        route at PACKET_PROVE_BULK_MISS_STREAK. Judging by the ping's own
+        answer is what closes the 2026-08-02 gap: small client traffic can no
+        longer fill a byte count and hide a bulk failure, because no count is
+        read at all.
         """
+        if stream is not None and stream != self._prover_stream:
+            return
         if answered:
             self._bulk_ping_miss_streak = 0
             self._bulk_ping_answered = True
@@ -3322,6 +3369,14 @@ class BondAgent:
         self._packet_wg_params = None
         self._packet_tunnel_route = None
         self._pinned_packet_endpoint = None
+        # ONE PROVER PER STREAM (#704): the token moves first, so a verdict
+        # the old prover still had in flight lands on a token nothing reads
+        # again, and the Event set ends the prover itself. Until this the
+        # thread ended only at agent shutdown while start_transport started
+        # another, so one restart left two provers writing the same miss
+        # count and a late answer for the old stream marking the new one.
+        self._prover_stream += 1
+        self._prover_stop.set()
         # A stopped stream has proven nothing; the next one re-earns the route
         # from zero, the same restart rule the delivered counters used to give.
         self._bulk_ping_answered = False

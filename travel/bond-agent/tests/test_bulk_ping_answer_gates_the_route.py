@@ -9,15 +9,18 @@ an answer is one full-size frame round-tripped through leg, home transport
 and reorder, and nothing small can produce one.
 
 These tests drive the REAL prover loop over a scripted ping (a bounded
-stand-in for the agent's stop Event runs the loop inline, one round per
-script entry) and pin the verdicts the ticket asks for: the route waits
-for an answered large ping, one lost ping on a lossy link costs nothing,
-and no volume of small client traffic can hide a bulk failure. The route
-is earned only by an answer, so a stream no large ping ever answered
-holds no route at ANY miss streak and however much it delivers, an
-answered stream holds the route through one and two misses and loses it
-at three, and a stream that starts after stop_transport begins from zero
-and re-earns the route only with its own first answered large ping.
+stand-in for the stop Event a prover is bound to runs the loop inline, one
+round per script entry) and pin the verdicts the ticket asks for: the route
+waits for an answered large ping, one lost ping on a lossy link costs
+nothing, and no volume of small client traffic can hide a bulk failure. The
+route is earned only by an answer, so a stream no large ping ever answered
+holds no route at ANY miss streak and however much it delivers, an answered
+stream holds the route through one and two misses and loses it at three, and
+a stream that starts after stop_transport begins from zero and re-earns the
+route only with its own first answered large ping. One prover proves one
+stream: the prover of a stream that stops ends with it, so a restart leaves
+ONE prover whose miss count moves once per round, and a verdict the old
+stream's prover lands late - answer or miss - counts for nothing.
 """
 
 from __future__ import annotations
@@ -104,8 +107,9 @@ class _ScriptedPing:
 
 
 class _StopAfter:
-    """A stand-in for the agent's stop Event that runs the prover loop for
-    `rounds` rounds and then ends it, so the real loop body runs inline."""
+    """A stand-in for the stop Event a prover is bound to (see
+    BondAgent._new_prover_binding): wait() allows `rounds` rounds and then
+    ends the loop, so the real loop body runs inline."""
 
     def __init__(self, rounds):
         self._rounds = rounds
@@ -115,7 +119,14 @@ class _StopAfter:
         return self._rounds < 0
 
 
-def _run_prover_rounds(a, monkeypatch, ping, rounds):
+def _run_prover_rounds(a, monkeypatch, ping, rounds, stop=None, stream=None):
+    """Run the real prover loop inline for `rounds` rounds.
+
+    With no `stop` and no `stream` this drives the prover of the stream now
+    live, its bounded stop and its own stream token. An explicit pair drives
+    another prover's round: the OLD stream's prover after a restart, for the
+    verdict a round it already had in flight lands late.
+    """
     real_exists = Path.exists
 
     def fake_exists(self):  # type: ignore[no-untyped-def]
@@ -125,8 +136,10 @@ def _run_prover_rounds(a, monkeypatch, ping, rounds):
 
     monkeypatch.setattr(netmod, "ping_rtt_ms", ping)
     monkeypatch.setattr(Path, "exists", fake_exists)
-    a._stop = _StopAfter(rounds)
-    a._packet_prover()
+    a._packet_prover(
+        _StopAfter(rounds) if stop is None else stop,
+        a._prover_stream if stream is None else stream,
+    )
 
 
 def test_the_route_waits_for_an_answered_bulk_ping(tmp_path, monkeypatch):
@@ -311,3 +324,80 @@ def test_a_new_stream_starts_from_zero(tmp_path, monkeypatch):
     _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
     assert a._packet_datapath_delivering() is True
     assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+
+def test_one_prover_per_stream_and_an_old_verdict_counts_for_nothing(tmp_path, monkeypatch):
+    """The prover thread used to end only at agent shutdown, and
+    start_transport started another, so one restart left TWO provers writing
+    the same miss count - three misses reached in half the time - and a late
+    answer for the OLD stream marked the NEW one. One prover proves one
+    stream now: stop_transport ends the old prover, and a verdict it still
+    lands, the round it had in flight, counts for nothing, answer or miss."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    # Stream 1, with the binding start_transport makes for its prover: its
+    # own stop Event and its own stream token.
+    stop1, stream1 = a._new_prover_binding()
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream1)
+    assert a._packet_datapath_delivering() is True
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+    # The restart: stop_transport ends the stream, the next one begins, and
+    # start_transport binds its prover to a fresh pair.
+    a.stop_transport()
+    t2 = _CarryingT()
+    a._transport = t2
+    stop2, stream2 = a._new_prover_binding()
+    assert stream2 != stream1
+    assert stop1.is_set(), "stop_transport did not end the old prover"
+    assert not stop2.is_set(), "the new stream's prover was ended at birth"
+
+    # THE OLD PROVER IS ENDED. Driven again with the Event stop_transport
+    # set, it asks nothing at all.
+    asked = []
+
+    def counting_ping(host, *, interface=None, count=3, timeout_s=2, size=None):
+        asked.append(size)
+        return 40.0, 0.0
+
+    monkeypatch.setattr(netmod, "ping_rtt_ms", counting_ping)
+    a._packet_prover(stop1, stream1)
+    assert asked == [], "the ended prover asked again after its stream stopped"
+
+    # A LATE ANSWER FOR THE OLD STREAM COUNTS FOR NOTHING. The round the old
+    # prover had in flight when the stream ended - its large ping already
+    # out - lands its answer now, after the new stream began. On the head
+    # before this fix that answer marked the new stream and handed it the
+    # route without one answered large ping of its own.
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream1)
+    assert a._bulk_ping_answered is False, "a late answer for the old stream marked the new one"
+    assert a._packet_datapath_delivering() is False, (
+        "a late answer for the old stream earned the new one the route"
+    )
+    assert a._nexthops() == []
+
+    # The new stream earns its route only with its own answered large ping.
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream2)
+    assert a._packet_datapath_delivering() is True
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+    # THE MISS COUNT IS ONE PROVER'S. Each round of the new stream's prover
+    # moves it by exactly one, and the old stream's late verdicts, answer or
+    # miss, move it not at all. Two provers used to write it together, so
+    # three misses were reached in half the time.
+    for i in (1, 2):
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1, stream=stream2)
+        assert a._bulk_ping_miss_streak == i
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream1)
+        assert a._bulk_ping_miss_streak == i, "a late old answer reset the new stream's miss count"
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1, stream=stream1)
+        assert a._bulk_ping_miss_streak == i, "a late old miss moved the new stream's count"
+        assert a._packet_datapath_delivering() is True
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1, stream=stream2)
+    assert a._bulk_ping_miss_streak == 3
+    assert a._packet_datapath_delivering() is False, (
+        "three misses of one prover did not withdraw the route"
+    )
+    assert a._nexthops() == []
