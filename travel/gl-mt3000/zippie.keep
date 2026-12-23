@@ -15,9 +15,10 @@
 /opt/zippie-agent/
 /etc/zippie/
 
-# The pinned runtime (scripts/install-runtime.sh) and the link that selects it.
+# The pinned runtime (scripts/install-runtime.sh) and the links that select it.
 /opt/python/
 /usr/bin/python3
+/usr/bin/python
 
 # The boot service and the command it calls.
 /etc/init.d/zippie
