@@ -119,9 +119,22 @@ def test_a_stale_report_does_not_override_the_router():
     report = {
         "v": 1,
         "state": "cellular_not_ready",
+        "reason": "cellular_lost",
         "age_s": hub.LEG_REPORT_FRESH_S + 1,
     }
-    assert _verdict(_leg(leg_report=report))["relay_state"] == "heartbeat_only"
+    row = _verdict(_leg(leg_report=report))
+    assert row["relay_state"] == "heartbeat_only"
+    # It stays on the row: the page still shows its state, reason and age.
+    assert row["leg_report"] == report
+
+
+def test_a_stale_report_of_an_absent_phone_stays_beside_the_word_silent():
+    old = _held(HELD, age_s=hub.LEG_REPORT_FRESH_S + 1)
+    leg = _phone(
+        _hub({"paths": [], "declared_relays": ["phone"], "withdrawn_legs": old})
+    )
+    assert leg["missing"] is True and leg["relay_state"] == "silent"
+    assert leg["leg_report"] == old[0]["leg_report"]
 
 
 def test_a_measured_reply_outranks_the_relays_own_account():
@@ -247,7 +260,7 @@ def test_a_stopped_relay_says_why_hours_later_and_is_not_a_leg(name, report, age
 
 
 def test_a_stop_older_than_a_day_no_longer_explains_the_row():
-    old = _held(STOP, age_s=hub.STOPPED_REPORT_S + 1)
+    old = _held(STOP, age_s=86401.0)
     leg = _phone(_hub({"paths": [], "withdrawn_legs": old}))
     assert leg.get("relay_state") != "stopped"
 

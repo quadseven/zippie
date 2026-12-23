@@ -73,4 +73,25 @@ public enum RelayStart: Sendable, Equatable {
         if otherVPNActive { return .report(.otherVPNActive) }
         return .start
     }
+
+    /// Whether a relay that was asked to start comes up within `limit`.
+    ///
+    /// - Returns: nil when the waiting itself was cancelled, as the system does
+    ///   to a background refresh that runs out of time. That says nothing about
+    ///   the relay. A cancelled sleep returns at once, so going on would ask
+    ///   without a pause until the limit.
+    @MainActor
+    public static func comesUp(within limit: TimeInterval = 15, askingEvery pause: TimeInterval = 0.5,
+                               isUp: @MainActor () -> Bool) async -> Bool? {
+        let deadline = Date().addingTimeInterval(limit)
+        while !isUp() {
+            guard Date() < deadline else { return false }
+            do {
+                try await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
+            } catch {
+                return nil
+            }
+        }
+        return true
+    }
 }

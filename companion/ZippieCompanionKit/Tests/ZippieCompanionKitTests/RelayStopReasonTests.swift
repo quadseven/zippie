@@ -119,6 +119,40 @@ final class RelayStopReasonTests: XCTestCase {
         XCTAssertEqual(decide(lastTriedAt: now.addingTimeInterval(-RelayStart.retryInterval)), .start)
         XCTAssertEqual(decide(lastTriedAt: now.addingTimeInterval(600)), .start)
     }
+
+    // MARK: - waiting for the start
+
+    @MainActor
+    private final class Asked {
+        var times = 0
+        func up(from first: Int) -> Bool {
+            times += 1
+            return times >= first
+        }
+    }
+
+    @MainActor
+    func testAStartIsWaitedForUntilItIsUpOrTheLimit() async {
+        let asked = Asked()
+        let up = await RelayStart.comesUp(within: 5, askingEvery: 0.01) { asked.up(from: 3) }
+        XCTAssertEqual(up, true)
+        XCTAssertEqual(asked.times, 3)
+        let never = await RelayStart.comesUp(within: 0.05, askingEvery: 0.01) { false }
+        XCTAssertEqual(never, false)
+    }
+
+    /// The system cancels a background refresh that runs out of time.
+    @MainActor
+    func testACancelledWaitEndsAtOnceAndBlamesNobody() async {
+        let asked = Asked()
+        let waiting = Task { @MainActor in
+            await RelayStart.comesUp(within: 5, askingEvery: 0.01) { asked.up(from: .max) }
+        }
+        waiting.cancel()
+        let result = await waiting.value
+        XCTAssertNil(result)
+        XCTAssertLessThanOrEqual(asked.times, 1)
+    }
 }
 
 /// Accepts a request and never answers it.

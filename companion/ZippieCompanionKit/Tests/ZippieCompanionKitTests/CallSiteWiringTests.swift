@@ -307,6 +307,10 @@ final class CallSiteWiringTests: XCTestCase {
         let controller = codeOnly(try source("ZippieCompanionApp/TunnelController.swift"), commentPrefix: "//")
         assertCalls(controller, "RelayStart.decide(", "the app decides on a start where no test reaches it")
         assertCalls(controller, "withdraw(announce, report: .stopped(why))", "the reason never leaves the phone")
+        assertCalls(controller, "RelayStart.comesUp {", "the wait for a start is out of reach of its tests")
+        let start = try XCTUnwrap(controller.components(separatedBy: "func startIfDown(").last?
+            .components(separatedBy: "private func reportNotRunning(").first)
+        assertDoesNotContain(start, "Task.sleep", "a cancelled sleep turns a wait of its own into a spin")
     }
 
     /// #691: with no Disconnect rule, this is the only thing that ends the

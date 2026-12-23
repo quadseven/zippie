@@ -340,11 +340,8 @@ final class TunnelController: ObservableObject {
             await reportNotRunning(.relayFailed)
             return
         }
-        let deadline = Date().addingTimeInterval(15)
-        while manager.connection.status != .connected, Date() < deadline {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-        }
-        if manager.connection.status != .connected { await reportNotRunning(.relayFailed) }
+        let cameUp = await RelayStart.comesUp { manager.connection.status == .connected }
+        if cameUp == false { await reportNotRunning(.relayFailed) }
     }
 
     /// Uses the saved profile's own settings, which carry the token, so this

@@ -67,7 +67,13 @@ def relay_port_refused(host: str, port: int, timeout_s: float = 0.5) -> bool:
     An EMPTY datagram: a relay that is listening forwards what it is sent, and
     this must put nothing on the way to the home end.
     """
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError as exc:
+        # Nobody was asked, so nothing is known, and the next phone gets its turn.
+        log.warning("phone check has no socket: %s", exc)
+        return False
+    with sock:
         sock.settimeout(timeout_s)
         try:
             sock.connect((host, port))
@@ -161,7 +167,7 @@ class PhonePresence:
             # Without a hardware address, whoever holds the old address now
             # could be another device.
             host = address_of.get(phone.hardware) if phone.hardware else None
-            self._record(name, host is not None and self._refused(host, phone.port))
+            self._record(name, phone, host is not None and self._refused(host, phone.port))
 
     def _learn(self, name: str, phone: _Known, hardware: str | None) -> None:
         if hardware is None:
@@ -170,9 +176,14 @@ class PhonePresence:
             if self._known.get(name) == phone:
                 self._known[name] = replace(phone, hardware=hardware)
 
-    def _record(self, name: str, idle: bool) -> None:
+    def _record(self, name: str, phone: _Known, idle: bool) -> None:
         with self._lock:
-            if not idle or name in self._live or name not in self._known:
+            if self._known.get(name) != phone:
+                # Asked without the lock, and the phone was a leg at another
+                # address since. That cleared its finding, and this answer is
+                # about the old address.
+                return
+            if not idle or name in self._live:
                 if self._idle.pop(name, None):
                     log.info("phone %s no longer refuses its relay port", name)
                 return

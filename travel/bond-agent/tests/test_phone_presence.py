@@ -7,6 +7,7 @@ covered too.
 
 from __future__ import annotations
 
+import errno
 import socket
 
 import pytest
@@ -124,6 +125,20 @@ def test_a_live_leg_is_never_probed_and_clears_the_finding(lan):
     assert lan.asked == [] and lan.presence.idle() == {}
 
 
+def test_an_answer_from_before_the_phone_moved_is_not_written_on_it(lan):
+    """During the probe the phone comes back at another address and leaves again."""
+
+    def moves_meanwhile(host, port):
+        lan.presence.observe([_leg(host=MOVED)])
+        lan.presence.observe([])
+        return True
+
+    lan.was_a_leg()
+    lan.presence._refused = moves_meanwhile
+    lan.presence.check()
+    assert lan.presence.idle() == {}
+
+
 def test_a_finding_lapses_when_nothing_repeats_it(lan):
     lan.was_a_leg()
     lan.closed = {HERE}
@@ -192,6 +207,29 @@ def test_only_a_refusal_counts_as_a_closed_port():
         # Nothing for a running relay to forward.
         assert listening.recv(16) == b""
     assert relay_port_refused("127.0.0.1", port, timeout_s=2) is True
+
+
+def test_a_router_with_no_socket_to_spare_still_asks_the_next_phone(monkeypatch, caplog):
+    table = {HERE: HARDWARE, "127.0.0.1": OTHER}
+    presence = PhonePresence(neighbours=lambda: table)
+    real, refusals = socket.socket, [OSError(errno.EMFILE, "Too many open files")]
+
+    def first_fails(*args):
+        if refusals:
+            raise refusals.pop()
+        return real(*args)
+
+    with real(socket.AF_INET, socket.SOCK_DGRAM) as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+    here = DynamicLeg(name="next", label="next", host="127.0.0.1", port=port, expires_at=0.0)
+    presence.observe([_leg(), here])
+    presence.check()
+    presence.observe([])
+    monkeypatch.setattr("zippie.phone_presence.socket.socket", first_fails)
+    presence.check()
+    assert list(presence.idle()) == ["next"]
+    assert "phone check has no socket" in caplog.text
 
 
 def test_the_agent_publishes_the_finding_and_builds_nothing_from_it(tmp_path, lan):
