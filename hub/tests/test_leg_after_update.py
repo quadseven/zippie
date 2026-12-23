@@ -408,12 +408,18 @@ def test_the_readings_reach_back_at_least_an_hour_and_do_not_grow_without_end(fl
 
 
 def test_the_longest_history_is_judged_quickly(fleet):
-    """The poll loop shares this process, and the answer is not cached."""
+    """The poll loop shares this process, and the answer is not cached.
+
+    Counted in processor time of this thread, so that a busy machine does not
+    fail it. Judging takes under 1 second of it, also when the machine is
+    overloaded. Two seconds leave room for a slower processor, and are far below
+    the 7 seconds it takes when each window is measured from the update again.
+    """
     updated = fleet.run(16 * MIN)
     fleet.run(4 * 60 * MIN - 16 * MIN, lambda n: n % 5 < 2)
-    began = time.perf_counter()
+    began = time.thread_time()
     assert fleet.ask(updated)["verdict"] == "worse"
-    assert time.perf_counter() - began < 2.0
+    assert time.thread_time() - began < 2.0
 
 
 # --- the recorded update ----------------------------------------------------
