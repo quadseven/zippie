@@ -4,8 +4,8 @@ name: Deploy - k8s-oke manifests
 #
 # WHY THIS EXISTS. These manifests moved here from quadseven/infra on
 # 2026-08-06 (infra#2255) and their deploy path did not come with them:
-# infra's `sync.k8s-manifests` only watches `production/oke/manifests/**` in
-# that repo. So from the split until this workflow, every merged change to
+# infra's `sync.k8s-manifests` only watches its own repo.
+# So from the split until this workflow, every merged change to
 # deploy/oke/ was applied to nothing. Measured 2026-08-07 against the
 # ConfigMaps the live home-exit pod actually mounts, FOUR of the seven shipped
 # files were stale: zippie_home.py (live 625L / git 735L), transport.py
