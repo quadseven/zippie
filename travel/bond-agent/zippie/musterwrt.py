@@ -238,6 +238,16 @@ def _refuse_bad_key(name: str, value: str) -> None:
         )
 
 
+def _announce_tokens(files: dict[str, str]) -> set[str]:
+    """The roster's tokens, read by the parser that the announce route uses."""
+    from zippie.dynamic import relay_bindings
+
+    try:
+        return {token for _, token in relay_bindings(files.get("relay-roster", "[]")).values()}
+    except ValueError as exc:
+        raise Refused("invalid managed relay roster") from exc
+
+
 def datapath_keys(files: dict[str, str]) -> dict[str, str]:
     """The validated key set in muster's answer, or Refused.
 
@@ -299,7 +309,7 @@ def datapath_keys(files: dict[str, str]) -> dict[str, str]:
         if (
             not re.fullmatch(r"[A-Za-z0-9._~+/-]{16,256}={0,2}", token)
             or token in keys.values()
-            or token in files.get("relay-roster", "")
+            or token in _announce_tokens(files)
         ):
             raise Refused(f"Invalid {CONSOLE}. The cached credentials stay in force.")
         keys[CONSOLE] = token

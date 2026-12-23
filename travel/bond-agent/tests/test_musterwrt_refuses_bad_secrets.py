@@ -401,6 +401,43 @@ def test_a_relay_announce_token_is_refused_as_the_console_token(tmp_path, monkey
     assert list(tmp_path.iterdir()) == []
 
 
+def _roster(announce_token: str) -> str:
+    rows = [{"name": "phone-a", "listen_port": 51999, "announce_token": announce_token}]
+    return json.dumps(rows)
+
+
+def test_an_announce_token_written_with_an_escape_is_still_refused():
+    """The router compares what the roster means, not how its JSON is spelled."""
+    token = "example_" * 4
+    files = app_config(datapath_line("key.current", GOOD), datapath_line("console.token", token))
+    files["relay-roster"] = _roster(token).replace("example_", "\\u0065xample_", 1)
+    assert token not in files["relay-roster"]
+    with pytest.raises(musterwrt.Refused, match="console.token"):
+        musterwrt.datapath_keys(files)
+
+
+def test_a_console_token_that_only_resembles_the_roster_is_accepted():
+    """Part of an announce token is another token, and a roster has other text too."""
+    token = "example_" * 4
+    files = app_config(datapath_line("key.current", GOOD), datapath_line("console.token", token))
+    files["relay-roster"] = _roster("x" + token + "y")
+    assert musterwrt.datapath_keys(files)[musterwrt.CONSOLE] == token
+
+
+def test_a_roster_that_cannot_be_read_refuses_a_console_token(tmp_path, monkeypatch):
+    """Nothing says the two differ then, so nothing is written."""
+    line = datapath_line("console.token", "example_" * 4)
+    files = app_config(datapath_line("key.current", GOOD), line)
+    files["relay-roster"] = "[{"
+    _fake_muster(monkeypatch, files)
+    with pytest.raises(musterwrt.Refused, match="invalid managed relay roster"):
+        musterwrt.refresh(
+            "https://example.com", tmp_path / "k.pem", "cert", tmp_path / "keys.json",
+            tmp_path / "bond.key",
+        )  # fmt: skip
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_a_console_token_that_will_not_write_does_not_stop_a_rotation(tmp_path, monkeypatch):
     """The bond key is the router's only uplink, so it lands first. The failure
     is still reported, and the next poll retries the token."""
