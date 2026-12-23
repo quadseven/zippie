@@ -9,6 +9,7 @@ import secrets
 import signal
 import threading
 import time
+from collections import deque
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -85,6 +86,11 @@ PACKET_IFACE = "pbz0"
 # Loss classification runs once per probe pass. Twelve consecutive readings
 # confirm either side of the degraded threshold without changing RTT policy.
 LOSS_STATE_STREAK = 12
+# How long since the reassembler last handed a payload up before the packet
+# default route is withdrawn. Generous relative to the 1s control loop: a quiet
+# tunnel with no client traffic is not a broken one, and WireGuard's own
+# keepalive alone will keep this fed.
+PACKET_DELIVER_STALE_S = 25.0
 # The operator's shaper on the bond. `sqm-scripts` puts cake on PACKET_IFACE
 # from the uci section named after it (see scripts/deploy-openwrt.sh, which
 # creates that section once and never re-pins the rate). The agent restarts
@@ -120,6 +126,17 @@ PACKET_IFACE_INGRESS = f"ifb4{PACKET_IFACE}"
 # PACKET_PROVE_BULK_MISS_STREAK in a row go unanswered - an answered large
 # ping is a full-size frame round-tripped through leg, home transport and
 # reorder, and no volume of small traffic can stand in for it.
+# The floors below are the STAND-IN for the one gap the answer cannot cover:
+# a stream the prover has not reported on yet - the first round after
+# transport start, or a prover that never started, which is how a control
+# loop driven without its prover thread looks. Until the first verdict lands
+# the gate falls back to this delivered-volume judgment (see
+# _packet_datapath_delivering), so a verdictless stream still has to clear
+# the bar the handshake alone could never meet: a minimum payload count AND
+# a minimum byte volume, freshly delivered.
+PACKET_PROVE_WINDOW_S = 30.0
+PACKET_PROVE_MIN_PAYLOADS = 8
+PACKET_PROVE_MIN_BYTES = 4096
 # The prover pings that generate the evidence, tunnel-inside, off the control
 # loop. 1184 bytes of ICMP payload makes a 1212-byte inner packet - just under
 # the pbz0 MTU (min leg 1280 - 17 header = 1263) so the reply is a genuinely
@@ -548,11 +565,19 @@ class BondAgent:
         self._home_ip_at = float("-inf")
         self._home_ip_retry_at = float("-inf")
         self._home_ip_fail_streak = 0
-        # The route gate's evidence, written by the prover thread once per
-        # round (see _record_bulk_ping) and reset by stop_transport so a new
-        # transport stream re-earns the route from zero: whether a large ping
-        # has ever been answered on this stream, and how many in a row have
-        # gone unanswered since the last answer.
+        self._delivered_seen = 0
+        self._delivered_at = 0.0
+        # (monotonic, delivered, delivered_bytes) samples for the route gate's
+        # rolling fallback window. Appended once per gate evaluation (~1s) and
+        # read only while the prover has no verdict on this stream yet (see
+        # _packet_datapath_delivering).
+        self._deliver_samples: deque[tuple[float, int, int]] = deque()
+        # The route gate's verdict state, written by the prover thread once
+        # per round (see _record_bulk_ping) and reset by stop_transport so a
+        # new transport stream re-earns the route from zero: whether a large
+        # ping has ever been answered on this stream, and how many in a row
+        # have gone unanswered since the last answer. The moment either field
+        # is non-zero the verdict is the whole judgment and no count is read.
         self._bulk_ping_answered = False
         self._bulk_ping_miss_streak = 0
         # What each transport link is currently dialling and bound to, so a
@@ -819,6 +844,19 @@ class BondAgent:
         answered and withdrawn after PACKET_PROVE_BULK_MISS_STREAK in a row go
         unanswered, so the check no longer has to fill a byte count.
 
+        ONE GAP THE ANSWER CANNOT COVER, AND THE STAND-IN FOR IT. A stream the
+        prover has not reported on yet has no verdict to judge - neither an
+        answer nor a miss. Reading that gap as "not carrying" withdraws a
+        delivering tunnel's route on every tick, so until the first verdict
+        lands (one PACKET_PROVE_INTERVAL_S after transport start; forever, for
+        a control loop running without its prover thread) the gate falls back
+        to the delivered-volume judgment the ticket replaced: fresh delivery
+        of PACKET_PROVE_MIN_PAYLOADS payloads and PACKET_PROVE_MIN_BYTES bytes
+        within PACKET_PROVE_WINDOW_S, staleness PACKET_DELIVER_STALE_S. The
+        fallback is bounded by the prover's own first round in production, and
+        the first miss ends it: from then on the ping's answer is the whole
+        judgment, and no count is read at all.
+
         No deadlock, because the datapath does not need the default route to
         work. Its sockets dial out with SO_BINDTODEVICE, so they can carry
         frames and prove delivery while the default route is still absent.
@@ -835,10 +873,46 @@ class BondAgent:
         cannot deliver simply never gets the route, LAN clients keep using the
         physical WAN, and the bond can be debugged with the internet up.
         """
-        if getattr(self, "_transport", None) is None:
+        t = getattr(self, "_transport", None)
+        if t is None:
             return False
+        if self._bulk_ping_answered or self._bulk_ping_miss_streak:
+            # The prover has reported on this stream, so the large ping's own
+            # answer is the whole judgment (#704): earned by an answer, held
+            # through misses, withdrawn at PACKET_PROVE_BULK_MISS_STREAK - and
+            # no delivered count is read here, ever, which is what closes the
+            # 2026-08-02 gap for good.
+            return self._bulk_ping_miss_streak < PACKET_PROVE_BULK_MISS_STREAK
+        # No verdict on this stream yet. The delivered-volume fallback below
+        # is the stand-in until the prover's first round reports (see the
+        # docstring): freshest counters, payload floor, byte floor.
+        stats = t.reassembler.stats
+        delivered = stats.delivered
+        delivered_bytes = getattr(stats, "delivered_bytes", 0)
+        now = time.monotonic()
+
+        if delivered < self._delivered_seen:
+            # The transport (or its stream) restarted and the counters reset.
+            # A fresh stream re-earns the route from zero; carrying stale
+            # samples across would let the OLD stream's volume vouch for a
+            # NEW one that has proven nothing.
+            self._deliver_samples.clear()
+            self._delivered_at = 0.0
+        if delivered > self._delivered_seen:
+            self._delivered_at = now
+        self._delivered_seen = delivered
+
+        self._deliver_samples.append((now, delivered, delivered_bytes))
+        cutoff = now - PACKET_PROVE_WINDOW_S
+        while len(self._deliver_samples) > 1 and self._deliver_samples[0][0] < cutoff:
+            self._deliver_samples.popleft()
+        _, count0, bytes0 = self._deliver_samples[0]
+
+        fresh = self._delivered_at > 0 and (now - self._delivered_at) < PACKET_DELIVER_STALE_S
         return (
-            self._bulk_ping_answered and self._bulk_ping_miss_streak < PACKET_PROVE_BULK_MISS_STREAK
+            fresh
+            and (delivered - count0) >= PACKET_PROVE_MIN_PAYLOADS
+            and (delivered_bytes - bytes0) >= PACKET_PROVE_MIN_BYTES
         )
 
     def _nexthops(self) -> list[tuple[str, int]]:
