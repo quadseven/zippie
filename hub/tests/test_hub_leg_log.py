@@ -543,3 +543,78 @@ def test_a_stale_client_name_cannot_inject_a_second_log_line(poll, clocks, hub_l
         "client_stale client=phone_client_stale_client_other_last_heard_s_1 "
         "last_heard_s=35"
     ]
+
+
+def test_a_silence_that_ends_between_two_polls_is_still_named(poll, clocks, hub_lines):
+    """34 s of silence and no poll between: the report names it, nothing else does."""
+    reg = poll.registry
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    clocks.now += hub.CLIENT_STALE_S + 4
+
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+
+    assert [line for line in hub_lines() if line.startswith("client_")] == [
+        "client_reported client=phone-a silent_s=34"
+    ]
+
+
+def test_the_stale_check_reads_the_wall_clock_the_report_was_stamped_with(
+    monkeypatch, hub_lines
+):
+    """Wall and monotonic time hold different values here, so the wrong one fails."""
+    wall = Clock()
+    mono = Clock()
+    mono.now = 500000.0
+    monkeypatch.setattr(hub.time, "time", wall)
+    monkeypatch.setattr(hub.time, "monotonic", mono)
+    reg = hub.Registry([])
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    wall.now += hub.CLIENT_STALE_S
+
+    hub.poll_routers(reg, [], Stop(wall, 1))
+    assert [line for line in hub_lines() if line.startswith("client_stale ")] == []
+
+    hub.poll_routers(reg, [], Stop(wall, 1))
+    assert [line for line in hub_lines() if line.startswith("client_stale ")] == [
+        "client_stale client=phone-a last_heard_s=35"
+    ]
+
+
+def test_a_hostile_client_name_cannot_inject_a_line_into_client_reported(
+    poll, clocks, hub_lines
+):
+    """The name reaches the resumed line too, so it goes through log_value there."""
+    hostile = "phone\nclient_reported client=other silent_s=1"
+    assert poll.registry.note_client(hostile, {"paths": [leg("wifi", interface="en0")]})
+    clocks.now += hub.CLIENT_STALE_S + 5
+    poll()
+
+    assert poll.registry.note_client(hostile, {"paths": [leg("wifi", interface="en0")]})
+
+    assert [line for line in hub_lines() if line.startswith("client_reported ")] == [
+        "client_reported client=phone_client_reported_client_other_silent_s_1 "
+        "silent_s=40"
+    ]
+
+
+def test_the_stale_check_runs_on_a_loop_that_has_a_router_in_its_list(
+    clocks, hub_lines
+):
+    """One router in the list: its cycle must not stand in for the stale check."""
+    routers = [
+        {
+            "name": "r0",
+            "label": "Router 0",
+            # Nothing listens on port 9, so the poll fails at once.
+            "status_url": "http://127.0.0.1:9/api/status",
+        }
+    ]
+    reg = hub.Registry(routers)
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    clocks.now += hub.CLIENT_STALE_S + 5
+
+    hub.poll_routers(reg, routers, Stop(clocks, 1))
+
+    assert [line for line in hub_lines() if line.startswith("client_stale ")] == [
+        "client_stale client=phone-a last_heard_s=35"
+    ]

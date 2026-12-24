@@ -1560,11 +1560,14 @@ class Registry:
             history.observe(payload, now, router=False)
             self._history["client", name] = history
             heard = self._clients.get(name)
-            if heard is not None and heard.get("stale"):
-                # The silence stale_client_lines reported ends with this
-                # report, so it is said once, here. The legs below are still
-                # compared with their last known reading: no report is not a
-                # change.
+            if heard is not None and (
+                heard.get("stale") or now - heard["at"] > CLIENT_STALE_S
+            ):
+                # The silence ends with this report, so it is said once, here.
+                # That holds for a silence the poll loop already named and for
+                # one that ended between two polls, before it could. The legs
+                # below are still compared with their last known reading: no
+                # report is not a change.
                 resumed = (
                     f"client_reported client={log_value(name)} "
                     f"silent_s={round(now - heard['at'])}"
@@ -1586,9 +1589,8 @@ class Registry:
 
         ON THE POLL LOOP, not in snapshot: snapshot runs only when somebody
         opens the page, so a check there would never see a phone nobody is
-        looking at. The span and its exclusive edge are the ones snapshot
-        already calls stale, and `at` is the wall clock note_client stamped, so
-        the log and the page agree. Each client is said once: the mark lives on
+        looking at. It uses the same span and edge as the page, and `at` is the
+        wall clock note_client stamped. Each client is said once: the mark lives on
         its record, and a report replaces that record.
         """
         lines = []
