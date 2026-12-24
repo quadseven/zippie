@@ -3282,9 +3282,11 @@ class BondAgent:
         ended prover's verdicts count for nothing even before its thread
         notices (see _record_bulk_ping).
         """
-        self._prover_stop.set()
+        previous_stop = getattr(self, "_prover_stop", None)
+        if previous_stop is not None:
+            previous_stop.set()
         self._prover_stop = threading.Event()
-        self._prover_stream += 1
+        self._prover_stream = getattr(self, "_prover_stream", 0) + 1
         return self._prover_stop, self._prover_stream
 
     def _packet_prover(self, stop: threading.Event, stream: int) -> None:
