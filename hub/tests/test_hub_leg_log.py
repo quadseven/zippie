@@ -335,3 +335,211 @@ def test_every_phrase_the_hub_reads_is_one_the_router_writes():
     agent = REPO / "travel" / "bond-agent" / "zippie"
     source = "\n".join(p.read_text() for p in sorted(agent.glob("*.py")))
     assert [p for p, _ in hub.LEG_REASON_PHRASES if p not in source] == []
+
+
+# ---------------------------------------------------------------------------
+# A CLIENT THAT GOES SILENT (#695).
+#
+# The leg log compares one report with the one before it, so a client that
+# sends no report at all is invisible in it: its legs read as unchanged until
+# it comes back, and nothing says when it was last heard. Noticing that belongs
+# on the POLL LOOP, because snapshot() runs only when somebody opens the page.
+#
+# THE REAL LOOP, TURNED BY HAND. poll_routers is the code under test, with no
+# routers to fetch and a stop event that counts cycles instead of waiting, so
+# one call is exactly the cycles asked for and the clock is the test's own. A
+# test that called a sink directly would pass against a poll loop that never
+# calls it, which test_hub_router_health.py names as this repository's most
+# expensive recurring defect.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def clocks(monkeypatch):
+    """Both clocks the hub reads, turned by hand.
+
+    A client's last report is stamped with wall time and the leg log reads
+    monotonic time, so a test that turned one of them and not the other would
+    be measuring a gap the hub never sees.
+    """
+    clock = Clock()
+    monkeypatch.setattr(hub.time, "monotonic", clock)
+    monkeypatch.setattr(hub.time, "time", clock)
+    return clock
+
+
+@pytest.fixture
+def hub_lines(caplog):
+    """Every line the hub logged, in order."""
+    caplog.set_level(logging.INFO, logger="zippie.hub")
+
+    def lines() -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.name == "zippie.hub"]
+
+    return lines
+
+
+class Stop:
+    """The poll loop's stop event, turned by hand: it runs `cycles` cycles."""
+
+    def __init__(self, clock: Clock, cycles: int) -> None:
+        self.clock = clock
+        self.cycles = cycles
+
+    def is_set(self) -> bool:
+        return self.cycles <= 0
+
+    def wait(self, seconds: float) -> None:
+        self.cycles -= 1
+        self.clock.now += seconds
+
+
+@pytest.fixture
+def poll(clocks):
+    """The REAL poll_routers, run for a number of cycles on the test's clock."""
+    reg = hub.Registry([])
+
+    def run(cycles: int = 1) -> None:
+        hub.poll_routers(reg, [], Stop(clocks, cycles))
+
+    run.registry = reg
+    return run
+
+
+def test_a_client_that_stops_reporting_is_logged_stale_once_and_not_again(
+    poll, clocks, hub_lines
+):
+    """Box 1 of #695: one line when it goes stale, and none after that."""
+
+    def stale() -> list[str]:
+        return [line for line in hub_lines() if line.startswith("client_stale ")]
+
+    poll.registry.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+
+    # The span is CLIENT_STALE_S and the edge is exclusive, which is what the
+    # page already does: test_staleness_changes_state_without_expiring_membership
+    # in test_client_retention.py keeps a client "reporting" at exactly
+    # CLIENT_STALE_S and calls it down one second later. So a cycle at 1000 + 30
+    # says nothing, and the next one - the loop's own wait has moved the clock
+    # one POLL_INTERVAL_S, to 1035 - is the first that can: 1035 - 1000 = 35.
+    clocks.now += hub.CLIENT_STALE_S
+    poll()
+    assert stale() == []
+
+    poll()
+    assert stale() == ["client_stale client=phone-a last_heard_s=35"]
+
+    # Half an hour of further cycles, still silent: nothing more is said.
+    poll(cycles=int(1800 / hub.POLL_INTERVAL_S))
+    assert stale() == ["client_stale client=phone-a last_heard_s=35"]
+
+
+def test_a_client_that_reports_again_after_going_stale_says_so_and_compares_its_legs(
+    poll, clocks, hub_lines, leg_lines
+):
+    """Box 2 of #695: one line saying so, and its legs against the last reading."""
+    reg = poll.registry
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    clocks.now += 10
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+
+    # Three minutes without a report, polled throughout: said once, at 1190.
+    clocks.now += 180
+    poll(cycles=2)
+    assert [line for line in hub_lines() if line.startswith("client_stale ")] == [
+        "client_stale client=phone-a last_heard_s=180"
+    ]
+
+    # Back at 1200, with the leg down and a `last_error` the hub's reason
+    # table reads as `no_reply`. The unseen 190 s is not credited to the up
+    # reading, so held_s is the 10 s it was actually seen up - what
+    # test_an_unanswered_poll_is_not_a_change requires of a gap - and the line
+    # is a change from the last known reading, not a fresh baseline.
+    reg.note_client(
+        "phone-a",
+        {
+            "paths": [
+                leg(
+                    "wifi",
+                    interface="en0",
+                    **DOWN,
+                    last_error="relay x not answering",
+                )
+            ]
+        },
+    )
+    assert [line for line in hub_lines() if line.startswith("client_reported ")] == [
+        "client_reported client=phone-a silent_s=190"
+    ]
+    assert leg_lines() == [
+        "leg_baseline router=phone-a leg=wifi state=up carrying=1 in_bond=1 "
+        "rtt_ms=42 reason=none",
+        "leg_change router=phone-a leg=wifi from=up to=down carrying=0 "
+        "in_bond=0 rtt_ms=none held_s=10 reason=no_reply",
+    ]
+
+    # And the count starts again: a client that has reported can go stale again.
+    clocks.now += hub.CLIENT_STALE_S + 10
+    poll()
+    assert [line for line in hub_lines() if line.startswith("client_stale ")] == [
+        "client_stale client=phone-a last_heard_s=180",
+        "client_stale client=phone-a last_heard_s=40",
+    ]
+
+
+def test_a_stale_client_never_has_its_legs_logged_absent(poll, leg_lines):
+    """No report says nothing about a leg, so silence logs no leg line at all."""
+    poll.registry.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    before = leg_lines()
+
+    poll(cycles=int(1800 / hub.POLL_INTERVAL_S))
+
+    assert leg_lines() == before
+    assert [line for line in leg_lines() if "absent" in line] == []
+
+
+def test_a_stale_client_is_noticed_by_the_poll_loop_and_not_by_the_page(
+    poll, clocks, hub_lines
+):
+    """The check is on the loop: snapshot runs only when somebody opens the page."""
+    poll.registry.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    clocks.now += hub.CLIENT_STALE_S * 10
+
+    poll.registry.snapshot()
+    assert [line for line in hub_lines() if line.startswith("client_stale ")] == []
+
+    poll()
+    assert [line for line in hub_lines() if line.startswith("client_stale ")] == [
+        "client_stale client=phone-a last_heard_s=300"
+    ]
+
+
+def test_only_the_stale_client_is_logged_while_another_keeps_reporting(poll, hub_lines):
+    """Each client is judged on its own last report."""
+    reg = poll.registry
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    reg.note_client("phone-b", {"paths": [leg("wifi", interface="en0")]})
+    for _ in range(10):
+        # Two cycles, 10 s, between reports: inside CLIENT_STALE_S every time.
+        poll(cycles=2)
+        reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+
+    stale = [line for line in hub_lines() if line.startswith("client_stale ")]
+    assert len(stale) == 1
+    assert stale[0].startswith("client_stale client=phone-b ")
+
+
+def test_a_stale_client_name_cannot_inject_a_second_log_line(poll, clocks, hub_lines):
+    """A report names its own client, so the name reaches a log line."""
+    hostile = "phone\nclient_stale client=other last_heard_s=1"
+    assert poll.registry.note_client(hostile, {"paths": [leg("wifi", interface="en0")]})
+    clocks.now += hub.CLIENT_STALE_S + 5
+
+    poll()
+
+    # log_value keeps [A-Za-z0-9_\-./:] and writes _ for everything else, so
+    # the newline, the spaces and the = can neither start a line nor add a key.
+    assert [line for line in hub_lines() if line.startswith("client_stale ")] == [
+        "client_stale client=phone_client_stale_client_other_last_heard_s_1 "
+        "last_heard_s=35"
+    ]

@@ -1544,6 +1544,7 @@ class Registry:
     def note_client(self, name: str, payload: dict) -> bool:
         """Record a report. False when client or leg capacity would be exceeded."""
         now = time.time()
+        resumed = None
         with self._lock:
             if name not in self._clients and len(self._clients) >= CLIENT_MAX:
                 return False
@@ -1558,14 +1559,50 @@ class Registry:
                 return False
             history.observe(payload, now, router=False)
             self._history["client", name] = history
+            heard = self._clients.get(name)
+            if heard is not None and heard.get("stale"):
+                # The silence stale_client_lines reported ends with this
+                # report, so it is said once, here. The legs below are still
+                # compared with their last known reading: no report is not a
+                # change.
+                resumed = (
+                    f"client_reported client={log_value(name)} "
+                    f"silent_s={round(now - heard['at'])}"
+                )
+            # A new record, so the mark a stale client carried is gone with it.
             self._clients[name] = {
                 "status": payload,
                 "at": now,
                 "label": payload.get("label") or name,
             }
             leg_lines = self._leg_log.observe("client", name, payload, time.monotonic())
+        if resumed is not None:
+            log.info("%s", resumed)
         _log_leg_lines(leg_lines)
         return True
+
+    def stale_client_lines(self) -> list[str]:
+        """One line for each client that has gone silent since the last call.
+
+        ON THE POLL LOOP, not in snapshot: snapshot runs only when somebody
+        opens the page, so a check there would never see a phone nobody is
+        looking at. The span and its exclusive edge are the ones snapshot
+        already calls stale, and `at` is the wall clock note_client stamped, so
+        the log and the page agree. Each client is said once: the mark lives on
+        its record, and a report replaces that record.
+        """
+        lines = []
+        with self._lock:
+            now = time.time()
+            for name, seen in self._clients.items():
+                if seen.get("stale") or now - seen["at"] <= CLIENT_STALE_S:
+                    continue
+                seen["stale"] = True
+                lines.append(
+                    f"client_stale client={log_value(name)} "
+                    f"last_heard_s={round(now - seen['at'])}"
+                )
+        return lines
 
     def snapshot(self) -> list[dict]:
         out = []
@@ -1884,6 +1921,11 @@ def poll_routers(
     try:
         while not stop.is_set():
             _run_poll_cycle(reg, routers, config_errors, health, pool)
+            # A client that stops reporting sends nothing for the leg log to
+            # compare, so nothing in it says the client went quiet. Said here,
+            # on the loop that runs whether or not anybody opens the page.
+            for line in reg.stale_client_lines():
+                log.info("%s", line)
             stop.wait(POLL_INTERVAL_S)
     finally:
         if pool is not None:
