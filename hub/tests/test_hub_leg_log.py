@@ -618,3 +618,24 @@ def test_the_stale_check_runs_on_a_loop_that_has_a_router_in_its_list(
     assert [line for line in hub_lines() if line.startswith("client_stale ")] == [
         "client_stale client=phone-a last_heard_s=35"
     ]
+
+
+def test_a_report_at_exactly_the_stale_span_is_not_a_silence_and_one_second_more_is(
+    poll, clocks, hub_lines
+):
+    """The edge note_client uses is the page's: 30 s is reporting, 31 s is stale."""
+    reg = poll.registry
+
+    def reported() -> list[str]:
+        return [line for line in hub_lines() if line.startswith("client_reported ")]
+
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    clocks.now += hub.CLIENT_STALE_S
+    assert reg.snapshot()[-1]["state"] == "reporting"
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    assert reported() == []
+
+    clocks.now += hub.CLIENT_STALE_S + 1
+    assert reg.snapshot()[-1]["state"] == "down"
+    reg.note_client("phone-a", {"paths": [leg("wifi", interface="en0")]})
+    assert reported() == ["client_reported client=phone-a silent_s=31"]
