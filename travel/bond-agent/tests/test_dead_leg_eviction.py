@@ -358,6 +358,28 @@ def test_a_leg_back_through_the_fallback_is_no_longer_evicted(tmp_path, clock, r
     assert policy.select_primary(list(back), BondMode.PREFER) is not None
 
 
+def test_one_evicted_leg_released_while_the_other_blinks_down_is_readmitted(tmp_path, clock):
+    a = _agent(tmp_path)
+    steady = _steady(a)
+    leg = a.paths[0]
+    _evict(a, leg, clock)
+
+    # The good leg misses one pass just as the evicted one answers again, so
+    # nothing carries and the all-legs fallback releases the evicted leg.
+    _answering_reading(leg)
+    steady.state, steady.effective_weight = PathState.DOWN, 0
+    a._gate_flapped_paths()
+    assert leg.effective_weight > 0, "setup: the fallback should release the leg"
+    clock()
+
+    _answering_reading(leg)
+    _answering_reading(steady)
+    a._gate_flapped_paths()
+
+    assert leg.evicted is False
+    assert leg.evicted_since_ms is None
+
+
 def _carried_with_short_silences(a, clock) -> list[bool]:
     """The first leg answers for 3.5 s, misses one pass, and repeats, beside a good one."""
     leg, other = a.paths[0], a.paths[1]
