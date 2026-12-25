@@ -185,8 +185,10 @@ def _write_vendor_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
         f'printf "%s\\n" "$*" >> "{argv_log}"\n'
         'cmd="${@: -1}"\n'
         'case "$cmd" in\n'
-        '  *DISTRIB_RELEASE*) echo "21.02-SNAPSHOT" ;;\n'
+        '  *DISTRIB_RELEASE*) echo "${STUB_RELEASE:-21.02-SNAPSHOT}" ;;\n'
         '  *DISTRIB_ARCH*) echo "aarch64_cortex-a53" ;;\n'
+        '  *"uci set nextdns.main.config="*) cat > "${0%/*}/profile" ;;\n'
+        '  *"uci -q get nextdns.main.config"*) cat "${0%/*}/profile" ;;\n'
         '  *"[ -x /usr/bin/zippie ]"*) exit 0 ;;\n'
         '  *"zippie import"*) cat > "' + str(stdin_capture) + '" ;;\n'
         '  *"keys.json"*) echo "  keys for: ethernet, hotspot" ;;\n'
@@ -224,6 +226,21 @@ def _install_router_env(tmp_path: Path, **settings: str) -> dict[str, str]:
     assert stat.S_IMODE((bin_dir / "env").stat().st_mode) == 0o600
     output = subprocess.check_output(["sh", "-c", ". ./env && env"], cwd=bin_dir, env={}, text=True)
     return dict(line.split("=", 1) for line in output.splitlines())
+
+
+def test_first_boot_requires_a_profile_before_starting_the_tailnet(tmp_path: Path) -> None:
+    bin_dir, log, _ = _write_vendor_ssh_stub(tmp_path)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "STUB_RELEASE": "24.10.1"}
+    command = ["bash", str(FIRST_BOOT), "base", "192.0.2.1"]
+    missing = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+    assert missing.returncode != 0
+    assert "NEXTDNS_PROFILE is required" in missing.stderr
+    assert "/etc/init.d/tailscale start" not in log.read_text()
+
+    env["NEXTDNS_PROFILE"] = "abc123"
+    subprocess.run(command, env=env, capture_output=True, text=True, check=True, timeout=15)
+    assert (bin_dir / "profile").read_text() == "abc123\n"
+    assert "/etc/init.d/tailscale start" in log.read_text()
 
 
 def test_first_boot_merges_refresh_and_telemetry(tmp_path: Path) -> None:

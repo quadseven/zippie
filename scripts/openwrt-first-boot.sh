@@ -24,8 +24,9 @@
 #   TS_HOSTNAME        name the router takes on the tailnet (base). Required
 #                      with TS_AUTHKEY, because the tailnet's access rules
 #                      name the device.
-#   NEXTDNS_PROFILE    resolver profile id (base). Unset: the resolver package
-#                      is left on its package default and the script says so.
+#   NEXTDNS_PROFILE    resolver profile id (base). Required: unset, `base` refuses
+#                      rather than leave the package default, which names no
+#                      client and lands no query in any profile.
 #   MUSTER_BASE_URL    HTTPS base URL for device refresh (secrets). Unset or
 #                      empty leaves the current setting alone.
 #   DD_API_KEY         telemetry key (secrets). Unset keeps existing telemetry.
@@ -209,7 +210,9 @@ base() {
       || die "the resolver profile did not read back"
     echo "  nextdns.main.config set (applies when the service restarts; not restarted here)"
   else
-    echo "  NEXTDNS_PROFILE is not set: the resolver stays on the package default."
+    # Not a fallback: with no profile the resolver client forwards, but no query
+    # lands in any profile and no client is named, and nothing says so.
+    die "NEXTDNS_PROFILE is required. The resolver would stay on the package default and report no clients. Packages are already installed; the resolver and the tailnet are not changed."
   fi
 
   say "tailnet"
