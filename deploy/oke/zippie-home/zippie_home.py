@@ -906,6 +906,92 @@ def _default_match(name: str) -> dict[str, Any]:
     return mapping.get(name, {"type": "any"})
 
 
+# The bond is an internet exit. Everything else it could reach from here (this
+# host, the home network, the tailnet, the cluster) is refused.
+_PRIVATE_CHAIN = "ZIPPIE-PRIVATE"
+_PRIVATE_HOOK = ["PREROUTING", "-i", "pb-home0", "-j", _PRIVATE_CHAIN]
+_TAILNET_DIRECT_PORT = 41641
+_NOT_INTERNET = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",  # leak-guard-allow: a standard range, no real address
+    "100.64.0.0/10",  # leak-guard-allow: a standard range, no real address
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",  # leak-guard-allow: a standard range, no real address
+    "192.168.0.0/16",  # leak-guard-allow: a standard range, no real address
+    "224.0.0.0/3",
+)
+
+
+def _private_rules(server_address: str) -> dict[str, str]:
+    """iptables-restore input per tool.
+
+    mangle PREROUTING and not filter: it runs before any DNAT, so one chain
+    covers this host, forwarded traffic and cluster service addresses, and no
+    ACCEPT that another tool puts first in filter INPUT or FORWARD skips it.
+    """
+    server = server_address.split("/")[0]
+    v4 = [
+        "-m conntrack --ctstate ESTABLISHED --ctdir REPLY -j RETURN",
+        # The travel router proves each path by pinging the server's bond address.
+        f"-d {server}/32 -p icmp --icmp-type echo-request -j RETURN",
+        # The tailnet client's direct path: encrypted, and it admits only its own
+        # peers. Without it those devices fall back to a slower relay.
+        f"-p udp --dport {_TAILNET_DIRECT_PORT} -j RETURN",
+        "-m addrtype --dst-type LOCAL -j DROP",
+        *(f"-d {net} -j DROP" for net in _NOT_INTERNET),
+    ]
+    # The bond carries no IPv6.
+    chains = {"iptables": v4, "ip6tables": ["-j DROP"]}
+    return {
+        tool: f"*mangle\n:{_PRIVATE_CHAIN} - [0:0]\n"
+        + "".join(f"-A {_PRIVATE_CHAIN} {rule}\n" for rule in rules)
+        + "COMMIT\n"
+        for tool, rules in chains.items()
+    }
+
+
+def _packet_filters() -> list[str]:
+    ipv6 = Path("/proc/net/if_inet6").exists()
+    return ["iptables", "ip6tables"] if ipv6 else ["iptables"]
+
+
+def _refuse_private(server_address: str) -> None:
+    """Install the chain, or keep pb-home0 down and exit.
+
+    Runs on every `up`, before the interface exists, and also when it is already
+    up. The restore swaps the whole chain in one step.
+    """
+    rules = _private_rules(server_address)
+    for tool in _packet_filters():
+        done = run(
+            [f"{tool}-restore", "--noflush"], check=False, input_text=rules[tool]
+        )
+        if done.returncode == 0:
+            done = run([tool, "-t", "mangle", "-C", *_PRIVATE_HOOK], check=False)
+            if done.returncode != 0:
+                done = run([tool, "-t", "mangle", "-I", *_PRIVATE_HOOK], check=False)
+        if done.returncode != 0:
+            # An interface left up by an earlier pod must not stay up unguarded.
+            run(["wg-quick", "down", str(wg_dir() / "pb-home0.conf")], check=False)
+            sys.exit(f"private networks: {tool} failed, pb-home0 is kept down")
+    print("private networks: refused from the bond")
+
+
+def _drop_private_chain() -> None:
+    """Take the chain away again, so going back to an older script leaves nothing.
+
+    Only once pb-home0 is gone: while it is up, the chain stays.
+    """
+    if _iface_up():
+        print("pb-home0 is still up, keeping its private refusal", file=sys.stderr)
+        return
+    for tool in _packet_filters():
+        run([tool, "-t", "mangle", "-D", *_PRIVATE_HOOK], check=False)
+        run([tool, "-t", "mangle", "-F", _PRIVATE_CHAIN], check=False)
+        run([tool, "-t", "mangle", "-X", _PRIVATE_CHAIN], check=False)
+
+
 def cmd_up(_args: argparse.Namespace) -> int:
     ensure_root()
     meta_path, meta = _load_meta()
@@ -982,6 +1068,7 @@ def cmd_up(_args: argparse.Namespace) -> int:
     _sync_transport_env(state_dir(), transport_port=tport_int, wg_server_port=ports[0])
     print(f"redirects: {mapping}")
     run(["bash", str(redirect)], check=False)
+    _refuse_private(meta["server_address"])
     if already_up:
         print("pb-home0 already up")
     else:
@@ -996,6 +1083,7 @@ def cmd_down(_: argparse.Namespace) -> int:
     ensure_root()
     conf = wg_dir() / "pb-home0.conf"
     run(["wg-quick", "down", str(conf)], check=False)
+    _drop_private_chain()
     print("pb-home0 down")
     return 0
 
