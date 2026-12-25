@@ -1,0 +1,403 @@
+"""The route gate judges by the large ping's own answer (#704).
+
+The old gate summed delivered payloads and bytes, so on 2026-08-02 the check
+missed exactly the fault it was built to catch: small packets passed for
+hours while every full-size one died, and 150 bytes a second of small client
+traffic kept the failing tunnel's default route in place. The delivered
+volume a client can fake is not evidence; the large ping's ANSWER is, because
+an answer is one full-size frame round-tripped through leg, home transport
+and reorder, and nothing small can produce one.
+
+These tests drive the REAL prover loop over a scripted ping (a bounded
+stand-in for the stop Event a prover is bound to runs the loop inline, one
+round per script entry) and pin the verdicts the ticket asks for: the route
+waits for an answered large ping, one lost ping on a lossy link costs
+nothing, and no volume of small client traffic can hide a bulk failure. The
+route is earned only by an answer, so a stream no large ping ever answered
+holds no route at ANY miss streak and however much it delivers, an answered
+stream holds the route through one and two misses and loses it at three, and
+a stream that starts after stop_transport begins from zero and re-earns the
+route only with its own first answered large ping. One prover proves one
+stream: the prover of a stream that stops ends with it, so a restart leaves
+ONE prover whose miss count moves once per round, and a verdict the old
+stream's prover lands late - answer or miss - counts for nothing.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import zippie.net as netmod
+from zippie.agent import PACKET_IFACE, BondAgent
+from zippie.config import parse_config
+from zippie.models import PathState
+
+
+def _cfg(tmp_path: Path):
+    paths = [{"name": f"leg{i}", "interface": f"eth{i}", "mtu": 1420} for i in range(2)]
+    return parse_config(
+        {
+            "agent": {
+                "private_key": "cGtleQ==",
+                "state_dir": str(tmp_path / "state"),
+                "run_dir": str(tmp_path / "run"),
+            },
+            "home": {
+                "endpoint": "home.example:51900",
+                "server_public_key": "c2VydmVy",
+                "address_cidr": "192.0.2.10/24",
+                "ports": [51900, 51901],
+            },
+            "policy": {"datapath": "packet", "transport_port": 51830, "mode": "aggregate"},
+            "paths": paths,
+        }
+    )
+
+
+def _agent(tmp_path):
+    a = BondAgent(_cfg(tmp_path))
+    a.prepare_dirs()
+    for p in a.paths:
+        p.interface = p.config.match.interface
+        p.state = PathState.UP
+        p.effective_weight = 100
+    return a
+
+
+class _CarryingT:
+    """A transport whose reassembler hands up what the round carried.
+
+    Ping replies and client packets both arrive as reassembler deliveries in
+    the real datapath, so a test reflects them with the same helper. This is
+    the surface the OLD count gate judged; the gate reads none of it now, and
+    keeping it faithful is what makes a revert to volume judgment fail these
+    tests at the right assertion instead of passing vacuously.
+    """
+
+    def __init__(self):
+        from zippie.datapath import Reassembler
+
+        self.reassembler = Reassembler(reorder_deadline_ms=10)
+
+    def carry(self, payloads: int, bytes_: int) -> None:
+        self.reassembler.stats.delivered += payloads
+        self.reassembler.stats.delivered_bytes += bytes_
+
+    def close(self):
+        pass
+
+
+class _ScriptedPing:
+    """Answers the prover's two questions from a script.
+
+    size=None is the small ping and always answers. size=PACKET_PROVE_
+    BULK_PAYLOAD is the large one, answered or not per script entry:
+    net.ping_rtt_ms returns (avg_rtt_ms, loss_pct), and a None rtt is the
+    unanswered case the gate now judges by.
+    """
+
+    def __init__(self, bulk_answers):
+        self.bulk_answers = list(bulk_answers)
+
+    def __call__(self, host, *, interface=None, count=3, timeout_s=2, size=None):
+        if size is None:
+            return 40.0, 0.0
+        answered = self.bulk_answers.pop(0)
+        return (40.0, 0.0) if answered else (None, 100.0)
+
+
+class _StopAfter:
+    """A stand-in for the stop Event a prover is bound to (see
+    BondAgent._new_prover_binding): wait() allows `rounds` rounds and then
+    ends the loop, so the real loop body runs inline."""
+
+    def __init__(self, rounds):
+        self._rounds = rounds
+
+    def wait(self, timeout):
+        self._rounds -= 1
+        return self._rounds < 0
+
+
+def _run_prover_rounds(a, monkeypatch, ping, rounds, stop=None, stream=None):
+    """Run the real prover loop inline for `rounds` rounds.
+
+    With no `stop` and no `stream` this drives the prover of the stream now
+    live, its bounded stop and its own stream token. An explicit pair drives
+    another prover's round: the OLD stream's prover after a restart, for the
+    verdict a round it already had in flight lands late.
+    """
+    real_exists = Path.exists
+
+    def fake_exists(self):  # type: ignore[no-untyped-def]
+        if str(self) == f"/sys/class/net/{PACKET_IFACE}":
+            return True
+        return real_exists(self)
+
+    monkeypatch.setattr(netmod, "ping_rtt_ms", ping)
+    monkeypatch.setattr(Path, "exists", fake_exists)
+    a._packet_prover(
+        _StopAfter(rounds) if stop is None else stop,
+        a._prover_stream if stream is None else stream,
+    )
+
+
+def test_the_route_waits_for_an_answered_bulk_ping(tmp_path, monkeypatch):
+    """The route is earned only after a large ping was answered. Six rounds of
+    small pings answering, keepalive-sized delivery piling up on the
+    reassembler, the large ping never answered: presence and volume, and
+    neither earns. The first answered large ping does."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+    ping = _ScriptedPing([False] * 6)
+
+    _run_prover_rounds(a, monkeypatch, ping, rounds=6)
+    for _ in range(6):
+        t.carry(2, 100)  # the round's small reply plus a keepalive, delivered
+        a._packet_datapath_delivering()
+    assert a._packet_datapath_delivering() is False, (
+        "the route was earned without one answered large ping"
+    )
+    assert a._nexthops() == []
+
+    ping.bulk_answers = [True]
+    _run_prover_rounds(a, monkeypatch, ping, rounds=1)
+    assert a._packet_datapath_delivering() is True
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+
+def test_small_client_traffic_does_not_hide_a_bulk_failure(tmp_path, monkeypatch):
+    """The 2026-08-02 incident, run through the real gate. The route is earned
+    by answered large pings; then every full-size frame dies while small
+    client packets keep arriving - 150 bytes a second of them, past both of
+    the old count gate's floors, which is what kept the failing route in
+    place for hours. Three large pings unanswered in a row withdraw it now,
+    whatever the counters say."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    # Earned the way a healthy tunnel earns: five rounds, every ping
+    # answered, each round's two replies delivered (84 B small, 1212 B bulk -
+    # the old gate's own bulk bar, met honestly).
+    for _ in range(5):
+        ping = _ScriptedPing([True])
+        _run_prover_rounds(a, monkeypatch, ping, rounds=1)
+        t.carry(2, 84 + 1212)
+        a._packet_datapath_delivering()
+    assert a._packet_datapath_delivering() is True
+
+    # Bulk dies; small client traffic keeps delivering past both old floors.
+    # The literal 3 is deliberate: it is the ticket's own "three in a row"
+    # (PACKET_PROVE_BULK_MISS_STREAK), pinned here rather than imported so
+    # this file runs on the old gate too and fails at the assertion below
+    # instead of at collection.
+    for _ in range(3):
+        t.carry(15, 750)  # one 5 s round of 150 B/s small client packets
+        ping = _ScriptedPing([False])
+        _run_prover_rounds(a, monkeypatch, ping, rounds=1)
+        a._packet_datapath_delivering()
+
+    assert a._packet_datapath_delivering() is False, (
+        "small client traffic kept a bulk failure hidden"
+    )
+    assert a._nexthops() == [], "the route survived the death of every full-size frame"
+
+
+def test_one_lost_bulk_ping_does_not_withdraw_the_route(tmp_path, monkeypatch):
+    """One lost large ping on a lossy link is evidence of loss, not of a bulk
+    path that died: the withdraw needs three in a row, so the route stays put
+    through the miss and the answer that follows it."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    ping = _ScriptedPing([True])
+    _run_prover_rounds(a, monkeypatch, ping, rounds=1)
+    assert a._packet_datapath_delivering() is True
+
+    ping = _ScriptedPing([False, True])
+    _run_prover_rounds(a, monkeypatch, ping, rounds=2)
+    assert a._packet_datapath_delivering() is True
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+
+def test_a_stream_that_was_never_answered_never_earns_the_route(tmp_path, monkeypatch):
+    """No answer, no route - at ANY miss streak, and whatever the small
+    client traffic piles up. A miss streak is not proof: it records that
+    the large ping asked and nobody answered, which is the opposite, and
+    delivered volume was never proof either. So a stream no large ping has
+    been answered on holds no route before the first verdict, after one
+    miss and after two, however much small traffic delivers in between."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    # Streak 0: no verdict on the stream at all, while 150 bytes a second
+    # of small client traffic delivers past both floors the old count gate
+    # read - 30 payloads and 4500 bytes inside its own 30 s window.
+    t.carry(15, 2_250)  # 15 s at the incident's 150 B/s
+    a._packet_datapath_delivering()  # the old count gate's baseline read
+    t.carry(15, 2_250)
+    t.carry(15, 2_250)
+    assert a._packet_datapath_delivering() is False, (
+        "delivered volume alone earned the route with no large ping answered"
+    )
+    assert a._nexthops() == []
+
+    # The large ping asks and nobody answers, the small client traffic
+    # still arriving at the incident's 150 B/s: one miss, then a second.
+    for _ in range(2):
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1)
+        t.carry(15, 2_250)
+        assert a._packet_datapath_delivering() is False, (
+            "a stream no large ping was ever answered on kept the route on its miss streak"
+        )
+    assert a._nexthops() == []
+
+
+def test_misses_one_and_two_after_an_answer_keep_the_route(tmp_path, monkeypatch):
+    """An answered large ping is the stream's proof of bulk, and one lost
+    ping does not spend it (the ticket's lossy-link box): the withdraw
+    needs three in a row, so a first miss and then a second leave the
+    route in place."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
+    assert a._packet_datapath_delivering() is True
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1)
+    assert a._packet_datapath_delivering() is True, "one unanswered large ping withdrew the route"
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1)
+    assert a._packet_datapath_delivering() is True, "two unanswered large pings withdrew the route"
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+
+def test_three_misses_after_an_answer_withdraw_the_route(tmp_path, monkeypatch):
+    """Three unanswered large pings in a row spend the proof and the route
+    goes with it - the same 15 s a failing tunnel took to lose the route
+    under the old count gate. With small client traffic still arriving
+    across the three misses, that withdrawal is the 2026-08-02 box above
+    (test_small_client_traffic_does_not_hide_a_bulk_failure)."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
+    assert a._packet_datapath_delivering() is True
+
+    for _ in range(3):
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1)
+    assert a._packet_datapath_delivering() is False, (
+        "three unanswered large pings in a row kept the route"
+    )
+    assert a._nexthops() == []
+
+
+def test_a_new_stream_starts_from_zero(tmp_path, monkeypatch):
+    """stop_transport ends a stream and its proof ends with it: the next
+    stream earns nothing from the last one's answered large ping, however
+    much small traffic it delivers, until one of its own large pings is
+    answered."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
+    assert a._packet_datapath_delivering() is True
+
+    a.stop_transport()
+    t2 = _CarryingT()
+    a._transport = t2
+    t2.carry(15, 2_250)
+    a._packet_datapath_delivering()  # the old count gate's baseline read
+    t2.carry(15, 2_250)
+    t2.carry(15, 2_250)
+    assert a._packet_datapath_delivering() is False, (
+        "the old stream's answered ping vouched for a new one"
+    )
+    assert a._nexthops() == []
+
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1)
+    assert a._packet_datapath_delivering() is True
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+
+def test_one_prover_per_stream_and_an_old_verdict_counts_for_nothing(tmp_path, monkeypatch):
+    """The prover thread used to end only at agent shutdown, and
+    start_transport started another, so one restart left TWO provers writing
+    the same miss count - three misses reached in half the time - and a late
+    answer for the OLD stream marked the NEW one. One prover proves one
+    stream now: stop_transport ends the old prover, and a verdict it still
+    lands, the round it had in flight, counts for nothing, answer or miss."""
+    a = _agent(tmp_path)
+    t = _CarryingT()
+    a._transport = t
+
+    # Stream 1, with the binding start_transport makes for its prover: its
+    # own stop Event and its own stream token.
+    stop1, stream1 = a._new_prover_binding()
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream1)
+    assert a._packet_datapath_delivering() is True
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+    # The restart: stop_transport ends the stream, the next one begins, and
+    # start_transport binds its prover to a fresh pair.
+    a.stop_transport()
+    t2 = _CarryingT()
+    a._transport = t2
+    stop2, stream2 = a._new_prover_binding()
+    assert stream2 != stream1
+    assert stop1.is_set(), "stop_transport did not end the old prover"
+    assert not stop2.is_set(), "the new stream's prover was ended at birth"
+
+    # THE OLD PROVER IS ENDED. Driven again with the Event stop_transport
+    # set, it asks nothing at all.
+    asked = []
+
+    def counting_ping(host, *, interface=None, count=3, timeout_s=2, size=None):
+        asked.append(size)
+        return 40.0, 0.0
+
+    monkeypatch.setattr(netmod, "ping_rtt_ms", counting_ping)
+    a._packet_prover(stop1, stream1)
+    assert asked == [], "the ended prover asked again after its stream stopped"
+
+    # A LATE ANSWER FOR THE OLD STREAM COUNTS FOR NOTHING. The round the old
+    # prover had in flight when the stream ended - its large ping already
+    # out - lands its answer now, after the new stream began. On the head
+    # before this fix that answer marked the new stream and handed it the
+    # route without one answered large ping of its own.
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream1)
+    assert a._bulk_ping_answered is False, "a late answer for the old stream marked the new one"
+    assert a._packet_datapath_delivering() is False, (
+        "a late answer for the old stream earned the new one the route"
+    )
+    assert a._nexthops() == []
+
+    # The new stream earns its route only with its own answered large ping.
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream2)
+    assert a._packet_datapath_delivering() is True
+    assert a._nexthops() == [(PACKET_IFACE, 1)]
+
+    # THE MISS COUNT IS ONE PROVER'S. Each round of the new stream's prover
+    # moves it by exactly one, and the old stream's late verdicts, answer or
+    # miss, move it not at all. Two provers used to write it together, so
+    # three misses were reached in half the time.
+    for i in (1, 2):
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1, stream=stream2)
+        assert a._bulk_ping_miss_streak == i
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream1)
+        assert a._bulk_ping_miss_streak == i, "a late old answer reset the new stream's miss count"
+        _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1, stream=stream1)
+        assert a._bulk_ping_miss_streak == i, "a late old miss moved the new stream's count"
+        assert a._packet_datapath_delivering() is True
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1, stream=stream2)
+    assert a._bulk_ping_miss_streak == 3
+    assert a._packet_datapath_delivering() is False, (
+        "three misses of one prover did not withdraw the route"
+    )
+    assert a._nexthops() == []
