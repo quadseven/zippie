@@ -326,6 +326,76 @@ def test_all_legs_evicted_still_uses_the_fallback(tmp_path, clock):
     assert carrying, "every leg evicted must not turn a degraded bond into no bond"
 
 
+def _black_out(a, clock) -> None:
+    """Every answered leg silent past the window: a long tunnel, a parked car."""
+    dead, steady = a.paths[0], a.paths[1]
+    for _ in range(WINDOW_PASSES + 2):
+        _dead_reading(dead)
+        _dead_reading(steady)
+        a._gate_flapped_paths()
+        clock()
+    assert dead.evicted and steady.evicted, "setup: both legs should be evicted"
+
+
+@pytest.mark.parametrize("returning", [1, 2], ids=["one-leg", "both-legs"])
+def test_a_leg_back_through_the_fallback_is_no_longer_evicted(tmp_path, clock, returning):
+    a = _agent(tmp_path)
+    _steady(a)
+    _black_out(a, clock)
+    back = a.paths[:returning]
+
+    for _ in range(40):
+        for leg in back:
+            _answering_reading(leg)
+        for leg in a.paths[returning:2]:
+            _dead_reading(leg)
+        a._gate_flapped_paths()
+        clock()
+
+    assert [leg.evicted for leg in back] == [False] * returning
+    # An evicted leg is never chosen, even alone, so a primary proves the flag
+    # no longer holds the leg out of the choice.
+    assert policy.select_primary(list(back), BondMode.PREFER) is not None
+
+
+def _carried_with_short_silences(a, clock) -> list[bool]:
+    """The first leg answers for 3.5 s, misses one pass, and repeats, beside a good one."""
+    leg, other = a.paths[0], a.paths[1]
+    leg.has_ever_answered = True
+    carried = []
+    for i in range(400):
+        _answering_reading(leg)
+        if i % 8 == 7:
+            leg.state, leg.effective_weight = PathState.DOWN, 0
+            leg.rtt_ms, leg.loss_pct = None, 25.0
+        _answering_reading(other)
+        a._gate_flapped_paths()
+        carried.append(leg.effective_weight > 0)
+        clock()
+    return carried
+
+
+def test_a_blackout_leaves_the_tolerance_for_short_silences(tmp_path, clock):
+    """The expected pattern is the same leg's with no blackout before it."""
+
+    def run(state_dir, *, blackout: bool) -> list[bool]:
+        a = _agent(state_dir)
+        _steady(a)
+        if blackout:
+            _black_out(a, clock)
+        for _ in range(40):
+            _answering_reading(a.paths[0])
+            _answering_reading(a.paths[1])
+            a._gate_flapped_paths()
+            clock()
+        return _carried_with_short_silences(a, clock)
+
+    control = run(tmp_path / "control", blackout=False)
+    # A silence costs one point of the join streak, so a proven leg is soon back.
+    assert sum(control) > len(control) // 3, "setup: the leg should carry between silences"
+    assert run(tmp_path / "blackout", blackout=True) == control
+
+
 def test_the_fallback_prefers_a_leg_that_is_not_evicted(tmp_path, clock):
     a = _agent(tmp_path)
     dead = a.paths[0]

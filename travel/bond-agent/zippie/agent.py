@@ -2483,6 +2483,10 @@ class BondAgent:
                 # future hold from a hold that ended (#61).
                 p.held_out_message_active = False
                 self._end_hold(p)
+                # THE ALL-LEGS FALLBACK ENDS HERE TOO. It releases an evicted
+                # leg by taking it out of _flapped, so neither branch above
+                # would ever clear the flag.
+                self._readmit_evicted(p, "all-legs fallback")
                 # A LEG THAT IS NOT BEING JUDGED HOLDS NO EVIDENCE, for the
                 # same reason the re-admission branch spends it: a healthy leg
                 # that quietly banks a point a pass would arrive at its next
