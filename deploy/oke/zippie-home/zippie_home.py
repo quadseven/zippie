@@ -957,7 +957,7 @@ def _packet_filters() -> list[str]:
 
 
 def _refuse_private(server_address: str) -> None:
-    """Install the chain, or keep pb-home0 down and exit.
+    """Install the IPv4 chain, or keep pb-home0 down and exit.
 
     Runs on every `up`, before the interface exists, and also when it is already
     up. The restore swaps the whole chain in one step.
@@ -971,7 +971,13 @@ def _refuse_private(server_address: str) -> None:
             done = run([tool, "-t", "mangle", "-C", *_PRIVATE_HOOK], check=False)
             if done.returncode != 0:
                 done = run([tool, "-t", "mangle", "-I", *_PRIVATE_HOOK], check=False)
-        if done.returncode != 0:
+        if done.returncode != 0 and tool == "ip6tables":
+            # Every peer is listed with one IPv4 address, so no IPv6 can arrive
+            # from the bond. Losing this second lock must not cost the bond.
+            print(
+                "private networks: no IPv6 refusal, ip6tables failed", file=sys.stderr
+            )
+        elif done.returncode != 0:
             # An interface left up by an earlier pod must not stay up unguarded.
             run(["wg-quick", "down", str(wg_dir() / "pb-home0.conf")], check=False)
             sys.exit(f"private networks: {tool} failed, pb-home0 is kept down")

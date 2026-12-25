@@ -101,45 +101,42 @@ def _chain(calls) -> list[list[str]]:
     return [ln.split()[2:] for ln in texts[0].splitlines() if ln.startswith("-A ")]
 
 
-def _verdict(
-    rules,
-    src,
-    dst,
-    *,
-    local=False,
-    proto="tcp",
-    port=443,
-    icmp="echo-request",
-    established=False,
-    reply=False,
-) -> str:
-    """Walk the chain for one packet. An option it does not know is an error."""
+def _in(address: str, net: str) -> bool:
+    return ipaddress.ip_address(address) in ipaddress.ip_network(net)
+
+
+# One predicate per iptables option the chain uses, given the option's value.
+_MATCH = {
+    "-s": lambda pkt, value: _in(pkt.src, value),
+    "-d": lambda pkt, value: _in(pkt.dst, value),
+    "--ctstate": lambda pkt, value: pkt.established and value == "ESTABLISHED",
+    "--ctdir": lambda pkt, value: pkt.reply and value == "REPLY",
+    "-p": lambda pkt, value: pkt.proto == value,
+    "--icmp-type": lambda pkt, value: pkt.icmp == value,
+    "--dport": lambda pkt, value: str(pkt.port) == value,
+    "--dst-type": lambda pkt, value: pkt.local and value == "LOCAL",
+}
+_PACKET = {
+    "local": False,
+    "proto": "tcp",
+    "port": 443,
+    "icmp": "echo-request",
+    "established": False,
+    "reply": False,
+}
+
+
+def _verdict(rules, src, dst, **fields) -> str:
+    """Walk the chain for one packet. An option it does not know is a KeyError."""
+    assert fields.keys() <= _PACKET.keys()
+    pkt = SimpleNamespace(src=src, dst=dst, **{**_PACKET, **fields})
     for rule in rules:
         assert len(rule) % 2 == 0, rule
-        opts = dict(zip(rule[::2], rule[1::2]))
+        # strict= needs Python 3.10, the router's is 3.9; the line above stands in.
+        opts = dict(zip(rule[::2], rule[1::2]))  # noqa: B905
         target = opts.pop("-j")
         opts.pop("-m", None)
-        hit = True
-        for key, value in opts.items():
-            if key == "-s":
-                hit &= ipaddress.ip_address(src) in ipaddress.ip_network(value)
-            elif key == "-d":
-                hit &= ipaddress.ip_address(dst) in ipaddress.ip_network(value)
-            elif key == "--ctstate":
-                hit &= established and value == "ESTABLISHED"
-            elif key == "--ctdir":
-                hit &= reply and value == "REPLY"
-            elif key == "-p":
-                hit &= proto == value
-            elif key == "--icmp-type":
-                hit &= icmp == value
-            elif key == "--dport":
-                hit &= str(port) == value
-            elif key == "--dst-type":
-                hit &= local
-            else:
-                raise AssertionError(f"unknown option {key}")
-        if hit:
+        if all(_MATCH[key](pkt, value) for key, value in opts.items()):
             return target
     return "RETURN"
 
@@ -191,6 +188,13 @@ def test_the_interface_is_kept_down_when_the_chain_cannot_be_installed(up, tool)
         up(fail=tool)
     quick = [args[1] for args, _ in up.calls if args[0] == "wg-quick"]
     assert quick == ["down"]
+
+
+def test_a_host_without_ip6tables_keeps_its_bond(up, capsys):
+    # No peer may send IPv6, so this opens nothing and must not cost the bond.
+    calls = up(fail="ip6tables-restore")
+    assert ["wg-quick", "up"] in [args[:2] for args, _ in calls]
+    assert "no IPv6 refusal" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("still_up", [False, True])
@@ -267,103 +271,129 @@ def _can_run_kernel() -> bool:
     return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
 
 
-@pytest.fixture()
-def kernel():
-    """travel --pb-home0-- home --lan0-- far, each its own namespace."""
-    if not _can_run_kernel():
-        if os.environ.get("GITHUB_ACTIONS") and sys.platform.startswith("linux"):
-            pytest.fail("the hosted runner must run the real-kernel test")
-        pytest.skip("needs passwordless sudo and docker")
-    tag = f"zp{os.getpid()}"
-    travel, home, far = f"{tag}t", f"{tag}h", f"{tag}f"
-    servers: list[subprocess.Popen] = []
+class _Lab:
+    """travel --pb-home0-- home --lan0-- far. Home is a container, the others
+    are network namespaces."""
 
-    def sudo(*args: str) -> str:
+    def __init__(self) -> None:
+        tag = f"zp{os.getpid()}"
+        self.travel, self.home, self.far = f"{tag}t", f"{tag}h", f"{tag}f"
+        self.servers: list[subprocess.Popen] = []
+
+    def sudo(self, *args: str) -> str:
         done = subprocess.run(["sudo", "-n", *args], capture_output=True, text=True)
         assert done.returncode == 0, (args[:8], done.stderr)
         return done.stdout
 
-    def ns(name: str, *args: str) -> str:
-        return sudo("ip", "netns", "exec", name, *args)
+    def ns(self, name: str, *args: str) -> str:
+        return self.sudo("ip", "netns", "exec", name, *args)
 
-    def ip(name: str, line: str) -> None:
-        sudo("ip", "-n", name, *line.split())
+    def ip(self, name: str, *lines: str) -> None:
+        for line in lines:
+            self.sudo("ip", "-n", name, *line.split())
 
-    try:
-        for name in (travel, far):
-            sudo("ip", "netns", "add", name)
-            ip(name, "link set lo up")
+    def start_home(self) -> None:
         caps = re.findall(r"\w+", _deployed(r"^\s+add: \[(.*NET_ADMIN.*)\]$"))
-        sudo(
-            *("docker", "run", "-d", "--name", home, "--cap-drop", "ALL"),
+        self.sudo(
+            *("docker", "run", "-d", "--name", self.home, "--cap-drop", "ALL"),
             *(arg for cap in caps for arg in ("--cap-add", cap)),
             *("-v", f"{HOME_SCRIPT}:/zippie_home.py:ro"),
             *(_deployed(r"^\s+image: (alpine:\S+)$"), "sleep", "600"),
         )
         install = _deployed(r"^\s+(apk add .*) >/dev/null$")
-        sudo("docker", "exec", home, *install.split())
-        pid = sudo("docker", "inspect", "-f", "{{.State.Pid}}", home).strip()
-        sudo("ip", "netns", "attach", home, pid)
-        for scope in ("all", "default"):
-            ns(home, "sysctl", "-qw", f"net.ipv6.conf.{scope}.disable_ipv6=0")
-        ip(home, f"link add pb-home0 type veth peer name bond0 netns {travel}")
-        ip(home, f"link add lan0 type veth peer name lan0 netns {far}")
-        ip(home, f"addr add {SERVER}/24 dev pb-home0")
-        ip(home, "addr add fd00:66::1/64 dev pb-home0 nodad")
-        ip(home, f"addr add {CGNAT}/32 dev lo")
-        ip(home, "addr add 198.51.100.1/24 dev lan0")
-        ip(home, f"addr add {ipaddress.ip_address(LAN_HOST) + 1}/24 dev lan0")
-        ip(travel, f"addr add {ROUTER}/24 dev bond0")
-        ip(travel, "addr add fd00:66::2/64 dev bond0 nodad")
-        ip(far, f"addr add {INTERNET}/24 dev lan0")
-        ip(far, f"addr add {LAN_HOST}/24 dev lan0")
-        for name, dev in ((home, "pb-home0"), (home, "lan0"), (travel, "bond0"), (far, "lan0")):
-            ip(name, f"link set {dev} up")
-        ip(travel, f"route add default via {SERVER}")
-        ip(far, f"route add {BOND} via 198.51.100.1")
-        ns(home, "sysctl", "-qw", "net.ipv4.ip_forward=1")
-        for name in (home, far):
-            for code, ports in ((_LISTEN, 3), (_UDP_ECHO, 2)):
-                cmd = ["sudo", "-n", "ip", "netns", "exec", name, sys.executable, "-c", code]
-                server = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
-                servers.append(server)
-                assert server.stdout is not None
-                ready = [server.stdout.readline().strip() for _ in range(ports)]
-                assert ready == ["ready"] * ports
+        self.sudo("docker", "exec", self.home, *install.split())
+        pid = self.sudo("docker", "inspect", "-f", "{{.State.Pid}}", self.home).strip()
+        self.sudo("ip", "netns", "attach", self.home, pid)
 
-        def guard() -> None:
-            sudo("docker", "exec", home, "python3", "-c", _IN_NS, "/zippie_home.py")
-
-        def dial(*tries: tuple[str, str, int]) -> list[bool]:
-            return json.loads(ns(travel, sys.executable, "-c", _DIAL, json.dumps(tries)))
-
-        def ask(*tries: tuple[str, int]) -> list[bool]:
-            return json.loads(ns(travel, sys.executable, "-c", _UDP_ASK, json.dumps(tries)))
-
-        yield SimpleNamespace(
-            guard=guard,
-            dial=dial,
-            ask=ask,
-            ping=lambda dst: ns(travel, "ping", "-c1", "-W2", dst),
-            nat=lambda line: ns(home, "iptables", "-t", "nat", *line.split()),
+    def wire(self) -> None:
+        for name in (self.travel, self.far):
+            self.sudo("ip", "netns", "add", name)
+            self.ip(name, "link set lo up")
+        self.start_home()
+        for key in ("ipv6.conf.all.disable_ipv6=0", "ipv6.conf.default.disable_ipv6=0"):
+            self.ns(self.home, "sysctl", "-qw", f"net.{key}")
+        self.ns(self.home, "sysctl", "-qw", "net.ipv4.ip_forward=1")
+        self.ip(
+            self.home,
+            f"link add pb-home0 type veth peer name bond0 netns {self.travel}",
+            f"link add lan0 type veth peer name lan0 netns {self.far}",
+            f"addr add {SERVER}/24 dev pb-home0",
+            "addr add fd00:66::1/64 dev pb-home0 nodad",
+            f"addr add {CGNAT}/32 dev lo",
+            "addr add 198.51.100.1/24 dev lan0",
+            f"addr add {ipaddress.ip_address(LAN_HOST) + 1}/24 dev lan0",
+            "link set pb-home0 up",
+            "link set lan0 up",
         )
-    finally:
-        subprocess.run(["sudo", "-n", "docker", "rm", "-f", home], capture_output=True)
-        for name in (travel, home, far):
-            pids = subprocess.run(
-                ["sudo", "-n", "ip", "netns", "pids", name], capture_output=True, text=True
-            ).stdout.split()
+        self.ip(
+            self.travel,
+            f"addr add {ROUTER}/24 dev bond0",
+            "addr add fd00:66::2/64 dev bond0 nodad",
+            "link set bond0 up",
+            f"route add default via {SERVER}",
+        )
+        self.ip(
+            self.far,
+            f"addr add {INTERNET}/24 dev lan0",
+            f"addr add {LAN_HOST}/24 dev lan0",
+            "link set lan0 up",
+            # src: an unbound UDP socket answers from the route's own source address.
+            f"route add {BOND} via 198.51.100.1 src {LAN_HOST}",
+        )
+
+    def serve(self, name: str, code: str, ports: int) -> None:
+        cmd = ["sudo", "-n", "ip", "netns", "exec", name, sys.executable, "-c", code]
+        server = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+        self.servers.append(server)
+        assert server.stdout is not None
+        ready = [server.stdout.readline().strip() for _ in range(ports)]
+        assert ready == ["ready"] * ports
+
+    def guard(self) -> None:
+        self.sudo("docker", "exec", self.home, "python3", "-c", _IN_NS, "/zippie_home.py")
+
+    def dial(self, *tries: tuple[str, str, int]) -> list[bool]:
+        return json.loads(self.ns(self.travel, sys.executable, "-c", _DIAL, json.dumps(tries)))
+
+    def ask(self, *tries: tuple[str, int]) -> list[bool]:
+        return json.loads(self.ns(self.travel, sys.executable, "-c", _UDP_ASK, json.dumps(tries)))
+
+    def close(self) -> None:
+        def quiet(*args: str) -> str:
+            return subprocess.run(["sudo", "-n", *args], capture_output=True, text=True).stdout
+
+        for name in (self.travel, self.home, self.far):
+            pids = quiet("ip", "netns", "pids", name).split()
             if pids:
-                subprocess.run(["sudo", "-n", "kill", *pids], capture_output=True)
-            subprocess.run(["sudo", "-n", "ip", "netns", "del", name], capture_output=True)
-        for server in servers:
+                quiet("kill", *pids)
+            quiet("ip", "netns", "del", name)
+        quiet("docker", "rm", "-f", self.home)
+        for server in self.servers:
             server.wait(timeout=10)
+
+
+@pytest.fixture()
+def kernel():
+    if not _can_run_kernel():
+        if os.environ.get("GITHUB_ACTIONS") and sys.platform.startswith("linux"):
+            pytest.fail("the hosted runner must run the real-kernel test")
+        pytest.skip("needs passwordless sudo and docker")
+    lab = _Lab()
+    try:
+        lab.wire()
+        for name in (lab.home, lab.far):
+            lab.serve(name, _LISTEN, 3)
+            lab.serve(name, _UDP_ECHO, 2)
+        yield lab
+    finally:
+        lab.close()
 
 
 def test_the_deployed_image_refuses_every_way_in_and_keeps_the_internet(kernel):
     # An address no host holds, as a cluster service has.
     service = str(ipaddress.ip_network(RANGES[1])[-2])
-    kernel.nat(f"-A PREROUTING -d {service} -p tcp --dport 443 -j DNAT --to 198.51.100.10:443")
+    dnat = f"-A PREROUTING -d {service} -p tcp --dport 443 -j DNAT --to 198.51.100.10:443"
+    kernel.ns(kernel.home, "iptables", "-t", "nat", *dnat.split())
     private = [
         (ROUTER, SERVER, 443),
         (ROUTER, SERVER, 8790),
@@ -384,4 +414,4 @@ def test_the_deployed_image_refuses_every_way_in_and_keeps_the_internet(kernel):
     assert kernel.dial(*private) == [False] * len(private)
     assert kernel.dial((ROUTER, INTERNET, 443)) == [True]
     assert kernel.ask(*udp) == [False, False, True, True]
-    kernel.ping(SERVER)
+    kernel.ns(kernel.travel, "ping", "-c1", "-W2", SERVER)
