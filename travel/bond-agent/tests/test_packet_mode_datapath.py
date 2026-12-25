@@ -12,6 +12,7 @@ These tests pin the two things that make it real:
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 from zippie import net, policy
@@ -103,7 +104,11 @@ def test_every_route_install_site_honours_the_datapath(tmp_path):
         "a route-install site is calling multipath_nexthops directly and will "
         "bypass the packet-mode branch"
     )
-    assert body.count("hops = self._nexthops()") == 3
+    # apply_policy, and the one reroute both withdraw paths share (#375).
+    assert body.count("hops = self._nexthops()") == 2
+    assert "hops = self._nexthops()" in inspect.getsource(BondAgent._reroute_after_withdrawal)
+    for handler in (BondAgent._on_uplink_addr_loss, BondAgent._on_uplink_route_loss):
+        assert "self._reroute_after_withdrawal(withdrawal)" in inspect.getsource(handler)
 
 
 # ----------------------------------------------------------- the one tunnel --
