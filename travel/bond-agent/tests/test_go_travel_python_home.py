@@ -384,7 +384,7 @@ def test_a_call_goes_on_when_the_quicker_of_two_legs_falls_silent(bond):
     _start, _sent, answered = _call(bond, 9, gap)
     assert quickest == [0], "the leg that falls silent has to be the one in use"
     arrived = sorted(answered.values())
-    pause = max(b - a for a, b in zip(arrived, arrived[1:]))  # noqa: B905
+    pause = max(arrived[i] - arrived[i - 1] for i in range(1, len(arrived)))
     assert pause < 1, f"nothing came back for {pause:.2f} s"
 
 
