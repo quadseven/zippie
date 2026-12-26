@@ -86,8 +86,11 @@ What this does and does not cover:
   the only thing that rekeys, and it still starts the peer list clean.
 - Hand edits to the `[Interface]` stanza are discarded on the next `up`. Change
   the template in `zippie_home.py`, or the values in `server.json`.
-- `up` does NOT bounce a running interface. The refreshed conf applies at the
+- `up` by itself does NOT bounce a running interface. The refreshed conf applies at the
   next bring-up; the log says so when it finds `pb-home0` already up.
+- The pod leaves `pb-home0` up when it stops (#802), and starts with
+  `up --bounce-if-changed`. That takes the interface down and up again only when
+  its settings differ from `server.json`, so an ordinary restart keeps the tunnel.
 - **The ConfigMap IS the config surface for `endpoint`, `ports` and
   `wan_iface`** (#36, 2026-08-09). `up` reconciles those three from the
   environment into `server.json` on every start, before the conf re-render, so
@@ -145,7 +148,7 @@ the existing `build.container` workflow and push it to
 The bond is an internet exit. `zippie-home up` installs a chain, `ZIPPIE-PRIVATE`, that drops everything arriving on `pb-home0` for this host, private address ranges, the tailnet or the cluster. A ping to the server's own bond address stays open, because the travel router proves its paths with it. UDP 41641 stays open too, by port alone and to any address: it is the tailnet client's direct path, and the client that listens there decides who may talk to it.
 
 - If the IPv4 chain cannot be installed, `pb-home0` is kept down. A failing IPv6 chain is only logged: every peer is listed with one IPv4 address, so no IPv6 can arrive from the bond.
-- `zippie-home down` removes the chain once `pb-home0` is gone, so going back to an older script leaves nothing behind. After a pod that died without its teardown, remove it on the host with `iptables -t mangle -D PREROUTING -i pb-home0 -j ZIPPIE-PRIVATE`, and the same with `ip6tables`.
+- `zippie-home down` removes the chain once `pb-home0` is gone, so going back to an older script leaves nothing behind. The pod does not run it when it stops, so run it before you remove the Deployment for good. Without the pod, take `pb-home0` away on the host first (`ip link del pb-home0`), then the chain with `iptables -t mangle -D PREROUTING -i pb-home0 -j ZIPPIE-PRIVATE`, and the same with `ip6tables`.
 
 ## Which answers go first
 
