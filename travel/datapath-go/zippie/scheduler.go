@@ -9,7 +9,7 @@ const (
 	// ModeSingle sends one copy on the heaviest healthy path. Same shape as
 	// weighted-ECMP behaviour; kept so a metered path can be spared.
 	ModeSingle SendMode = iota
-	// ModeDuplicate sends a copy on the best duplicateFanout carrying paths.
+	// ModeDuplicate sends a copy on the best two carrying paths by default.
 	// It buys immunity to loss on either one, which is what keeps a call up
 	// through a 3-second obstruction.
 	ModeDuplicate
@@ -18,10 +18,13 @@ const (
 	ModeSpray
 )
 
-// duplicateFanout is how many paths a duplicated packet goes on, however many
-// are up (DECISIONS.md D4). Two covers one path dying or dropping the packet; a
+// minDuplicateFanout is how many paths a duplicated packet goes on, however many
+// are up (DECISIONS.md D4). It is the default and the floor. Two covers one path dying or dropping the packet; a
 // copy on every path made each added leg raise the price of every duplicate.
-const duplicateFanout = 2
+const minDuplicateFanout = 2
+
+// duplicateLossSamples is how many samples in a row widen or narrow the fan-out.
+const duplicateLossSamples = 3
 
 // PathState is what the scheduler needs to know about one path. Deliberately
 // not the agent's full path type, so this package stays free of config and
@@ -49,12 +52,58 @@ type Scheduler struct {
 	// Scratch reused across calls so steady-state selection and framing allocate nothing.
 	scratch      []uint8
 	frameScratch [][]byte
+
+	// fanout bounds a duplicate; wide lifts the bound while every carrying path
+	// is losing (UpdateDuplicateLoss).
+	fanout     int
+	wide       bool
+	lossStreak int
 }
 
-func NewScheduler() *Scheduler { return &Scheduler{} }
+func NewScheduler() *Scheduler { return &Scheduler{fanout: minDuplicateFanout} }
+
+// SetDuplicateFanout sets the bound. One copy is not a duplicate, so anything
+// below two is two.
+func (s *Scheduler) SetDuplicateFanout(n int) { s.fanout = max(minDuplicateFanout, n) }
+
+// UpdateDuplicateLoss takes one sample of the loss on each carrying path, as a
+// percentage, or false where it is not known.
+//
+// Widening answers loss that hits every path at once, so it takes EVERY path
+// over the threshold, and ANY path under half of it ends the episode. One bad
+// path must never widen: the weights already steer around it. A path that is
+// added, removed, held or revived starts the evidence again.
+func (s *Scheduler) UpdateDuplicateLoss(threshold float64, loss func(uint8) (float64, bool)) {
+	carrying := s.carryingPaths(nil)
+	every, any := true, false
+	for _, id := range carrying {
+		pct, known := loss(id)
+		if !known {
+			s.resetDuplicateLoss()
+			return
+		}
+		every = every && pct > threshold
+		any = any || pct < threshold/2
+	}
+	if threshold <= 0 || len(carrying) <= s.fanout {
+		s.resetDuplicateLoss()
+		return
+	}
+	if (s.wide && !any) || (!s.wide && !every) {
+		s.lossStreak = 0
+		return
+	}
+	s.lossStreak++
+	if s.lossStreak == duplicateLossSamples {
+		s.wide, s.lossStreak = !s.wide, 0
+	}
+}
+
+func (s *Scheduler) resetDuplicateLoss() { s.wide, s.lossStreak = false, 0 }
 
 func (s *Scheduler) AddPath(p PathState) {
 	p.Weight = max(0, p.Weight)
+	s.resetDuplicateLoss()
 	for i := range s.paths {
 		if s.paths[i].PathID == p.PathID {
 			s.paths[i] = p
@@ -70,6 +119,7 @@ func (s *Scheduler) RemovePath(id uint8) {
 		if s.paths[i].PathID == id {
 			s.paths = append(s.paths[:i], s.paths[i+1:]...)
 			s.credit = append(s.credit[:i], s.credit[i+1:]...)
+			s.resetDuplicateLoss()
 			return
 		}
 	}
@@ -78,6 +128,9 @@ func (s *Scheduler) RemovePath(id uint8) {
 func (s *Scheduler) SetHealthy(id uint8, healthy bool) {
 	for i := range s.paths {
 		if s.paths[i].PathID == id {
+			if s.paths[i].Healthy != healthy {
+				s.resetDuplicateLoss()
+			}
 			s.paths[i].Healthy = healthy
 			return
 		}
@@ -91,6 +144,9 @@ func (s *Scheduler) SetWeight(id uint8, w int) {
 	w = max(0, w)
 	for i := range s.paths {
 		if s.paths[i].PathID == id {
+			if (s.paths[i].Weight > 0) != (w > 0) {
+				s.resetDuplicateLoss()
+			}
 			s.paths[i].Weight = w
 			return
 		}
@@ -179,7 +235,10 @@ func (s *Scheduler) Select(mode SendMode) []uint8 {
 	}
 	switch mode {
 	case ModeDuplicate:
-		return s.heaviest(carrying, duplicateFanout)
+		if s.wide {
+			return carrying
+		}
+		return s.heaviest(carrying, s.fanout)
 	case ModeSingle:
 		return s.heaviest(carrying, 1)
 	default: // ModeSpray

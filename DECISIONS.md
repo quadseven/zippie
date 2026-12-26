@@ -1576,10 +1576,18 @@ exception left and the Go test has no way to skip a vector.
 The adapter is still what is missing. The Go one (over the control socket's
 `sync_links`) joins `DATAPATH_IMPLS` when it exists, as an engine an operator
 can choose; it becomes a default only after it has carried real traffic, since
-its own client-mode manifest says it has not. Retransmit is flagged
-0x20 in Python and 0x40 in Go on purpose (frame.go explains the collision
-with FlagEncrypted); that is not a gap, because neither end reads the other's
-bit.
+its own client-mode manifest says it has not. Retransmit is flagged 0x40 by
+both; the older 0x20 is only still read, by Python, from a peer that predates
+the change.
+
+**The Python home end sets the terms (#733).** The vectors pin the frames, not
+what a Python home expects of the end that sends them. A Go travel end now
+carries its round trip on each probe, because home shares its downstream by it;
+follows a restarted home on the answer to its own probe, because home only
+answers; widens its reorder deadline from the skew home reports (#62); and sends
+the tunnel's own handshakes once, so an idle bond stays idle. The control
+socket's `stats` reply carries what the agent asks about each leg, and
+`forget_link` drops the record a removed leg keeps.
 
 ### D39. Packet mode trades throughput for failover
 

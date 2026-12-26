@@ -233,11 +233,11 @@ func (t *Transport) applyLinkAttrs(id uint8, weight int, healthy bool) bool {
 	}
 	changed := false
 	if ps.Weight != weight {
-		t.scheduler.SetWeight(id, weight)
+		t.setWeightLocked(id, weight)
 		changed = true
 	}
 	if ps.Healthy != healthy {
-		t.scheduler.SetHealthy(id, healthy)
+		t.setHealthLocked(id, healthy)
 		changed = true
 	}
 	// Deliberately NOT mirrored onto the link's LinkEndpoint. The scheduler is
@@ -277,6 +277,9 @@ func (t *Transport) applyLinkCap(id uint8, kbps int) bool {
 type controlRequest struct {
 	Cmd   string     `json:"cmd"`
 	Links []LinkSpec `json:"links"`
+	// PathID names the leg for forget_link. A pointer, because 0 is a real leg
+	// and a request that left it out must not clear that one.
+	PathID *int `json:"path_id"`
 }
 
 type controlResponse struct {
@@ -290,8 +293,11 @@ type controlResponse struct {
 	Failed  []string `json:"failed,omitempty"`
 	// Stats / ping
 	Stats map[string]any `json:"stats,omitempty"`
-	Role  string         `json:"role,omitempty"`
-	Epoch uint32         `json:"epoch,omitempty"`
+	// Legs is every leg by path id, including detached ones: their bytes and
+	// loss are still theirs. See LegReport.
+	Legs  map[string]LegReport `json:"legs,omitempty"`
+	Role  string               `json:"role,omitempty"`
+	Epoch uint32               `json:"epoch,omitempty"`
 }
 
 // ControlServer accepts agent connections and applies their commands.
@@ -396,7 +402,16 @@ func (c *ControlServer) dispatch(line []byte) controlResponse {
 		}
 
 	case "stats":
-		return controlResponse{OK: true, Stats: c.tr.StatsSnapshot()}
+		return controlResponse{
+			OK: true, Stats: c.tr.StatsSnapshot(), Legs: c.tr.LegReports(), Epoch: c.tr.cfg.Epoch,
+		}
+
+	case "forget_link":
+		if req.PathID == nil || *req.PathID < 0 || *req.PathID > 255 {
+			return controlResponse{OK: false, Error: "forget_link needs a path_id from 0 to 255"}
+		}
+		c.tr.ForgetLink(uint8(*req.PathID))
+		return controlResponse{OK: true}
 
 	case "keepalives":
 		// The agent's control loop decides the probe cadence, because it is the

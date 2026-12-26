@@ -58,6 +58,12 @@ type TravelConfig struct {
 	// does not know what a parity frame is. Turning this on against a Python
 	// home puts frames on the wire that end up in WireGuard as payload.
 	FEC FECConfig
+	// See Config. All zero by default, which is what client mode wants; the
+	// router's command line sets them to what the Python agent runs with.
+	AdaptiveRecovery   bool
+	MaxReorderDeadline time.Duration
+	DuplicateFanout    int
+	DuplicateLossPct   float64
 }
 
 // DefaultTravelConfig mirrors the defaults the PYTHON AGENT has been running in
@@ -92,6 +98,11 @@ func NewTravel(cfg TravelConfig) (*Transport, error) {
 		Identity:        cfg.Identity,
 		Auth:            cfg.Auth,
 		FEC:             cfg.FEC,
+
+		AdaptiveRecovery:   cfg.AdaptiveRecovery,
+		MaxReorderDeadline: cfg.MaxReorderDeadline,
+		DuplicateFanout:    cfg.DuplicateFanout,
+		DuplicateLossPct:   cfg.DuplicateLossPct,
 	})
 	if err != nil {
 		return nil, err

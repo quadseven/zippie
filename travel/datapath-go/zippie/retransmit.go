@@ -72,6 +72,10 @@ type NackTracker struct {
 	// Climbing means the spread between legs has outgrown what the reorder
 	// deadline leaves room to wait out.
 	Capped uint64
+	// Recovery* time the gaps that were asked for and then filled.
+	RecoveryCount   uint64
+	RecoveryTotalMs uint64
+	RecoveryMaxMs   uint64
 
 	now func() time.Time
 }
@@ -202,8 +206,13 @@ func heapifyUint64(h []uint64) {
 // behind it and restart the storm this gate exists to stop. pathID is
 // ignored when provesLeg is false.
 func (n *NackTracker) Resolve(seq uint64, pathID uint8, provesLeg bool) {
-	if _, pending := n.pending[seq]; pending {
-		if _, asked := n.asked[seq]; !asked {
+	if since, pending := n.pending[seq]; pending {
+		if _, asked := n.asked[seq]; asked {
+			took := uint64(max(0, n.now().Sub(since).Round(time.Millisecond).Milliseconds()))
+			n.RecoveryCount++
+			n.RecoveryTotalMs += took
+			n.RecoveryMaxMs = max(n.RecoveryMaxMs, took)
+		} else {
 			// Missing, never asked for, and here it is: reordering absorbed
 			// rather than paid for.
 			n.Reordered++
