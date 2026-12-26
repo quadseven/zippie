@@ -1266,10 +1266,12 @@ class BondAgent:
             return
 
         carrying: dict[str, tuple[float | None, float | None]] = {}
+        rtts: dict[str, float | None] = {}
         for path in self.paths:
             pid = self._transport_ids.get(path.name)
             if self._leg_activity_facts(path, pid)["contributing"]:
                 carrying[path.name] = (path.rx_bps, path.tx_bps)
+                rtts[path.name] = path.rtt_ms
 
         # Rate hysteresis can suppress updates indefinitely. Check independently
         # on a slow cadence so ordinary steady ticks still spawn no tc process.
@@ -1278,7 +1280,7 @@ class BondAgent:
             self._next_shaper_check = now + SHAPER_CHECK_INTERVAL_S
             self._ensure_bond_shaped()
 
-        result = self._shaper.update(carrying, now=now)
+        result = self._shaper.update(carrying, now=now, rtts=rtts)
         if result is None:
             return
         if not self._bond_qdisc_is_cake():

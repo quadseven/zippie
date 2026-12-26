@@ -5,7 +5,8 @@ tests pin its two load-bearing properties directly: a RISE in observed
 throughput is proof and is trusted at once, while a FALL only means "no
 traffic right now" and must not collapse the estimate before `decay_s` has
 actually passed - an idle bond shaping itself down to nothing would throttle
-the very next burst on a link that was never actually limited.
+the very next burst on a link that was never actually limited. Since #756 only
+a queue on the leg itself lets the estimate fall at all.
 
 `ShaperRateController` is tested separately for the debounce (hysteresis) and
 floor behaviour agent.py depends on to avoid re-applying on every tick's
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 from zippie.shaper import LegCapacityEstimator, ShaperRateController, _changed_enough
 
 
@@ -43,15 +45,15 @@ def test_capacity_does_not_collapse_the_moment_traffic_pauses():
     )
 
 
-def test_capacity_decays_toward_observed_over_a_long_idle_span():
-    """The other half: capacity measured hours ago on a different road must
-    not linger forever. After several decay constants of total silence the
-    estimate must be close to what is actually being observed now (zero)."""
+def test_capacity_decays_toward_observed_while_a_queue_stands():
+    """The other half: capacity measured on a different road must not linger
+    on a leg that shows a queue. After several decay constants the estimate
+    must be close to what is actually being observed now."""
     est = LegCapacityEstimator(decay_s=60.0)
     est.observe(rx_bps=8_000_000.0, tx_bps=0.0, now=0.0)
-    est.observe(rx_bps=0.0, tx_bps=0.0, now=600.0)  # 10 decay constants
+    est.observe(rx_bps=0.0, tx_bps=0.0, now=600.0, queued=True)  # 10 decay constants
     assert est.download_bps < 8_000_000.0 * math.exp(-9), (
-        f"ten decay constants of silence left {est.download_bps}, barely decayed at all"
+        f"ten decay constants with a queue left {est.download_bps}, barely decayed at all"
     )
 
 
@@ -61,7 +63,7 @@ def test_decay_is_exponential_not_linear_at_one_time_constant():
     the textbook value - a linear ramp would read very differently here."""
     est = LegCapacityEstimator(decay_s=100.0)
     est.observe(rx_bps=1_000_000.0, tx_bps=0.0, now=0.0)
-    est.observe(rx_bps=0.0, tx_bps=0.0, now=100.0)
+    est.observe(rx_bps=0.0, tx_bps=0.0, now=100.0, queued=True)
     expected = 1_000_000.0 * math.exp(-1)
     assert abs(est.download_bps - expected) < 1.0, est.download_bps
 
@@ -73,7 +75,7 @@ def test_zero_or_negative_decay_disables_decay_entirely():
     other zero-or-negative knob in this codebase follows."""
     est = LegCapacityEstimator(decay_s=0.0)
     est.observe(rx_bps=10_000_000.0, tx_bps=0.0, now=0.0)
-    est.observe(rx_bps=0.0, tx_bps=0.0, now=1.0)
+    est.observe(rx_bps=0.0, tx_bps=0.0, now=1.0, queued=True)
     assert est.download_bps == 0.0, (
         "decay_s<=0 must follow observed throughput at once, not hold a peak"
     )
@@ -217,3 +219,107 @@ def test_a_legs_own_peak_survives_a_brief_absence_from_the_bond():
     assert down_kbit > 9_000_000.0 / 1000.0, (
         "a leg's proven capacity was forgotten across a brief absence"
     )
+
+
+# ------------------------------------------------- learning the link (#756)
+class Link:
+    """One leg behind the real controller, one pass a second.
+
+    Traffic is offered at `slack` times the shaped rate, up to the demand. What
+    exceeds the link stands in its queue, which adds to the round trip and
+    holds at most `QUEUE_S` of traffic. The round trips are those of the
+    satellite leg on 2026-12-26: 28 ms at rest, 55 ms under load.
+    """
+
+    REST_MS = 28.0
+    QUEUE_S = 0.2
+
+    def __init__(self, mbit, *, slack=1.0):
+        self.mbit, self.slack = mbit, slack
+        self.ctl = ShaperRateController()
+        self.now = 0.0
+        self.queued_mbit = 0.0
+        self.shaped_mbit = 1.0
+        self.rates = []
+
+    def run(self, seconds, demand_mbit=1000.0):
+        for _ in range(seconds):
+            offered = min(demand_mbit, self.shaped_mbit * self.slack) + self.queued_mbit
+            carried = min(self.mbit, offered)
+            self.queued_mbit = min(offered - carried, self.mbit * self.QUEUE_S)
+            rtt = self.REST_MS + 1000.0 * self.queued_mbit / self.mbit
+            self.now += 1.0
+            result = self.ctl.update(
+                {"leg0": (carried * 1e6, carried * 2e4)}, now=self.now, rtts={"leg0": rtt}
+            )
+            if result is not None:
+                self.shaped_mbit = result[0] / 1000.0
+            self.rates.append(self.shaped_mbit)
+        return self.shaped_mbit
+
+
+@pytest.mark.parametrize("slack", [1.0, 1.3])
+@pytest.mark.parametrize("seen_mbit", [0.0, 8.0])
+def test_rate_climbs_to_a_faster_link(slack, seen_mbit):
+    """25 Mbit/s and the 60 seconds are the ticket's (#756)."""
+    link = Link(25.0, slack=slack)
+    if seen_mbit:
+        link.ctl.update({"leg0": (seen_mbit * 1e6, 0.0)}, now=0.0, rtts={"leg0": Link.REST_MS})
+        link.shaped_mbit = seen_mbit * 0.85
+    link.run(60)
+    assert max(link.rates) >= 20.0
+    # And it stays: a rate that is above the link controls no queue.
+    link.run(240)
+    late = sorted(link.rates[60:])
+    assert late[len(late) // 10] >= 20.0
+    assert late[len(late) // 2] <= 25.0
+
+
+def test_idle_time_keeps_the_rate():
+    link = Link(60.0)
+    link.ctl.update({"leg0": (49e6, 1e6)}, now=0.0, rtts={"leg0": Link.REST_MS})
+    link.shaped_mbit = before = 49.0 * 0.85
+    assert link.run(20 * 60, demand_mbit=0.0) == before
+
+
+def test_light_traffic_neither_raises_nor_lowers_the_rate():
+    link = Link(60.0)
+    link.ctl.update({"leg0": (49e6, 1e6)}, now=0.0, rtts={"leg0": Link.REST_MS})
+    link.shaped_mbit = before = 49.0 * 0.85
+    assert link.run(20 * 60, demand_mbit=3.0) == before
+
+
+def test_rate_falls_when_a_busy_link_slows():
+    link = Link(50.0)
+    link.run(120)
+    assert link.shaped_mbit >= 40.0
+    link.mbit = 6.0
+    link.run(120)
+    # The middle of the last half minute: a step up may be under way at its end.
+    assert sorted(link.rates[-30:])[15] <= 6.0
+
+
+def test_one_slow_probe_does_not_lower_the_rate():
+    ctl = ShaperRateController()
+    ctl.update({"leg0": (49e6, 1e6)}, now=0.0, rtts={"leg0": 28.0})
+    for second in range(1, 200):
+        rtt = 300.0 if second % 10 == 0 else 28.0
+        assert ctl.update({"leg0": (1e6, 1e5)}, now=float(second), rtts={"leg0": rtt}) is None
+
+
+def test_without_a_round_trip_the_rate_is_not_raised_by_guess():
+    ctl = ShaperRateController(min_upload_kbit=0.0)
+    down, _ = ctl.update({"leg0": (8e6, 0.0)}, now=0.0)
+    for second in range(1, 120):
+        assert ctl.update({"leg0": (down * 1e3, 0.0)}, now=float(second)) is None
+
+
+def test_a_full_download_does_not_lower_the_upload_rate():
+    """The round trip cannot say which way the queue is. The small stream of
+    answers to a download did not cause it."""
+    ctl = ShaperRateController()
+    ctl.update({"leg0": (40e6, 10e6)}, now=0.0, rtts={"leg0": 28.0})
+    for second in range(1, 60):
+        ctl.update({"leg0": (20e6, 0.4e6)}, now=float(second), rtts={"leg0": 100.0})
+    assert ctl._legs["leg0"].upload_bps == 10e6
+    assert ctl._legs["leg0"].download_bps < 30e6

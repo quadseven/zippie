@@ -255,7 +255,7 @@ def parse_config(
         shaper_min_download_kbit=float(policy_raw.get("shaper_min_download_kbit", 1000.0)),
         shaper_min_upload_kbit=float(policy_raw.get("shaper_min_upload_kbit", 500.0)),
         shaper_reapply_hysteresis_pct=float(policy_raw.get("shaper_reapply_hysteresis_pct", 20.0)),
-        shaper_capacity_decay_s=float(policy_raw.get("shaper_capacity_decay_s", 300.0)),
+        shaper_capacity_decay_s=float(policy_raw.get("shaper_capacity_decay_s", 30.0)),
         # Router DNS must survive a route flip (#21, the travel router 2026-08-02). The
         # OpenWrt path is only the DEFAULT - an empty string disables the kick,
         # and any other init script can be named instead, because this agent
