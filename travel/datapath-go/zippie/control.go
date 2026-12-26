@@ -49,7 +49,8 @@ type LinkSpec struct {
 	MaxKbps int `json:"max_kbps"`
 	// Reserve is LinkEndpoint.Reserve.
 	Reserve bool `json:"reserve"`
-	// Port is the leg's own UDP port, in the answer to "links" only.
+	// Port is the leg's own UDP port in the answer to "links". An engine that joins
+	// another one is told it, to open the same port; any other engine ignores it.
 	Port int `json:"port,omitempty"`
 }
 
@@ -175,6 +176,9 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 			Remote: d.remote, Weight: d.spec.Weight, MaxKbps: d.spec.MaxKbps,
 			Reserve: d.spec.Reserve,
 		}
+		if t.cfg.Join != Alone {
+			ep.JoinPort = d.spec.Port
+		}
 
 		cur, exists := live[id]
 		switch {
@@ -243,7 +247,7 @@ func (t *Transport) dialLink(ep LinkEndpoint, healthy bool) bool {
 // endpointMoved reports whether a leg's IDENTITY changed, as opposed to its
 // tunable attributes. Only identity forces a re-dial.
 func endpointMoved(a, b LinkEndpoint) bool {
-	if a.Device != b.Device {
+	if a.Device != b.Device || a.JoinPort != b.JoinPort {
 		return true
 	}
 	if (a.Remote == nil) != (b.Remote == nil) {
@@ -311,6 +315,8 @@ type controlRequest struct {
 	// PathID names the leg for forget_link. A pointer, because 0 is a real leg
 	// and a request that left it out must not clear that one.
 	PathID *int `json:"path_id"`
+	// Percent is the share for "share". A pointer, because 0 is a real share.
+	Percent *int `json:"percent"`
 }
 
 type controlResponse struct {
@@ -441,6 +447,15 @@ func (c *ControlServer) dispatch(line []byte) controlResponse {
 
 	case "links":
 		return controlResponse{OK: true, Links: c.tr.LinkSpecs(), Epoch: c.tr.cfg.Epoch}
+
+	case "share":
+		if req.Percent == nil {
+			return controlResponse{OK: false, Error: "share needs a percent from 0 to 100"}
+		}
+		if err := c.tr.SetShare(*req.Percent); err != nil {
+			return controlResponse{OK: false, Error: err.Error()}
+		}
+		return controlResponse{OK: true}
 
 	case "forget_link":
 		if req.PathID == nil || *req.PathID < 0 || *req.PathID > 255 {

@@ -49,6 +49,7 @@ type HomeConfig struct {
 	Auth     AuthLevel
 	// See Config.
 	OvertakeMaxBytes int
+	Join             Colour
 }
 
 func DefaultHomeConfig() HomeConfig {
@@ -82,6 +83,7 @@ func NewHome(cfg HomeConfig) (*Transport, error) {
 		Auth:     cfg.Auth,
 
 		OvertakeMaxBytes: cfg.OvertakeMaxBytes,
+		Join:             cfg.Join,
 	})
 	if err != nil {
 		return nil, err
