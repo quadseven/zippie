@@ -526,7 +526,7 @@ def test_phone_overrides_stay_quiet_and_clear_to_the_announcement(tmp_path, capl
             tiers.append(phone.config.tier)
             agent.apply_leg_overrides()
             tiers.append(phone.config.tier)
-    changes = sum(before != after for before, after in zip(tiers, tiers[1:]))
+    changes = sum(tiers[i] != tiers[i - 1] for i in range(1, len(tiers)))
     assert (tiers[0], changes, len(caplog.records)) == (2, 0, 0)
     assert phone.config.weight == 75
     assert phone.config.cost_class is CostClass.FREE
