@@ -4162,23 +4162,8 @@ class BondAgent:
                 # It was harmless for as long as the file never existed. Making the
                 # accounting work is what turned it into a bug, which is the usual way
                 # a latent one surfaces.
-                # RECONCILE BEFORE OVERRIDES, and the order is load-bearing in both
-                # directions.
-                #
-                # Reconcile writes each dynamic leg's ANNOUNCED label onto its config
-                # every tick. Overrides are the operator's rename, from legs.json. Run
-                # the other way round - as this did - and the rename survives for one
-                # tick and is then overwritten by the announcement, every 15 seconds,
-                # forever. Renaming a phone would appear to work and then silently
-                # revert, which is the same complaint that has already been raised
-                # about the leg list once.
-                #
-                # It also fixes a quieter one: a leg announced for the FIRST time has
-                # no path when overrides run, so its stored rename could not be applied
-                # until the following tick. And because `_config_baseline` is seeded at
-                # startup from zippie.toml, a dynamic leg has no baseline at all - what
-                # reconcile writes each tick IS its baseline, so clearing an override
-                # now restores the announced label instead of leaving the old one.
+                # Reconcile first so new legs and their announcement baselines
+                # exist before applying or clearing overrides on this tick.
                 self.reconcile_dynamic_legs()
                 self.apply_leg_overrides()
                 # AFTER overrides and BEFORE policy, both deliberately. Overrides carry

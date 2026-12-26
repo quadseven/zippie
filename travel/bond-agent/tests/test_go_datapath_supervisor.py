@@ -6,6 +6,7 @@ large, and orphaned by an agent that was itself killed.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -159,6 +160,49 @@ def test_an_engine_that_cannot_run_leaves_python_carrying(start, far, tmp_path, 
     wait_for("the fall back", lambda: bond.engine == "python")
     attach(bond, far)
     carries(bond, far, 5)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"ok": True},
+        {"ok": True, "stats": {}, "legs": {"1": {"linked": True}}},
+        {"ok": True, "stats": {}, "legs": []},
+    ],
+)
+def test_an_engine_whose_answers_make_no_sense_is_a_failed_one(
+    start,
+    far,
+    tmp_path,
+    answer,
+    caplog,  # noqa: F811
+):
+    """Not a crash of the thread that watches it, which would end the bond."""
+    line = json.dumps(answer).encode() + b"\n"
+    binary = tmp_path / "engine"
+    binary.write_text(
+        f"""#!{sys.executable}
+import socket, sys
+path = next(a.partition("=")[2] for a in sys.argv if a.startswith("-control-socket="))
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen()
+import threading
+def serve(conn):
+    for _ in conn.makefile("rb"):
+        conn.sendall({line!r})
+while True:
+    threading.Thread(target=serve, args=(server.accept()[0],), daemon=True).start()
+""",
+        encoding="ascii",
+    )
+    binary.chmod(0o755)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    bond = start(binary=binary, start_timeout_s=1.0)
+    wait_for("the fall back", lambda: bond.engine == "python", timeout=20)
+    assert "lacks what the agent needs" in caplog.text
+    attach(bond, far)
+    carries(bond, far, 6)
 
 
 def test_an_engine_over_its_memory_limit_is_stopped(start, caplog):
