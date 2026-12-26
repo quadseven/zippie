@@ -60,6 +60,10 @@ func main() {
 	reorderMS := flag.Int("reorder-ms", 250, "reorder deadline")
 	flag.Parse()
 
+	watch, err := newFileWatch(*clientsPath, *homeKeyPath)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
 	homeKey, err := loadHomeKey(*homeKeyPath)
 	if err != nil {
 		log.Fatalf("home key: %v", err)
@@ -114,6 +118,9 @@ func main() {
 		log.Fatalf("client home: %v", err)
 	}
 
+	go func() {
+		log.Fatalf("%s has changed: ending, so that the new one counts at once", watch.wait(listCheck))
+	}()
 	go serveAdmin(*adminAddr, home, egress)
 	go readTUN(tun, home, owner, sock)
 	go tickHome(home, sock)
