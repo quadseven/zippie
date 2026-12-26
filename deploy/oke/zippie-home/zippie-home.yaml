@@ -262,7 +262,10 @@ spec:
             # PVC so a restart reuses the existing keys rather than regenerating.
             - {name: state, mountPath: /etc/wireguard, subPath: wireguard}
           resources:
-            requests: {cpu: 50m, memory: 64Mi}
+            # On a busy node the kernel shares time by this number. Every packet of
+            # the bond waits when this process does, and its busiest second takes 0.7
+            # of a core. No cpu limit: it would pause the process inside a burst.
+            requests: {cpu: "1", memory: 64Mi}
             limits: {memory: 256Mi}
           securityContext:
             # NET_ADMIN: create the wg interface, write iptables NAT rules.
