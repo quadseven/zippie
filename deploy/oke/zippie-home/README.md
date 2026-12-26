@@ -86,7 +86,7 @@ What this does and does not cover:
   the only thing that rekeys, and it still starts the peer list clean.
 - Hand edits to the `[Interface]` stanza are discarded on the next `up`. Change
   the template in `zippie_home.py`, or the values in `server.json`.
-- `up` does NOT bounce a running interface. The refreshed conf applies at the
+- `up` by itself does NOT bounce a running interface. The refreshed conf applies at the
   next bring-up; the log says so when it finds `pb-home0` already up.
 - The pod leaves `pb-home0` up when it stops (#802), and starts with
   `up --bounce-if-changed`. That takes the interface down and up again only when
