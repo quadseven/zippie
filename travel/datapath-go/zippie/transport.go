@@ -506,6 +506,14 @@ func (t *Transport) RemoveLink(id uint8) {
 // longer than limit. The router's agent makes that call for the router; a phone
 // has no agent. SendKeepalives goes on probing such a link, and its first answer
 // puts it back (creditLink).
+//
+// It never leaves the phone without a link. When none is in, all go back in:
+// there is nothing to choose between, and an older home answers no probe at all,
+// so only a packet can bring an answer. That holds for links a send error took
+// out, too.
+//
+// A silent link's round trip goes in any case. A probe that carries one tells
+// home that answers arrive here (confirmsLeg), and that is no longer known.
 func (t *Transport) RestSilentLinks(limit time.Duration) {
 	now := time.Now()
 	t.linkMu.Lock()
@@ -513,7 +521,14 @@ func (t *Transport) RestSilentLinks(limit time.Duration) {
 	for id := range t.links {
 		if now.Sub(t.linkRX[id]) > limit {
 			t.setHealthLocked(id, false)
+			delete(t.linkRTT, id)
 		}
+	}
+	if t.scheduler.HealthyCount() > 0 {
+		return
+	}
+	for id := range t.links {
+		t.setHealthLocked(id, true)
 	}
 }
 

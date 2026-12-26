@@ -447,9 +447,8 @@ jobs:
           #               changed or not (#38).
           # mode=dispatch NEVER applied by a push, and NEVER by the schedule.
           #               Applied only via workflow_dispatch with target=<name>.
-          #               No row uses it today; zippie-clienthome did until
-          #               its committed placeholder client list was replaced
-          #               by the out-of-band Secret it now mounts (#361).
+          #               Both home ends use it (#829), because a restart
+          #               cuts every connection that runs through them.
           #
           # ONE table, read two ways: spec_for() looks a single name up, and
           # the scheduled reconcile enumerates the auto rows FROM THE SAME
@@ -658,6 +657,29 @@ jobs:
             echo "::error::prune step failed"
             exit 1
           }
+
+      - name: Say what waits for a start by hand
+        # A dispatch-only target is not mended by the schedule, so the schedule says
+        # when it is behind (#829). A warning and not a failure: waiting for a
+        # good moment is the plan, and a red run here would also stop the cadence
+        # check from seeing a reconcile that worked. An error is not a match, though.
+        if: ${{ always() && github.event_name == 'schedule' && steps.plan.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          FAILED=0
+          while read -r name flag path; do
+            rc=0
+            kubectl diff "$flag" "$path" || rc=$?
+            case "$rc" in
+              0) echo "$name: runs what main holds" ;;
+              1)
+                echo "::warning title=Merged, not installed::$name is behind main. Look with preview=true, then start this workflow with target=$name. The difference is above."
+                echo "- **Merged, not installed:** \`$name\` is behind main and waits for a start by hand." >> "$GITHUB_STEP_SUMMARY"
+                ;;
+              *) echo "::error::cannot compare $name with the cluster (exit $rc)"; FAILED=1 ;;
+            esac
+          done < <(awk '$1 !~ /^#/ && $2 == "dispatch" { print $1, $3, $4 }' deploy/oke/targets.tsv)
+          exit $FAILED
 
       - name: Verify rollouts
         # Runs even if Apply partially failed: whatever DID apply mutated the
