@@ -100,6 +100,21 @@ contents() {
   (cd "$1" && find . -type f -exec md5sum {} \; | sort)
 }
 
+# THE NEWEST TWO FAILED COPIES STAY AS EVIDENCE, older ones go: each is about 5 MB on
+# a small overlay. Only names this script makes itself, zippie.failed.<number>, so a
+# copy somebody else put aside is never touched. Called last, when the agent runs.
+prune_failed_copies() {
+  kept=0
+  # shellcheck disable=SC2045  # the names are ours and hold no spaces
+  for old in $(ls -dt "${ROOT}"/zippie.failed.[0-9]* 2>/dev/null); do
+    case "${old##*/zippie.failed.}" in *[!0-9]*) continue ;; esac
+    kept=$((kept + 1))
+    [ "${kept}" -le 2 ] && continue
+    rm -rf "${old}"
+    echo "removed the old failed copy ${old}"
+  done
+}
+
 rehearse() {
   if [ ! -d "${ROOT}/zippie.deploy-rollback" ]; then
     echo "ok nothing to restore on a first install"
@@ -133,6 +148,7 @@ if [ "${MODE}" = rehearse ]; then
   echo "${verdict}" > "${REHEARSED}.new"
   mv "${REHEARSED}.new" "${REHEARSED}"
   logger -t "${TAG}" "rollback rehearsal: ${verdict}"
+  prune_failed_copies
   exit 0
 fi
 
@@ -145,6 +161,8 @@ if [ -d "${ROOT}/zippie.deploy-rollback" ]; then
   # what was installed when the deploy went wrong.
   if [ -d "${ROOT}/zippie" ]; then
     mv "${ROOT}/zippie" "${ROOT}/zippie.failed.$$"
+    # A move keeps the old time, and the pruning below goes by age.
+    touch "${ROOT}/zippie.failed.$$"
     echo "moved the installed package aside to ${ROOT}/zippie.failed.$$"
   fi
   cp -a "${ROOT}/zippie.deploy-rollback" "${ROOT}/zippie"
@@ -177,3 +195,4 @@ ip route show default
 # rollback finished" and "the router has a way out again" are different claims,
 # and the second is the one anybody actually cares about at 23:47.
 logger -t "${TAG}" "agent restarted; default route: $(ip route show default | tr '\n' ' ')"
+prune_failed_copies
