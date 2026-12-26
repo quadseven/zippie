@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import http.client
 import logging
+import socket
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -271,6 +272,7 @@ def test_lan_listener_answers_only_probe_paths(tmp_path: Path):
         dnsmasq_service="",
         run_cmd=_FakeRunner(),
         lan_address="127.0.0.1",
+        console_host="127.0.0.2",  # not on the LAN address
     )
 
     assert probe.sync(any_leg_carrying=False) is True
@@ -285,6 +287,73 @@ def test_lan_listener_answers_only_probe_paths(tmp_path: Path):
 
     probe.disarm()
     assert probe._http_server is None
+
+
+def _probe_agent(
+    tmp_path: Path,
+    *,
+    datapath: str = "packet",
+    dashboard_host: str = "127.0.0.1",
+    dashboard_port: int = 0,
+) -> BondAgent:
+    cfg = parse_config(
+        {
+            "agent": {
+                "private_key": "cGtleQ==",
+                "state_dir": str(tmp_path),
+                "run_dir": str(tmp_path / "run"),
+                "dashboard_host": dashboard_host,
+                "dashboard_port": dashboard_port,
+            },
+            "home": {
+                "endpoint": "home.example:51900",
+                "server_public_key": "c2VydmVy",
+                "address_cidr": "198.51.100.10/24",
+                "ports": [51900],
+            },
+            "policy": {
+                "datapath": datapath,
+                "transport_port": 51830,
+                "mode": "aggregate",
+                "bootstrap_connectivity_probe": True,
+            },
+            "paths": [{"name": "att", "interface": "eth0", "tier": 1}],
+        }
+    )
+    return BondAgent(cfg)
+
+
+@pytest.mark.parametrize(
+    ("dashboard_host", "own_listener"),
+    [("0.0.0.0", False), ("127.0.0.1", False), ("127.0.0.2", True)],  # noqa: S104
+)
+def test_the_running_agent_answers_the_probe_on_the_lan_address(
+    tmp_path: Path, dashboard_host: str, own_listener: bool
+):
+    """With the console on every address, as the travel router has it, a second
+    listener on the LAN address found the port taken and the probe never armed.
+    127.0.0.1 stands for the LAN address."""
+    with socket.socket() as sock:
+        sock.bind(("0.0.0.0", 0))  # noqa: S104
+        port = sock.getsockname()[1]
+    agent = _probe_agent(tmp_path, dashboard_host=dashboard_host, dashboard_port=port)
+    probe = agent._bootstrap_probe
+    probe.dnsmasq_dir = tmp_path / "dnsmasq.d"
+    probe.dnsmasq_dir.mkdir()
+    probe.lan_address = "127.0.0.1"
+    probe._run_cmd = _FakeRunner()
+    agent.start_dashboard()
+    try:
+        agent._sync_bootstrap_probe()
+        assert agent.bootstrap_probe_active() is True
+        assert (probe._http_server is not None) is own_listener
+        assert _http_request(port, "GET", "/generate_204")[0] == 204
+    finally:
+        probe.disarm()
+        # The console keeps the port, and must stop faking the answer.
+        if not own_listener:
+            assert _http_request(port, "GET", "/generate_204")[0] == 404
+        agent.stop_dashboard()
 
 
 def test_clear_probe_artifacts_removes_stale_file_and_chain(tmp_path: Path):
@@ -386,31 +455,7 @@ def test_console_serves_204_only_while_bootstrap_probe_active():
 
 @pytest.mark.parametrize("datapath", ["packet", "route"])
 def test_agent_arms_bootstrap_probe_without_receive_evidence(tmp_path: Path, datapath: str):
-    cfg = parse_config(
-        {
-            "agent": {
-                "private_key": "cGtleQ==",
-                "state_dir": str(tmp_path),
-                "run_dir": str(tmp_path / "run"),
-                "dashboard_host": "127.0.0.1",
-                "dashboard_port": 0,
-            },
-            "home": {
-                "endpoint": "home.example:51900",
-                "server_public_key": "c2VydmVy",
-                "address_cidr": "198.51.100.10/24",
-                "ports": [51900],
-            },
-            "policy": {
-                "datapath": datapath,
-                "transport_port": 51830,
-                "mode": "aggregate",
-                "bootstrap_connectivity_probe": True,
-            },
-            "paths": [{"name": "att", "interface": "eth0", "tier": 1}],
-        }
-    )
-    agent = BondAgent(cfg)
+    agent = _probe_agent(tmp_path, datapath=datapath)
     path = agent.paths[0]
     path.state = PathState.UP
     path.effective_weight = 1

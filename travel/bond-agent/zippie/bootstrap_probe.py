@@ -53,6 +53,7 @@ DEFAULT_DNSMASQ_SERVICE = "/etc/init.d/dnsmasq"
 DROPIN_FILENAME = "99-zippie-bootstrap-probe.conf"
 PROBE_CHAIN = "ZIPPIE_PROBE"
 LAN_IFACE = "br-lan"
+_EVERY_ADDRESS = "0.0.0.0"  # noqa: S104  # compared with, never bound here.
 PROBE_PATHS = frozenset({"/generate_204", "/gen_204"})
 
 RunCmd = Callable[..., Any]
@@ -179,6 +180,7 @@ class BootstrapConnectivityProbe:
         dnsmasq_service: str = DEFAULT_DNSMASQ_SERVICE,
         run_cmd: RunCmd = _default_run,
         lan_address: str | None = None,
+        console_host: str = "127.0.0.1",
     ) -> None:
         self.enabled = enabled
         self.console_port = console_port
@@ -189,6 +191,7 @@ class BootstrapConnectivityProbe:
         self.dnsmasq_service = dnsmasq_service
         self._run_cmd = run_cmd
         self.lan_address = lan_address
+        self.console_host = console_host
         self._active = False
         self._http_server: _ProbeHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
@@ -220,24 +223,8 @@ class BootstrapConnectivityProbe:
         if not self.dnsmasq_dir.is_dir():
             log.warning("bootstrap probe: %s is absent; not arming", self.dnsmasq_dir)
             return
-        try:
-            server = _ProbeHTTPServer((host, self.console_port), _ProbeHTTPHandler, self)
-        except OSError as exc:
-            log.warning(
-                "bootstrap probe: cannot bind LAN responder on %s:%d: %s",
-                host,
-                self.console_port,
-                exc,
-            )
+        if self.console_host not in (_EVERY_ADDRESS, host) and not self._start_http_server(host):
             return
-        thread = threading.Thread(
-            target=server.serve_forever,
-            name="zippie-bootstrap-probe",
-            daemon=True,
-        )
-        thread.start()
-        self._http_server = server
-        self._http_thread = thread
 
         dropin = self.dnsmasq_dir / DROPIN_FILENAME
         content = (
@@ -275,6 +262,32 @@ class BootstrapConnectivityProbe:
             self.probe_ip,
             self.console_port,
         )
+
+    def _start_http_server(self, host: str) -> bool:
+        """Listen on the LAN address, for a console that does not.
+
+        A console that does listen there holds the port, and answers the probe
+        paths itself while this probe is active.
+        """
+        try:
+            server = _ProbeHTTPServer((host, self.console_port), _ProbeHTTPHandler, self)
+        except OSError as exc:
+            log.warning(
+                "bootstrap probe: cannot bind LAN responder on %s:%d: %s",
+                host,
+                self.console_port,
+                exc,
+            )
+            return False
+        thread = threading.Thread(
+            target=server.serve_forever,
+            name="zippie-bootstrap-probe",
+            daemon=True,
+        )
+        thread.start()
+        self._http_server = server
+        self._http_thread = thread
+        return True
 
     def _install_redirect(self) -> None:
         self._run_cmd(["iptables", "-t", "nat", "-N", PROBE_CHAIN], check=False)

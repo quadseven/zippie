@@ -671,6 +671,7 @@ class BondAgent:
         self._bootstrap_probe = bootstrap_probe.BootstrapConnectivityProbe(
             enabled=self.config.policy.bootstrap_connectivity_probe,
             console_port=self.config.dashboard_port,
+            console_host=self.config.dashboard_host,
         )
         self._assign_ports()
 
