@@ -340,7 +340,8 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(ext, "endsWithTheFirstUnlock == true", "a relay started before the first unlock never opens them")
         // The relay is up and has said so before anything can go wrong here.
         let relayUp = try XCTUnwrap(ext.range(of: "Self.log.log(\"relay started\")"))
-        let added = try XCTUnwrap(ext.range(of: "self.addPrivateAccess(access)"))
+        let added = try XCTUnwrap(ext.range(
+            of: "if let access = config.privateAccess { self.addPrivateAccess(access) }"))
         XCTAssertLessThan(relayUp.lowerBound, added.lowerBound)
         assertCalls(ext, "if relay != nil, !endingItself { RelayOwnerStop.record(to: shared) }",
                     "a relay with private pages beside it no longer stores its owner's Stop")
