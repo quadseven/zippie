@@ -659,7 +659,7 @@ class BondAgent:
         # The tick can escalate to a bounce. Its state is separate from the
         # monitor thread's renews.
         self._route_tunnels = RouteTunnels(self.config, heal_cooldown_s=self._renew_cooldown_s)
-        self._uplink_repair = UplinkRepair()
+        self._uplink_repair = UplinkRepair(owed_file=Path(self.config.run_dir) / "uplink-owed.json")
         self._repair_thread: threading.Thread | None = None
         # Anti-flap membership gate (join_streak_min): paths that failed must
         # rebuild a healthy streak before rejoining; tracked here, not in the
@@ -812,35 +812,40 @@ class BondAgent:
         if self._repair_thread is not None and self._repair_thread.is_alive():
             return
         gateways = net.wan_gateways()
-        now = time.monotonic()
-        looks: list[tuple[str, str | None, dict[str, Any]]] = []
-        for path in self.paths:
-            # A relay's interface is the local network, which is not ours to restart.
-            if not path.config.enabled or path.config.relay_endpoint:
-                continue
-            age = None
-            if self._transport is not None:
-                pid = self._transport_ids.get(path.name)
-                age = None if pid is None else self._transport.link_rx_age_s(pid)
-            facts = {
-                "has_route": path.interface in gateways,
-                "answering": age is not None and age < PACKET_LINK_STALE_S,
-                "now": now,
-            }
-            if not self._uplink_repair.settled(path.name, path.interface, **facts):
-                looks.append((path.name, path.interface, facts))
-        if looks:
+        # A relay's interface is the local network, which is not ours to restart.
+        ours = [p for p in self.paths if p.config.enabled and not p.config.relay_endpoint]
+        due = [p for p in ours if not self._uplink_settled(p, gateways)]
+        if due:
             self._repair_thread = threading.Thread(
-                target=self._check_uplinks, args=(looks,), name="uplink-repair", daemon=True
+                target=self._check_uplinks, args=(due,), name="uplink-repair", daemon=True
             )
             self._repair_thread.start()
 
-    def _check_uplinks(self, looks: list[tuple[str, str | None, dict[str, Any]]]) -> None:
-        for name, iface, facts in looks:
+    def _uplink_facts(self, path: PathRuntime, gateways: dict[str, str]) -> dict[str, Any]:
+        age = None
+        if self._transport is not None:
+            pid = self._transport_ids.get(path.name)
+            age = None if pid is None else self._transport.link_rx_age_s(pid)
+        return {
+            "has_route": path.interface in gateways,
+            "answering": age is not None and age < PACKET_LINK_STALE_S,
+            "now": time.monotonic(),
+        }
+
+    def _uplink_settled(self, path: PathRuntime, gateways: dict[str, str]) -> bool:
+        facts = self._uplink_facts(path, gateways)
+        return self._uplink_repair.settled(path.name, path.interface, **facts)
+
+    def _check_uplinks(self, due: list[PathRuntime]) -> None:
+        for path in due:
+            if self._stop.is_set():
+                return
             try:
-                self._uplink_repair.check(name, iface, **facts)
+                # Read again: the repair before this one can have taken half a minute.
+                facts = self._uplink_facts(path, net.wan_gateways())
+                self._uplink_repair.check(path.name, path.interface, **facts)
             except net.NetError as exc:
-                log.warning("uplink repair of %s failed: %s", name, exc)
+                log.warning("uplink repair of %s failed: %s", path.name, exc)
 
     def finish_uplink_repair(self, timeout_s: float) -> bool:
         """Wait for a running repair. False when it is still not done."""

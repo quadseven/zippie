@@ -11,11 +11,14 @@ layer above it would do nothing.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from zippie import net
+from zippie.store import _atomic_write
 
 log = logging.getLogger("zippie.uplink_repair")
 
@@ -63,9 +66,33 @@ class _Uplink:
 class UplinkRepair:
     """Used by one thread at a time. Its commands can take long."""
 
-    def __init__(self, host: UplinkHost | None = None) -> None:
+    def __init__(self, host: UplinkHost | None = None, owed_file: Path | None = None) -> None:
         self.host: UplinkHost = NetifdHost() if host is None else host
-        self._uplinks: dict[str, _Uplink] = {}
+        # Which interfaces are down because of a restart, for the next agent. It
+        # belongs where a reboot clears it: a boot brings every interface up.
+        self.owed_file = owed_file
+        self._owed = _read_owed(owed_file)
+        self._uplinks = {
+            name: _Uplink(iface, logical, lost_at=0.0, owed_up=True)
+            for name, (iface, logical) in self._owed.items()
+        }
+
+    def _note_owed(self) -> None:
+        owed = {
+            n: (u.iface, u.logical) for n, u in self._uplinks.items() if u.owed_up and u.logical
+        }
+        if self.owed_file is None or owed == self._owed:
+            return
+        try:
+            if owed:
+                _atomic_write(self.owed_file, json.dumps(owed))
+            else:
+                self.owed_file.unlink(missing_ok=True)
+        except OSError as exc:
+            # The restart itself brings the interface up. This is for a cut in between.
+            log.warning("cannot note which uplinks are down for a repair: %s", exc)
+            return
+        self._owed = owed
 
     def settled(
         self, name: str, iface: str | None, *, has_route: bool, answering: bool, now: float
@@ -84,6 +111,12 @@ class UplinkRepair:
         self, name: str, iface: str | None, *, has_route: bool, answering: bool, now: float
     ) -> None:
         """One look at one leg. Starts no process while the uplink is well."""
+        self._look(name, iface, has_route=has_route, answering=answering, now=now)
+        self._note_owed()
+
+    def _look(
+        self, name: str, iface: str | None, *, has_route: bool, answering: bool, now: float
+    ) -> None:
         uplink = self._uplinks.get(name)
         if iface is not None and has_route:
             if uplink is None or uplink.iface != iface:
@@ -131,6 +164,7 @@ class UplinkRepair:
         else:
             # Owed before it is tried: a restart cut short leaves it down.
             uplink.owed_up, uplink.ups, uplink.next_at = True, 0, now + UP_AGAIN_S
+            self._note_owed()
             if self.host.restart(logical):
                 uplink.owed_up, uplink.next_at = False, now + wait
 
@@ -145,6 +179,19 @@ class UplinkRepair:
         status = self.host.status(logical)
         if status is not None and status.get("available", True) and self.host.up(logical):
             uplink.owed_up, uplink.next_at = False, now + RESTART_AFTER_S
+
+
+def _read_owed(path: Path | None) -> dict[str, tuple[str, str]]:
+    if path is None:
+        return {}
+    try:
+        owed = json.loads(path.read_text(encoding="utf-8"))
+        return {str(name): (str(iface), str(logical)) for name, (iface, logical) in owed.items()}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        log.warning("cannot read which uplinks the last agent took down: %s", exc)
+        return {}
 
 
 def _hands_off(status: dict[str, Any] | None) -> str | None:
