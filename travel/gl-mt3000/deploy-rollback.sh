@@ -76,6 +76,7 @@ CONFIG=/etc/zippie/zippie.toml
 BUNDLE="${ROOT}/zippie.deploy-rollback-set"
 PREVIOUS="${BUNDLE}.previous"
 VOLATILE_ATTEMPTS="${LOG_FILE}.attempts"
+LOCK="${LOG_FILE}.lock"
 
 exec >>"${LOG_FILE}" 2>&1
 
@@ -128,6 +129,26 @@ if [ "${MODE}" = snapshot ]; then
   exit $?
 fi
 
+# ONE RESTORE AT A TIME. A restore arms its own five-minute retry and then takes
+# minutes, so cron can fire that retry while the first run still waits for the agent;
+# a second run would stop the agent the first one just started. The kernel drops the
+# lock when this shell ends, killed or not. Only a lock that somebody HOLDS stops a
+# run: one that cannot be made must not cancel a rescue. /tmp, so a reboot clears it.
+if [ "${MODE}" != rehearse ] && (: >>"${LOCK}"); then
+  exec 9>>"${LOCK}"
+  python3 -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)
+'
+  if [ "$?" -eq 75 ]; then
+    logger -t "${TAG}" "another restore is still running; leaving it alone"
+    exit 0
+  fi
+fi
+
 echo "=== deploy rollback fired $(date) ==="
 
 # BOTH RECORDS ARE WRITTEN BEFORE ANY RESTORE IS ATTEMPTED, not after. A restore
@@ -158,7 +179,7 @@ without_rollback_job() {
 disarm() {
   original=$(crontab -l) || return 1
   printf '%s\n' "${original}" | without_rollback_job "$1" | crontab - || return 1
-  if /etc/init.d/cron reload; then
+  if /etc/init.d/cron reload 9>&-; then
     return 0
   fi
   # The table changed but the reload failed. Reinstall the pending line so a
@@ -178,7 +199,7 @@ retry_soon() {
     printf '%s\n' "${tab}" | without_rollback_job real
     printf '%s\n' "${retry_line}"
   } | crontab - || return 1
-  /etc/init.d/cron reload
+  /etc/init.d/cron reload 9>&-
 }
 
 if [ ! -d "${BUNDLE}" ] && [ -d "${PREVIOUS}" ]; then
@@ -364,16 +385,10 @@ fi
 
 # The source package is consumed on activation. A retry after this point starts
 # the already restored tree rather than setting it aside a second time.
-attempts=$((attempts + 1))
-if ! record_attempt "${attempt_file}"; then
-  rm -f "${attempt_file}.new"
-  logger -t "${TAG}" "cannot record restart attempt on flash; using temporary accounting"
-  attempt_file="${VOLATILE_ATTEMPTS}"
-  if ! record_attempt "${attempt_file}"; then
-    logger -t "${TAG}" "cannot record restart attempt; starting the restored agent anyway"
-  fi
-fi
-if ! timeout -k 5 45 /etc/init.d/zippie stop 2>/dev/null ||
+# `timeout -k` works here: the router's timeout is GNU coreutils (read on the router
+# 2026-12-26). busybox knows `-k` only from 1.35. `9>&-` from here on keeps a child
+# that outlives a killed run from holding the lock against the next one.
+if ! timeout -k 5 45 /etc/init.d/zippie stop 2>/dev/null 9>&- ||
     pgrep -f 'python3 -m zippie up' >/dev/null 2>&1; then
   logger -t "${TAG}" "stop did not finish cleanly; removing leftover agent processes before start"
   for pid in $(pgrep -f 'python3 -m zippie up'); do
@@ -381,9 +396,21 @@ if ! timeout -k 5 45 /etc/init.d/zippie stop 2>/dev/null ||
   done
 fi
 
-sleep 2
-timeout -k 5 15 /etc/init.d/zippie start || logger -t "${TAG}" "start did not finish cleanly; waiting for the restored agent anyway"
-sleep 90
+sleep 2 9>&-
+timeout -k 5 15 /etc/init.d/zippie start 9>&- || logger -t "${TAG}" "start did not finish cleanly; waiting for the restored agent anyway"
+# COUNTED AFTER THE START, so a count means the restored agent has been started. Until
+# the stop above, the agent that answers is the one being replaced: a run killed there
+# must not let the next one take that answer for a restore and disarm.
+attempts=$((attempts + 1))
+if ! record_attempt "${attempt_file}"; then
+  rm -f "${attempt_file}.new"
+  logger -t "${TAG}" "cannot record restart attempt on flash; using temporary accounting"
+  attempt_file="${VOLATILE_ATTEMPTS}"
+  if ! record_attempt "${attempt_file}"; then
+    logger -t "${TAG}" "cannot record restart attempt; waiting for the restored agent anyway"
+  fi
+fi
+sleep 90 9>&-
 if agent_answers; then
   finish_restore
   exit 0

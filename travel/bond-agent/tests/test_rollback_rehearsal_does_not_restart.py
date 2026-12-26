@@ -202,6 +202,87 @@ def test_retry_stops_restarting_after_three_unanswered_starts(router):
     assert "deploy-rollback.sh" not in router.crontab.read_text()
 
 
+@pytest.mark.parametrize("kills", [1, 3], ids=["killed-once", "killed-as-often-as-the-cap"])
+def test_an_answer_from_the_agent_being_replaced_is_not_a_restore(router, kills):
+    # #831: a run killed just before the stop leaves the bad agent running and
+    # answering. That answer must not disarm the rollback, nor may runs that
+    # never started the restored agent use up its restarts.
+    router.crontab.write_text("5 4 * * * /etc/other\n9 9 * * * deploy-rollback.sh\n")
+    before_stop = router.stubs / "timeout"
+    Router._program(before_stop, 'kill -9 "$PPID"')
+    for mode in ["", "retry", "retry"][:kills]:
+        assert "agent stop" not in router.fire(*mode.split())
+        assert "deploy-rollback.sh retry" in router.crontab.read_text()
+    before_stop.unlink()
+
+    calls = router.fire("retry").splitlines()
+
+    assert [c for c in calls if c.startswith("agent ")] == ["agent stop", "agent start"]
+    assert router.crontab.read_text() == "5 4 * * * /etc/other\n"
+
+
+def test_a_retry_that_fires_during_a_restore_leaves_it_alone(router):
+    # #831: the restore arms a five-minute retry and then takes longer than a
+    # minute, so cron can fire that retry while the first run still waits.
+    joined = router.stubs / "joined"
+    Router._program(router.stubs / "curl", "exit 1")
+    Router._program(
+        router.stubs / "sleep",
+        f'[ "$1" = 90 ] || exit 0\n[ -e "{joined}" ] && exit 0\n'
+        f'touch "{joined}"\nsh "{router.script}" retry',
+    )
+
+    calls = router.fire().splitlines()
+
+    assert joined.exists()
+    assert calls.count("agent stop") == 1
+    assert calls.count("agent start") == 1
+    assert "deploy-rollback.sh retry" in router.crontab.read_text()
+    assert router.fire("retry").splitlines().count("agent start") == 2, "the lock outlived its run"
+
+
+def test_a_process_left_by_stop_does_not_hold_the_next_retry_back(router):
+    # #831: a hung teardown child outlives its run and must not keep the lock.
+    Router._program(router.stubs / "curl", "exit 1")
+    left = router.stubs / "left"
+    Router._program(
+        router.etc / "init.d" / "zippie",
+        f'echo "agent $1" >> {router.calls}\n'
+        f'if [ "$1" = stop ] && [ ! -e "{left}" ]; then\n'
+        f'  /bin/sleep 20 >/dev/null 2>&1 &\n  echo $! > "{left}"\nfi',
+    )
+    try:
+        router.fire()
+        assert router.fire("retry").splitlines().count("agent start") == 2
+    finally:
+        os.kill(int(left.read_text()), signal.SIGKILL)
+
+
+def test_a_run_killed_while_it_waits_does_not_block_the_next_retry(router):
+    # #831: the wait is a child process, and it lives on when its shell is killed.
+    Router._program(router.stubs / "curl", "exit 1")
+    waiting = router.stubs / "waiting"
+    Router._program(
+        router.stubs / "sleep",
+        f'[ "$1" = 90 ] && [ ! -e "{waiting}" ] || exit 0\n'
+        f'echo $$ > "{waiting}"\nkill -9 "$PPID"\nexec /bin/sleep 20',
+    )
+    first = subprocess.run(
+        ["sh", str(router.script)],
+        env=router.env,
+        check=False,
+        timeout=25,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert first.returncode == -signal.SIGKILL
+        os.kill(int(waiting.read_text()), 0)  # the wait is still there
+        assert router.fire("retry").splitlines().count("agent start") == 2
+    finally:
+        os.kill(int(waiting.read_text()), signal.SIGKILL)
+
+
 def test_failed_stop_kills_the_leftover_process_and_starts_anyway(router):
     # #831: the interrupted stop leaves a process, but may not suppress start.
     leftover = subprocess.Popen(["sleep", "30"])
