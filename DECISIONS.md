@@ -1678,6 +1678,33 @@ is: the agent's delivery check pings through the tunnel every 5 s and the
 transport counts those as client data. The waker compares byte totals and takes
 the check's own bytes off.
 
+### D41. The bond asks for its own socket buffers
+
+**2026-12-26.** Evidence: #750.
+
+A download on one satellite leg lost 303 datagrams in 10 seconds because the
+engine's receive buffer was full, and nothing reported it. The bond carried
+15.5 Mbit/s; the link alone carried 49.
+
+**The sizes.** Both engines ask for 2 MiB to receive and 512 KiB to send, on each
+leg socket and on the WireGuard side. The kernel doubles both, and charges a
+1400 byte frame about 2304 bytes, so:
+
+- Receive holds about 1800 frames: 0.4 s at 49 Mbit/s, 0.1 s at 200. That covers
+  a burst after a radio gap and a pause of the engine on a busy two-core router.
+  The kernel's default holds 92, which is 21 ms at 49 Mbit/s.
+- Send holds about 450 frames. It is smaller on purpose. A send buffer that is
+  larger than the link can drain only adds delay.
+
+**The memory.** Four legs and the WireGuard side can hold 25 MiB if every buffer
+is full at once. The router has 490 MB, about 150 free. The kernel takes the
+memory only while packets wait.
+
+**Forced, not a kernel setting.** The agent and the home end have CAP_NET_ADMIN,
+so `SO_RCVBUFFORCE` passes `net.core.rmem_max` and nothing has to be written on
+the router or the node. Without that right the engine takes what the limit allows
+and says so in its log, with the size it really got.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.
