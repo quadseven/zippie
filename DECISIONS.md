@@ -1705,6 +1705,25 @@ so `SO_RCVBUFFORCE` passes `net.core.rmem_max` and nothing has to be written on
 the router or the node. Without that right the engine takes what the limit allows
 and says so in its log, with the size it really got.
 
+### D42. With one leg carrying, a gap is asked for at once, and again
+
+**2026-12-26.** Evidence: #757.
+
+The 60 ms wait and the leg evidence of #108 exist because a missing packet may
+be on a slower leg. With one leg there is none, so a gap is a loss. Both engines
+ask after 2 ms and repeat an unanswered request after the answer time they
+measured. Three requests is the bound, because the sender answers a sequence at
+most twice and one request may be lost itself.
+
+The ordinary wait stays in three cases. A second leg counts as carrying until it
+has been quiet for a second. A new stream waits a second too, because a slower
+leg may not have been heard yet. With FEC on, parity often repairs the gap first,
+and a quick request would buy the packet twice.
+
+**The price.** When a slower leg joins or comes back after a quiet second, the
+bond asks once for packets that were only late, for about as long as the delay
+between the legs.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.

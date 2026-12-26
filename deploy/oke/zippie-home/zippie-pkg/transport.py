@@ -128,6 +128,10 @@ RECV_BATCH = 32
 # definitionally wasted work. See Transport._note_gaps.
 MAX_GAP_SCAN = NackTracker.MAX_PENDING
 
+# How long a gap waits while one leg carries (#757). It forgives the small
+# reordering inside one leg. Go: QuickNackDelay.
+QUICK_NACK_DELAY_MS = 2
+
 # HOW LONG A GAP MAY BE HELD WAITING FOR A LEG TO PROVE IT MOVED PAST, as a
 # fraction of the reorder deadline (#108).
 #
@@ -812,6 +816,7 @@ class Transport:
             # being asked a question it cannot answer, which is the whole shape
             # of #108.
             max_delay_ms=max(nack_delay_ms, int(reorder_deadline_ms * NACK_MAX_DELAY_FRACTION)),
+            quick_delay_ms=QUICK_NACK_DELAY_MS,
             _clock=_clock,
         )
         # THE MARGIN retransmit hold_ms KEEPS ABOVE THE REORDER DEADLINE,

@@ -170,7 +170,7 @@ class TestNackTracker:
         n.resolve(20)
         n.forget_before(35)
         assert set(n._pending) == {40, 50}
-        assert n._asked == {40, 50}
+        assert set(n._asked) == {40, 50}
         assert n.stats.abandoned == 2
 
         n.forget_before(35)
@@ -178,7 +178,7 @@ class TestNackTracker:
 
         n.forget_before(100)
         assert n._pending == {}
-        assert n._asked == set()
+        assert not n._asked
         assert n._seq_heap == []
         assert n.stats.abandoned == 4
 
