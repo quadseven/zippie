@@ -686,13 +686,27 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             name = str(body.get("name") or "")
             # The reason is optional and only ever logged and echoed (zippie#522).
             reason = withdraw_reason(body.get("reason"))
-            gone = self.seam.dynamic.withdraw(name)
+            # A held phone says why on every pass (#603). It explains a phone
+            # that is not a leg; it never makes or keeps one.
+            before = self.seam.dynamic.withdrawn_reports().get(name) or {}
+            gone = self.seam.dynamic.withdraw(name, leg_report=body.get("leg_report"))
+            held = self.seam.dynamic.withdrawn_reports().get(name) or {}
             self._invalidate_status_cache()
-            log.info(
-                "leg withdrawn name=%r existed=%s reason=%s by=%s",
+            # Every 15 s for as long as it is held, so only a change is news.
+            repeat = (
+                not gone
+                and held.get("state") is not None
+                and (held.get("state"), held.get("reason"))
+                == (before.get("state"), before.get("reason"))
+            )
+            log.log(
+                logging.DEBUG if repeat else logging.INFO,
+                "leg withdrawn name=%r existed=%s reason=%s report=%s/%s by=%s",
                 name or "<unnamed>",
                 gone,
                 reason or "none",
+                held.get("state") or "none",
+                held.get("reason") or "none",
                 actor,
             )
             answer: dict[str, Any] = {"leg": name, "withdrawn": gone}
@@ -721,6 +735,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 tier=(None if body.get("tier") is None else int(body["tier"])),
                 isp_name=body.get("isp_name"),
                 relay_stats=body.get("relay_stats"),
+                leg_report=body.get("leg_report"),
                 managed=managed,
                 lease_s=float(body.get("lease_s", 45)),
             )

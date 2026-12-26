@@ -95,6 +95,7 @@ class LegFacts:
     linked: bool
     link_bytes: tuple[int, int] | None
     relay_stats: dict | None = None
+    leg_report: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,11 @@ class StatusSnapshot:
     shaper_auto_rate: bool
     shaper_applied_kbit: tuple[int, int] | None
     pid: int
+    # Phones that are held and say why. Not legs: never counted, never routed.
+    withdrawn_legs: tuple[tuple[str, dict], ...] = ()
+    # Known phones that are on the LAN with their relay port closed, and for how
+    # long. The router's own finding (phone_presence.py), and not legs either.
+    idle_phones: tuple[tuple[str, float], ...] = ()
     config_meta: dict[str, Any] = field(default_factory=dict)
     resolver_watchdog_last_check: bool | None = None
     resolver_watchdog_restarts: int = 0
@@ -234,6 +240,8 @@ def path_status(leg: LegFacts) -> dict[str, Any]:
         d["lease_s"] = round(leg.lease_s, 1)
         if leg.relay_stats is not None:
             d["relay_stats"] = leg.relay_stats
+        if leg.leg_report is not None:
+            d["leg_report"] = leg.leg_report
     # A usable uplink this leg's pattern matched and nobody took (#212).
     # Empty for every correctly-configured leg, so a non-empty list is
     # always a real finding.
@@ -360,6 +368,8 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "primary": snap.primary,
         "active_paths": [leg.base["name"] for leg in snap.legs if leg.effective_weight > 0],
         "paths": path_dicts,
+        "withdrawn_legs": [{"name": n, "leg_report": r} for n, r in snap.withdrawn_legs],
+        "idle_phones": [{"name": n, "age_s": age} for n, age in snap.idle_phones],
         # THE DISCREPANCY, MADE LEGIBLE, NOT IMPLIED (#26's third
         # acceptance criterion). A reader was left to notice by hand
         # that a bond "2 of 4 carrying" also listed 4 legs as

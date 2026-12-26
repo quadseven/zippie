@@ -56,9 +56,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var heartbeat: Task<Void, Never>?
     /// Runs only for a relay with no saved wifi name (see `RouterPresence`).
     private var presenceWatch: Task<Void, Never>?
-    /// Set before this process cancels its own tunnel, so the stop that
-    /// follows is never stored as the owner's.
-    private var endingItself = false
+    /// Set before this process cancels its own tunnel. The stop that follows
+    /// is then never stored as the owner's, and the goodbye gives this reason
+    /// and not the system's.
+    private var endingItselfBecause: RelayStopReason?
     /// Set only in client mode. Nil means this is a contributor tunnel, which
     /// is the mode that has been shipping.
     private var clientTunnel: ClientTunnel?
@@ -347,14 +348,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // chosen here is one skipped supervision window if the cancel somehow
         // does not happen.
         if let defaults { RelaySupervisionStore.recordRemedy(at: now, to: defaults) }
-        endTunnel(.wedged(why))
+        endTunnel(.wedged(why), because: .relayFailed)
     }
 
     /// End this tunnel from inside. The on-demand rules belong to the app's
     /// saved profile, which this process cannot reach, so they stay armed and
     /// start the relay again where one of them matches.
-    private func endTunnel(_ why: TunnelSupervisionError) {
-        endingItself = true
+    private func endTunnel(_ why: TunnelSupervisionError, because reason: RelayStopReason) {
+        endingItselfBecause = reason
         cancelTunnelWithError(why)
     }
 
@@ -374,7 +375,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard !Task.isCancelled else { return }
                 if await presence.record(answered: answered) {
                     Self.log.log("the router has not answered for 10 checks, ending the relay")
-                    self?.endTunnel(.awayFromRouter)
+                    self?.endTunnel(.awayFromRouter, because: .wifiChanged)
                     return
                 }
             }
@@ -409,7 +410,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // The switch in the system settings is an owner's Stop too, and
             // this is the only process that hears about it (#691). Client mode
             // has no relay to repair.
-            if clientTunnel == nil, !endingItself { RelayOwnerStop.record(to: shared) }
+            if clientTunnel == nil, endingItselfBecause == nil { RelayOwnerStop.record(to: shared) }
         }
         presenceWatch?.cancel()
         presenceWatch = nil
@@ -425,11 +426,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // An explicit goodbye, so a phone that stops relaying on purpose does
         // not sit in the router's leg list for the rest of its lease. Only a
         // contributor ever announced itself as a leg, so only a contributor has
-        // anything to withdraw.
-        if case let .contribute(config, _) = resolveInstalledTunnel(),
-           let announce = config.announceConfig {
-            Task { await announcer.stop(announce) }
+        // anything to withdraw. Sent below, where the stop waits for it.
+        var goodbye: LegAnnouncer.Config?
+        if case let .contribute(config, _) = resolveInstalledTunnel() {
+            goodbye = config.announceConfig
         }
+        let why = endingItselfBecause ?? RelayStopReason(reason)
         // Stopped whatever the mode: a resolver left running would keep
         // querying over the radio for a relay that is gone.
         ispResolver.stop()
@@ -438,8 +440,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let relay = self.relay
         self.relay = nil
         let reporter = self.reporter
+        let announcer = self.announcer
         Task {
             await relay?.stop()
+            // BEFORE THE COMPLETION HANDLER, which lets the system end this
+            // process. Bounded, because the router may be gone (#691).
+            if let goodbye { await announcer.stop(goodbye, report: .stopped(why)) }
             // Clear rather than write a zeroed report: absent means "nothing is
             // running", a zeroed report would read as "running and carrying
             // nothing", and those need different fixes.

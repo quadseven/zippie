@@ -140,7 +140,7 @@ class LegAnnouncer(
      * One announcement. [address] is this phone's own LAN address; null means we
      * are not on a local network and there is nothing to announce.
      */
-    fun announce(config: Config, address: String?): Outcome {
+    fun announce(config: Config, address: String?, legReport: LegReport? = null): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         if (address.isNullOrEmpty()) {
             // NOT AN ERROR. Off a local network there is no address the router
@@ -155,18 +155,23 @@ class LegAnnouncer(
             // Asked for explicitly rather than left to the router's default, so
             // the two ends cannot drift apart silently.
             .put("lease_s", LEASE_S)
+        // Sent only when there is one, so an announce without a report is
+        // byte-for-byte what it was and an older router never sees the key.
+        if (legReport != null) body.put("leg_report", legReport.toJson())
         return send(ANNOUNCE_PATH, body, config)
     }
 
     /**
      * An explicit goodbye, so a phone that stops relaying on purpose does not
-     * linger for a whole lease.
+     * linger for a whole lease. [legReport] is sent by a phone that is held: it
+     * is not a leg, and this is the only way it can tell the router why.
      */
-    fun withdraw(config: Config, reason: String? = null): Outcome {
+    fun withdraw(config: Config, reason: String? = null, legReport: LegReport? = null): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         val body = JSONObject().put("name", config.name)
         // Sent only when there is one, so a plain goodbye is byte-for-byte what it was.
         if (reason != null) body.put("reason", reason)
+        if (legReport != null) body.put("leg_report", legReport.toJson())
         return send(WITHDRAW_PATH, body, config)
     }
 
@@ -222,12 +227,13 @@ class LegAnnouncer(
         config: Config,
         address: () -> String?,
         gate: Gate = Gate.OPEN,
+        legReport: () -> LegReport? = { null },
         report: (Outcome) -> Unit,
     ) {
         stop()
         current = config
         running = true
-        worker = Thread({ loop(address, gate, report) }, "zippie-relay-announce").apply {
+        worker = Thread({ loop(address, gate, legReport, report) }, "zippie-relay-announce").apply {
             isDaemon = true
             start()
         }
@@ -288,7 +294,12 @@ class LegAnnouncer(
         wakeSignal.drainPermits()
     }
 
-    private fun loop(address: () -> String?, gate: Gate, report: (Outcome) -> Unit) {
+    private fun loop(
+        address: () -> String?,
+        gate: Gate,
+        legReport: () -> LegReport?,
+        report: (Outcome) -> Unit,
+    ) {
         // True from an announce attempt until the withdraw that follows it, so
         // a gate that closes after the leg was announced says goodbye once.
         var announced = false
@@ -298,11 +309,17 @@ class LegAnnouncer(
                 val closed = gate.closedBecause()
                 if (closed == null) {
                     announced = true
-                    report(announce(current, address()))
+                    report(announce(current, address(), legReport()))
                 } else {
-                    if (announced) {
+                    // HELD IS NOT SILENT. The withdraw goes out on every pass
+                    // with the phone's own reason, so the router can say why
+                    // there is no leg. It never adds one. With no report to
+                    // give, one goodbye is enough. Not after stop(): a relay
+                    // that is stopped or opted out has nothing to explain.
+                    val why = legReport()
+                    if (running && (announced || why != null)) {
                         announced = false
-                        withdraw(current)
+                        withdraw(current, legReport = why)
                     }
                     report(Outcome.Held(closed))
                 }

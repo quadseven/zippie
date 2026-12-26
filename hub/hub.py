@@ -251,6 +251,132 @@ def host_answered(exc: BaseException) -> bool:
     return isinstance(err, OSError) and err.errno in _HOST_ANSWERED_ERRNOS
 
 
+# THE LEG-REPORT VOCABULARY, version 1, as the hub accepts it. The router has
+# already validated it; the hub checks again because the status document is read
+# off the network and the page renders what comes out of here. The words are
+# defined once in docs/leg-report/schema.json and tests/test_hub_leg_report.py
+# fails if this copy drifts from it.
+LEG_REPORT_VERSION = 1
+LEG_REPORT_STATES = (
+    "carrying",
+    "ready_idle",
+    "cellular_not_ready",
+    "dropped_upstream",
+    "listener_not_ready",
+    "paused",
+    "stopped",
+)
+LEG_REPORT_STOP_REASONS = (
+    "stopped_by_owner",
+    "other_vpn_active",
+    "wifi_changed",
+    "configuration_changed",
+    "relay_failed",
+    "stopped_by_system",
+)
+LEG_REPORT_REASONS = (
+    "cellular_unusable",
+    "cellular_lost",
+    "dropped_upstream",
+    "listener_failed",
+    "budget_spent",
+    "other",
+    *LEG_REPORT_STOP_REASONS,
+)
+# A relay renews every 15 s. Four missed renewals is a stale report: shown with
+# its age, never allowed to override what the router measured.
+LEG_REPORT_FRESH_S = 60.0
+# A relay that stopped says so once and then nothing more, so its report stays
+# true for as long as the router keeps it.
+STOPPED_REPORT_S = 24 * 3600.0
+
+
+def _leg_report(leg: dict) -> dict | None:
+    """The leg's relay report if it is wholly in the vocabulary, else None."""
+    report = leg.get("leg_report")
+    if not isinstance(report, dict) or set(report) - {"v", "state", "reason", "age_s"}:
+        return None
+    if type(report.get("v")) is not int or report["v"] != LEG_REPORT_VERSION:
+        return None
+    state = report.get("state")
+    if not isinstance(state, str) or state not in LEG_REPORT_STATES:
+        return None
+    age = report.get("age_s")
+    if type(age) not in (int, float) or not 0 <= age < float("inf"):
+        return None
+    if "reason" in report:
+        reason = report["reason"]
+        if (
+            not isinstance(reason, str)
+            or reason not in LEG_REPORT_REASONS
+            or state in ("carrying", "ready_idle")
+            or (
+                reason != "other"
+                and (reason in LEG_REPORT_STOP_REASONS) != (state == "stopped")
+            )
+        ):
+            return None
+    return report
+
+
+def _with_clean_report(leg: dict) -> dict:
+    """The leg with an out-of-vocabulary report removed, never the leg itself."""
+    if "leg_report" not in leg or _leg_report(leg) is not None:
+        return leg
+    return {k: v for k, v in leg.items() if k != "leg_report"}
+
+
+def _reported_fault(leg: dict) -> str | None:
+    """The state a relay gives for not carrying, when it said so freshly.
+
+    A report of "carrying" or "ready_idle" explains nothing here: this is asked
+    only about a leg the router cannot hear.
+    """
+    report = _leg_report(leg)
+    if report is None or report["state"] in ("carrying", "ready_idle"):
+        return None
+    limit = STOPPED_REPORT_S if report["state"] == "stopped" else LEG_REPORT_FRESH_S
+    return report["state"] if report["age_s"] <= limit else None
+
+
+def withdrawn_reports(status: dict | None) -> dict[str, dict]:
+    """What phones that are held say about themselves, by name.
+
+    A phone whose cellular is not bound withdraws instead of announcing, so it
+    has no leg and no row in `paths`. This only explains an absence: nothing
+    here is a leg, and nothing here is counted.
+    """
+    rows = status.get("withdrawn_legs") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["name"]: row["leg_report"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and _leg_report(row) is not None
+    }
+
+
+def idle_phones(status: dict | None) -> dict[str, float]:
+    """Phones the router found on its LAN with no relay running, by name.
+
+    The router's own finding, so it covers a phone whose app says nothing when
+    it stops. The value is how many seconds that has been so.
+    """
+    rows = status.get("idle_phones") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["name"]: row["age_s"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and type(row.get("age_s")) in (int, float)
+        and 0 <= row["age_s"] < float("inf")
+    }
+
+
 def bond_legs(status: dict) -> list[dict]:
     """The legs a router's status document describes, ignoring malformed ones.
 
@@ -266,7 +392,7 @@ def bond_legs(status: dict) -> list[dict]:
     if not isinstance(paths, list):
         return []
     legs = [
-        p
+        _with_clean_report(p)
         for p in paths
         if isinstance(p, dict) and (p.get("interface") or p.get("relay_endpoint"))
     ]
@@ -288,8 +414,12 @@ def bond_legs(status: dict) -> list[dict]:
             continue
         names.remove(name)
         result.append(_relay_status(leg, held))
+    reports = withdrawn_reports(status)
     for name in sorted(names):
-        result.append(_relay_status({"name": name, "missing": True}, held))
+        leg = {"name": name, "missing": True}
+        if name in reports:
+            leg["leg_report"] = reports[name]
+        result.append(_relay_status(leg, held))
     return result
 
 
@@ -299,9 +429,13 @@ def _relay_status(leg: dict, held: bool) -> dict:
     if held:
         verdict = "bypassed"
     elif leg.get("missing"):
-        verdict = "silent"
+        verdict = _reported_fault(leg) or "silent"
     elif type(rtt) not in (float, int) or not 0 < rtt < float("inf"):
-        verdict = "heartbeat_only"
+        # THE ROUTER MEASURED NO REPLY. If the relay has said, freshly, why it
+        # is not carrying, say that instead of the bare heartbeat: the phone
+        # knows what the router can only guess. A report of "carrying" is not
+        # believed over a silent link, and a stale one is not believed at all.
+        verdict = _reported_fault(leg) or "heartbeat_only"
     elif leg.get("contributing") is True:
         return dict(leg, relay_state="carrying")
     else:
@@ -1369,6 +1503,7 @@ class FleetHistory:
             }
         if router:
             self._observe_withdrawals(status.get("withdrawn_legs"))
+            self._observe_withdrawals(status.get("idle_phones"))
 
     def _observe_withdrawals(self, withdrawn):
         """A withdrawal supplies a reason without advancing lastSeen."""
@@ -1393,8 +1528,21 @@ class FleetHistory:
             return "stopped reporting"
         return "agent stopped" if node["reachable"] else "not answering"
 
-    def complete(self, node: dict) -> dict:
-        """Keep the node's poll age separate from successful observations."""
+    def complete(
+        self,
+        node: dict,
+        reports: dict[str, dict] | None = None,
+        idle: dict[str, float] | None = None,
+    ) -> dict:
+        """Keep the node's poll age separate from successful observations.
+
+        `reports` is what held phones say in the router's current document, so
+        a known leg that is absent can say why. `idle` is what the router found
+        on its LAN with no relay running. Neither is kept here: once the router
+        stops repeating it, the row is a plain absence again.
+        """
+        reports = reports or {}
+        idle = idle or {}
         node["lastSeen"] = self.last_seen
         node["state"] = "down" if node["unreachable"] else "reporting"
         node["reason"] = self._down_reason(node) if node["unreachable"] else None
@@ -1419,16 +1567,34 @@ class FleetHistory:
                 if record["lastSeen"] is None
                 else node["reason"] or "absent from report"
             )
-            node["legs"].append(
-                {
-                    **record,
-                    "state": "down",
-                    "missing": True,
-                    "in_bond": False,
-                    "effective_weight": 0,
-                    "last_error": record.get("last_error") or fallback,
-                }
-            )
+            leg = {
+                **record,
+                "state": "down",
+                "missing": True,
+                "in_bond": False,
+                "effective_weight": 0,
+                "last_error": record.get("last_error") or fallback,
+            }
+            if name in reports:
+                leg["leg_report"] = reports[name]
+                if fault := _reported_fault(leg):
+                    # The phone's own account replaces the guess, not both.
+                    leg.update(relay_state=fault, last_error=None)
+            node["legs"].append(leg)
+        for leg in node["legs"]:
+            name = _leg_name(leg)
+            if (
+                leg.get("missing")
+                and name in idle
+                and leg.get("relay_state") != "bypassed"
+            ):
+                # Where the phone is now outranks what it said when it stopped.
+                # Its own report stays on the row, as the reason.
+                leg.update(
+                    relay_state="on_wifi_relay_stopped",
+                    idle_on_wifi_s=idle[name],
+                    last_error=None,
+                )
         return node
 
 
@@ -1579,7 +1745,12 @@ class Registry:
                     self._router_state.get(name),
                     now,
                 )
-                out.append(self._history["router", name].complete(node))
+                status = (self._router_state.get(name) or {}).get("status")
+                out.append(
+                    self._history["router", name].complete(
+                        node, withdrawn_reports(status), idle_phones(status)
+                    )
+                )
             for name, seen in self._clients.items():
                 if now - seen["at"] > CLIENT_STALE_S:
                     seen["status"] = None

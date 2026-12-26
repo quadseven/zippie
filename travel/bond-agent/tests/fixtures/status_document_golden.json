@@ -158,6 +158,8 @@
       "link_rx_bytes": 1000
     }
   ],
+  "withdrawn_legs": [],
+  "idle_phones": [],
   "legs_carrying": 2,
   "legs_in_bond": 2,
   "legs_total": 2,

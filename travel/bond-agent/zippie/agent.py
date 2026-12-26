@@ -58,6 +58,7 @@ from zippie.route_tunnels import RouteTunnels
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, UsageStore
 from zippie.leg_roster import DynamicChange, LegRoster
+from zippie.phone_presence import PhonePresence
 from zippie.usage_ledger import TransportLinkCounters, UsageLedger
 
 log = logging.getLogger("zippie.agent")
@@ -683,6 +684,14 @@ class BondAgent:
         if roster is None:
             roster = self.__dict__["_leg_roster"] = LegRoster(leg_store=None)
         return roster
+
+    @property
+    def phone_presence(self) -> PhonePresence:
+        """Known phones here with no relay running. Lazy, as leg_roster is."""
+        presence = self.__dict__.get("_phone_presence")
+        if presence is None:
+            presence = self.__dict__["_phone_presence"] = PhonePresence()
+        return presence
 
     @property
     def resolver_watchdog(self):
@@ -1990,6 +1999,9 @@ class BondAgent:
         change = self.leg_roster.reconcile_dynamic(self.paths)
         for name in change.released:
             self._drop_transport_path(name)
+        self.phone_presence.observe(self.dynamic.live())
+        if not net.dry_run():
+            self.phone_presence.start_check_if_due()
         self.invalidate_status_cache()
         return change
 
@@ -3062,11 +3074,22 @@ class BondAgent:
             overrides=dict(all_overrides.get(path.name) or {}),
             lease_s=lease_s,
             relay_stats=relay_stats,
+            leg_report=self.dynamic.report_snapshot(path.name, endpoint),
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
             linked=pid is not None and pid in self._transport_links,
             link_bytes=link_bytes,
         )
+
+    def leg_report(self, name: str, endpoint: str = "") -> dict | None:
+        """What the relay behind a dynamic leg says its own state is.
+
+        The control pass reads this so a decision about a leg (dead-leg
+        eviction, row 45) can record the relay's reason beside the router's own
+        loss evidence. Read-only and from the current lease: None when the
+        relay sent no valid report. Never a reason to evict by itself.
+        """
+        return self.dynamic.report_snapshot(name, endpoint)
 
     def _link_totals(self) -> dict | None:
         """The transport's per-link byte counters, or None when unreadable."""
@@ -3186,8 +3209,17 @@ class BondAgent:
                 )
                 for p in self.paths
             )
+            names = {p.name for p in self.paths}
             fields: dict[str, Any] = {
                 "mode": self.config.policy.mode.value,
+                "withdrawn_legs": tuple(
+                    item
+                    for item in sorted(self.dynamic.withdrawn_reports().items())
+                    if item[0] not in names
+                ),
+                "idle_phones": tuple(
+                    item for item in self.phone_presence.idle().items() if item[0] not in names
+                ),
                 "datapath": self.config.policy.datapath.value,
                 "transport_stats": stats,
                 "economy": self._economy_facts(stats),

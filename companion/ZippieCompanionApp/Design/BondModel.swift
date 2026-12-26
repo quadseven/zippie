@@ -259,6 +259,9 @@ final class BondModel: ObservableObject {
         if let local = await localHit {
             publish(local.status)
             decision = ModeDecision(proximity: .local)
+            // On its own task: a start can take seconds, and this poll drives
+            // the screen.
+            Task { await tunnel.startIfDown(atRouter: true) }
             await refreshSeries(preferredStatusURL: local.url, candidates: candidates)
             return
         }

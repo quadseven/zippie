@@ -276,6 +276,43 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(project, "UIBackgroundModes:", "the refresh needs the fetch mode")
     }
 
+    /// #691: the completion handler lets the system end the process, so a
+    /// goodbye that is not awaited before it is a goodbye that may never leave.
+    func testTheGoodbyeSaysWhyAndIsWaitedForBeforeTheStopCompletes() throws {
+        let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
+        let stop = String(ext[try XCTUnwrap(ext.range(of: "override func stopTunnel(")).lowerBound...])
+        let goodbye = try XCTUnwrap(stop.range(of: "await announcer.stop(goodbye, report: .stopped(why))"))
+        let done = try XCTUnwrap(stop.range(of: "completionHandler()"))
+        XCTAssertLessThan(goodbye.lowerBound, done.lowerBound)
+        assertCalls(stop, "endingItselfBecause ?? RelayStopReason(reason)",
+                    "a relay that ended itself reports the system's reason and not its own")
+        XCTAssertEqual(ext.components(separatedBy: "announcer.stop(").count - 1, 1)
+    }
+
+    /// #691: at the router with the relay down, the app starts it or says why.
+    func testTheAppStartsADownRelayAtTheRouterOrReportsWhy() throws {
+        let model = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        let local = try XCTUnwrap(model.range(of: "if let local = await localHit {"))
+        let remote = try XCTUnwrap(model.range(of: "if let remote = await remoteHit {"))
+        assertCalls(String(model[local.lowerBound..<remote.lowerBound]),
+                    "await tunnel.startIfDown(atRouter: true)",
+                    "only an answer on the LAN address shows that the phone is at the router")
+        XCTAssertEqual(model.components(separatedBy: "startIfDown(").count - 1, 1)
+
+        let app = codeOnly(try source("ZippieCompanionApp/ZippieCompanionApp.swift"), commentPrefix: "//")
+        assertCalls(app, "RouterPresence.consoleAnswers(Settings.consoleLANHost)",
+                    "the background refresh never checks whether the phone is at the router")
+        assertCalls(app, "startIfDown(atRouter: atRouter)", "the background refresh never starts the relay")
+
+        let controller = codeOnly(try source("ZippieCompanionApp/TunnelController.swift"), commentPrefix: "//")
+        assertCalls(controller, "RelayStart.decide(", "the app decides on a start where no test reaches it")
+        assertCalls(controller, "withdraw(announce, report: .stopped(why))", "the reason never leaves the phone")
+        assertCalls(controller, "RelayStart.comesUp {", "the wait for a start is out of reach of its tests")
+        let start = try XCTUnwrap(controller.components(separatedBy: "func startIfDown(").last?
+            .components(separatedBy: "private func reportNotRunning(").first)
+        assertDoesNotContain(start, "Task.sleep", "a cancelled sleep turns a wait of its own into a spin")
+    }
+
     /// #691: with no Disconnect rule, this is the only thing that ends the
     /// relay on somebody else's network.
     func testTheExtensionEndsItselfAwayFromTheRouterAndLeavesTheRulesAlone() throws {
@@ -283,7 +320,7 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(ext, "RouterPresence.applies(to:", "the relay never checks whether it is away")
         assertCalls(ext, "RouterPresence.consoleAnswers(", "the check does not use the trusted connection")
         assertCalls(ext, "await presence.record(answered:", "the answers are not counted")
-        assertCalls(ext, "endTunnel(.awayFromRouter)", "the check never ends the tunnel")
+        assertCalls(ext, "endTunnel(.awayFromRouter, because: .wifiChanged)", "the check never ends the tunnel")
         assertCalls(ext, "presence.wouldReconnect(", "a stuck relay is cancelled with nothing to bring it back")
         assertDoesNotContain(ext, "NETunnelProviderManager", "the extension can now change the on-demand rules")
     }

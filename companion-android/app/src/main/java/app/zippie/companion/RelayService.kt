@@ -362,6 +362,10 @@ class RelayService : Service() {
             // bind, bind failure and loss callbacks so a change is not left
             // waiting out a renewal interval.
             gate = { if (cellularReady) null else CELLULAR_UNBOUND },
+            // Read at each pass, from the same snapshot the screen draws, so the
+            // router hears what the phone's own screen says. It rides on the
+            // announce, or on the withdraw while the gate above is closed.
+            legReport = { LegReport.from(snapshot(), System.currentTimeMillis()) },
         ) { outcome -> onAnnounced(name, outcome) }
     }
 
