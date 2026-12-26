@@ -41,7 +41,7 @@ class BootHarness:
             ("/etc/init.d/zippie", self.init),
             ("/etc/init.d/cron", path / "cron"),
             ("/proc/uptime", self.uptime),
-            ("/tmp/zippie-boot-rollback.lock", self.lock),
+            ("/tmp/zippie-boot-rollback.lock", self.lock),  # noqa: S108 - replaced with pytest's private tmp_path before execution
         ):
             text = text.replace(original, str(replacement))
         self.init.write_text(text)
