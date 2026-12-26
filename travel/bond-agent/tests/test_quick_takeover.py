@@ -98,8 +98,14 @@ class _Engine:
     def link_bytes(self):
         return {}
 
-    def __getattr__(self, name):
-        return lambda *args, **kwargs: None
+    def send_keepalives(self, *args):
+        pass
+
+    def set_link_health(self, *args):
+        pass
+
+    def set_link_weight(self, *args):
+        pass
 
 
 def _bond(tmp_path, *, tiers=(1, 2), **over):

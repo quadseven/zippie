@@ -224,3 +224,27 @@ func TestASlowLegGetsFourRoundTrips(t *testing.T) {
 		}
 	}
 }
+
+func TestAReserveCarriesAtOnceWhenNoLegCanAndPacketsGo(t *testing.T) {
+	tr, err := New(Config{LocalBind: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, TakeoverAfter: 500 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	first, reserve := newFar(t, 7), newFar(t, 7)
+	if _, err := tr.SyncLinks([]LinkSpec{first.spec(1, false, 100), reserve.spec(2, true, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	tr.SetLinkHealth(1, false)
+	now := time.Now()
+	tr.lastPayloadNano.Store(now.Add(-2 * time.Second).UnixNano())
+	tr.takeoverStep(now)
+	if n := tr.Stats.Takeovers.Load(); n != 0 {
+		t.Fatal("a takeover although no packet has gone out for two seconds")
+	}
+	tr.lastPayloadNano.Store(now.UnixNano())
+	tr.takeoverStep(now)
+	if n := tr.Stats.Takeovers.Load(); n != 1 {
+		t.Fatal("packets go nowhere while a reserve could carry them")
+	}
+}
