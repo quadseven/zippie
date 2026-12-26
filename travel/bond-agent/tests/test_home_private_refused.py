@@ -190,9 +190,10 @@ def test_the_interface_is_kept_down_when_the_chain_cannot_be_installed(up, tool)
     assert quick == ["down"]
 
 
-def test_a_host_without_ip6tables_keeps_its_bond(up, capsys):
-    # No peer may send IPv6, so this opens nothing and must not cost the bond.
-    calls = up(fail="ip6tables-restore")
+@pytest.mark.parametrize("tool", ["ip6tables-restore", "ip6tables"])
+def test_a_failing_ip6tables_does_not_cost_the_bond(up, capsys, tool):
+    # README, "What the bond may reach": a failing IPv6 chain is only logged.
+    calls = up(fail=tool)
     assert ["wg-quick", "up"] in [args[:2] for args, _ in calls]
     assert "no IPv6 refusal" in capsys.readouterr().err
 
