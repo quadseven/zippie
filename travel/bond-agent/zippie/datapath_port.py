@@ -82,6 +82,8 @@ class DatapathPort(Protocol):
     def set_link_health(self, path_id: int, healthy: bool) -> None: ...
     def send_keepalives(self) -> None: ...
     def set_reserves(self, links: list[LinkEndpoint]) -> None: ...
+    @property
+    def links_applied(self) -> bool: ...
 
     # link facts
     def link_bytes(self) -> dict[int, tuple[int, int]]: ...
@@ -109,6 +111,7 @@ class PythonDatapath:
     """DatapathPort over the in-process Python Transport. Pure delegation."""
 
     engine = "python"
+    links_applied = True  # it takes each link at once, in this process
 
     def __init__(self, transport: Any) -> None:
         self.transport = transport
