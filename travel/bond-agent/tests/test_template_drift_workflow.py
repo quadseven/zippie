@@ -7,6 +7,7 @@ SHA, so AGENTS.md and CLAUDE.md cannot drift from the shared block (#540).
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -14,7 +15,6 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "check.template-drift.yml"
 REUSABLE_PREFIX = "quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@"
-PINNED_SHA = "8b7e75477d319c5fe4fd8f77daa2f666614f50e0"
 
 
 def _load_workflow() -> dict:
@@ -37,15 +37,12 @@ def test_workflow_runs_on_every_pull_request_and_on_main():
     assert push.get("branches") == ["main"], "the shared docs check must also run on main"
 
 
-def test_workflow_calls_the_pinned_reusable_check():
-    uses = _job().get("uses", "")
-    assert uses == REUSABLE_PREFIX + PINNED_SHA, (
-        f"workflow must call the infra-public template-drift reusable at {PINNED_SHA}, got: {uses}"
-    )
-
-
-def test_template_checkout_uses_the_same_pinned_sha():
+def test_the_workflow_and_its_templates_come_from_the_same_full_commit():
     job = _job()
-    assert job.get("with", {}).get("script-ref") == PINNED_SHA, (
-        "script-ref must be the same commit SHA as the workflow pin"
+    uses = job.get("uses", "")
+    assert uses.startswith(REUSABLE_PREFIX), f"must call the shared docs check, got: {uses}"
+    pin = uses.removeprefix(REUSABLE_PREFIX)
+    assert re.fullmatch(r"[0-9a-f]{40}", pin), f"must pin a full commit SHA, got: {pin}"
+    assert job.get("with", {}).get("script-ref") == pin, (
+        "script-ref must be the same commit as the workflow pin"
     )
