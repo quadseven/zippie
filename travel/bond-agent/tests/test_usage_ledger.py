@@ -366,3 +366,86 @@ def test_transport_adapter_maps_pids_to_leg_names():
     }
     assert TransportLinkCounters(None, {"att": 0}).read() is None
     assert TransportLinkCounters(_BrokenTransport(), {"att": 0}).read() is None
+
+
+# ------------------------------------------- a link that comes and goes (#843) --
+
+
+def test_a_link_that_leaves_and_comes_back_keeps_its_count_across_a_restart(tmp_path):
+    from zippie.usage_ledger import MemoryLinkCounters
+
+    ledger = _ledger(tmp_path)
+    att = _leg("att")
+    counters = MemoryLinkCounters({"att": (0, 0)})
+    ledger.accumulate([att], counters, now=1.0)
+    counters.totals["att"] = (4_000_000_000, 0)
+    ledger.accumulate([att], counters, now=2.0)
+    assert att.usage_gb == pytest.approx(4.0)
+    assert ledger.save([att], force=True) is True
+
+    # The link leaves. Nothing about it is in the paths any more, and the
+    # flush that follows must still carry its count.
+    ledger.roll([], billing_days={})
+    counters.totals = {}
+    ledger.accumulate([], counters, now=3.0)
+    assert ledger.save([], force=True) is True
+    assert _file_usage(tmp_path) == {"att": 4.0}, "the flush dropped a departed link's count"
+
+    # The agent restarts, and the link is still away when it loads.
+    reborn = _ledger(tmp_path)
+    reborn.load([], billing_days={})
+
+    # It comes back. Its counter starts high, with bytes that were already
+    # counted; the first reading must re-baseline, not add.
+    back = _leg("att")
+    assert reborn.roll([back], billing_days={}) == ()
+    assert back.usage_gb == pytest.approx(4.0), "a restart lost the departed link's count"
+    counters.totals = {"att": (5_000_000_000, 0)}
+    assert reborn.accumulate([back], counters, now=4.0) == {}
+    assert back.usage_gb == pytest.approx(4.0), "the return counted the first reading twice"
+
+
+def test_a_return_does_not_count_the_bytes_of_the_first_reading_twice(tmp_path):
+    from zippie.usage_ledger import MemoryLinkCounters
+
+    ledger = _ledger(tmp_path)
+    att = _leg("att")
+    counters = MemoryLinkCounters({"att": (0, 0)})
+    ledger.accumulate([att], counters, now=1.0)
+    counters.totals["att"] = (5_000_000_000, 0)
+    ledger.accumulate([att], counters, now=2.0)
+    assert att.usage_gb == pytest.approx(5.0)
+
+    # The link leaves and comes back with its counter reading higher than any
+    # mark the ledger held: the first reading starts high, and the bytes in it
+    # must not land on the count a second time.
+    ledger.roll([], billing_days={})
+    counters.totals = {}
+    ledger.accumulate([], counters, now=3.0)
+    counters.totals = {"att": (6_000_000_000, 0)}
+    assert ledger.accumulate([att], counters, now=4.0) == {}
+    assert att.usage_gb == pytest.approx(5.0), "the return added the first reading's bytes again"
+
+
+def test_after_a_thousand_links_come_and_go_the_marks_hold_only_what_is_there(tmp_path):
+    from zippie.usage_ledger import MemoryLinkCounters
+
+    ledger = _ledger(tmp_path)
+    counters = MemoryLinkCounters({})
+    for i in range(1000):
+        name = f"phone{i}"
+        p = _leg(name)
+        counters.totals = {name: (10_000_000, 0)}
+        ledger.accumulate([p], counters, now=float(i))
+        counters.totals = {}
+        ledger.accumulate([], counters, now=float(i) + 0.5)
+
+    att = _leg("att")
+    counters.totals = {"att": (0, 0)}
+    ledger.accumulate([att], counters, now=2000.0)
+    assert set(ledger._marks) == {"att"}, (
+        f"the delta marks held {len(ledger._marks)} links for 1000 that came and went"
+    )
+    assert set(ledger._rate_at) == {"att"}
+    assert set(ledger._tx_at) == {"att"}
+    assert set(ledger._rx_at) == {"att"}

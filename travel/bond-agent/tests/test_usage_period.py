@@ -20,6 +20,7 @@ looks right and never fires:
 
 from __future__ import annotations
 
+import json
 import pathlib
 from datetime import date
 
@@ -586,3 +587,53 @@ def test_last_periods_total_is_emitted_as_a_metric():
     )
     by_name = {name: value for name, value, _tags in samples}
     assert by_name["path.usage_prev_period_gb"] == pytest.approx(47.5)
+
+
+# ------------------------------------------------ a link that has left (#843) --
+
+
+def test_a_count_whose_period_ended_more_than_one_period_ago_is_removed(tmp_path):
+    """A link that has left keeps its count until its period and the one after
+    it are over (#843). Past that it goes from memory and from the file, or
+    the bookkeeping of every link ever seen grows for ever."""
+    today = FrozenToday(date(2026, 8, 10))
+    s = UsageStore(tmp_path, clock=FakeClock(), today=today)
+    assert _trusted(s, {"hotspot": 4.0}) == {"hotspot": 4.0}
+    s.mark_dirty()
+    assert s.maybe_flush({"hotspot": 4.0}, force=True)
+    assert json.loads((tmp_path / "usage.json").read_text())["legs"]["hotspot"][
+        "usage_gb"
+    ] == pytest.approx(4.0)
+
+    # Two months later: August's period and September, the one after it, are
+    # both over. The link never came back.
+    today.day = date(2026, 10, 5)
+    assert _trusted(s, {}) == {}
+    assert s.periods == {}, "a count more than one period old stayed in memory"
+    s.mark_dirty()
+    assert s.maybe_flush({}, force=True)
+    assert json.loads((tmp_path / "usage.json").read_text())["legs"] == {}, (
+        "a count more than one period old stayed in the file"
+    )
+
+
+def test_a_departed_count_from_the_last_period_is_still_kept(tmp_path):
+    """The mirror edge: one full period has not passed since the count's own
+    ended, so the answer to "what did that link use" must still exist. The
+    link is not in the paths, so nothing rolls its counter mid-run; the count
+    simply stays where it was measured."""
+    today = FrozenToday(date(2026, 8, 10))
+    s = UsageStore(tmp_path, clock=FakeClock(), today=today)
+    assert _trusted(s, {"hotspot": 4.0}) == {"hotspot": 4.0}
+
+    today.day = date(2026, 9, 20)
+    assert _trusted(s, {}) == {}
+    rec = s.periods["hotspot"]
+    assert rec.usage_gb == pytest.approx(4.0), (
+        "the departed link's August count was dropped one period too early"
+    )
+    assert rec.period_start == "2026-08-01"
+    s.mark_dirty()
+    assert s.maybe_flush({}, force=True)
+    legs = json.loads((tmp_path / "usage.json").read_text())["legs"]
+    assert legs["hotspot"]["usage_gb"] == pytest.approx(4.0)
