@@ -438,6 +438,7 @@ def test_reconcile_reports_what_left_so_the_transport_can_drop_it(tmp_path):
     c.t += 46
     change = roster.reconcile_dynamic(paths)
     assert change.released == ("phone",) and change.expired == ("phone",)
+    assert "phone" not in roster.config_baseline
     assert [p.name for p in paths] == ["ethernet"]
 
 
@@ -477,3 +478,75 @@ def test_the_agent_fields_are_the_rosters(tmp_path, field):
         "_config_baseline": "config_baseline",
     }[field]
     assert getattr(a, field) is getattr(a.leg_roster, roster_field)
+
+
+@pytest.mark.parametrize("name", ["ethernet", "phone"])
+def test_cost_override_reaches_status_as_an_enum(tmp_path, name):
+    agent = _agent(tmp_path)
+    agent.dynamic.announce(name="phone", host=PHONE_A, port=51999)
+    agent.reconcile_dynamic_legs()
+    agent.set_leg_fields(name, {"cost_class": "expensive"})
+    agent.apply_leg_overrides()
+    path = next(p for p in agent.paths if p.name == name)
+    # Status serializes the effective enum via .value for both kinds of leg.
+    assert path.config.cost_class is CostClass.EXPENSIVE
+    assert agent._path_status(path)["cost_class"] == "expensive"
+
+
+def test_bad_cost_in_file_restores_own_cost_and_warns_once(tmp_path, caplog):
+    agent = _agent(tmp_path)
+    agent.set_leg_fields("hotspot", {"cost_class": "expensive"})
+    # Simulate an edit outside the console after a valid override.
+    agent._leg_store.path.write_text('{"legs":{"hotspot":{"cost_class":"unknown","tier":3}}}')
+    for _ in range(20):
+        agent.apply_leg_overrides()
+        agent.apply_auto_cost_class()
+    hotspot = next(p for p in agent.paths if p.name == "hotspot")
+    assert hotspot.config.cost_class is CostClass.METERED  # _STATIC
+    assert hotspot.config.tier == 3
+    warnings = [r.getMessage() for r in caplog.records if "cost_class" in r.getMessage()]
+    assert len(warnings) == 1 and "hotspot" in warnings[0]
+
+
+@pytest.mark.parametrize("tier", [None, 3])
+def test_phone_overrides_stay_quiet_and_clear_to_the_announcement(tmp_path, caplog, tier):
+    agent = _agent(tmp_path, [{"name": "ethernet", "interface": "eth0", "tier": 1}])
+    agent.paths[0].interface = "eth0"
+    agent.dynamic.announce(name="phone", host=PHONE_A, port=51999, weight=45, tier=tier)
+    agent.reconcile_dynamic_legs()
+    phone = next(p for p in agent.paths if p.name == "phone")
+    agent.set_leg_fields("phone", {"tier": 2, "weight": 75, "cost_class": "free"})
+    caplog.clear()
+    # The operator pinned tier 2 while ethernet carries on tier 1. Sample
+    # both writers so an intermediate flip cannot hide behind the final tier.
+    tiers = [phone.config.tier]
+    with caplog.at_level(logging.INFO):
+        for _ in range(20):
+            agent.reconcile_dynamic_legs()
+            tiers.append(phone.config.tier)
+            agent.apply_leg_overrides()
+            tiers.append(phone.config.tier)
+    changes = sum(tiers[i] != tiers[i - 1] for i in range(1, len(tiers)))
+    assert (tiers[0], changes, len(caplog.records)) == (2, 0, 0)
+    assert phone.config.weight == 75
+    assert phone.config.cost_class is CostClass.FREE
+
+    agent.set_leg_fields("phone", {"tier": None, "weight": None, "cost_class": None})
+    # A silent phone joins ethernet at tier 1. An explicit request survives clearing.
+    assert phone.config.tier == (1 if tier is None else tier)
+    assert phone.config.weight == 45
+    assert phone.config.cost_class is CostClass.METERED
+
+
+def test_clearing_uses_the_latest_renewal_while_pinned(tmp_path):
+    agent = _agent(tmp_path)
+    agent.dynamic.announce(name="phone", host=PHONE_A, port=51999, tier=1, weight=45)
+    agent.reconcile_dynamic_legs()
+    agent.set_leg_fields("phone", {"tier": 2, "weight": 75})
+    agent.dynamic.announce(name="phone", host=PHONE_A, port=51999, tier=3, weight=55)
+    agent.reconcile_dynamic_legs()
+    phone = next(p for p in agent.paths if p.name == "phone")
+    assert (phone.config.tier, phone.config.weight) == (2, 75)
+    agent.set_leg_fields("phone", {"tier": None, "weight": None})
+    # The second announcement supersedes the original values during the pin.
+    assert (phone.config.tier, phone.config.weight) == (3, 55)
