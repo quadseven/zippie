@@ -83,7 +83,8 @@ ship_engine() {
     die "the engine differs after the copy (want ${ENGINE_SHA}, got ${got:-nothing}).
   Agent NOT restarted."
   fi
-  ran="$(ssh_run "chmod 0755 ${new} && ${new} -version" 2>&1 || true)"
+  # Only stdout is compared. A warning from ssh stays on the deploy's own stderr.
+  ran="$(ssh_run "chmod 0755 ${new} && ${new} -version" || true)"
   if [[ "${ran}" != "zippie-datapath ${COMMIT} "* ]]; then
     ssh_run "rm -f ${new}"
     die "the engine does not run on the router, or is not commit ${COMMIT}: '${ran}'.

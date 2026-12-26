@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -147,6 +148,16 @@ def test_an_engine_that_does_not_run_or_is_another_commit_is_refused(root, engin
     assert not installed(root).exists()
 
 
+def test_a_warning_from_ssh_does_not_refuse_a_good_engine(root, engine):
+    done = ship(
+        root,
+        engine,
+        body='ssh_run() { echo "ssh: a warning" >&2; sh -c "$*"; }\nship_engine',
+    )
+    assert done.returncode == 0, done.stderr
+    assert installed(root).exists()
+
+
 @pytest.mark.parametrize(
     ("machine", "arch"), [("aarch64", "arm64"), ("x86_64", "amd64"), ("mips", "")]
 )
@@ -185,13 +196,14 @@ def test_the_rollback_puts_the_old_engine_back(root, engine, tmp_path, had_engin
         (stubs / name).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
         (stubs / name).chmod(0o755)
     script = tmp_path / "rollback.sh"
-    script.write_text(
+    text = (
         ROLLBACK.read_text(encoding="utf-8")
         .replace("/opt/zippie-agent", str(root))
         .replace("/etc/", f"{tmp_path}/etc/")
-        .replace("/tmp/zippie-deploy-rollback.log", str(tmp_path / "rollback.log")),  # noqa: S108 - moves the path under the root
-        encoding="utf-8",
     )
+    text, moved = re.subn(r"(?m)^LOG_FILE=.*$", f"LOG_FILE={tmp_path}/rollback.log", text)
+    assert moved == 1
+    script.write_text(text, encoding="utf-8")
     subprocess.run(["sh", str(script)], env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"})
 
     assert (root / "zippie" / "agent.py").read_text(encoding="ascii") == "OLD = 1\n"
