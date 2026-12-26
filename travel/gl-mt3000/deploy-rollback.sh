@@ -215,14 +215,20 @@ else
   attempt_file="${STATE_DIR}/deploy-rollback.attempts"
 fi
 
+# One whole path per line, and only a name this script makes: a name with a space or a
+# line break in it must never become a second path to remove.
+is_failed_copy() {
+  case "$1" in "${ROOT}"/zippie.failed.*) ;; *) return 1 ;; esac
+  case "${1#"${ROOT}"/zippie.failed.}" in ''|*[!0-9]*) return 1 ;; esac
+}
+
 # THE NEWEST TWO FAILED COPIES STAY AS EVIDENCE, older ones go: each is about 5 MB on
 # a small overlay. Only names this script makes itself, zippie.failed.<number>, so a
 # copy somebody else put aside is never touched. Called last, when the agent runs.
 prune_failed_copies() {
   kept=0
-  # shellcheck disable=SC2045  # the names are ours and hold no spaces
-  for old in $(ls -dt "${ROOT}"/zippie.failed.[0-9]* 2>/dev/null); do
-    case "${old##*/zippie.failed.}" in *[!0-9]*) continue ;; esac
+  ls -dt "${ROOT}"/zippie.failed.[0-9]* 2>/dev/null | while IFS= read -r old; do
+    is_failed_copy "${old}" || continue
     kept=$((kept + 1))
     [ "${kept}" -le 2 ] && continue
     rm -rf "${old}"
@@ -239,8 +245,8 @@ space_is_short() {
 
 make_restore_room() {
   space_is_short || return 0
-  for old in $(ls -dtr "${ROOT}"/zippie.failed.[0-9]* 2>/dev/null); do
-    case "${old##*/zippie.failed.}" in *[!0-9]*) continue ;; esac
+  ls -dtr "${ROOT}"/zippie.failed.[0-9]* 2>/dev/null | while IFS= read -r old; do
+    is_failed_copy "${old}" || continue
     if rm -rf "${old}"; then
       logger -t "${TAG}" "removed older failed copy to make room for rollback"
     fi
@@ -291,6 +297,8 @@ fail_restore() {
   retry_soon || logger -t "${TAG}" "could not shorten the rollback retry interval"
   exit 1
 }
+
+agent_pids() { pgrep -f 'python3 -m zippie up'; }
 
 agent_answers() {
   status=$(curl -fsS --max-time 2 'http://localhost:8787/api/status') || return 1
@@ -385,19 +393,28 @@ fi
 
 # The source package is consumed on activation. A retry after this point starts
 # the already restored tree rather than setting it aside a second time.
+# From here to the start, whatever runs is the agent being replaced.
+replaced=$(agent_pids)
 # `timeout -k` works here: the router's timeout is GNU coreutils (read on the router
 # 2026-12-26). busybox knows `-k` only from 1.35. `9>&-` from here on keeps a child
 # that outlives a killed run from holding the lock against the next one.
 if ! timeout -k 5 45 /etc/init.d/zippie stop 2>/dev/null 9>&- ||
-    pgrep -f 'python3 -m zippie up' >/dev/null 2>&1; then
+    agent_pids >/dev/null 2>&1; then
   logger -t "${TAG}" "stop did not finish cleanly; removing leftover agent processes before start"
-  for pid in $(pgrep -f 'python3 -m zippie up'); do
+  for pid in $(agent_pids); do
     kill -9 "${pid}" 2>/dev/null || true
   done
 fi
 
 sleep 2 9>&-
 timeout -k 5 15 /etc/init.d/zippie start 9>&- || logger -t "${TAG}" "start did not finish cleanly; waiting for the restored agent anyway"
+# An old agent that would not die still answers, and its answer is no restore. So it is
+# neither waited for nor counted: the next retry stops, kills and starts once more.
+for pid in $(agent_pids); do
+  case " $(echo ${replaced}) " in
+    *" ${pid} "*) fail_restore "the replaced agent (process ${pid}) is still running" ;;
+  esac
+done
 # COUNTED AFTER THE START, so a count means the restored agent has been started. Until
 # the stop above, the agent that answers is the one being replaced: a run killed there
 # must not let the next one take that answer for a restore and disarm.

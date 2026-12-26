@@ -283,13 +283,43 @@ def test_a_run_killed_while_it_waits_does_not_block_the_next_retry(router):
         os.kill(int(waiting.read_text()), signal.SIGKILL)
 
 
+def _pgrep_finds(router, pid):
+    """pgrep names this process for as long as it runs; a zombie runs no more."""
+    Router._program(
+        router.stubs / "pgrep",
+        f'[ -d /proc/{pid} ] && ! grep -q "^State:.*Z" /proc/{pid}/status && echo {pid}',
+    )
+
+
+def test_an_old_agent_that_cannot_be_killed_does_not_disarm_the_rollback(router):
+    # #831: its answer is the replaced agent's, however often a retry asks.
+    router.crontab.write_text("5 4 * * * /etc/other\n9 9 * * * deploy-rollback.sh\n")
+    old = subprocess.Popen(["sleep", "60"])
+    try:
+        _pgrep_finds(router, old.pid)
+        for mode in ("''", "retry", "retry", "retry"):
+            refused = f'kill() {{ return 1; }}; set -- {mode}; . "{router.script}"'
+            subprocess.run(["sh", "-c", refused], env=router.env, check=False, timeout=25)
+            assert old.poll() is None
+            assert "deploy-rollback.sh retry" in router.crontab.read_text()
+    finally:
+        old.kill()
+        old.wait(timeout=2)
+    before = router.calls.read_text().count("agent start")
+
+    calls = router.fire("retry")
+
+    assert calls.count("agent start") == before + 1, "refused kills used up the restarts"
+    assert router.crontab.read_text() == "5 4 * * * /etc/other\n"
+
+
 def test_failed_stop_kills_the_leftover_process_and_starts_anyway(router):
     # #831: the interrupted stop leaves a process, but may not suppress start.
     leftover = subprocess.Popen(["sleep", "30"])
     try:
         init = router.etc / "init.d" / "zippie"
         Router._program(init, f'echo "agent $1" >> {router.calls}\n[ "$1" != stop ]')
-        Router._program(router.stubs / "pgrep", f"echo {leftover.pid}")
+        _pgrep_finds(router, leftover.pid)
 
         calls = router.fire()
 
@@ -530,6 +560,25 @@ def test_only_names_the_rollback_made_itself_are_removed(router):
     _failed_copies(router, *others, "zippie.failed.5", "zippie.failed.4", "zippie.failed.3")
     router.fire("rehearse")
     assert _left(router) == {*others, "zippie.failed.4", "zippie.failed.3"}
+
+
+@pytest.mark.parametrize("gap", [" ", "\n"], ids=["space", "newline"])
+@pytest.mark.parametrize("mode", ["rehearse", "retry"])
+def test_a_name_with_a_gap_never_becomes_a_second_path_to_remove(router, tmp_path, mode, gap):
+    # #831: split at the gap, the name's second half is a path of its own,
+    # relative to wherever cron runs the script.
+    foreign = f"zippie.failed.77{gap}123456"
+    _failed_copies(router, foreign, "zippie.failed.5", "zippie.failed.4", "zippie.failed.3")
+    elsewhere = tmp_path / "cwd"
+    (elsewhere / "123456").mkdir(parents=True)
+    Router._program(router.stubs / "df", "echo head; echo 'fixture 1024 1024 0 100% /'")
+
+    subprocess.run(
+        ["sh", str(router.script), mode], env=router.env, cwd=elsewhere, check=False, timeout=25
+    )
+
+    assert (elsewhere / "123456").is_dir()
+    assert foreign in {p.name for p in router.root.iterdir()}
 
 
 def _arm(tmp_path: Path, *args: str) -> subprocess.CompletedProcess:
