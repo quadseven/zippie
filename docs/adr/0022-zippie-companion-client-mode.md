@@ -106,6 +106,9 @@ heavy and duplicative). Instead HOME IS THE POLICY ENFORCEMENT POINT:
   word `internet`. A phone without a list reaches nothing
   (`travel/datapath-go/cmd/zippie-clienthome/egress.go`). Nothing NATs a phone's
   traffic yet, so only an address of the host itself can answer one.
+  The list is read at the start. When the file changes, the program ends within
+  seconds and the pod starts with the new list, so a phone that was taken off is
+  cut off with its open connections (`watch.go`).
 - Attribution moves to zippie: on the tailnet everything looks like home's
   node, so zippie-home must log flows per client identity or the audit
   trail is lost. Accepted cost, recorded here so it is built, not
