@@ -580,3 +580,25 @@ def test_unconfigured_console_keeps_default(renderer, tmp_path):
     code, output, rendered = render(renderer, LIVE_CONFIG_IN_REPO.read_text(), LIVE, tmp_path)
     assert code == 0, output
     assert "\ndashboard_tls_port" not in rendered
+
+
+DEVICE = "00:00:5e:00:53:01"  # leak-guard-allow: RFC 7042 documentation MAC
+
+
+def test_the_devices_that_go_first_survive_a_deploy(renderer, tmp_path):
+    """Their addresses are on the router alone, so the template cannot bring them."""
+    repo = LIVE + '\n[policy]\ndatapath = "packet"\n'
+    live = LIVE + f"\n[policy]\nfirst_devices = [\n  '{DEVICE}',  # hall\n]\n"
+    code, output, rendered = render(renderer, repo, live, tmp_path)
+    assert code == 0, output
+    assert rendered.endswith(f'[policy]\nfirst_devices = ["{DEVICE}"]\ndatapath = "packet"\n')
+    assert DEVICE not in output, "the log of a deploy is public"
+    assert render(renderer, repo, LIVE, tmp_path)[2] == repo
+
+
+@pytest.mark.parametrize("wrong", ['"kitchen"', f'"{DEVICE}"', '["kitchen"]', "[1]"])
+def test_a_wrong_device_stops_the_deploy_and_not_the_agent(renderer, tmp_path, wrong):
+    live = LIVE + f"\n[policy]\nfirst_devices = {wrong}\n"
+    code, output, _ = render(renderer, LIVE + "\n[policy]\n", live, tmp_path)
+    assert code != 0
+    assert "first_devices" in output and "NOTHING was sent" in output

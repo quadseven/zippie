@@ -138,6 +138,7 @@ inside the bond in packet mode, in both directions, for example a voice device:
 address on every network cannot be listed. `first_max_kbps` (2000) bounds what they
 send together, and home has the same bound for the answers. A device over it is
 treated like any other. Both ends have to run a version that knows the setting.
+Write the list into the router's own `/etc/zippie/zippie.toml`; every deploy keeps it.
 
 ## What you bring
 
