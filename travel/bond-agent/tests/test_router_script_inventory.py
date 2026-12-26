@@ -52,7 +52,7 @@ def test_the_rollback_keeps_a_restorable_copy_until_the_copy_lands():
         "backup, so a part-way copy failure leaves nothing to restart"
     )
     moved = code.index('mv "${ROOT}/zippie" "${failed}" || fail_restore')
-    activated = code.index('os.rename(*sys.argv[1:])')
+    activated = code.index("os.rename(*sys.argv[1:])")
     assert moved < activated, "the current package must be kept before activating the saved tree"
     assert 'mv "${failed}" "${ROOT}/zippie" || fail_restore' in code
 

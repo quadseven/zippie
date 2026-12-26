@@ -48,7 +48,7 @@ class Router:
         self._program(stubs / "logger", f'echo "log $*" >> {self.calls}')
         self._program(stubs / "ip", "exit 0")
         self._program(stubs / "sleep", "exit 0")
-        self._program(stubs / "curl", 'printf \'{"pid":1234}\'')
+        self._program(stubs / "curl", "printf '{\"pid\":1234}'")
         self._program(stubs / "pgrep", "exit 1")
         self._program(
             stubs / "crontab",
@@ -126,6 +126,23 @@ def test_full_disk_still_activates_the_complete_snapshot(router):
     assert (router.live / "agent.py").read_bytes() == (PACKAGE / "agent.py").read_bytes()
 
 
+def test_failed_activation_puts_the_previous_live_package_back(router):
+    # #831: fail the atomic move itself, not a copy that rollback no longer needs.
+    installed = router.live / "agent.py"
+    installed.write_text("installed = True\n")
+    Router._program(
+        router.stubs / "python3",
+        f'case "$2" in *os.rename*) exit 1 ;; esac\nexec {sys.executable} "$@"',
+    )
+
+    calls = router.fire()
+
+    assert installed.read_text() == "installed = True\n"
+    assert router.snapshot.is_dir()
+    assert not [line for line in calls.splitlines() if line.startswith("agent ")]
+    assert "deploy-rollback.sh retry" in router.crontab.read_text()
+
+
 def test_failed_start_keeps_the_rollback_armed_until_the_agent_answers(router):
     # #831: the first start can fail temporarily after a complete restore.
     init = router.etc / "init.d" / "zippie"
@@ -139,7 +156,7 @@ def test_failed_start_keeps_the_rollback_armed_until_the_agent_answers(router):
     assert router.live.is_dir()
 
     Router._program(init, f'echo "agent $1" >> {router.calls}')
-    Router._program(router.stubs / "curl", 'printf \'{"pid":1234}\'')
+    Router._program(router.stubs / "curl", "printf '{\"pid\":1234}'")
     router.fire()
 
     assert router.crontab.read_text() == "5 4 * * * /etc/other\n"

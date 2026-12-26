@@ -301,7 +301,7 @@ def test_the_model_of_the_rollback_matches_the_rollback():
     code = _code(ROLLBACK.read_text())
     assert 'cp -p "${saved_config}" "${staged_config}" || fail_restore' in code
     assert 'mv "${staged_config}" "${CONFIG}" || fail_restore' in code
-    assert "os.rename(*sys.argv[1:])' \"${saved_package}\" \"${ROOT}/zippie\"" in code
+    assert 'os.rename(*sys.argv[1:])\' "${saved_package}" "${ROOT}/zippie"' in code
     assert "build.json" not in code, (
         "deploy-rollback.sh now touches the stamp; the _Router model above "
         "restores only the package and config and must be updated with it"
