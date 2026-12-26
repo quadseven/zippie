@@ -302,9 +302,11 @@ lets a proved loss be requested after the original 60 ms floor. Peers that send
 empty keepalives retain the progress rule without the RTT hint.
 
 The deadline has two parts. The spread between the legs' round trips sets a floor
-at once, and that floor ends 5 seconds after the spread was last seen. What loss
-earns on top of it falls 50 ms per 5 healthy seconds. Kept as one number, a single
-reading with 550 ms of spread would take 70 seconds to wear off (#768).
+at once, and that floor ends 5 seconds after the spread was last seen. What
+packets that arrive too late earn on top of it falls 50 ms per 5 healthy seconds.
+Kept as one number, a single reading with 550 ms of spread would take 70 seconds to
+wear off (#768). A packet that never arrives earns nothing: no wait brings it back,
+and a wide deadline only stalls the packets behind it for longer (#770).
 
 A retransmit is flagged on the wire, so the receiver does not read it as
 evidence that its leg made forward progress - it deliberately went out on a
