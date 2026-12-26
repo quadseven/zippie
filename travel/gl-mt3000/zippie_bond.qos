@@ -1,0 +1,30 @@
+# shellcheck shell=sh
+# The bond's shaper script for sqm-scripts (#763). start-sqm and stop-sqm read it
+# from /usr/lib/sqm, where the deploy puts it.
+#
+# It is piece_of_cake.qos with another start. Some firmware makes that script ask
+# netifd whether the interface is up. netifd does not know pbz0, because the agent
+# creates it, so the answer is always no. The package's own generic start does not
+# ask, and start-sqm has already checked that the interface exists.
+
+# shellcheck source=/dev/null
+. "${SQM_LIB_DIR}/piece_of_cake.qos"
+
+zippie_shaped() {
+    "${TC_BINARY:-tc}" qdisc show dev "$1" 2>/dev/null | grep -q '^qdisc cake .*root'
+}
+
+# Both directions or nothing. Half a shaper has no state file, so the package's
+# stop would not find it, and the agent would take it for a whole one.
+sqm_start() {
+    if sqm_start_default &&
+        { [ "${UPLINK}" -eq 0 ] || zippie_shaped "${IFACE}"; } &&
+        { [ "${DOWNLINK}" -eq 0 ] || zippie_shaped "${DEV}"; }; then
+        return 0
+    fi
+    sqm_error "zippie: no whole shaper on ${IFACE}, removing what there is"
+    "${TC_BINARY:-tc}" qdisc del dev "${IFACE}" ingress 2>/dev/null
+    "${TC_BINARY:-tc}" qdisc del dev "${IFACE}" root 2>/dev/null
+    "${IP_BINARY:-ip}" link del "${DEV:-ifb4${IFACE}}" 2>/dev/null
+    return 1
+}

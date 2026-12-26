@@ -336,6 +336,8 @@ Measured 2026-08-31 on a repeater'd house wifi, same 50 MB fetch with a ping bes
 
 The deploy creates the `sqm.pbz0` section once and never re-pins it. With `shaper_auto_rate` off, the rate is `uci set sqm.pbz0.download=<kbit>; uci commit sqm; /etc/init.d/sqm restart`, and it survives the next merge.
 
+**The bond has its own sqm script, `zippie_bond.qos` (#763).** Some firmware makes the package's scripts ask netifd whether the interface is up. netifd does not know `pbz0`, so they never start there. Ours uses the package's generic start, which does not ask, and leaves nothing behind when a start breaks off. The deploy installs it and moves only the package's default script name over to it. **It is off until somebody switches it on**: measured on a router on 2026-12-26 it cost up to half of a download's speed. A new section starts with 0, and the first move of an old one to our script sets 0 once; after that the deploy never writes the switch. To switch the shaper on: `uci set sqm.pbz0.enabled=1; uci commit sqm`, and the agent starts it at its next check (`SHAPER_CHECK_INTERVAL_S` in `zippie/agent.py`). After failed starts that pause grows, up to `SHAPER_RETRY_MAX_S`. To switch it off: set 0, commit, `/etc/init.d/sqm restart`.
+
 **Check the qdisc, not the config.** `uci get` proves a file was written. sqm silently does nothing when its interface is absent at start, and the bond can come up after the init script, which is why the agent restarts sqm from the place that creates `pbz0`. A shaper that is configured and not running looks like a working one until a download starts. `tc qdisc show dev pbz0` is the only proof.
 
 ### The router renews its own certificate
@@ -399,6 +401,7 @@ The section `How work moves here` above is synced. These lines are where this re
 
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
+- A start that only ran once hides why it failed: the shaper was configured, enabled and missing, because the agent planned its next check only after a success (#763). Plan the next try before the first one, and test the case where every try fails (`tests/test_bond_shaper_survives_a_boot.py`).
 - The vendor firmware's frozen feed offers only an end-of-life `python3`: installing it on a router with the pinned runtime puts a second interpreter over `/usr/bin/python3`; the deploy skips `python3-*` once `/opt/python` is linked, and `test_pinned_runtime.py` pins that.
 - `tar czf - -C DIR python | ssh ... tar xzf -` from a Mac also ships `._python` metadata entries, so a staging directory meant to hold only `python/` is not empty and `rmdir` on it fails the install: set `COPYFILE_DISABLE=1` on the Mac-side `tar`, as `scripts/install-runtime.sh` does.
 - `zippie_home.py add-path` prints the new leg's private key as a JSON fragment on stdout and never adds it to the saved `clients/<name>.client.json`, so discarding its stdout leaves a live home peer whose key nobody holds: redirect stdout to a mode-600 file and merge the fragment into the bundle's `client.paths` and `config.paths` before importing.
