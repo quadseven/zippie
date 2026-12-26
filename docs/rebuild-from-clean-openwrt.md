@@ -134,9 +134,10 @@ bash scripts/deploy-openwrt.sh <router> --client-bundle ~/client.json
 
 The first deploy takes about five minutes, most of it the rollback pre-test: the
 script arms its own rollback, waits for the router's cron to fire it, and reads
-back the log line and the self-disarm before it changes anything. On a first
-install there is no agent to restore, so only the restart half of that pre-test
-is skipped; the script says so. The rest is unchanged: byte-for-byte transfer
+back the log line and the self-disarm before it changes anything. The pre-test
+restores into a side folder and checks the copy there, so it does not restart the
+agent; a deploy restarts it once. On a first install there is no agent to restore,
+and the script says so. The rest is unchanged: byte-for-byte transfer
 check, restart from the router's own cron, and a check that the running process
 is the one just installed.
 

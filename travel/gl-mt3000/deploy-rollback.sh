@@ -42,6 +42,20 @@
 # APPEND, NEVER TRUNCATE. Two firings in a week is a different story from one,
 # and a marker that only holds the most recent firing erases the evidence of the
 # first at the exact moment there is a pattern worth seeing.
+#
+# ---------------------------------------------------------------------------
+# WITH THE ONE WORD `rehearse` IT PROVES ITSELF AND LEAVES THE AGENT ALONE (#783).
+#
+# Every deploy fires this once on purpose, before it changes anything. That used to
+# be a full rollback, so every deploy took the bond down twice within a minute. The
+# rehearsal still runs from the router's own cron, leaves the same evidence, disarms
+# itself and restores the snapshot, but into a folder beside the live one. There it
+# checks what a restart would need: the copy is complete, it imports, and it can read
+# the saved config. The restart itself is proven by the deploy's own, a minute later.
+#
+# THE WORD COMES FROM THE CRONTAB LINE, never from a file or a setting. A leftover
+# flag would turn the one firing that matters into a rehearsal; a line that has fired
+# is gone.
 LOG_FILE=/tmp/zippie-deploy-rollback.log
 STATE_DIR=/etc/zippie/state
 # SPELLED OUT IN FULL, not composed from ${STATE_DIR}. scripts/deploy-openwrt.sh
@@ -51,7 +65,12 @@ STATE_DIR=/etc/zippie/state
 # moves, and the symptom would be a deploy that reports "no rollback fired",
 # always, for ever.
 FIRED_MARKER=/etc/zippie/state/deploy-rollback.fired
+# The rehearsal's answer, "ok ..." or "failed ...", read by scripts/deploy-openwrt.sh.
+REHEARSED=/etc/zippie/state/deploy-rollback.rehearsed
 TAG=zippie-rollback
+MODE="${1:-}"
+REASON="${ZIPPIE_ROLLBACK_REASON:-deploy}"
+[ "${MODE}" = rehearse ] && REASON=rehearsal
 
 exec >>"${LOG_FILE}" 2>&1
 echo "=== deploy rollback fired $(date) ==="
@@ -62,15 +81,61 @@ echo "=== deploy rollback fired $(date) ==="
 # responses from whoever is holding the router.
 mkdir -p "${STATE_DIR}"
 printf '%s fired reason=%s\n' \
-  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${ZIPPIE_ROLLBACK_REASON:-deploy}" \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${REASON}" \
   >> "${FIRED_MARKER}"
-logger -t "${TAG}" "deploy rollback FIRED (reason=${ZIPPIE_ROLLBACK_REASON:-deploy}); restoring the previous package and config"
+if [ "${MODE}" = rehearse ]; then
+  logger -t "${TAG}" "rollback rehearsal fired; the agent keeps running"
+else
+  logger -t "${TAG}" "deploy rollback FIRED (reason=${REASON}); restoring the previous package and config"
+fi
 
 crontab -l 2>/dev/null | grep -v 'deploy-rollback' | crontab -
 /etc/init.d/cron reload 2>/dev/null || true
 echo "disarmed"
 
 ROOT=/opt/zippie-agent
+
+# One line per file, so a copy that stopped part way does not match.
+contents() {
+  (cd "$1" && find . -type f -exec md5sum {} \; | sort)
+}
+
+rehearse() {
+  if [ ! -d "${ROOT}/zippie.deploy-rollback" ]; then
+    echo "ok nothing to restore on a first install"
+    return
+  fi
+  copy="${ROOT}/zippie.rehearsal"
+  rm -rf "${copy}"
+  mkdir -p "${copy}"
+  if ! cp -a "${ROOT}/zippie.deploy-rollback" "${copy}/zippie"; then
+    echo "failed: the package could not be copied"
+  elif [ "$(contents "${ROOT}/zippie.deploy-rollback")" != "$(contents "${copy}/zippie")" ]; then
+    echo "failed: the restored copy differs from the snapshot"
+  # FROM INSIDE THE COPY: `python3 -c` looks in the current folder before PYTHONPATH.
+  elif ! (cd "${copy}" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${copy}" python3 -c '
+import os, sys
+import zippie.agent
+from zippie.config import load_config
+if os.path.exists(sys.argv[1]):
+    load_config(sys.argv[1])
+' /etc/zippie/zippie.toml.deploy-rollback >&2); then
+    echo "failed: the restored package does not import or cannot read the saved config"
+  else
+    echo "ok the restored package imports and reads the saved config"
+  fi
+  rm -rf "${copy}"
+}
+
+if [ "${MODE}" = rehearse ]; then
+  verdict="$(rehearse)"
+  # Written whole, then renamed: the deploy polls this file.
+  echo "${verdict}" > "${REHEARSED}.new"
+  mv "${REHEARSED}.new" "${REHEARSED}"
+  logger -t "${TAG}" "rollback rehearsal: ${verdict}"
+  exit 0
+fi
+
 if [ -d "${ROOT}/zippie.deploy-rollback" ]; then
   # MOVE ASIDE, NEVER DELETE FIRST. The old order removed the package and
   # then copied the backup, so a copy that failed part way (the overlay
