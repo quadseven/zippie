@@ -366,13 +366,13 @@ What a merge does:
 | app sources in `companion-android/`, and `travel/datapath-go/` | `app.companion-android.release.yml` signs an APK and publishes it as a GitHub release |
 | app sources in `companion/`, and `travel/datapath-go/` | `app.companion-ios.testflight.yml` uploads a build and releases it to the internal testers |
 
-**A merge releases the apps** (operator decision of 2026-12-22, which replaces the rule that it never does). The exact paths are the `paths` lists in the two workflows, and each build checks out only those files, so a new source outside them fails the build: add it to `paths` and to every `sparse-checkout` that `scripts/test_release_workflows.py` names. Both workflows can still be started by hand from `main`; an agent does that only on the operator's ask.
+**Daily app delivery** (2026-12-26). The daily checks on `main` run at 09:07 UTC for iOS and 09:17 UTC for Android. Each compares the signing job's `sparse-checkout` paths before `/.gitignore` with the last successful delivery. Keep checkout-only extras after that line. Update the matching pull request build and its path filters together. Run `python3 scripts/test_release_workflows.py` to check them. Both workflows can still be started by hand from `main`; an agent does that only on the operator's ask.
 
 ## Ownership
 
 - The operator owns the travel router, the home exit, the cluster, the store listings and every key and credential. Agents never create, rotate or enter one, and never start TestFlight or the Android release by hand without the operator's ask.
 - Open work sits under the goal #205. Issue numbers restarted on 2026-08-28, so a `#N` in older text can mean the earlier repo. `docs/agents/issue-tracker.md` lists the live epics.
-- Agents claim a ticket and its PR with their own `claim:<name>` label and merge only through the gated merge path. A merge under `travel/**` or `deploy/oke/**` changes live devices, so read Traps first. A merge of app sources ships them to phones.
+- Agents claim a ticket and its PR with their own `claim:<name>` label and merge only through the gated merge path. A merge under `travel/**` or `deploy/oke/**` changes live devices, so read Traps first. Merged app changes enter the next daily delivery check.
 
 ## This repository is public
 

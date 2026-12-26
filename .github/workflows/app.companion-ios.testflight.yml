@@ -27,10 +27,9 @@ name: App - zippie companion - TestFlight (self-hosted mac mini) - build -> sign
 #     goes invalid again, then drop it in ~/Library/MobileDevice/Provisioning
 #     Profiles/<uuid>.mobileprovision.
 
-# A MERGE TO MAIN RELEASES (operator decision of 2026-12-22). A push to main that
-# changes what goes into the app builds it, uploads it and releases it to the
-# internal testers. This replaces the old rule that TestFlight releases are never
-# automatic. A run by hand (workflow_dispatch) still works, from main only.
+# Check main once daily. A manual run from main can build immediately.
+# The gate compares the signing checkout's inputs with the last delivery.
+# A successful check alone never advances that comparison.
 #
 # NEVER ON A PULL REQUEST. This job signs with the distribution identity on a
 # persistent machine, so the only code it may run is code that is already on main.
@@ -38,11 +37,8 @@ name: App - zippie companion - TestFlight (self-hosted mac mini) - build -> sign
 #
 # NEWEST WINS, AND NO UPLOAD IS CUT OFF. Runs share one concurrency group with
 # cancel-in-progress off:
-#   - a merge during a build or an upload waits. The running one finishes and
-#     reaches the testers, then the newer one builds, with a higher build number
-#     because App Store Connect is asked for the next one at that moment;
-#   - a second merge while one waits replaces the waiting one, whose commits are in
-#     it anyway, so the last run to start is always the newest commit;
+#   - a new run waits for an active upload to finish;
+#   - a newer request replaces a pending request;
 #   - if an upload fails, the next run is not affected: a build number that was
 #     used up is counted by App Store Connect, and the next run gets the one after;
 #   - an old run that is started again is refused once main has newer app changes.
@@ -57,29 +53,12 @@ name: App - zippie companion - TestFlight (self-hosted mac mini) - build -> sign
 # first attempt, so the same build is released and none is made. Doing that to a
 # build that is released already changes nothing but its notes.
 #
-# WHAT TRIGGERS IT is the `paths` list below, and the build checks out those files
-# and nothing else it could be built from (`sparse-checkout`). A source the build
-# reads and the list does not name is missing from the build, which fails. It cannot
-# be missed in silence. scripts/test_release_workflows.py holds the two lists
-# together on every pull request, and app.companion-ios.ci.yml builds from the same
-# files.
+# scripts/test_release_workflows.py checks the signing paths against the
+# pull request build. Keep checkout-only extras after /.gitignore.
 
 on:
-  push:
-    branches: [main]
-    # Last match wins. The "!" lines are files the app is not built from.
-    paths:
-      - 'companion/**'
-      - 'travel/datapath-go/**'
-      - '.github/workflows/app.companion-ios.testflight.yml'
-      - '!companion/**/*.md'
-      - '!companion/Local.xcconfig.example'
-      - '!companion/ci/test_asc.py'
-      - '!companion/ZippieCompanionKit/Tests/**'
-      - '!travel/datapath-go/**/*.md'
-      - '!travel/datapath-go/**/*_test.go'
-      - '!travel/datapath-go/cmd/**'
-      - '!travel/datapath-go/Dockerfile.clienthome'
+  schedule:
+    - cron: '7 9 * * *'
   workflow_dispatch: {}
 
 permissions:
@@ -115,26 +94,46 @@ env:
   ASC_BETA_GROUP_ID: "8c3f797d-9e0d-4ede-b387-cb8cfa968a5e"  # Zippie Companion / Internal
 
 jobs:
-  # Refuses, rather than skips: a run that did nothing must not look like a release.
+  # Reject unsafe requests. An unchanged check leaves the delivery jobs skipped.
   gate:
-    name: main only
+    name: Check main for delivery
     runs-on: ubuntu-latest
-    permissions: {}
-    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      build: ${{ steps.delivery.outputs.build }}
+    timeout-minutes: 10
     steps:
       - name: Refuse anything that is not main
         run: |
           set -euo pipefail
           case "$GITHUB_EVENT_NAME" in
-            push|workflow_dispatch) ;;
+            schedule|workflow_dispatch) ;;
             *) echo "::error::a release never runs on '$GITHUB_EVENT_NAME'"; exit 1 ;;
           esac
           [ "$GITHUB_REF" = "refs/heads/main" ] \
             || { echo "::error::a release is built from main only, not from $GITHUB_REF"; exit 1; }
 
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/release_due.py
+            .github/workflows/app.companion-ios.testflight.yml
+
+      - name: Check for changes since the last delivery
+        id: delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_due.py .github/workflows/app.companion-ios.testflight.yml "Release to the internal testers"
+
   testflight:
     name: Build + upload to App Store Connect
     needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
     permissions:
       contents: read
@@ -153,13 +152,13 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           case "$GITHUB_EVENT_NAME $GITHUB_REF" in
-            "push refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
+            "schedule refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
             *) echo "::error::this job signs a release and runs for main only"; exit 1 ;;
           esac
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          # The trigger's own list, so an input it does not name fails the build.
+          # The daily comparison list, so an input it does not name fails the build.
           # The last two are not inputs. git needs .gitignore to ignore what the
           # build writes, or the archive is marked dirty and refused. The kit's
           # package manifest names its test target, which must exist to resolve and
@@ -182,7 +181,7 @@ jobs:
 
       # Build numbers come from App Store Connect at build time, so an old commit
       # built today gets the highest number and the phones would go back to it. A
-      # first run cannot be old: the queue above always ends on the newest commit.
+      # first attempt uses the queued main revision.
       - name: Refuse an old release that is started again
         if: ${{ github.run_attempt > 1 }}
         working-directory: ${{ github.workspace }}
@@ -519,7 +518,7 @@ jobs:
         # Again, in a job that reads the API key, so it does not rest on `needs`.
         run: |
           case "$GITHUB_EVENT_NAME $GITHUB_REF" in
-            "push refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
+            "schedule refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
             *) echo "::error::this job releases a build and runs for main only"; exit 1 ;;
           esac
 

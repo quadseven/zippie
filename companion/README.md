@@ -160,9 +160,9 @@ tab.
 ## Operator TestFlight releases
 
 Operator builds are distributed via private internal TestFlight using
-`.github/workflows/app.companion-ios.testflight.yml`. A merge to `main` that
-changes the app's sources releases a build (operator decision of 2026-12-22); it
-can also be started by hand from `main`. How it gets onto the phone, and how to see
+`.github/workflows/app.companion-ios.testflight.yml`. The daily check at
+09:07 UTC releases changes since the last delivery. A manual run from `main`
+can release immediately. How it gets onto the phone, and how to see
 which build a phone runs: [docs/iphone-delivery.md](../docs/iphone-delivery.md).
 That workflow runs without `Local.xcconfig`, substitutes `__APPLE_TEAM_ID__` in
 `project.yml` and `ci/ExportOptions.plist`, and builds the `Release`
