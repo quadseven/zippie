@@ -200,8 +200,9 @@ type Config struct {
 // and receive halves overlap.
 //
 // State is partitioned into independent lock domains with a strict lock order:
-// syncMu -> rxMu -> linkMu -> retxMu. Crypto (Sealer.Seal, computeMAC), FEC
-// encoding, rate limiting, and UDP socket I/O all execute outside every lock.
+// syncMu -> deliverMu -> rxMu -> linkMu -> retxMu. Crypto (Sealer.Seal,
+// computeMAC), FEC encoding, rate limiting, and UDP socket I/O all execute
+// outside every lock but deliverMu, which exists to order one socket's writes.
 type Transport struct {
 	cfg   Config
 	Stats TransportStats
@@ -216,6 +217,12 @@ type Transport struct {
 	// is still being served) would double-dial or drop a leg. Always taken
 	// first in the lock order.
 	syncMu sync.Mutex
+
+	// deliverMu keeps the reassembler's order on the way out. It is held from
+	// the push that releases packets until they are written to WireGuard. With
+	// one reader per leg, a packet released first was otherwise written after
+	// the ones another leg released next, and TCP reads that as loss (#733).
+	deliverMu sync.Mutex
 
 	// rxMu guards receive-only state: reassembler, nacks, fecDec, and peer
 	// epoch tracking. Never held across crypto or socket I/O.
@@ -854,9 +861,11 @@ func (t *Transport) readLink(l *link) {
 			// This case fires even when FEC is off here, because a frame this
 			// build cannot interpret is exactly the frame that must not be
 			// forwarded - see recoverLocked.
+			t.deliverMu.Lock()
 			t.rxMu.Lock()
 			if !t.acceptEpochLocked(f, l, nil) {
 				t.rxMu.Unlock()
+				t.deliverMu.Unlock()
 				t.Stats.Unauthenticated.Add(1)
 				continue
 			}
@@ -893,21 +902,25 @@ func (t *Transport) readLink(l *link) {
 				t.signalWake()
 			}
 			if !t.creditFrame(l, addr, f, n) {
+				t.deliverMu.Unlock()
 				releasePayloads(owned)
 				owned = owned[:0]
 				continue
 			}
 			if ok {
 				t.deliver(t.wgPeer.Load(), out)
-				releasePayloads(owned)
-				owned = owned[:0]
 			}
+			t.deliverMu.Unlock()
+			releasePayloads(owned)
+			owned = owned[:0]
 
 		default:
 			owned = owned[:0]
+			t.deliverMu.Lock()
 			t.rxMu.Lock()
 			if !t.acceptEpochLocked(f, l, &owned) {
 				t.rxMu.Unlock()
+				t.deliverMu.Unlock()
 				t.Stats.Unauthenticated.Add(1)
 				continue
 			}
@@ -928,11 +941,13 @@ func (t *Transport) readLink(l *link) {
 				t.signalWake()
 			}
 			if !t.creditFrame(l, addr, f, n) {
+				t.deliverMu.Unlock()
 				releasePayloads(owned)
 				owned = owned[:0]
 				continue
 			}
 			t.deliver(t.wgPeer.Load(), out)
+			t.deliverMu.Unlock()
 			releasePayloads(owned)
 			owned = owned[:0]
 		}
@@ -1290,12 +1305,14 @@ func (t *Transport) ticker() {
 		var deadline time.Time
 		var hasDeadline bool
 		owned = owned[:0]
+		t.deliverMu.Lock()
 		out, due, deadline, hasDeadline = t.tickOnceDeadline(out, due, &owned)
+		t.deliver(t.wgPeer.Load(), out)
+		t.deliverMu.Unlock()
 
 		for _, seq := range due {
 			t.sendNack(seq)
 		}
-		t.deliver(t.wgPeer.Load(), out)
 		releasePayloads(owned)
 		owned = owned[:0]
 		t.adapt(time.Now())
