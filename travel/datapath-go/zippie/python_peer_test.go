@@ -333,6 +333,7 @@ func TestStatsDocumentHasEveryPythonKey(t *testing.T) {
 		"transport": {
 			"sent", "received", "send_errors", "malformed", "nacks_received", "no_path", "rate_limited",
 			"client_payload_tx_bytes", "client_payload_rx_bytes", "unauthenticated",
+			"leg_receive_drops", "local_receive_drops", "send_buffer_full", "local_send_errors",
 		},
 		"reassembly": {
 			"delivered", "delivered_bytes", "duplicates_dropped", "too_late_dropped", "gaps_abandoned",

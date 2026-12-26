@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -97,6 +98,11 @@ type TransportStats struct {
 	MACVerified atomic.Uint64
 	MACLegacy   atomic.Uint64
 	MACRejected atomic.Uint64
+
+	// Packets lost inside this machine, which every counter above reads as loss
+	// on the link (#750). SendBufferFull is also in SendErrors.
+	SendBufferFull  atomic.Uint64
+	LocalSendErrors atomic.Uint64
 }
 
 type link struct {
@@ -238,11 +244,14 @@ type Transport struct {
 	recovery      *adaptiveRecovery // nil unless Config.AdaptiveRecovery
 
 	// linkMu guards link membership, scheduler state, and keepalive/RTT maps.
-	linkMu    sync.RWMutex
-	links     map[uint8]*link
-	scheduler *Scheduler
-	linkRX    map[uint8]time.Time
-	linkRTT   map[uint8]time.Duration
+	linkMu sync.RWMutex
+	links  map[uint8]*link
+	// Receive drops of leg sockets that are closed, under linkMu. A leg that
+	// flaps gets a new socket, whose own count starts at zero.
+	closedLegDrops uint64
+	scheduler      *Scheduler
+	linkRX         map[uint8]time.Time
+	linkRTT        map[uint8]time.Duration
 	// path -> probe id -> when it went out. Per PROBE, not per leg: a reply
 	// has to be matched to the probe that caused it, or a DROPPED probe is
 	// indistinguishable from a SLOW one and the leg reports one whole probe
@@ -423,6 +432,7 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 	}
 	if old, exists := t.links[ep.PathID]; exists {
 		oldConn = old.conn
+		t.closedLegDrops += receiveDrops(oldConn)
 	}
 	rec := t.recordLocked(ep.PathID)
 	rec.clearEvidence()
@@ -448,6 +458,7 @@ func (t *Transport) RemoveLink(id uint8) {
 	t.linkMu.Lock()
 	l, ok := t.links[id]
 	if ok {
+		t.closedLegDrops += receiveDrops(l.conn)
 		delete(t.links, id)
 		t.scheduler.RemovePath(id)
 		delete(t.linkRX, id)
@@ -964,6 +975,7 @@ func (t *Transport) deliver(peer *net.UDPAddr, payloads [][]byte) {
 	for _, p := range payloads {
 		if _, err := t.local.WriteToUDP(p, peer); err != nil {
 			// Local delivery failing is not fatal; wg may simply be restarting.
+			t.Stats.LocalSendErrors.Add(1)
 			continue
 		}
 		if load, isClient := clientBytes(p); isClient {
@@ -1013,6 +1025,9 @@ func (t *Transport) sendOnLink(l *link, wire []byte) bool {
 		// scheduler stops choosing it and carry on - one dead link is the
 		// situation this whole system exists to survive.
 		t.Stats.SendErrors.Add(1)
+		if errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) {
+			t.Stats.SendBufferFull.Add(1)
+		}
 		t.linkMu.Lock()
 		if t.links[l.ep.PathID] == l {
 			t.setHealthLocked(l.ep.PathID, false)
@@ -1412,7 +1427,9 @@ func (t *Transport) statsSnapshotLocked() map[string]any {
 	clientTX, clientRX := t.Stats.ClientTX.Load(), t.Stats.ClientRX.Load()
 	var heard time.Time
 	healthy := 0
-	for id := range t.links {
+	legDrops := t.closedLegDrops
+	for id, l := range t.links {
+		legDrops += receiveDrops(l.conn)
 		if at, ok := t.linkRX[id]; ok && at.After(heard) {
 			heard = at
 		}
@@ -1436,6 +1453,9 @@ func (t *Transport) statsSnapshotLocked() map[string]any {
 			"nacks_received": t.Stats.NacksReceived.Load(), "no_path": t.Stats.NoPath.Load(),
 			"rate_limited": t.Stats.RateLimited.Load(), "unauthenticated": t.Stats.Unauthenticated.Load(),
 			"client_payload_tx_bytes": clientTX, "client_payload_rx_bytes": clientRX,
+			"leg_receive_drops": legDrops, "local_receive_drops": receiveDrops(t.local),
+			"send_buffer_full":  t.Stats.SendBufferFull.Load(),
+			"local_send_errors": t.Stats.LocalSendErrors.Load(),
 		},
 		"reassembly": map[string]uint64{
 			"delivered":          t.reassembler.Stats.Delivered,

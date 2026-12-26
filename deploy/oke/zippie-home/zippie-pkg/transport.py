@@ -35,6 +35,7 @@ is being told to stop.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import selectors
@@ -591,6 +592,10 @@ class TransportStats:
     mac_verified: int = 0
     mac_legacy: int = 0
     mac_rejected: int = 0
+    # Packets lost inside this machine, which every counter above reads as loss
+    # on the link (#750). `send_buffer_full` is also in `send_errors`.
+    send_buffer_full: int = 0
+    local_send_errors: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -611,6 +616,8 @@ class TransportStats:
             # epoch gate runs at EVERY rung, so this one is never not the
             # answer to "is something spraying this port".
             "unauthenticated": self.unauthenticated,
+            "send_buffer_full": self.send_buffer_full,
+            "local_send_errors": self.local_send_errors,
         }
 
 
@@ -654,6 +661,25 @@ def size_socket_buffers(sock: socket.socket, name: str) -> None:
         *got,
         ", smaller than asked: raise net.core.rmem_max and wmem_max" if short else "",
     )
+
+
+# Linux only, from asm-generic/socket.h and linux/sock_diag.h: nine counters of
+# four bytes, of which the last is the datagrams dropped for a full buffer.
+_SO_MEMINFO = 55
+_MEMINFO = struct.Struct("9I")
+
+
+def receive_drops(sock: socket.socket) -> int:
+    """How many datagrams the kernel dropped because this socket was full."""
+    if sys.platform != "linux" or not isinstance(sock, socket.socket):
+        return 0  # Only Linux keeps the count, and a test's stand-in has none.
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_MEMINFO, _MEMINFO.size)
+    except OSError as exc:
+        if exc.errno != errno.EBADF:
+            raise
+        return 0  # The packet thread closed it while the agent was asking.
+    return _MEMINFO.unpack(raw)[-1]
 
 
 def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
@@ -817,6 +843,9 @@ class Transport:
 
         self._links: dict[int, LinkEndpoint] = {}
         self._socks: dict[int, socket.socket] = {}
+        # Receive drops of leg sockets that are closed. A leg that flaps gets a
+        # new socket, whose own count starts at zero.
+        self._closed_leg_drops = 0
         # One token bucket per capped link. Absent means uncapped, which is
         # most links - so the send path pays one dict lookup and no arithmetic.
         self._buckets: dict[int, _TokenBucket] = {}
@@ -943,6 +972,7 @@ class Transport:
                 self._sel.unregister(sock)
             except (KeyError, ValueError):
                 pass
+            self._closed_leg_drops += receive_drops(sock)
             sock.close()
         self._links.pop(path_id, None)
         # Dropped with the link. A surviving bucket would silently re-apply an
@@ -1253,6 +1283,8 @@ class Transport:
             # the scheduler stops choosing it, and carry on -- one dead link is
             # the situation this whole system exists to survive.
             self.stats.send_errors += 1
+            if exc.errno in (errno.EAGAIN, errno.ENOBUFS):
+                self.stats.send_buffer_full += 1
             self.set_link_health(path_id, False)
             log.debug("send failed on %s: %s", link.name, exc)
             return False
@@ -1881,6 +1913,7 @@ class Transport:
                     self.stats.client_payload_rx_bytes += client_bytes
                     self._last_client_payload_at = self._clock()
             except OSError as exc:
+                self.stats.local_send_errors += 1
                 log.debug("local delivery failed: %s", exc)
 
     def client_idle_for_s(self) -> float:
@@ -2073,7 +2106,12 @@ class Transport:
             self.stats.client_payload_tx_bytes + self.stats.client_payload_rx_bytes
         )
         out: dict[str, object] = {
-            "transport": self.stats.as_dict(),
+            "transport": {
+                **self.stats.as_dict(),
+                "leg_receive_drops": self._closed_leg_drops
+                + sum(receive_drops(sock) for sock in list(self._socks.values())),
+                "local_receive_drops": receive_drops(self._local),
+            },
             "reassembly": self.reassembler.stats.as_dict(),
             "retransmit": self.retransmit.stats.as_dict(),
             "nacks": self.nacks.stats.as_dict(),
