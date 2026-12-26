@@ -7,6 +7,63 @@ USE_PROCD=1
 # An operator can create this persistent marker before rebooting a router with
 # a suspect config. Remove it and start the service to resume the bond.
 ZIPPIE_SAFE_MODE_FILE="${ZIPPIE_SAFE_MODE_FILE:-/etc/zippie/safe-mode}"
+EXTRA_COMMANDS="${EXTRA_COMMANDS:-} boot_rollback"
+BOOT_ROLLBACK_GRACE_S=90
+ROLLBACK_SCRIPT=/etc/zippie/deploy-rollback.sh
+# Keep the rollback helper's path in the cron entry: its existing disarm and
+# retry logic recognizes that path. This entry belongs only to boot catch-up.
+BOOT_ROLLBACK_CRON="* * * * * /etc/init.d/zippie boot_rollback ${ROLLBACK_SCRIPT}"
+
+schedule_boot_rollback() {
+  # A real rollback still armed after reboot means the deploy never confirmed
+  # its cutover. Do not try to infer the missed minute from an unsynced clock.
+  # Replace only the real rollback job; the rehearsal is not a restoration.
+  tab=$(crontab -l 2>/dev/null) || return 0
+  updated=$(printf '%s\n' "$tab" | awk -v rollback="$ROLLBACK_SCRIPT" -v catchup="$BOOT_ROLLBACK_CRON" '
+    $6 == rollback && (NF == 6 || (NF == 7 && $7 == "retry")) { pending = 1; next }
+    $0 == catchup { armed = 1 }
+    { print }
+    END { if (pending && !armed) print catchup }
+  ') || return 1
+  [ "$tab" = "$updated" ] && return 0
+  printf '%s\n' "$updated" | crontab - || return 1
+  /etc/init.d/cron reload
+}
+
+boot() {
+  if [ ! -e "$ZIPPIE_SAFE_MODE_FILE" ]; then
+    schedule_boot_rollback || logger -t zippie "could not schedule boot rollback catch-up"
+  fi
+  start "$@"
+}
+
+boot_rollback() {
+  [ -e "$ZIPPIE_SAFE_MODE_FILE" ] && return 0
+  read -r uptime ignored < /proc/uptime || return 1
+  uptime="${uptime%%.*}"
+  case "$uptime" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$uptime" -ge "$BOOT_ROLLBACK_GRACE_S" ] || return 0
+  # The restore can take longer than one cron interval. Keep the lock across
+  # exec; it is released by the kernel even when an attempt is interrupted.
+  python3 -c '
+import fcntl, os, stat, subprocess, sys
+lock_path, line, script = sys.argv[1:]
+fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+with os.fdopen(fd, "w") as lock:
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode):
+        sys.exit("boot rollback lock is not a service-owned regular file")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    tab = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5)
+    if tab.returncode != 0 or line not in tab.stdout.splitlines():
+        sys.exit(0)  # Disarmed after this cron invocation was queued.
+    os.set_inheritable(lock.fileno(), True)
+    os.execv(script, [script, "retry"])
+' /tmp/zippie-boot-rollback.lock "$BOOT_ROLLBACK_CRON" "$ROLLBACK_SCRIPT"
+}
 
 start_service() {
   if [ -e "$ZIPPIE_SAFE_MODE_FILE" ]; then
