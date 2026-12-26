@@ -91,7 +91,7 @@ def spy(monkeypatch, mock_unreadable_default_routes):
     )
     # The firewall rebuild forks ~20 iptables execs and would drown the
     # command log this test reads; it is not what is under test here.
-    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, force=False: None)
+    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, **_: None)
 
     def fake_run_or_dry(args, **kwargs):
         recorder.execs.append(list(args))

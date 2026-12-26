@@ -260,6 +260,8 @@ _TRANSPORT_COUNTERS = {
         "local_send_errors",
         # A reserve leg stepped in within a second.
         "takeovers",
+        # Packets of the devices that go first.
+        "sent_first",
     ),
     "reassembly": (
         "delivered",

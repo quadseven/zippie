@@ -529,6 +529,12 @@ class PolicyConfig:
     # waiting for the agent (PACKET_LINK_STALE_S, 6 s). Longer on a slow leg. Until
     # then the reserve costs no data. 0 leaves the takeover to the agent.
     takeover_after_ms: int = 500
+    # The MAC addresses of devices whose packets go first inside the bond, in both
+    # directions: on the quickest leg, before what waits at home, and without waiting
+    # for older ones, whatever their size. Together at most first_max_kbps. Above it
+    # they are treated like any other device's.
+    first_devices: list[str] = field(default_factory=list)
+    first_max_kbps: int = 2000
     # Home-side transport roams each link's reply target to the last source it
     # heard from, so replies follow whichever ISP delivered last with zero
     # routing churn. Travel side keeps fixed remotes (it dials out), so this is

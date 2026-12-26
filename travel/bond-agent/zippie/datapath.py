@@ -95,6 +95,10 @@ FLAG_KEEPALIVE = 0x02  # path liveness probe, not tunnel payload
 # stop the two ends answering each other forever: a request is answered, a
 # reply is recorded and dropped.
 FLAG_KEEPALIVE_REPLY = 0x08
+# The same bit on a data frame: a packet of a device that goes first. The receiver
+# hands it up without waiting for older ones. Older ends read the bit only on a
+# keepalive.
+FLAG_FIRST = FLAG_KEEPALIVE_REPLY
 
 
 class SendMode(str, Enum):
@@ -736,7 +740,11 @@ class Reassembler:
             return out
 
         arrived = self._clock()
-        early = self._origin_committed and 0 < self.overtake_max_bytes >= len(frame.payload)
+        early = (
+            self._origin_committed
+            and self.overtake_max_bytes > 0
+            and (frame.flags & FLAG_FIRST or len(frame.payload) <= self.overtake_max_bytes)
+        )
         out = []
         if early:
             self.stats.overtaken += 1
