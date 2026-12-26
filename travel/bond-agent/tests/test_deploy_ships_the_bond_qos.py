@@ -23,7 +23,7 @@ echo "$*" >> "$ROUTER/uci.calls"
 case "$*" in
 "-q get sqm.pbz0") [ -d "$ROUTER/uci" ] && echo queue ;;
 "-q get "*) cat "$ROUTER/uci/${3##*.}" 2>/dev/null ;;
-"set "*) kv=${2##*.}; echo "${kv#*=}" > "$ROUTER/uci/${kv%%=*}" ;;
+"set "*) kv=${2#sqm.pbz0.}; echo "${kv#*=}" > "$ROUTER/uci/${kv%%=*}" ;;
 esac
 """
 TC = """#!/bin/sh
@@ -90,15 +90,21 @@ def test_a_router_without_the_package_stops_the_deploy(router):
 
 
 @pytest.mark.parametrize("enabled", ["0", "1"])
-def test_the_default_script_name_moves_and_nothing_else(router, enabled):
+def test_the_first_move_to_our_script_switches_the_shaper_off(router, enabled):
+    """Nobody chose the 1 that an earlier deploy wrote, and the shaper costs speed."""
     configure(router, script="piece_of_cake.qos", enabled=enabled, download="7000")
     ship(router)
-    assert written(router) == ["set sqm.pbz0.script=zippie_bond.qos"]
-    assert (router / "uci" / "enabled").read_text().strip() == enabled
+    first = ["set sqm.pbz0.script=zippie_bond.qos", "set sqm.pbz0.enabled=0"]
+    assert written(router) == first
+    # The operator switches it on, and the next deploy leaves that alone.
+    configure(router, enabled="1")
+    ship(router)
+    assert written(router) == first
+    assert (router / "uci" / "download").read_text().strip() == "7000"
 
 
 @pytest.mark.parametrize("script", ["simple.qos", "zippie_bond.qos"])
-def test_another_script_is_not_touched(router, script):
+def test_a_section_with_another_script_is_not_touched(router, script):
     configure(router, script=script, enabled="1")
     ship(router)
     assert written(router) == []
@@ -110,6 +116,21 @@ def test_a_switched_off_section_is_left_off_and_says_how_to_switch_it_on(router)
     assert proc.returncode == 0, proc.stderr
     assert "uci set sqm.pbz0.enabled=1; uci commit sqm" in proc.stdout
     assert not (router / "restarted").exists()
+
+
+def test_a_shaper_that_runs_while_switched_off_is_taken_away(router):
+    configure(router, enabled="0")
+    (router / "cake").touch()
+    proc = sh(router, "start_and_check_bond_shaper")
+    assert proc.returncode == 0, proc.stderr
+    assert (router / "restarted").exists()
+
+
+def test_a_new_section_starts_switched_off():
+    body = DEPLOY.read_text()
+    created = body[body.index("uci set sqm.pbz0=queue") :]
+    assert "uci set sqm.pbz0.enabled=0" in created
+    assert "uci set sqm.pbz0.enabled=1" not in body
 
 
 def test_a_missing_shaper_is_started_and_its_absence_does_not_stop_the_deploy(router):

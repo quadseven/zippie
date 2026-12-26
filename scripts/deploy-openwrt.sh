@@ -1388,11 +1388,11 @@ else
            uci set sqm.pbz0.linklayer=none
            uci set sqm.pbz0.download=5000
            uci set sqm.pbz0.upload=1200
-           uci set sqm.pbz0.enabled=1
+           uci set sqm.pbz0.enabled=0
            uci commit sqm
            /etc/init.d/sqm enable >/dev/null 2>&1" \
     || die "could not configure sqm on pbz0"
-  echo "  sqm.pbz0 created at 5000/1200 kbit - RETUNE IT for wherever this router is"
+  echo "  sqm.pbz0 created at 5000/1200 kbit, switched off"
 fi
 start_and_check_bond_shaper
 

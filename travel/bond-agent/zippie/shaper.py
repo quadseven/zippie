@@ -63,6 +63,11 @@ RAISE_EVERY_S = 3.0
 RAISE_REST_S = 60.0
 # Less than this share of the other way is taken for its answers.
 ANSWER_SHARE = 0.25
+# The upload is never shaped below this share of the download, because the answers
+# to the download must pass (#763). One 80 byte answer, with its list of gaps, for
+# each full packet is 6 percent. An upload link slower than this share is therefore
+# not shaped, which is what it has without a shaper.
+ANSWER_ROOM = 0.1
 # While a queue stands, a smaller change downwards is worth applying: inside the
 # full band the rate could stay above the link.
 QUEUE_BAND_SHARE = 0.25
@@ -251,7 +256,11 @@ class ShaperRateController:
 
         # kbit, matching sqm's own uci units (and cake's `bandwidth` param).
         target_down = max(self.min_download_kbit, total_down_bps * self.capacity_fraction / 1000.0)
-        target_up = max(self.min_upload_kbit, total_up_bps * self.capacity_fraction / 1000.0)
+        target_up = max(
+            self.min_upload_kbit,
+            total_up_bps * self.capacity_fraction / 1000.0,
+            target_down * ANSWER_ROOM,
+        )
 
         if self._last_applied is None or membership_changed:
             self._last_applied = (target_down, target_up)

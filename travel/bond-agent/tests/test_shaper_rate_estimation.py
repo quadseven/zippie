@@ -323,3 +323,19 @@ def test_a_full_download_does_not_lower_the_upload_rate():
         ctl.update({"leg0": (20e6, 0.4e6)}, now=float(second), rtts={"leg0": 100.0})
     assert ctl._legs["leg0"].upload_bps == 10e6
     assert ctl._legs["leg0"].download_bps < 30e6
+
+
+def test_the_upload_leaves_room_for_the_answers_to_a_download():
+    """Seen on a router on 2026-12-26: 42 Mbit/s down and 500 kbit/s up, right
+    after the start (#763). One answer of 80 bytes, with its list of gaps, for
+    each packet of 1263 bytes needs 6.3 percent of the download."""
+    ctl = ShaperRateController()
+    down, up = ctl.update({"leg0": (50e6, 0.0)}, now=0.0, rtts={"leg0": 28.0})
+    assert down == 42_500.0
+    assert up >= down * 80 / 1263
+
+
+def test_a_real_upload_is_still_shaped_to_what_the_link_carries():
+    ctl = ShaperRateController()
+    _, up = ctl.update({"leg0": (20e6, 10e6)}, now=0.0, rtts={"leg0": 28.0})
+    assert up == 8_500.0

@@ -2,9 +2,11 @@
 # The bond's shaper script and the uci section that names it (#763). Sourced by
 # scripts/deploy-openwrt.sh, which provides ssh_run, die and md5_of.
 #
-# A SECTION THAT EXISTS BELONGS TO THE OPERATOR. Its rate and its on/off switch
-# are never written here. Only the script name moves, and only from the package's
-# default, which a deploy put there itself.
+# THE SHAPER IS OFF UNTIL SOMEBODY SWITCHES IT ON. Measured on a router on
+# 2026-12-26 it cost up to half of a download's speed. A section that still names
+# the package's script is as an earlier deploy made it, with the switch at 1 that
+# nobody chose, so its first move to our script also switches it off. After that
+# the section belongs to the operator: neither the switch nor the rate is written.
 
 BOND_QOS=zippie_bond.qos
 
@@ -23,9 +25,9 @@ ship_bond_qos() {
   case "${script}" in
     "${BOND_QOS}") : ;;
     piece_of_cake.qos | "")
-      ssh_run "uci set sqm.pbz0.script=${BOND_QOS} && uci commit sqm" \
+      ssh_run "uci set sqm.pbz0.script=${BOND_QOS} && uci set sqm.pbz0.enabled=0 && uci commit sqm" \
         || die "could not set sqm.pbz0.script"
-      echo "  sqm.pbz0.script: ${script:-unset} -> ${BOND_QOS}" ;;
+      echo "  sqm.pbz0.script: ${script:-unset} -> ${BOND_QOS}, and switched off" ;;
     *) echo "  sqm.pbz0.script is ${script}, chosen by hand - not touched" ;;
   esac
 }
@@ -33,12 +35,16 @@ ship_bond_qos() {
 # Read back the QDISC, not the config: only the qdisc proves the shaper is there.
 start_and_check_bond_shaper() {
   local qdisc
+  qdisc="$(ssh_run "tc qdisc show dev pbz0 2>/dev/null" || true)"
   if [[ "$(ssh_run "uci -q get sqm.pbz0.enabled" || true)" != 1 ]]; then
+    # Switched off just now, or by hand without the restart that takes it away.
+    if grep -q '^qdisc cake .*root' <<< "${qdisc}"; then
+      ssh_run "/etc/init.d/sqm restart >/dev/null 2>&1" || true
+    fi
     echo "  sqm.pbz0 is switched off - left off. To switch it on:
      uci set sqm.pbz0.enabled=1; uci commit sqm; /etc/init.d/sqm restart"
     return 0
   fi
-  qdisc="$(ssh_run "tc qdisc show dev pbz0 2>/dev/null" || true)"
   if ! grep -q '^qdisc cake .*root' <<< "${qdisc}"; then
     ssh_run "/etc/init.d/sqm restart >/dev/null 2>&1" || true
     qdisc="$(ssh_run "tc qdisc show dev pbz0 2>/dev/null" || true)"
