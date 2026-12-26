@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import subprocess
 from pathlib import Path
 
 import pytest
+from test_rollback_rehearsal_does_not_restart import Router
 
 INIT = Path(__file__).resolve().parents[2] / "gl-mt3000" / "zippie.init"
 OTHER_JOB = "0 * * * * other-job\n"
@@ -19,7 +19,6 @@ class BootHarness:
         self.calls = path / "calls"
         self.safe_mode = path / "safe-mode"
         self.uptime = path / "uptime"
-        self.lock = path / "zippie-boot-rollback.lock"
         self.rollback = path / "deploy-rollback.sh"
         self.init = path / "zippie.init"
         self.crontab = path / "crontab"
@@ -41,7 +40,6 @@ class BootHarness:
             ("/etc/init.d/zippie", self.init),
             ("/etc/init.d/cron", path / "cron"),
             ("/proc/uptime", self.uptime),
-            ("/tmp/zippie-boot-rollback.lock", self.lock),  # noqa: S108 - replaced with pytest's private tmp_path before execution
         ):
             text = text.replace(original, str(replacement))
         self.init.write_text(text)
@@ -77,13 +75,17 @@ def test_boot_catches_a_missed_real_rollback_after_uptime_grace(tmp_path, mode):
     hz.arm(mode)
     hz.run("boot")
 
-    assert hz.table.read_text() == OTHER_JOB + f"* * * * * {hz.init} boot_rollback {hz.rollback}\n"
+    # The missed minute is replaced by a check that cron runs every minute.
+    other, catchup = hz.table.read_text().splitlines()
+    assert other + "\n" == OTHER_JOB
+    assert catchup.split()[:6] == ["*"] * 5 + [str(hz.init)]
+    check = catchup.split()[6]
     hz.uptime.write_text("89.99 0.00\n")
-    hz.run("boot_rollback")
+    hz.run(check)
     assert hz.calls.read_text() == "start\n"
 
     hz.uptime.write_text("90.00 0.00\n")
-    hz.run("boot_rollback")
+    hz.run(check)
     assert hz.calls.read_text() == "start\nrollback retry\n"
 
 
@@ -103,18 +105,75 @@ def test_boot_leaves_unrelated_or_held_entries_alone(tmp_path, mode):
     assert "rollback" not in hz.calls.read_text()
 
 
-def test_boot_check_cannot_overlap_an_in_progress_restore(tmp_path):
-    hz = BootHarness(tmp_path)
-    hz.arm()
-    hz.run("boot")
-    hz.uptime.write_text("120.00 0.00\n")
-    with hz.lock.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        hz.run("boot_rollback")
-    assert hz.calls.read_text() == "start\n"
+class RealRollback(Router):
+    """The init script's boot hooks in front of the real rollback script."""
 
-    hz.run("boot_rollback")
-    assert hz.calls.read_text() == "start\nrollback retry\n"
+    def __init__(self, base: Path) -> None:
+        super().__init__(base)
+        installed = self.etc / "zippie" / "deploy-rollback.sh"
+        self.script.rename(installed)
+        installed.chmod(0o755)
+        self.script = installed
+        self.uptime = base / "uptime"
+        self.init = base / "zippie.init"
+        text = INIT.read_text().replace("/etc/", f"{self.etc}/")
+        self.init.write_text(text.replace("/proc/uptime", str(self.uptime)))
+        self.crontab.write_text(OTHER_JOB + f"5 4 * * * {installed}\n")
+
+    def reboot(self) -> None:
+        self.uptime.write_text("20.00 0.00\n")
+        self._hook("boot")
+        self.uptime.write_text("120.00 0.00\n")
+
+    def cron_minute(self) -> list[str]:
+        """Run what the table asks for each minute; return the agent's stops and starts."""
+        for line in self.crontab.read_text().splitlines():
+            if line.startswith("* * * * * "):
+                self._hook(line.split()[6])
+        calls = self.calls.read_text().splitlines()
+        return [c for c in calls if c in ("agent stop", "agent start")]
+
+    def _hook(self, name: str) -> None:
+        source = f'start() {{ :; }}\n. "{self.init}"\n{name}\n'
+        subprocess.run(["sh", "-c", source], env=self.env, check=False, timeout=25)
+
+
+def test_a_restore_killed_after_a_boot_is_tried_again_after_the_next(tmp_path):
+    # #845: the power goes again while the catch-up is restoring. The rollback
+    # must still be armed, for this boot and for the next one.
+    router = RealRollback(tmp_path)
+    router.reboot()
+    cut = router.stubs / "timeout"
+    Router._program(cut, 'kill -9 "$PPID"')
+    assert router.cron_minute() == []
+    assert "deploy-rollback.sh retry" in router.crontab.read_text()
+    cut.unlink()
+
+    router.reboot()
+
+    assert router.cron_minute() == ["agent stop", "agent start"]
+    assert router.crontab.read_text() == OTHER_JOB
+
+
+def test_a_catch_up_that_overlaps_a_restore_leaves_it_alone(tmp_path):
+    # #845: with the flash full the table keeps its every-minute line, so the
+    # next minute comes while the first restore still waits for the agent.
+    router = RealRollback(tmp_path)
+    router.reboot()
+    Router._program(router.stubs / "crontab", f'[ "$1" = -l ] || exit 1\ncat "{router.crontab}"')
+    Router._program(router.stubs / "curl", "exit 1")
+    next_minute = router.stubs / "next-minute"
+    hook = f'start() {{ :; }}; . "{router.init}"; boot_rollback'
+    Router._program(
+        router.stubs / "sleep",
+        f'[ "$1" = 90 ] && [ ! -e "{next_minute}" ] || exit 0\n'
+        f"touch \"{next_minute}\"\nsh -c '{hook}'",
+    )
+
+    assert router.cron_minute() == ["agent stop", "agent start"]
+
+    assert next_minute.exists()
+    assert "another restore is still running" in router.calls.read_text()
 
 
 def test_queued_boot_check_does_nothing_after_disarm(tmp_path):
