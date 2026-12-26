@@ -373,3 +373,70 @@ func TestAPhoneKeepsItsLegsWhenHomeAnswersNoProbe(t *testing.T) {
 		}
 	}
 }
+
+// A send error takes a leg out as well (sendOn). With the others already out,
+// nothing would be left to carry the packet that an older home does answer.
+func TestAPhoneAlwaysHasALegToSendOn(t *testing.T) {
+	t.Parallel()
+	id, err := NewSealedIdentity(7, bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent := freeUDP(t)
+	defer silent.Close()
+	phone := startPhone(t, id, silent.LocalAddr().(*net.UDPAddr))
+	if err := phone.AddLink(LinkEndpoint{PathID: 2, Remote: silent.LocalAddr().(*net.UDPAddr), Weight: 100}); err != nil {
+		t.Fatal(err)
+	}
+	out := func() {
+		phone.SetLinkHealth(1, false)
+		phone.SetLinkHealth(2, false)
+	}
+	for _, c := range []struct {
+		name  string
+		limit time.Duration
+	}{
+		{"while the legs still count as heard", time.Hour},
+		{"after the silence", 0},
+	} {
+		out()
+		time.Sleep(time.Millisecond)
+		phone.RestSilentLinks(c.limit)
+		for _, leg := range []string{"1", "2"} {
+			if legHealthy(t, phone, leg) != true {
+				t.Errorf("%s: leg %s stays out though no leg is in", c.name, leg)
+			}
+		}
+	}
+}
+
+// Home trusts a probe that carries a round trip. After a silence on every leg
+// the old figure says nothing any more.
+func TestASilentPhoneStopsVouchingForItsLegs(t *testing.T) {
+	t.Parallel()
+	id, err := NewSealedIdentity(7, bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := NewClientHome(regWith(t, id), 100, PacketHandlerFunc(func(uint32, []byte) {}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := freeUDP(t)
+	serveClientHome(t, ch, sock)
+	phone := startPhone(t, id, sock.LocalAddr().(*net.UDPAddr))
+	rtt := func() any { return phone.StatsSnapshot()["paths"].(map[string]map[string]any)["1"]["rtt_ms"] }
+	for deadline := time.Now().Add(5 * time.Second); rtt() == nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("the leg was never measured")
+		}
+		phone.SendKeepalives()
+		time.Sleep(20 * time.Millisecond)
+	}
+	sock.Close()
+	time.Sleep(50 * time.Millisecond)
+	phone.RestSilentLinks(20 * time.Millisecond)
+	if got := rtt(); got != nil {
+		t.Fatalf("a leg silent past the limit still vouches with %v ms", got)
+	}
+}

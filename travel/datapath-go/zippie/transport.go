@@ -492,28 +492,28 @@ func (t *Transport) RemoveLink(id uint8) {
 // has no agent. SendKeepalives goes on probing such a link, and its first answer
 // puts it back (creditLink).
 //
-// Only beside a link that does better. When all are silent there is nothing to
-// choose between, and an older home answers no probe at all: resting every link
-// would drop the very packets that could still bring an answer.
+// It never leaves the phone without a link. When none is in, all go back in:
+// there is nothing to choose between, and an older home answers no probe at all,
+// so only a packet can bring an answer. That holds for links a send error took
+// out, too.
 //
-// The round trip goes with the link's place, because a probe that carries one
-// tells home that answers arrive here (confirmsLeg).
+// A silent link's round trip goes in any case. A probe that carries one tells
+// home that answers arrive here (confirmsLeg), and that is no longer known.
 func (t *Transport) RestSilentLinks(limit time.Duration) {
 	now := time.Now()
 	t.linkMu.Lock()
 	defer t.linkMu.Unlock()
-	var silent []uint8
 	for id := range t.links {
 		if now.Sub(t.linkRX[id]) > limit {
-			silent = append(silent, id)
+			t.setHealthLocked(id, false)
+			delete(t.linkRTT, id)
 		}
 	}
-	if len(silent) == len(t.links) {
+	if t.scheduler.HealthyCount() > 0 {
 		return
 	}
-	for _, id := range silent {
-		t.setHealthLocked(id, false)
-		delete(t.linkRTT, id)
+	for id := range t.links {
+		t.setHealthLocked(id, true)
 	}
 }
 
