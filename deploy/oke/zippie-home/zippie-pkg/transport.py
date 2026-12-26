@@ -767,6 +767,7 @@ class Transport:
         # deadline to (#62). None computes the default from
         # reorder_deadline_ms itself - see ADAPT_MAX_DEADLINE_MULTIPLIER.
         max_reorder_deadline_ms: int | None = None,
+        overtake_max_bytes: int = 0,
         roam: bool = False,
         home_downstream: bool = False,
         wg_peer: tuple[str, int] | None = None,
@@ -840,7 +841,11 @@ class Transport:
         self.scheduler = Scheduler(duplicate_fanout=duplicate_fanout)
         self._adaptive_duplicate_loss_pct = adaptive_duplicate_loss_pct
         self._last_duplicate_loss_sample = self._clock()
-        self.reassembler = Reassembler(reorder_deadline_ms=reorder_deadline_ms, _clock=_clock)
+        self.reassembler = Reassembler(
+            reorder_deadline_ms=reorder_deadline_ms,
+            overtake_max_bytes=overtake_max_bytes,
+            _clock=_clock,
+        )
         self.retransmit = RetransmitBuffer(retransmit, _clock=_clock)
         self.nacks = NackTracker(
             nack_delay_ms,

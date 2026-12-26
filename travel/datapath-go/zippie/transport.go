@@ -195,6 +195,9 @@ type Config struct {
 	// turns the widening off.
 	DuplicateFanout  int
 	DuplicateLossPct float64
+	// OvertakeMaxBytes is the largest packet handed up without waiting for older
+	// ones (Reassembler.overtakeMaxBytes). Zero holds every packet.
+	OvertakeMaxBytes int
 }
 
 // Transport owns the sockets and moves the packets.
@@ -353,6 +356,7 @@ func New(cfg Config) (*Transport, error) {
 	}
 	t.lastClientNano.Store(t.started.UnixNano())
 	t.scheduler.SetDuplicateFanout(cfg.DuplicateFanout)
+	t.reassembler.overtakeMaxBytes = cfg.OvertakeMaxBytes
 	if cfg.WGPeer != nil {
 		t.wgPeer.Store(cfg.WGPeer)
 	}
@@ -1467,6 +1471,7 @@ func (t *Transport) statsSnapshotLocked() map[string]any {
 			"delivered_bytes":    t.reassembler.Stats.DeliveredBytes,
 			"duplicates_dropped": t.reassembler.Stats.DuplicatesDropped,
 			"too_late_dropped":   t.reassembler.Stats.TooLateDropped,
+			"overtaken":          t.reassembler.Stats.Overtaken,
 			"gaps_abandoned":     t.reassembler.Stats.GapsAbandoned,
 			"lost_estimate":      t.reassembler.Stats.LostEstimate,
 			"stream_restarts":    t.reassembler.Stats.StreamRestarts,

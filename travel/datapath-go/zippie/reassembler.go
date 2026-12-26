@@ -86,6 +86,8 @@ type ReassemblerStats struct {
 	DeliveredBytes   uint64
 	DuplicatesDropped uint64
 	TooLateDropped   uint64
+	// Overtaken counts small packets handed up while an older one was missing.
+	Overtaken uint64
 	GapsAbandoned    uint64
 	LostEstimate     uint64
 	StreamRestarts   uint64
@@ -98,6 +100,7 @@ type ReassemblerStats struct {
 
 type buffered struct {
 	payload []byte
+	early   bool // already handed up; only its place is held
 	bp      *[]byte
 	arrived time.Time
 }
@@ -121,6 +124,11 @@ type Reassembler struct {
 	reorderDeadline time.Duration
 	maxBuffered     int
 	dedupeWindow    int
+	// A packet up to this size is handed up on arrival, whatever is still
+	// missing before it: acknowledgements, pings, name lookups and voice took the
+	// slowest leg's delay behind bulk they had nothing to do with. The tunnel
+	// inside takes packets out of order. Zero holds every packet.
+	overtakeMaxBytes int
 
 	nextSeq    uint64
 	haveStream bool
@@ -346,12 +354,21 @@ func (r *Reassembler) pushWithOwned(f Frame, out [][]byte, owned *[]*[]byte) [][
 		return out
 	}
 
-	// Out-of-order payloads must be copied because f.Payload aliases the
-	// caller's read buffer, which is reused for the next datagram.
-	cp, bp := acquireOOOBuf(f.Payload)
-
 	arrived := r.now()
-	r.buf[f.Seq] = buffered{payload: cp, bp: bp, arrived: arrived}
+	if r.overtakeMaxBytes > 0 && len(f.Payload) <= r.overtakeMaxBytes {
+		// The place stays filled, so the gap in front is still asked for and
+		// still given up at the deadline.
+		r.buf[f.Seq] = buffered{early: true, arrived: arrived}
+		out = append(out, f.Payload)
+		r.Stats.Overtaken++
+		r.Stats.Delivered++
+		r.Stats.DeliveredBytes += uint64(len(f.Payload))
+	} else {
+		// Copied because f.Payload aliases the caller's read buffer, which is
+		// reused for the next datagram.
+		cp, bp := acquireOOOBuf(f.Payload)
+		r.buf[f.Seq] = buffered{payload: cp, bp: bp, arrived: arrived}
+	}
 	r.arrivalQueue = append(r.arrivalQueue, arrivalEntry{seq: f.Seq, arrived: arrived})
 	r.seqHeap = heapPushUint64(r.seqHeap, f.Seq)
 	r.maybeCompactIndexes()
@@ -373,6 +390,10 @@ func (r *Reassembler) drainWithOwned(out [][]byte, owned *[]*[]byte) [][]byte {
 			return out
 		}
 		delete(r.buf, r.nextSeq)
+		if b.early {
+			r.nextSeq++
+			continue
+		}
 		out = append(out, b.payload)
 		if owned != nil && b.bp != nil {
 			*owned = append(*owned, b.bp)

@@ -1724,6 +1724,25 @@ and a quick request would buy the packet twice.
 bond asks once for packets that were only late, for about as long as the delay
 between the legs.
 
+### D43. A small packet does not wait for the slowest leg
+
+Every packet shares one sequence, and the receiver handed them up in order. So a
+ping, an acknowledgement, a name lookup or a voice frame that came over the fast
+leg waited for older bulk on a slow one, and each slower leg that joined made the
+whole bond feel slower. On a recorded drive with three legs the bond's ping read
+111 ms at the median, and the best leg 38 ms.
+
+A packet of at most `overtake_max_bytes` (250, the size that also counts as small
+for duplication) is now handed up on arrival. Its place in the sequence stays
+filled, so repair requests, the deadline and the order of the bulk do not change.
+A replay of the recorded delays through the real scheduler and reassembler gives
+68 ms where the old rule gives 119. Zero restores the old rule. Each end applies
+the rule to what it receives, so both ends need it for the whole gain.
+
+**The price.** The last, short packet of a transfer can reach the far program
+before the full ones in front of it. TCP may then send one packet again that was
+only late. The order among small packets on different legs is not kept either.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.

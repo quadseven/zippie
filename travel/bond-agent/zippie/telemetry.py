@@ -264,6 +264,7 @@ _TRANSPORT_COUNTERS = {
         "delivered_bytes",
         "duplicates_dropped",
         "too_late_dropped",
+        "overtaken",
         "gaps_abandoned",
         "lost_estimate",
         "stream_restarts",

@@ -336,7 +336,7 @@ func TestStatsDocumentHasEveryPythonKey(t *testing.T) {
 			"leg_receive_drops", "local_receive_drops", "send_buffer_full", "local_send_errors",
 		},
 		"reassembly": {
-			"delivered", "delivered_bytes", "duplicates_dropped", "too_late_dropped", "gaps_abandoned",
+			"delivered", "delivered_bytes", "duplicates_dropped", "too_late_dropped", "overtaken", "gaps_abandoned",
 			"lost_estimate", "stream_restarts", "implausible_seq", "reanchors",
 		},
 		"retransmit": {"resent", "expired", "unanswerable", "refused"},

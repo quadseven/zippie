@@ -541,6 +541,7 @@ class Reassembler:
         dedupe_window: int = 8192,
         origin_grace_ms: int | None = None,
         *,
+        overtake_max_bytes: int = 0,
         _clock=time.monotonic,
     ) -> None:
         if reorder_deadline_ms < 0:
@@ -548,6 +549,11 @@ class Reassembler:
         self.reorder_deadline_s = reorder_deadline_ms / 1000.0
         self.max_buffered = max_buffered
         self.dedupe_window = dedupe_window
+        # A packet up to this size is handed up on arrival, whatever is still
+        # missing before it: acknowledgements, pings, name lookups and voice took
+        # the slowest leg's delay behind bulk they had nothing to do with. The
+        # tunnel inside takes packets out of order. 0 holds every packet.
+        self.overtake_max_bytes = overtake_max_bytes
         self._clock = _clock
         # How long to wait before committing to a stream origin. Defaults to
         # the reorder deadline: the window in which an out-of-order packet is
@@ -571,7 +577,8 @@ class Reassembler:
         self._origin_committed = False
         self._origin_deadline = 0.0
         self._next_seq: int | None = None
-        self._buffer: dict[int, tuple[bytes, float]] = {}
+        # None in place of a payload that was already handed up.
+        self._buffer: dict[int, tuple[bytes | None, float]] = {}
         self._seen: OrderedDict[int, None] = OrderedDict()
         # ARRIVAL ORDER, so `tick` can find the oldest buffered packet without
         # looking at all of them. See `_sweep` for why this is not a
@@ -681,7 +688,14 @@ class Reassembler:
             return out
 
         arrived = self._clock()
-        self._buffer[frame.seq] = (frame.payload, arrived)
+        early = self._origin_committed and 0 < self.overtake_max_bytes >= len(frame.payload)
+        out = []
+        if early:
+            self.stats.overtaken += 1
+            self._hand_up(frame.payload, out)
+        # The place stays filled, so the gap in front is still asked for and
+        # still given up at the deadline.
+        self._buffer[frame.seq] = (None if early else frame.payload, arrived)
         self._arrivals.append((frame.seq, arrived))
         heappush(self._seq_heap, frame.seq)
         if not self._origin_committed:
@@ -694,16 +708,21 @@ class Reassembler:
             # Overflow means the gap is not going to close. Give up on the
             # oldest missing seq rather than growing without bound.
             self._force_skip()
-        return self._drain()
+        out.extend(self._drain())
+        return out
+
+    def _hand_up(self, payload: bytes, out: list[bytes]) -> None:
+        out.append(payload)
+        self.stats.delivered += 1
+        self.stats.delivered_bytes += len(payload)
 
     def _drain(self) -> list[bytes]:
         out: list[bytes] = []
         while self._next_seq is not None and self._next_seq in self._buffer:
             payload, _ = self._buffer.pop(self._next_seq)
-            out.append(payload)
             self._next_seq += 1
-            self.stats.delivered += 1
-            self.stats.delivered_bytes += len(payload)
+            if payload is not None:
+                self._hand_up(payload, out)
         return out
 
     def _force_skip(self) -> None:
@@ -805,6 +824,8 @@ class ReassemblerStats:
     delivered_bytes: int = 0
     duplicates_dropped: int = 0
     too_late_dropped: int = 0
+    # Small packets handed up while an older one was still missing.
+    overtaken: int = 0
     gaps_abandoned: int = 0
     lost_estimate: int = 0
     stream_restarts: int = 0
@@ -818,6 +839,7 @@ class ReassemblerStats:
             "delivered_bytes": self.delivered_bytes,
             "duplicates_dropped": self.duplicates_dropped,
             "too_late_dropped": self.too_late_dropped,
+            "overtaken": self.overtaken,
             "gaps_abandoned": self.gaps_abandoned,
             "lost_estimate": self.lost_estimate,
             "stream_restarts": self.stream_restarts,

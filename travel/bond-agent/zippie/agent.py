@@ -3504,6 +3504,7 @@ class BondAgent:
             ("127.0.0.1", self.config.policy.transport_port),
             reorder_deadline_ms=self.config.policy.reorder_deadline_ms,
             max_reorder_deadline_ms=self.config.policy.max_reorder_deadline_ms,
+            overtake_max_bytes=self.config.policy.overtake_max_bytes,
             roam=self.config.policy.transport_roam,
             classifier=ClassifierConfig(
                 duplicate_enabled=self.config.policy.duplicate_enabled,

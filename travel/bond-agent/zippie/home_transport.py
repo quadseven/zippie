@@ -71,6 +71,8 @@ class HomeTransportConfig:
     # See PolicyConfig.max_reorder_deadline_ms (#62). None keeps Transport's
     # own computed default.
     max_reorder_deadline_ms: int | None = None
+    # See PolicyConfig.overtake_max_bytes.
+    overtake_max_bytes: int = 250
     # WHICH RUNG OF THE HEADER-MAC LADDER THIS END STANDS ON (auth.py).
     #
     # OFF IS THE DEFAULT, so a pod that is given no auth configuration behaves
@@ -111,6 +113,7 @@ def build_home_transport(
     kwargs = {
         "reorder_deadline_ms": cfg.reorder_deadline_ms,
         "max_reorder_deadline_ms": cfg.max_reorder_deadline_ms,
+        "overtake_max_bytes": cfg.overtake_max_bytes,
         "roam": True,
         "home_downstream": True,
         "classifier": ClassifierConfig(duplicate_enabled=False),
@@ -332,6 +335,13 @@ def main(argv: list[str] | None = None) -> int:
         "one from --reorder-deadline-ms itself",
     )
     ap.add_argument(
+        "--overtake-max-bytes",
+        type=int,
+        default=250,
+        help="hand a packet up to this size to the tunnel at once, whatever is "
+        "still missing before it; 0 holds every packet",
+    )
+    ap.add_argument(
         "--auth-level",
         default="off",
         help="header MAC rung: off, observe, sign or require. "
@@ -363,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
         wan_device=args.wan_device,
         reorder_deadline_ms=args.reorder_deadline_ms,
         max_reorder_deadline_ms=args.max_reorder_deadline_ms,
+        overtake_max_bytes=args.overtake_max_bytes,
         # parse_auth_level refuses an unrecognised value rather than
         # defaulting, because a typo that silently meant "off" would look
         # exactly like a working rollout.
