@@ -101,8 +101,12 @@ save_snapshot() {
   if [ -d "${ROOT}/zippie" ]; then
     cp -a "${ROOT}/zippie" "${pending}/zippie" || return 1
     [ "$(contents "${ROOT}/zippie")" = "$(contents "${pending}/zippie")" ] || return 1
+  elif [ -d "${BUNDLE}/zippie" ] || [ -d "${PREVIOUS}/zippie" ]; then
+    return 1 # A missing live package is not a first install if one was saved.
   fi
-  if [ -f "${CONFIG}" ]; then
+  if [ -d "${pending}/zippie" ] || [ -f "${CONFIG}" ] ||
+      [ -f "${BUNDLE}/config" ] || [ -f "${PREVIOUS}/config" ]; then
+    [ -f "${CONFIG}" ] || return 1
     cp -p "${CONFIG}" "${pending}/config" || return 1
     cmp -s "${CONFIG}" "${pending}/config" || return 1
   fi

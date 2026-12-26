@@ -180,6 +180,27 @@ def test_bad_replacement_snapshot_keeps_the_previous_verified_pair(router):
     assert config.read_bytes() == CONFIG.read_bytes()
 
 
+@pytest.mark.parametrize("missing", ["package", "config"])
+def test_missing_live_snapshot_input_keeps_the_verified_pair(router, missing):
+    # #831: a missing half of an existing install isn't an empty first install.
+    config = router.saved_config.with_name("zippie.toml")
+    shutil.copy(CONFIG, config)
+    command = ["sh", str(router.script), "snapshot"]
+    subprocess.run(command, env=router.env, check=True, timeout=25)
+    if missing == "config":
+        config.unlink()
+    else:
+        shutil.rmtree(router.live)
+
+    failed = subprocess.run(command, env=router.env, check=False, timeout=25)
+    assert failed.returncode != 0
+
+    router.fire()
+
+    assert (router.live / "agent.py").read_bytes() == (PACKAGE / "agent.py").read_bytes()
+    assert config.read_bytes() == CONFIG.read_bytes()
+
+
 def test_a_snapshot_that_cannot_run_fails_the_rehearsal(router):
     (router.snapshot / "agent.py").write_text("def broken(:\n")
     router.fire("rehearse")
