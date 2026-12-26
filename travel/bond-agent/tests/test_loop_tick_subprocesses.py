@@ -372,6 +372,12 @@ _STEADY_STATE_TC_CAKE_PBZ0 = "qdisc cake 800b: root refcnt 2 bandwidth 1700Kbit 
 _STEADY_STATE_TC_CAKE_IFB = "qdisc cake 800c: root refcnt 2 bandwidth 6800Kbit besteffort\n"
 
 
+def _carry_less_than_the_shaper_allows(ag: agent_mod.BondAgent) -> None:
+    """Steady means below the shaped rate: at the rate, the agent tries a higher one (#756)."""
+    for path in ag.paths:
+        path.rx_bps, path.tx_bps = 2_000_000.0, 500_000.0
+
+
 def _steady_state_run_response(args: list[str]) -> subprocess.CompletedProcess[str]:
     if args[:3] == ["ip", "-j", "addr"]:
         return subprocess.CompletedProcess(args, 0, _STEADY_STATE_IP_ADDR_JSON, "")
@@ -448,6 +454,7 @@ def test_loop_once_steady_state_subprocess_counts(tmp_path):
             tr.reassembler.stats.delivered += 20
             tr.reassembler.stats.delivered_bytes += 50_000
             ag.loop_once()
+            _carry_less_than_the_shaper_allows(ag)
 
         # Measure a steady-state tick.
         calls.clear()
@@ -685,6 +692,7 @@ def test_loop_once_gl_mt3000_skips_ap_radios_and_unassociated_station(tmp_path):
             tr.reassembler.stats.delivered += 20
             tr.reassembler.stats.delivered_bytes += 50_000
             ag.loop_once()
+            _carry_less_than_the_shaper_allows(ag)
 
         calls.clear()
         tr.reassembler.stats.delivered += 20

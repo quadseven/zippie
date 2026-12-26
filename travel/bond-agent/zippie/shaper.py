@@ -17,26 +17,55 @@ reads near zero between transfers, and shaping to that would throttle the very
 next burst on a link that was never actually limited - "no traffic right now"
 is not "no capacity". So each leg's capacity is tracked as an OBSERVED PEAK
 that RISES AT ONCE (more throughput than expected is direct proof the link can
-carry it - there is nothing to smooth) and DECAYS SLOWLY when observed
-throughput drops (a finished download does not mean the link got slower).
-Same asymmetry `rtt_tail_ms`'s decay and `bufferbloat_shed_ratio` already use
-in `policy.py`: believe a fall in DEMAND for what it is, not proof capacity
-fell too, and let a rise in SUPPLY act on it immediately.
+carry it - there is nothing to smooth) and FALLS ONLY WHILE THE LEG SHOWS A
+QUEUE. A finished download does not mean the link got slower.
 
-`decay_s` (five minutes, reasoned rather than measured against an incident the
-way `bufferbloat_spread_ratio` was - there is no equivalent live episode to
-replay here yet) is long enough that an ordinary pause between bursts - a
-video buffering, a page finishing - does not erase a peak that is still real,
-and short enough that a peak measured on one road does not linger for hours
-into a much worse one. Re-tune here rather than trusting either number as
-more precise than it is.
+WHY THE ROUND TRIP IS NEEDED (#756). The bond carries no more than the shaper
+lets through, so throughput alone can never show that a link is faster than the
+present rate: the rate stayed where it started. So while the shaper is the
+limit and the leg's round trip is flat, the estimate goes up in steps. When a
+queue then shows on the leg, what the leg carries at that moment IS its
+capacity, and the estimate goes there. The probes that measure the round trip
+do not pass through the shaper, so its own queue does not show in them.
+
+A queue on a leg that carries much less than the shaper allows means the link
+got slower (or another user fills it). That is weaker proof, so the estimate
+then falls with the time constant `decay_s`. Thirty seconds is reasoned, not
+measured: from 50 to 6 Mbit/s takes about a minute, and one bad moment of a few
+seconds costs little.
+
+Without a round trip nothing is known about a queue: the estimate neither
+steps up nor falls.
 """
 
 from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from dataclasses import dataclass, field
+
+# A queue stands on a leg when its round trip is this far above its lowest.
+# The satellite leg read 28 ms at rest and 55 ms full (2026-12-26).
+QUEUE_RATIO = 1.5
+QUEUE_MIN_MS = 15.0
+# One slow probe is noise: this many readings in a row must agree.
+QUEUE_READINGS = 3
+# The lowest round trip creeps up by this share a second, so that a leg which
+# moved to a longer way is not taken for a full one for ever.
+BASE_RISE_PER_S = 0.005
+# The shaper is the limit when the traffic fills this share of its rate.
+LIMITED_SHARE = 0.9
+# A step must be larger than the 20 percent band, or it is never applied. The
+# wait lets a queue show before the next one, and after a queue the leg rests.
+RAISE_FACTOR = 1.25
+RAISE_EVERY_S = 3.0
+RAISE_REST_S = 60.0
+# Less than this share of the other way is taken for its answers.
+ANSWER_SHARE = 0.25
+# While a queue stands, a smaller change downwards is worth applying: inside the
+# full band the rate could stay above the link.
+QUEUE_BAND_SHARE = 0.25
 
 
 def _changed_enough(previous: float, candidate: float, hysteresis_pct: float) -> bool:
@@ -65,29 +94,94 @@ class LegCapacityEstimator:
     take elsewhere in this bond.
     """
 
-    decay_s: float = 300.0
+    decay_s: float = 30.0
     download_bps: float = 0.0
     upload_bps: float = 0.0
     _last_update: float | None = field(default=None, repr=False)
+    _base_ms: float | None = field(default=None, repr=False)
+    _base_at: float = field(default=0.0, repr=False)
+    _recent_ms: deque[float] = field(
+        default_factory=lambda: deque(maxlen=QUEUE_READINGS), repr=False
+    )
+    _raise_after: float = field(default=0.0, repr=False)
+
+    def queue_stands(self, rtt_ms: float | None, now: float) -> bool | None:
+        """Does the round trip show a queue? `None` when it is not known."""
+        if rtt_ms is None or rtt_ms <= 0.0:
+            self._recent_ms.clear()
+            return None
+        if self._base_ms is None:
+            self._base_ms = rtt_ms
+        else:
+            elapsed = max(0.0, now - self._base_at)
+            self._base_ms = min(rtt_ms, self._base_ms * (1.0 + BASE_RISE_PER_S * elapsed))
+        self._base_at = now
+        self._recent_ms.append(rtt_ms)
+        limit = max(self._base_ms * QUEUE_RATIO, self._base_ms + QUEUE_MIN_MS)
+        if rtt_ms <= limit:
+            return False
+        if len(self._recent_ms) == QUEUE_READINGS and min(self._recent_ms) > limit:
+            return True
+        return None  # high, but not for long enough to say
+
+    def learn(
+        self,
+        rx_bps: float | None,
+        tx_bps: float | None,
+        rtt_ms: float | None,
+        now: float,
+        limited: tuple[bool, bool] = (False, False),
+    ) -> bool:
+        """Take one pass's figures; `limited` says where the shaper is the limit.
+
+        Returns whether a queue stands on the leg.
+        """
+        queued = self.queue_stands(rtt_ms, now)
+        self.observe(rx_bps, tx_bps, now, queued=bool(queued), limited=limited)
+        if queued:
+            self._raise_after = now + RAISE_REST_S
+        elif queued is False and any(limited) and now >= self._raise_after:
+            if limited[0]:
+                self.download_bps *= RAISE_FACTOR
+            if limited[1]:
+                self.upload_bps *= RAISE_FACTOR
+            self._raise_after = now + RAISE_EVERY_S
+        return bool(queued)
 
     def observe(
         self,
         rx_bps: float | None,
         tx_bps: float | None,
         now: float | None = None,
+        queued: bool = False,
+        limited: tuple[bool, bool] = (False, False),
     ) -> None:
         now = time.monotonic() if now is None else now
         elapsed = 0.0 if self._last_update is None else max(0.0, now - self._last_update)
         self._last_update = now
-        self.download_bps = self._track(self.download_bps, rx_bps, elapsed)
-        self.upload_bps = self._track(self.upload_bps, tx_bps, elapsed)
+        # The round trip covers both ways. The answers to a download are a small
+        # stream the other way, and they did not fill anything.
+        rx, tx = rx_bps or 0.0, tx_bps or 0.0
+        down_queued = queued and rx >= tx * ANSWER_SHARE
+        up_queued = queued and tx >= rx * ANSWER_SHARE
+        self.download_bps = self._track(self.download_bps, rx_bps, elapsed, down_queued, limited[0])
+        self.upload_bps = self._track(self.upload_bps, tx_bps, elapsed, up_queued, limited[1])
 
-    def _track(self, estimate: float, observed: float | None, elapsed: float) -> float:
+    def _track(
+        self,
+        estimate: float,
+        observed: float | None,
+        elapsed: float,
+        queued: bool,
+        limited: bool,
+    ) -> float:
         observed_val = 0.0 if observed is None else max(0.0, observed)
         if observed_val >= estimate:
             return observed_val  # a rise is proof; take it immediately
-        if self.decay_s <= 0.0:
-            return observed_val  # decay disabled: follow observed at once
+        if not queued:
+            return estimate  # no traffic, or no queue: nothing says it got slower
+        if limited or self.decay_s <= 0.0:
+            return observed_val  # full and queueing: this is the capacity
         # elapsed == 0.0 (a None reading on the same tick, or two calls
         # sharing a timestamp) yields exp(0) = 1 - no decay over no time,
         # exactly as it should without a separate branch for it.
@@ -111,7 +205,7 @@ class ShaperRateController:
     min_download_kbit: float = 1000.0
     min_upload_kbit: float = 500.0
     hysteresis_pct: float = 20.0
-    decay_s: float = 300.0
+    decay_s: float = 30.0
     _legs: dict[str, LegCapacityEstimator] = field(default_factory=dict)
     _last_applied: tuple[float, float] | None = field(default=None, repr=False)
     _member_names: frozenset[str] = field(default_factory=frozenset)
@@ -131,17 +225,27 @@ class ShaperRateController:
         self,
         carrying: dict[str, tuple[float | None, float | None]],
         now: float | None = None,
+        rtts: dict[str, float | None] | None = None,
     ) -> tuple[float, float] | None:
         now = time.monotonic() if now is None else now
         names = frozenset(carrying)
         membership_changed = names != self._member_names
         self._member_names = names
 
+        limited = (False, False)
+        if self._last_applied is not None:
+            down, up = self._last_applied
+            limited = (
+                sum(rx or 0.0 for rx, _ in carrying.values()) >= LIMITED_SHARE * down * 1000.0,
+                sum(tx or 0.0 for _, tx in carrying.values()) >= LIMITED_SHARE * up * 1000.0,
+            )
+
+        queued = False
         total_down_bps = 0.0
         total_up_bps = 0.0
         for name, (rx_bps, tx_bps) in carrying.items():
             est = self._legs.setdefault(name, LegCapacityEstimator(decay_s=self.decay_s))
-            est.observe(rx_bps, tx_bps, now)
+            queued |= est.learn(rx_bps, tx_bps, (rtts or {}).get(name), now, limited)
             total_down_bps += est.download_bps
             total_up_bps += est.upload_bps
 
@@ -154,8 +258,13 @@ class ShaperRateController:
             return self._last_applied
 
         prev_down, prev_up = self._last_applied
-        if _changed_enough(prev_down, target_down, self.hysteresis_pct) or _changed_enough(
-            prev_up, target_up, self.hysteresis_pct
+        down_band = up_band = self.hysteresis_pct
+        if queued and target_down < prev_down:
+            down_band *= QUEUE_BAND_SHARE
+        if queued and target_up < prev_up:
+            up_band *= QUEUE_BAND_SHARE
+        if _changed_enough(prev_down, target_down, down_band) or _changed_enough(
+            prev_up, target_up, up_band
         ):
             self._last_applied = (target_down, target_up)
             return self._last_applied

@@ -332,6 +332,8 @@ Measured 2026-08-31 on a repeater'd house wifi, same 50 MB fetch with a ping bes
 
 **A shaper only controls a queue while its rate is below what the path can carry.** A fixed rate is right behind one house wifi and wrong on a motorway, and cake's `autorate-ingress` estimated 65 Mbit/s against a real 5. So the agent estimates the rate from the carrying legs and moves it live with `tc qdisc change` (`zippie/shaper.py`, #41). `policy.shaper_auto_rate` defaults to on.
 
+**What passed through a limit cannot show that the limit is too low.** The bond carries no more than the shaper lets through, so throughput alone kept the rate where it started, and idle time lowered it to 1 Mbit/s (#756). The rate goes up in steps while the shaper is the limit and the leg's round trip is flat, and it falls only while the round trip shows a queue. The keepalives do not pass through the shaper, so its own queue is not in that figure.
+
 The deploy creates the `sqm.pbz0` section once and never re-pins it. With `shaper_auto_rate` off, the rate is `uci set sqm.pbz0.download=<kbit>; uci commit sqm; /etc/init.d/sqm restart`, and it survives the next merge.
 
 **Check the qdisc, not the config.** `uci get` proves a file was written. sqm silently does nothing when its interface is absent at start, and the bond can come up after the init script, which is why the agent restarts sqm from the place that creates `pbz0`. A shaper that is configured and not running looks like a working one until a download starts. `tc qdisc show dev pbz0` is the only proof.

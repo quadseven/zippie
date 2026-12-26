@@ -460,19 +460,15 @@ class PolicyConfig:
     # `tc qdisc change`, not a config rewrite, so this bounds churn rather
     # than a real cost - see agent.py's _update_bond_shaper_rate.
     shaper_reapply_hysteresis_pct: float = 20.0
-    # How long a leg's peak-hold capacity estimate takes to decay toward its
-    # currently observed throughput once that throughput drops - see
-    # shaper.py's own module docstring for why a rise is trusted at once and
-    # only a fall needs a time constant. Five minutes, reasoned rather than
-    # measured: long enough that an ordinary pause between bursts does not
-    # erase a peak that is still real, short enough that a peak measured on
-    # one road does not linger for hours into a much worse one.
+    # How fast a leg's capacity estimate falls toward what it carries, and only
+    # while its round trip shows a queue (#756) - see shaper.py's own module
+    # docstring. Idle time lowers nothing. Reasoned rather than measured.
     #
     # ZERO OR NEGATIVE DISABLES THE DECAY, i.e. the estimate always reads as
     # this pass's observed throughput with no memory of anything higher - the
     # least adaptive-in-the-generous-direction setting, same rule every other
     # knob in this file follows.
-    shaper_capacity_decay_s: float = 300.0
+    shaper_capacity_decay_s: float = 30.0
     # THE ROUTER'S OWN RESOLVER, restarted whenever the default route MOVES
     # (#21). On 2026-08-02 installing `default dev pbz0` on the travel router killed the
     # router's DNS outright while the tunnel underneath it was perfectly
