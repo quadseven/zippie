@@ -19,7 +19,9 @@ import pytest
 from go_engine import go_binary  # noqa: F401
 
 from zippie import build
+from zippie.config import load_toml
 from zippie.go_datapath import DEFAULT_BINARY
+from zippie.models import PolicyConfig
 
 REPO = Path(__file__).resolve().parents[3]
 DEPLOY = REPO / "scripts" / "deploy-openwrt.sh"
@@ -233,6 +235,15 @@ def test_the_deploy_runs_the_steps_in_a_safe_order():
     assert at == sorted(at)
     # An uncommitted engine must not ship under a clean commit either.
     assert 'diff --quiet HEAD -- "${PKG_SRC}" "${ENGINE_SRC}" "${CONFIG_SRC}"' in code
+
+
+def test_the_travel_router_runs_go_and_the_default_stays_python():
+    """Every deploy writes the router's settings from this file, so a line set by
+    hand on the router lasts only until the next one."""
+    router = load_toml(REPO / "travel" / "gl-mt3000" / "zippie.toml")
+    assert router["policy"]["datapath"] == "packet"  # the engine setting needs it
+    assert router["policy"]["datapath_impl"] == "go"
+    assert PolicyConfig().datapath_impl == "python"
 
 
 # ---- the deploy record ---------------------------------------------------

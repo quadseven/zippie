@@ -613,3 +613,160 @@ def test_one_delivery_check_round_costs_what_the_transport_counts_for_it():
     one_way = transport.stats.client_payload_tx_bytes
     assert one_way == 1312
     assert PACKET_PROVE_ROUND_BYTES == 2 * one_way
+
+
+def _reserve(tmp_path, monkeypatch, neighbor="original", interval=4):
+    from zippie.dynamic import DynamicLegs
+
+    monkeypatch.setattr("zippie.dynamic.is_private_v4", lambda host: host == PHONE.host)
+    monkeypatch.setattr("zippie.dynamic.lan_neighbor", lambda host: neighbor)
+    clock = _Clock()
+    primary = {"name": "primary", "interface": "eth0"}
+    bond = _started(tmp_path, monkeypatch, {"relay_standby_interval_s": interval}, [primary])
+    bond.dynamic = DynamicLegs(clock)
+    leg = bond.dynamic.announce(
+        name=PHONE.name, host=PHONE.host, port=RELAY_PORT, tier=2, managed=True
+    )
+    bond.reconcile_dynamic_legs()
+    path = bond._dynamic_paths[PHONE.name]
+    path.interface = PHONE.device
+    path.state = PathState.DEGRADED
+    bond.sync_transport()
+    return bond, clock, leg
+
+
+def test_standby_failover(tmp_path, monkeypatch):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch)
+    try:
+        # The default 45 second lease passes while the preferred tier is up.
+        clock.t += 44
+        bond.dynamic.confirm_standby(leg, True, 4)
+        clock.t += 3
+        bond.reconcile_dynamic_legs()
+        assert PHONE.name in bond._dynamic_paths
+        assert bond._transport_ids[PHONE.name] not in bond._transport.links
+        bond.paths[0].state = PathState.DOWN
+        bond.sync_transport()
+        assert bond._transport_ids[PHONE.name] in bond._transport.links
+        assert bond._standby == ()
+        # Fresh transport replies must take over before the standby grace ends.
+        monkeypatch.setattr(bond._transport, "link_rx_age_s", lambda pid: 0.5, raising=False)
+        clock.t += 3
+        bond.sync_transport()
+        clock.t += 3
+        assert bond.dynamic.live() == [leg]
+        monkeypatch.setattr(bond._transport, "link_rx_age_s", lambda pid: None)
+        bond.sync_transport()
+        clock.t += 5  # The last reply only covers two four-second periods.
+        assert bond.dynamic.live() == []
+    finally:
+        bond.stop_transport()
+
+
+@pytest.mark.parametrize(("neighbor", "loss"), [("original", 100), ("replacement", 0), (None, 0)])
+def test_standby_expiry(tmp_path, monkeypatch, neighbor, loss):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch, neighbor)
+    try:
+        clock.t += 44
+        monkeypatch.setattr("zippie.dynamic.lan_neighbor", lambda host: "original")
+        monkeypatch.setattr("zippie.net.ping_rtt_ms", lambda *a, **kw: (None, loss))
+        bond._probe_standby()
+        clock.t += 1
+        assert bond.dynamic.live() == []  # Original lease boundary on silence.
+    finally:
+        bond.stop_transport()
+
+
+@pytest.mark.parametrize("move", [True, False])
+def test_standby_race(tmp_path, monkeypatch, move):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch)
+    try:
+        clock.t += 44
+        if move:
+            bond.dynamic.announce(name=PHONE.name, host=PHONE.host, port=RELAY_PORT + 1, lease_s=5)
+        else:
+            bond.dynamic.withdraw(PHONE.name)
+        bond.dynamic.confirm_standby(leg, True, 4)
+        clock.t += 5  # Even the replacement lease has expired by now.
+        assert bond.dynamic.live() == []
+    finally:
+        bond.stop_transport()
+
+
+def test_standby_probe(tmp_path, monkeypatch):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch)
+    calls = []
+
+    def reply(host, **kwargs):
+        calls.append((host, kwargs))
+        return 900, 0
+
+    monkeypatch.setattr("zippie.net.ping_rtt_ms", reply)
+    try:
+        assert bond.config.policy.relay_standby_interval_s == 4
+        assert bond._standby == (leg,)
+        # A minimum IPv4 echo on the local bridge, even with an idle bond.
+        clock.t += 44
+        bond._probe_standby()
+        assert calls == [
+            (PHONE.host, {"interface": PHONE.device, "count": 1, "timeout_s": 1, "size": 0})
+        ]
+        clock.t += 2
+        assert bond.dynamic.live() == [leg]
+        # The standby contract caps grace at fifteen minutes after announcement.
+        for elapsed in range(48, 900, 2):
+            clock.t = 100 + elapsed
+            bond._probe_standby()
+        clock.t = 1000
+        assert bond.dynamic.live() == []
+    finally:
+        bond.stop_transport()
+
+
+def test_standby_renewals_do_not_trigger_managed_rejoin(tmp_path, monkeypatch):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch)
+    try:
+        # Two full leases with no transport replies while tier one carries.
+        for _ in range(6):
+            clock.t += 15
+            bond.dynamic.announce(name=leg.name, host=leg.host, port=leg.port, tier=2, managed=True)
+            bond.reconcile_dynamic_legs()
+            bond.sync_transport()
+            assert leg.name in bond._dynamic_paths
+    finally:
+        bond.stop_transport()
+
+
+def test_standby_neighbor_table(monkeypatch):
+    from zippie.dynamic import lan_neighbor
+
+    # Only a complete entry on the local bridge can pin the announcing phone.
+    rows = [f"{PHONE.host} 0x1 0x0 pending * {PHONE.device}", f"{PHONE.host} 0x1 0x2 other * eth0"]
+    monkeypatch.setattr("zippie.dynamic.Path.read_text", lambda self: "\n".join(rows))
+    assert lan_neighbor(PHONE.host) is None
+    rows.append(f"{PHONE.host} 0x1 0x2 original * {PHONE.device}")
+    assert lan_neighbor(PHONE.host) == "original"
+
+
+def test_standby_reassignment_before_next_echo(tmp_path, monkeypatch):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch)
+    try:
+        clock.t += 44
+        bond.dynamic.confirm_standby(leg, True, 4)
+        clock.t += 2
+        # A replacement neighbor takes over between the last echo and failover.
+        monkeypatch.setattr("zippie.dynamic.lan_neighbor", lambda host: "replacement")
+        bond.reconcile_dynamic_legs()
+        assert leg.name not in bond._dynamic_paths
+    finally:
+        bond.stop_transport()
+
+
+def test_standby_disabled(tmp_path, monkeypatch):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch, interval=0)
+    try:
+        assert bond._standby == ()  # Zero disables the independent reserve policy.
+        clock.t += 45
+        assert bond.dynamic.live() == []
+    finally:
+        bond.stop_transport()

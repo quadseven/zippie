@@ -68,6 +68,8 @@ func TestReceiveDropsAreCountedPerSideAndOutliveTheLeg(t *testing.T) {
 		t.Fatal("the burst fitted, so this test proves nothing")
 	}
 	want(lost, 0)
+	// Nothing else reads this socket: only Run starts its reader, and this test
+	// never calls it.
 	localLost := overflow(t, tr.local)
 	want(lost, localLost)
 	// A leg is closed and opened again whenever its link flaps.

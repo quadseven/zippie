@@ -194,6 +194,8 @@ def parse_config(
         idle_after_s=float(policy_raw.get("idle_after_s", 60.0)),
         idle_probe_interval_ms=int(policy_raw.get("idle_probe_interval_ms", 2000)),
         idle_persistent_keepalive=int(policy_raw.get("idle_persistent_keepalive", 25)),
+        # BondAgent clamps standby to 1 through 10 seconds. Zero disables it.
+        relay_standby_interval_s=float(policy_raw.get("relay_standby_interval_s", 3.0)),
         # Clamped where they are read, in relay_wake.wake_settings.
         relay_wake_interval_ms=int(policy_raw.get("relay_wake_interval_ms", 50)),
         relay_wake_idle_after_s=float(policy_raw.get("relay_wake_idle_after_s", 30.0)),
