@@ -33,6 +33,9 @@ def test_workflow_runs_on_every_pull_request_and_on_main():
     data = _load_workflow()
     triggers = data.get("on") or data.get(True) or {}
     assert "pull_request" in triggers, "the shared docs check must run on every pull request"
+    assert not triggers["pull_request"], (
+        "a filter on pull_request would leave some pull requests unchecked"
+    )
     push = triggers.get("push", {})
     assert push.get("branches") == ["main"], "the shared docs check must also run on main"
 
