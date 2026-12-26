@@ -74,3 +74,11 @@ def test_release_uploads_the_bundle_and_fails_without_one():
     upload = aab_uploads[0]
     assert upload["with"].get("if-no-files-found") == "error"
     assert "release" in upload.get("if", ""), "only the real-key path may upload a bundle"
+
+
+def test_daily_bundle_requires_a_positive_delivery_decision():
+    workflow = yaml.safe_load(RELEASE.read_text())
+    # The daily check must skip the entire signing machine on an unchanged tree.
+    # The YAML 1.1 parser reads the unquoted on key as True.
+    assert set(workflow[True]) == {"schedule", "workflow_dispatch"}
+    assert workflow["jobs"]["apk"]["if"] == "${{ needs.gate.outputs.build == 'true' }}"

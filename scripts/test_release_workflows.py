@@ -1,12 +1,12 @@
-"""A merge to main releases the apps, on what they are built from and on nothing else.
+"""Daily releases compare the files each app is built from.
 
 What this holds together (#683):
 
-- Each release workflow is triggered by a list of paths, and checks out that same
+- Each release workflow compares a list of paths, and checks out that same
   list with sparse-checkout. So a source the build reads and the list does not name
   is absent from the build, which fails. The pull request checks build from the
   same files, so it fails there first.
-- A release runs on a push to main or by hand from main, never on a pull request.
+- A release runs on a daily schedule from main or by hand from main, never on a pull request.
 - A running release is not cancelled, and a throwaway build cannot replace a
   waiting release.
 - One job can write to the repository, and it holds no signing secret.
@@ -36,7 +36,7 @@ WORKFLOWS = REPO / ".github" / "workflows"
 ANDROID = "app.companion-android.release.yml"
 IOS = "app.companion-ios.testflight.yml"
 
-# Checked out and not a trigger: git and the package manifest need these to exist,
+# Checkout-only extras: git and the package manifest need these to exist,
 # and nothing in them goes into the app.
 NOT_SHIPPED = {
     ANDROID: ["/.gitignore"],
@@ -79,8 +79,10 @@ def event_paths(name: str, event: str) -> list[str]:
     return re.findall(r"^      - '([^']+)'$", block(body, "paths", 4), re.M)
 
 
-def trigger_paths(name: str) -> list[str]:
-    return event_paths(name, "push")
+def build_inputs(name: str) -> list[str]:
+    from release_due import build_paths
+
+    return build_paths(WORKFLOWS / name)
 
 
 def jobs(name: str) -> list[str]:
@@ -146,29 +148,29 @@ def commit_all(repo: Path, message: str) -> None:
     git(*who, "-c", "commit.gpgsign=false", "commit", "-qm", message, cwd=repo)
 
 
-class TriggerIsWhatTheBuildReads(unittest.TestCase):
-    def test_the_release_checks_out_its_trigger_list_and_only_named_extras(self):
+class DailyInputsMatchTheBuild(unittest.TestCase):
+    def test_the_release_checkout_adds_only_the_named_extras(self):
         for name, job_id in SIGNING_JOB.items():
             with self.subTest(name):
-                wanted = trigger_paths(name) + NOT_SHIPPED[name]
+                wanted = build_inputs(name) + NOT_SHIPPED[name]
                 self.assertEqual(sparse_paths(name, job_id), wanted)
 
     def test_the_pull_request_build_reads_the_same_files(self):
         for name, (check, job_id) in PR_BUILD.items():
             with self.subTest(name):
-                wanted = trigger_paths(name) + NOT_SHIPPED[name]
+                wanted = build_inputs(name) + NOT_SHIPPED[name]
                 self.assertEqual(sparse_paths(check, job_id), wanted)
 
     def test_the_pull_request_build_runs_for_every_path_that_releases(self):
         for name, (check, _) in PR_BUILD.items():
             runs_for = event_paths(check, "pull_request")
             with self.subTest(name):
-                wanted = [p for p in trigger_paths(name) if not p.startswith("!")]
+                wanted = [p for p in build_inputs(name) if not p.startswith("!")]
                 self.assertEqual([p for p in wanted if p not in runs_for], [])
 
-    def test_the_workflow_file_itself_is_a_trigger(self):
+    def test_the_workflow_file_itself_is_an_input(self):
         for name in SIGNING_JOB:
-            self.assertIn(f".github/workflows/{name}", trigger_paths(name))
+            self.assertIn(f".github/workflows/{name}", build_inputs(name))
 
     # Expected values: what each build script opens. bind-datapath-aar.sh sources
     # companion/scripts/setup-gomobile.sh and binds travel/datapath-go/mobile, whose
@@ -209,7 +211,7 @@ class TriggerIsWhatTheBuildReads(unittest.TestCase):
 
     def test_sources_release_and_everything_else_does_not(self):
         for name, other in ((ANDROID, IOS), (IOS, ANDROID)):
-            files = selected(trigger_paths(name))
+            files = selected(build_inputs(name))
             yes = self.CORE + self.RELEASES[name]
             no = self.NEVER + self.RELEASES[other]
             with self.subTest(name):
@@ -221,15 +223,106 @@ class TriggerIsWhatTheBuildReads(unittest.TestCase):
                 self.assertEqual([p for p in no if p in files], [])
 
 
+class DailyDelivery(unittest.TestCase):
+    def test_manual_requests_bypass_history_and_lookup_errors_trigger_a_build(self):
+        from release_due import due
+
+        with (
+            unittest.mock.patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"),
+            unittest.mock.patch("release_due.last_delivery") as lookup,
+        ):
+            self.assertTrue(due(WORKFLOWS / IOS, "deliver"))
+            lookup.assert_not_called()
+        with (
+            unittest.mock.patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"),
+            unittest.mock.patch(
+                "release_due.last_delivery",
+                side_effect=subprocess.TimeoutExpired("gh", 20),
+            ),
+        ):
+            self.assertTrue(due(WORKFLOWS / ANDROID, "deliver"))
+
+    def test_only_delivered_runs_count(self):
+        from release_due import last_delivery
+
+        # Newer green checks and throwaway builds skipped the final job.
+        runs = [{"id": i, "head_sha": str(i)} for i in (3, 2, 1)]
+
+        def history(path):
+            if path.endswith("/runs?branch=main&status=success&per_page=100&page=1"):
+                return {"workflow_runs": runs}
+            return {
+                "jobs": [
+                    {
+                        "name": "deliver",
+                        "conclusion": "success" if "/1/" in path else "skipped",
+                    }
+                ]
+            }
+
+        self.assertEqual(last_delivery("app.yml", "deliver", history), "1")
+        self.assertIsNone(
+            last_delivery("app.yml", "deliver", lambda _: {"workflow_runs": []})
+        )
+
+    def test_daily_diff_covers_both_platforms_and_retries_undelivered_changes(self):
+        from release_due import changed
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git("init", "-q", cwd=repo)
+
+            def change(path):
+                file = repo / path
+                file.parent.mkdir(exist_ok=True, parents=True)
+                file.write_text("new")
+                commit_all(repo, path)
+                return git("rev-parse", "HEAD", cwd=repo).strip()
+
+            released = change("README.md")
+            change("companion/notes.md")
+            change("travel/datapath-go/core_test.go")
+            for name in SIGNING_JOB:
+                self.assertFalse(changed(released, build_inputs(name), repo))
+            change("companion/App.swift")
+            self.assertTrue(changed(released, build_inputs(IOS), repo))
+            self.assertFalse(changed(released, build_inputs(ANDROID), repo))
+            android = change("companion-android/app/build.gradle.kts")
+            self.assertTrue(changed(released, build_inputs(ANDROID), repo))
+            self.assertFalse(changed(android, build_inputs(ANDROID), repo))
+            latest = change("travel/datapath-go/core.go")
+            for name in SIGNING_JOB:
+                # Only the shared core changed after the Android commit.
+                self.assertTrue(changed(android, build_inputs(name), repo))
+                self.assertTrue(changed(released, build_inputs(name), repo))
+                self.assertFalse(changed(latest, build_inputs(name), repo))
+                self.assertTrue(changed("0" * 40, build_inputs(name), repo))
+
+
 class OnlyMainReleases(unittest.TestCase):
-    def test_the_only_events_are_a_push_to_main_and_a_run_by_hand(self):
+    def test_one_daily_check_and_manual_dispatch_only(self):
         for name in SIGNING_JOB:
             on = block(code(name), "on", 0)
             with self.subTest(name):
                 self.assertEqual(
-                    re.findall(r"^  (\w+):", on, re.M), ["push", "workflow_dispatch"]
+                    re.findall(r"^  (\w+):", on, re.M),
+                    ["schedule", "workflow_dispatch"],
                 )
-                self.assertIn("    branches: [main]\n", block(on, "push", 2))
+                self.assertRegex(
+                    block(on, "schedule", 2), r"^    - cron: '[0-9]+ 9 [*] [*] [*]'\n$"
+                )
+                gate = job(name, "gate")
+                self.assertIn("actions: read", gate)
+                final = jobs(name)[-1]
+                delivery = block_line(job(name, final), "name")
+                self.assertIn(
+                    f'python3 scripts/release_due.py .github/workflows/{name} "{delivery}"',
+                    gate,
+                )
+                self.assertIn("steps.delivery.outputs.build", gate)
+                self.assertIn(
+                    "needs.gate.outputs.build == 'true'", job(name, SIGNING_JOB[name])
+                )
 
     def test_every_job_waits_for_the_gate(self):
         for name, order in (
@@ -263,12 +356,16 @@ class OnlyMainReleases(unittest.TestCase):
         main = "refs/heads/main"
         refused = [("push", r) for r in ("refs/heads/topic", "refs/tags/main", "")]
         refused += [("workflow_dispatch", "refs/heads/topic"), ("pull_request", main)]
-        refused += [("pull_request", "refs/pull/1/merge"), ("schedule", main)]
+        refused += [
+            ("pull_request", "refs/pull/1/merge"),
+            ("push", main),
+            ("schedule", "refs/heads/topic"),
+        ]
         refused += [("workflow_run", main), ("pull_request_target", main)]
         for name, guarded in GUARDED_JOBS.items():
             for job_id in guarded:
                 with self.subTest(f"{name}:{job_id}"):
-                    for event in ("push", "workflow_dispatch"):
+                    for event in ("schedule", "workflow_dispatch"):
                         self.assertEqual(self.run_refusal(name, job_id, event, main), 0)
                     for event, ref in refused:
                         self.assertNotEqual(
@@ -276,8 +373,13 @@ class OnlyMainReleases(unittest.TestCase):
                         )
 
     def test_the_gate_and_every_job_with_a_secret_accept_exactly_the_same(self):
-        events = ("push", "workflow_dispatch", "pull_request", "pull_request_target")
-        events += ("schedule", "workflow_run", "release", "repository_dispatch", "")
+        events = (
+            "schedule",
+            "workflow_dispatch",
+            "pull_request",
+            "pull_request_target",
+        )
+        events += ("push", "workflow_run", "release", "repository_dispatch", "")
         refs = ("refs/heads/main", "refs/heads/main2", "refs/tags/main", "")
         for name, guarded in GUARDED_JOBS.items():
             for event, ref in itertools.product(events, refs):
