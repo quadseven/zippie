@@ -325,6 +325,142 @@ def test_an_unchanged_key_is_not_rewritten(tmp_path, monkeypatch):
     assert target.read_bytes() == before
 
 
+def test_console_token_heals_even_with_an_unchanged_bond(tmp_path, monkeypatch, caplog):
+    keys = tmp_path / "keys.json"
+    bond = tmp_path / "bond.key"
+    path = tmp_path / "state" / "console_token"
+    token = "example_" * 4
+    args = ("https://example.com", tmp_path / "k.pem", "cert", keys, bond)
+    current = datapath_line("key.current", GOOD)
+    _fake_muster(monkeypatch, app_config(current, datapath_line("console.token", token)))
+    caplog.set_level("DEBUG")
+    first = musterwrt.refresh(*args)
+    assert path.read_text() == token
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    record = keys.read_bytes()
+    stamp = bond.stat().st_mtime_ns
+
+    path.write_text("locally generated")
+    path.chmod(0o644)
+    repaired = musterwrt.refresh(*args)
+    assert repaired.startswith("unchanged")
+    assert path.read_text() == token
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.unlink()
+    musterwrt.refresh(*args)
+    assert path.read_text() == token
+    inode = path.stat().st_ino
+    musterwrt.refresh(*args)
+    assert path.stat().st_ino == inode
+    assert keys.read_bytes() == record
+    assert bond.stat().st_mtime_ns == stamp
+    public = first + repaired + keys.read_text() + caplog.text
+    assert token not in public and musterwrt._digest(token) not in public
+
+    explicit = tmp_path / "separate" / "console_token"
+    musterwrt.refresh(*args, state_dir=explicit.parent)
+    assert explicit.read_text() == token
+
+    _fake_muster(monkeypatch, app_config(current))
+    path.write_text("local only")
+    musterwrt.refresh(*args)
+    assert path.read_text() == "local only"
+
+
+@pytest.mark.parametrize("bad", ["short", "<placeholder-for-token>", "a b" * 8, GOOD])
+def test_bad_console_token_refuses_the_whole_answer(tmp_path, monkeypatch, bad):
+    path = tmp_path / "console_token"
+    path.write_text("local only")
+    keys = tmp_path / "keys.json"
+    bond = tmp_path / "bond.key"
+    files = app_config(datapath_line("key.current", GOOD), datapath_line("console.token", bad))
+    _fake_muster(monkeypatch, files)
+    with pytest.raises(musterwrt.Refused, match="console.token") as refused:
+        musterwrt.refresh(
+            "https://example.com", tmp_path / "k.pem", "cert", keys, bond, state_dir=tmp_path
+        )
+    assert bad not in str(refused.value)
+    assert path.read_text() == "local only"
+    assert not keys.exists() and not bond.exists()
+
+
+def test_a_relay_announce_token_is_refused_as_the_console_token(tmp_path, monkeypatch):
+    """An announce token may only renew its own leg. The same value as the
+    console token would turn it into write access to every console route."""
+    token = "example_" * 4
+    files = app_config(datapath_line("key.current", GOOD), datapath_line("console.token", token))
+    files["relay-roster"] = json.dumps(
+        [{"name": "phone-a", "listen_port": 51999, "announce_token": token}]
+    )
+    _fake_muster(monkeypatch, files)
+    keys = tmp_path / "keys.json"
+    with pytest.raises(musterwrt.Refused, match="console.token"):
+        musterwrt.refresh(
+            "https://example.com", tmp_path / "k.pem", "cert", keys, tmp_path / "bond.key"
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def _roster(announce_token: str) -> str:
+    rows = [{"name": "phone-a", "listen_port": 51999, "announce_token": announce_token}]
+    return json.dumps(rows)
+
+
+def test_an_announce_token_written_with_an_escape_is_still_refused():
+    """The router compares what the roster means, not how its JSON is spelled."""
+    token = "example_" * 4
+    files = app_config(datapath_line("key.current", GOOD), datapath_line("console.token", token))
+    files["relay-roster"] = _roster(token).replace("example_", "\\u0065xample_", 1)
+    assert token not in files["relay-roster"]
+    with pytest.raises(musterwrt.Refused, match="console.token"):
+        musterwrt.datapath_keys(files)
+
+
+def test_a_console_token_that_only_resembles_the_roster_is_accepted():
+    """Part of an announce token is another token, and a roster has other text too."""
+    token = "example_" * 4
+    files = app_config(datapath_line("key.current", GOOD), datapath_line("console.token", token))
+    files["relay-roster"] = _roster("x" + token + "y")
+    assert musterwrt.datapath_keys(files)[musterwrt.CONSOLE] == token
+
+
+def test_a_roster_that_cannot_be_read_refuses_a_console_token(tmp_path, monkeypatch):
+    """Nothing says the two differ then, so nothing is written."""
+    line = datapath_line("console.token", "example_" * 4)
+    files = app_config(datapath_line("key.current", GOOD), line)
+    files["relay-roster"] = "[{"
+    _fake_muster(monkeypatch, files)
+    with pytest.raises(musterwrt.Refused, match="invalid managed relay roster"):
+        musterwrt.refresh(
+            "https://example.com", tmp_path / "k.pem", "cert", tmp_path / "keys.json",
+            tmp_path / "bond.key",
+        )  # fmt: skip
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_console_token_that_will_not_write_does_not_stop_a_rotation(tmp_path, monkeypatch):
+    """The bond key is the router's only uplink, so it lands first. The failure
+    is still reported, and the next poll retries the token."""
+    keys = tmp_path / "keys.json"
+    bond = tmp_path / "bond.key"
+    blocked = tmp_path / "state" / "console_token"
+    blocked.mkdir(parents=True)  # a file cannot be renamed over a directory
+    token = "example_" * 4
+    args = ("https://example.com", tmp_path / "k.pem", "cert", keys, bond)
+    line = datapath_line("console.token", token)
+    _fake_muster(monkeypatch, app_config(datapath_line("key.current", OTHER), line))
+    with pytest.raises(musterwrt.Refused, match="console.token could not be written") as refused:
+        musterwrt.refresh(*args)
+    assert bond.read_text() == OTHER
+    assert "updated (revision rev1" in str(refused.value)
+    assert token not in str(refused.value) + keys.read_text()
+    assert [p.name for p in blocked.parent.iterdir()] == ["console_token"]
+
+    blocked.rmdir()
+    assert musterwrt.refresh(*args).startswith("unchanged")
+    assert blocked.read_text() == token
+
+
 def test_a_good_answer_does_update_the_cache(tmp_path, monkeypatch):
     """The refusals are only trustworthy if the accept path demonstrably works;
     a module that refused everything would pass every test above."""

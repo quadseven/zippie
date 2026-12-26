@@ -211,6 +211,7 @@ if [ -z "$BASE" ]; then
     exit 0
 fi
 
+export ZIPPIE_STATE_DIR="$STATE"
 out=$(MUSTER_BASE_URL="$BASE" ZIPPIE_DEVICE_KEY="$IDENT/device.key" ZIPPIE_DEVICE_CRT="$IDENT/device.crt" ZIPPIE_KEYS_PATH="$KEYS" ZIPPIE_BOND_KEY_PATH="$BOND_KEY" PYTHONPATH="$(dirname "$PKG")" python3 -c "
 import os
 from pathlib import Path
@@ -222,6 +223,7 @@ try:
         Path(os.environ['ZIPPIE_DEVICE_CRT']).read_text(),
         Path(os.environ['ZIPPIE_KEYS_PATH']),
         Path(os.environ['ZIPPIE_BOND_KEY_PATH']),
+        state_dir=Path(os.environ['ZIPPIE_STATE_DIR']),
     ))
 except musterwrt.Unreachable as unreachable:
     print('soft|%s' % unreachable)
@@ -249,9 +251,11 @@ case "$result" in
         ;;
     refused)
         # muster answered and the answer was unusable. The cached key is
-        # untouched (musterwrt guarantees that on every failing path) so nothing
+        # untouched (musterwrt validates before it writes a key) so nothing
         # is broken yet - but a rotation the operator believes has happened has
         # not, and the two ends will disagree the moment the far end moves.
+        # The one exception names console.token in the detail: the key landed
+        # and only the console token would not write. The next poll retries it.
         log "REFUSED: $detail"
         dd_event "zippie: the travel router refused muster's answer" "$detail" error
         exit 2

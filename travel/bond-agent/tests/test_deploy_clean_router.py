@@ -176,7 +176,7 @@ def test_mt3000_readme_uses_pinned_runtime_instead_of_eol_python39() -> None:
 
 def _write_vendor_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     argv_log = tmp_path / "ssh_argv.log"
     stdin_capture = tmp_path / "ssh_stdin.json"
     stub = bin_dir / "ssh"
@@ -185,16 +185,88 @@ def _write_vendor_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
         f'printf "%s\\n" "$*" >> "{argv_log}"\n'
         'cmd="${@: -1}"\n'
         'case "$cmd" in\n'
-        '  *DISTRIB_RELEASE*) echo "21.02-SNAPSHOT" ;;\n'
+        '  *DISTRIB_RELEASE*) echo "${STUB_RELEASE:-21.02-SNAPSHOT}" ;;\n'
         '  *DISTRIB_ARCH*) echo "aarch64_cortex-a53" ;;\n'
+        '  *"uci set nextdns.main.config="*) cat > "${0%/*}/profile" ;;\n'
+        '  *"uci -q get nextdns.main.config"*) cat "${0%/*}/profile" ;;\n'
         '  *"[ -x /usr/bin/zippie ]"*) exit 0 ;;\n'
         '  *"zippie import"*) cat > "' + str(stdin_capture) + '" ;;\n'
         '  *"keys.json"*) echo "  keys for: ethernet, hotspot" ;;\n'
+        '  *"/etc/zippie/env"*) target=/etc/zippie/env\n'
+        '    cd "${0%/*}" || exit 1\n'
+        '    exec sh -c "${cmd//$target/./env}" ;;\n'
         "  *) exit 0 ;;\n"
         "esac\n"
     )
     stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
     return bin_dir, argv_log, stdin_capture
+
+
+ENV_BASE = "https://example.com/refresh"
+ENV_TELEMETRY = {
+    "DD_API_KEY": "example_" * 3,
+    "DD_SITE": "example.com",
+    "ZIPPIE_TAGS": "role:router,group:it's $HOME",
+}
+
+
+def _install_router_env(tmp_path: Path, **settings: str) -> dict[str, str]:
+    """Run the secrets phase against a stub router; return what its env exports."""
+    bin_dir, argv_log, _ = _write_vendor_ssh_stub(tmp_path)
+    result = subprocess.run(
+        ["bash", str(FIRST_BOOT), "secrets", "192.0.2.1"],
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", **settings},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    public = argv_log.read_text() + result.stdout + result.stderr
+    for value in (ENV_BASE, ENV_TELEMETRY["DD_API_KEY"], ENV_TELEMETRY["ZIPPIE_TAGS"]):
+        assert value not in public
+    assert stat.S_IMODE((bin_dir / "env").stat().st_mode) == 0o600
+    output = subprocess.check_output(["sh", "-c", ". ./env && env"], cwd=bin_dir, env={}, text=True)
+    return dict(line.split("=", 1) for line in output.splitlines())
+
+
+def test_first_boot_requires_a_profile_before_starting_the_tailnet(tmp_path: Path) -> None:
+    bin_dir, log, _ = _write_vendor_ssh_stub(tmp_path)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "STUB_RELEASE": "24.10.1"}
+    command = ["bash", str(FIRST_BOOT), "base", "192.0.2.1"]
+    missing = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+    assert missing.returncode != 0
+    assert "NEXTDNS_PROFILE is required" in missing.stderr
+    assert "/etc/init.d/tailscale start" not in log.read_text()
+
+    env["NEXTDNS_PROFILE"] = "abc123"
+    subprocess.run(command, env=env, capture_output=True, text=True, check=True, timeout=15)
+    assert (bin_dir / "profile").read_text() == "abc123\n"
+    assert "/etc/init.d/tailscale start" in log.read_text()
+
+
+def test_first_boot_merges_refresh_and_telemetry(tmp_path: Path) -> None:
+    assert _install_router_env(tmp_path, MUSTER_BASE_URL=ENV_BASE)["MUSTER_BASE_URL"] == ENV_BASE
+    values = _install_router_env(tmp_path, **ENV_TELEMETRY)
+    assert values["MUSTER_BASE_URL"] == ENV_BASE
+    assert ENV_TELEMETRY.items() <= values.items()
+
+
+def test_first_boot_env_update_replaces_only_the_names_it_was_given(tmp_path: Path) -> None:
+    _install_router_env(tmp_path, MUSTER_BASE_URL=ENV_BASE, **ENV_TELEMETRY)
+    target = next(tmp_path.rglob("env"))
+    with target.open("a") as handle:
+        handle.write("export KEEP=present\n")
+    target.chmod(0o644)
+    changed = ENV_BASE + "/new"
+    values = _install_router_env(tmp_path, MUSTER_BASE_URL=changed)
+    assert values["MUSTER_BASE_URL"] == changed
+    assert values["KEEP"] == "present"
+    assert ENV_TELEMETRY.items() <= values.items()
+    for name in (*ENV_TELEMETRY, "MUSTER_BASE_URL"):
+        assert target.read_text().count(f"export {name}=") == 1
+
+    before = target.read_bytes()
+    _install_router_env(tmp_path)
+    assert target.read_bytes() == before
 
 
 def test_first_boot_release_gate_allows_vendor_secrets_but_blocks_vendor_base(

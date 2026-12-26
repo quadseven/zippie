@@ -100,6 +100,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import urllib.error
@@ -162,7 +163,8 @@ _PLACEHOLDER = re.compile(r"^<.*>$")
 # whatever else lives in keys.json.
 CURRENT = "key.current"
 PREVIOUS = "key.previous"
-_KNOWN_KEYS = (CURRENT, PREVIOUS)
+CONSOLE = "console.token"
+_KNOWN_KEYS = (CURRENT, PREVIOUS, CONSOLE)
 
 
 class Refused(Exception):
@@ -236,6 +238,16 @@ def _refuse_bad_key(name: str, value: str) -> None:
         )
 
 
+def _announce_tokens(files: dict[str, str]) -> set[str]:
+    """The roster's tokens, read by the parser that the announce route uses."""
+    from zippie.dynamic import relay_bindings
+
+    try:
+        return {token for _, token in relay_bindings(files.get("relay-roster", "[]")).values()}
+    except ValueError as exc:
+        raise Refused("invalid managed relay roster") from exc
+
+
 def datapath_keys(files: dict[str, str]) -> dict[str, str]:
     """The validated key set in muster's answer, or Refused.
 
@@ -288,6 +300,19 @@ def datapath_keys(files: dict[str, str]) -> dict[str, str]:
                 "two ends disagree."
             )
         keys[PREVIOUS] = mine[PREVIOUS]
+
+    if CONSOLE in mine:
+        token = mine[CONSOLE]
+        # A bearer token has its own syntax and must never share a bond key. Nor
+        # may it be a relay's announce token: that one only renews its own leg,
+        # and the same value here would let that phone make any console write.
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._~+/-]{16,256}={0,2}", token)
+            or token in keys.values()
+            or token in _announce_tokens(files)
+        ):
+            raise Refused(f"Invalid {CONSOLE}. The cached credentials stay in force.")
+        keys[CONSOLE] = token
     return keys
 
 
@@ -390,6 +415,21 @@ def write_secret(path: Path, secret: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _repair_console_token(path: Path, token: str) -> None:
+    """Make the file the console reads hold `token` at 0600, or leave it alone."""
+    try:
+        mode = path.lstat().st_mode
+        if (
+            stat.S_ISREG(mode)
+            and stat.S_IMODE(mode) == 0o600
+            and path.read_bytes() == token.encode("ascii")
+        ):
+            return
+    except FileNotFoundError:
+        pass
+    write_secret(path, token)
 
 
 def write_keys(path: Path, document: dict) -> None:
@@ -645,15 +685,38 @@ def refresh(
     They are different credentials with different jobs and are deliberately not
     the same argument.
 
-    Returns a one-line human summary. Raises Refused or Unreachable, and in
-    EVERY failing case both files are exactly as they were - which is the whole
-    contract this module exists to keep.
+    Returns a one-line human summary of the datapath keys. Unreachable, or an
+    answer that fails validation, leaves the keys and the console token exactly
+    as they were. The console token is written LAST, so a disk that will not
+    take it cannot stop a key rotation: that raises Refused with the keys already
+    settled, and the next poll tries the token again.
     """
     files, revision = fetch_configuration(base_url, identity_key, certificate_pem)
     keys = datapath_keys(files)
     existing = read_keys(keys_path)
     # An unchanged transport key does not imply an unchanged phone roster.
-    _sync_bindings(files, state_dir or keys_path.parent / "state")
+    state = state_dir or keys_path.parent / "state"
+    _sync_bindings(files, state)
+    # Not a datapath key, so it must not reach keys.json with them.
+    token = keys.pop(CONSOLE, None)
+    summary = _apply_datapath_keys(existing, keys, revision, keys_path, bond_key_path)
+    if token is not None:
+        # Checked on every poll: an unchanged datapath key does not imply an
+        # unchanged console token file.
+        try:
+            _repair_console_token(state / "console_token", token)
+        except OSError as failed:
+            raise Refused(
+                f"{CONSOLE} could not be written ({type(failed).__name__}: "
+                f"{failed.strerror}). The datapath key is settled: {summary}"
+            ) from failed
+    return summary
+
+
+def _apply_datapath_keys(
+    existing: dict, keys: dict[str, str], revision: str, keys_path: Path, bond_key_path: Path
+) -> str:
+    """Write the validated keys if they changed, and say what happened."""
     held = existing.get(KEYS_SECTION, {})
 
     # COMPARED BY DIGEST AGAINST THE RECORD, and then confirmed against the FILE.
