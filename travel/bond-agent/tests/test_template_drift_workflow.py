@@ -7,21 +7,14 @@ SHA, so AGENTS.md and CLAUDE.md cannot drift from the shared block (#540).
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
-import pytest
-
-
-yaml = pytest.importorskip(
-    "yaml",
-    reason="PyYAML is required to parse GitHub Actions workflow files",
-)
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "check.template-drift.yml"
 REUSABLE_PREFIX = "quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@"
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+PINNED_SHA = "8b7e75477d319c5fe4fd8f77daa2f666614f50e0"
 
 
 def _load_workflow() -> dict:
@@ -46,16 +39,13 @@ def test_workflow_runs_on_every_pull_request_and_on_main():
 
 def test_workflow_calls_the_pinned_reusable_check():
     uses = _job().get("uses", "")
-    assert uses.startswith(REUSABLE_PREFIX), (
-        f"workflow must call the infra-public template-drift reusable, got: {uses}"
+    assert uses == REUSABLE_PREFIX + PINNED_SHA, (
+        f"workflow must call the infra-public template-drift reusable at {PINNED_SHA}, got: {uses}"
     )
-    sha = uses[len(REUSABLE_PREFIX) :]
-    assert SHA_RE.match(sha), f"reusable workflow must be pinned to a full SHA, got: {sha}"
 
 
 def test_template_checkout_uses_the_same_pinned_sha():
     job = _job()
-    sha = job["uses"][len(REUSABLE_PREFIX) :]
-    assert job.get("with", {}).get("script-ref") == sha, (
+    assert job.get("with", {}).get("script-ref") == PINNED_SHA, (
         "script-ref must be the same commit SHA as the workflow pin"
     )
