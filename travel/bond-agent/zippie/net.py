@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 # Safe, not circular: models imports nothing from this package.
 from zippie.models import LanEndpoint
@@ -1769,14 +1769,38 @@ class AddressLossMonitor:
                     return
 
 
-def netifd_logical_for(ifname: str) -> str | None:
-    """netifd logical interface name whose l3_device is `ifname`, else None."""
+def _netifd_interfaces() -> list[dict[str, Any]]:
     proc = run(["ubus", "call", "network.interface", "dump"], check=False)
     try:
         data = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError:
-        return None
-    for item in data.get("interface", []):
+        return []
+    return data.get("interface", [])
+
+
+def netifd_status(logical: str) -> dict[str, Any] | None:
+    """What netifd says about one logical interface, or None if it has none."""
+    return next((i for i in _netifd_interfaces() if i.get("interface") == logical), None)
+
+
+def netifd_renew_logical(logical: str) -> None:
+    run_or_dry(["ubus", "call", f"network.interface.{logical}", "renew"], check=False)
+
+
+def netifd_up(logical: str) -> bool:
+    proc = run_or_dry(["ubus", "call", f"network.interface.{logical}", "up"], check=False)
+    return proc.returncode == 0
+
+
+def netifd_restart(logical: str) -> bool:
+    """Down and up. False when the up was refused, which leaves it down."""
+    run_or_dry(["ubus", "call", f"network.interface.{logical}", "down"], check=False)
+    return netifd_up(logical)
+
+
+def netifd_logical_for(ifname: str) -> str | None:
+    """netifd logical interface name whose l3_device is `ifname`, else None."""
+    for item in _netifd_interfaces():
         if item.get("l3_device") == ifname or item.get("device") == ifname:
             name = item.get("interface")
             # loopback / lan are never bond uplinks; refuse rather than renew them

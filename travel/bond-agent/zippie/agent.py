@@ -67,6 +67,7 @@ from zippie.route_tunnels import RouteTunnels
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, UsageStore
 from zippie.leg_roster import DynamicChange, LegRoster
+from zippie.uplink_repair import UplinkRepair
 from zippie.usage_ledger import TransportLinkCounters, UsageLedger
 
 log = logging.getLogger("zippie.agent")
@@ -655,6 +656,7 @@ class BondAgent:
         # The tick can escalate to a bounce. Its state is separate from the
         # monitor thread's renews.
         self._route_tunnels = RouteTunnels(self.config, heal_cooldown_s=self._renew_cooldown_s)
+        self._uplink_repair = UplinkRepair()
         # Anti-flap membership gate (join_streak_min): paths that failed must
         # rebuild a healthy streak before rejoining; tracked here, not in the
         # pure policy layer, because it is stateful across loop passes.
@@ -796,6 +798,29 @@ class BondAgent:
     def match_interfaces(self) -> None:
         """Bind each leg to an uplink. See LegRoster.match."""
         self.leg_roster.match(self.paths, station_cache=getattr(self, "_tick_station_cache", None))
+
+    def repair_uplinks(self) -> None:
+        """Packet mode: bring back an uplink that lost its route. See UplinkRepair."""
+        gateways = net.wan_gateways()
+        for path in self.paths:
+            # A relay's interface is the local network, which is not ours to restart.
+            if not path.config.enabled or path.config.relay_endpoint:
+                continue
+            age = None
+            if self._transport is not None:
+                pid = self._transport_ids.get(path.name)
+                age = None if pid is None else self._transport.link_rx_age_s(pid)
+            try:
+                self._uplink_repair.check(
+                    path.name,
+                    path.interface,
+                    has_route=path.interface in gateways,
+                    answering=age is not None and age < PACKET_LINK_STALE_S,
+                    now=time.monotonic(),
+                )
+            except net.NetError as exc:
+                # The tunnel and the other legs must not wait for this one.
+                log.warning("uplink repair of %s failed: %s", path.name, exc)
 
     def apply_auto_labels(self) -> None:
         """Repeater legs label themselves from the live SSID (#153)."""
@@ -1427,6 +1452,7 @@ class BondAgent:
             raise RuntimeError("missing home server_public_key; import a client bundle first")
 
         if self.config.policy.datapath is Datapath.PACKET:
+            self.repair_uplinks()
             self._ensure_packet_tunnel()
             return
 

@@ -1,0 +1,126 @@
+"""Bring back an uplink that keeps its link but has lost its route.
+
+Packet mode only; route mode has RouteTunnels.heal_uplink. A renew alone is not
+enough: on the travel router one was acknowledged and the default route stayed
+away for eight minutes, until the interface was restarted.
+
+What this cannot repair is a missing link. A Wi-Fi client without its access
+point is the router's own software to reconnect, and a restart of the address
+layer above it would do nothing.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from zippie import net
+
+log = logging.getLogger("zippie.uplink_repair")
+
+# The first step waits, because most losses mend themselves within seconds.
+RENEW_AFTER_S = 15.0
+RESTART_AFTER_S = 30.0
+# From the first restart to the second; doubled from there up to the ceiling.
+RESTART_AGAIN_S = 75.0
+RESTART_CEILING_S = 300.0
+
+
+class UplinkHost(Protocol):
+    def logical_for(self, iface: str) -> str | None: ...
+    def status(self, logical: str) -> dict[str, Any] | None: ...
+    def renew(self, logical: str) -> None: ...
+    def restart(self, logical: str) -> bool: ...
+    def up(self, logical: str) -> bool: ...
+
+
+class NetifdHost:
+    logical_for = staticmethod(net.netifd_logical_for)
+    status = staticmethod(net.netifd_status)
+    renew = staticmethod(net.netifd_renew_logical)
+    restart = staticmethod(net.netifd_restart)
+    up = staticmethod(net.netifd_up)
+
+
+@dataclass
+class _Uplink:
+    iface: str
+    # netifd's name for it, learned while it worked: a dead interface is no
+    # longer listed under its device, and the leg no longer knows it either.
+    logical: str | None
+    lost_at: float | None = None
+    next_at: float = 0.0
+    steps: int = 0
+    left_alone: str | None = None
+    owed_up: bool = False
+
+
+class UplinkRepair:
+    def __init__(self, host: UplinkHost | None = None) -> None:
+        self.host: UplinkHost = NetifdHost() if host is None else host
+        self._uplinks: dict[str, _Uplink] = {}
+
+    def check(
+        self, name: str, iface: str | None, *, has_route: bool, answering: bool, now: float
+    ) -> None:
+        """One look at one leg. Starts no process while the uplink is well."""
+        uplink = self._uplinks.get(name)
+        if iface is not None and has_route:
+            if uplink is None or uplink.iface != iface:
+                self._uplinks[name] = _Uplink(iface, self.host.logical_for(iface))
+            elif uplink.lost_at is not None:
+                log.warning(
+                    "uplink of %s has its route back after %.0f s and %d repair steps",
+                    name,
+                    now - uplink.lost_at,
+                    uplink.steps,
+                )
+                self._uplinks[name] = _Uplink(iface, uplink.logical)
+            return
+        if uplink is None or uplink.logical is None:
+            return
+        if uplink.owed_up:
+            uplink.owed_up = not self.host.up(uplink.logical)
+            return
+        if answering:
+            uplink.lost_at = None
+        elif uplink.lost_at is None:
+            uplink.lost_at, uplink.next_at, uplink.steps = now, now + RENEW_AFTER_S, 0
+        elif now >= uplink.next_at:
+            self._step(name, uplink, uplink.logical, now)
+
+    def _step(self, name: str, uplink: _Uplink, logical: str, now: float) -> None:
+        reason = _hands_off(self.host.status(logical))
+        if reason is not None:
+            if reason != uplink.left_alone:
+                log.warning("uplink of %s has no route and is left alone: %s", name, reason)
+            uplink.left_alone = reason
+            uplink.next_at = now + RENEW_AFTER_S
+            return
+        uplink.left_alone = None
+        if uplink.steps == 0:
+            log.warning("uplink of %s has no route: asking for a renew", name)
+            wait = RESTART_AFTER_S
+        else:
+            log.warning("uplink of %s still has no route: restarting its interface", name)
+            wait = min(RESTART_CEILING_S, RESTART_AGAIN_S * 2 ** min(uplink.steps - 1, 8))
+        uplink.steps += 1
+        uplink.next_at = now + wait
+        if uplink.steps == 1:
+            self.host.renew(logical)
+        else:
+            # Owed before it is tried: a restart cut short leaves it down.
+            uplink.owed_up = True
+            uplink.owed_up = not self.host.restart(logical)
+
+
+def _hands_off(status: dict[str, Any] | None) -> str | None:
+    """Why an interface must not be touched, or None."""
+    if status is None:
+        return "it is no longer configured"
+    if not status.get("autostart", True):
+        return "it was taken down on purpose"
+    if not status.get("available", True):
+        return "it has no link"
+    return None
