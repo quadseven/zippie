@@ -97,10 +97,8 @@ func (b *bench) pair(join Colour, legs []LinkSpec) (router, home *Transport) {
 		b.t.Fatalf("router: %v", err)
 	}
 	for _, tr := range []*Transport{home, router} {
-		tr := tr
-		done := make(chan struct{})
-		go func() { tr.Run(); close(done) }()
-		b.t.Cleanup(func() { tr.Close(); <-done })
+		tr.Start()
+		b.t.Cleanup(tr.Close)
 	}
 	res, err := router.SyncLinks(legs)
 	if err != nil || len(res.Failed) != 0 {

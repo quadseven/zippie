@@ -168,7 +168,7 @@ def test_killing_the_newcomer_costs_less_than_a_tenth_of_a_second(two):
     new.control.call("share", percent=100)
     tunnel.send(port, 0, 3000, at_half=new.kill)
     when = [tunnel.back[i] for i in sorted(tunnel.back)]
-    pauses = [b - a for a, b in zip(when, when[1:])]  # noqa: B905  # 3.9 has no strict=
+    pauses = [when[i + 1] - when[i] for i in range(len(when) - 1)]
     # The ticket's bound.
     assert max(pauses) < 0.1
     assert len(tunnel.by_home[old.local]) >= 1400
