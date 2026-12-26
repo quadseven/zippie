@@ -95,6 +95,10 @@ spec:
       labels:
         app: zippie-home
     spec:
+      # Above the builds that share this node, and it may take a place from one: with no
+      # room for this pod there is no home at all. The class is made outside this
+      # repository and must be there first, or the pod is refused.
+      priorityClassName: zippie-home
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       automountServiceAccountToken: false
@@ -265,7 +269,8 @@ spec:
             # On a busy node the kernel shares time by this number. Every packet of
             # the bond waits when this process does, and its busiest second takes 0.7
             # of a core. No cpu limit: it would pause the process inside a burst.
-            requests: {cpu: "1", memory: 64Mi}
+            # Memory asked for is the limit: a pod over its request is put out first.
+            requests: {cpu: "1", memory: 256Mi}
             limits: {memory: 256Mi}
           securityContext:
             # NET_ADMIN: create the wg interface, write iptables NAT rules.
