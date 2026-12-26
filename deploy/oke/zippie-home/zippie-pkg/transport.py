@@ -195,6 +195,13 @@ NACK_MAX_DELAY_FRACTION = 0.6
 # rate-limiting shape as every other periodic decision in this codebase.
 ADAPT_EVAL_INTERVAL_S = 1.0
 
+# How long the widest spread between the legs still counts after it was last
+# seen. Home probes every HOME_PROBE_INTERVAL_S (2 s), so it spans two fresh
+# readings. A spread is a measurement, so it ends when the readings stop showing
+# it; only what loss earned falls in the slow steps below. When both fell that
+# way, one slow reading after a restart held the deadline up for 70 seconds.
+ADAPT_SKEW_HOLD_S = 5.0
+
 # How far one evaluation may move the deadline, in either direction. Bounded
 # so a single bad second cannot jump straight to the ceiling - the point of
 # stepping is that sustained impairment earns a wider window and a blip does
@@ -304,6 +311,10 @@ class AdaptiveRecovery:
         self._sustained_healthy_evals = sustained_healthy_evals
         self._rtt_headroom = rtt_headroom
         self._clock = _clock
+        # deadline_ms is this floor plus what loss and round trips have earned.
+        self._skew_floor_ms = baseline_deadline_ms
+        self._skew_seen = 0.0
+        self._next_floor_ms = 0  # the widest floor since _skew_seen
         self._last_eval: float | None = None
         self._last_capped = 0
         self._last_abandoned = 0
@@ -337,16 +348,18 @@ class AdaptiveRecovery:
             # Leave the same 40% of the reorder window for a NACK round trip.
             # The extra 20 ms covers scheduling and probe rounding.
             needed = int((peer_skew_ms + 20) / NACK_MAX_DELAY_FRACTION + 0.999)
-            target = min(self.max_deadline_ms, max(self.baseline_ms, needed))
-            skew_floor_ms = target
-            if target > self.deadline_ms:
-                self.deadline_ms = target
-                self.stats.increases += 1
-                self.stats.reorder_deadline_ms = target
-                self._healthy_streak = 0
-                return True
+            skew_floor_ms = min(self.max_deadline_ms, max(self.baseline_ms, needed))
+        if skew_floor_ms > self.deadline_ms:
+            self.deadline_ms = self._skew_floor_ms = skew_floor_ms
+            self._skew_seen = now
+            self._next_floor_ms = 0
+            self.stats.increases += 1
+            self.stats.reorder_deadline_ms = skew_floor_ms
+            self._healthy_streak = 0
+            return True
+        lapsed = self._track_skew(now, skew_floor_ms)
         if not self.eval_due(now):
-            return False
+            return lapsed
         first_eval = self._last_eval is None
         self._last_eval = now
         capped_delta = capped_total - self._last_capped
@@ -356,30 +369,46 @@ class AdaptiveRecovery:
         if first_eval:
             # Nothing to compare the first delta against; wait for the next
             # window rather than reading process-start counters as a burst.
-            return False
+            return lapsed
 
         rtt_pressure = (
             worst_rtt_ms is not None and worst_rtt_ms > self.deadline_ms * self._rtt_headroom
         )
         impaired = capped_delta > 0 or abandoned_delta > 0 or rtt_pressure
 
-        changed = False
+        changed = lapsed
         if impaired:
             self._healthy_streak = 0
             if self.deadline_ms < self.max_deadline_ms:
                 self.deadline_ms = min(self.max_deadline_ms, self.deadline_ms + self._step_ms)
                 self.stats.increases += 1
                 changed = True
-        elif self.deadline_ms > skew_floor_ms:
+        elif self.deadline_ms > self._skew_floor_ms:
             self._healthy_streak += 1
             if self._healthy_streak >= self._sustained_healthy_evals:
-                self.deadline_ms = max(skew_floor_ms, self.deadline_ms - self._step_ms)
+                self.deadline_ms = max(self._skew_floor_ms, self.deadline_ms - self._step_ms)
                 self.stats.decreases += 1
                 self._healthy_streak = 0
                 changed = True
 
         self.stats.reorder_deadline_ms = self.deadline_ms
         return changed
+
+    def _track_skew(self, now: float, floor_ms: int) -> bool:
+        """Follow a floor that is not above the deadline. True when an old,
+        wider one lapsed and took the deadline down with it."""
+        if floor_ms >= self._skew_floor_ms:
+            self._skew_floor_ms, self._skew_seen, self._next_floor_ms = floor_ms, now, 0
+            return False
+        self._next_floor_ms = max(self._next_floor_ms, floor_ms)
+        if now - self._skew_seen < ADAPT_SKEW_HOLD_S:
+            return False
+        self.deadline_ms -= self._skew_floor_ms - self._next_floor_ms
+        self._skew_floor_ms, self._skew_seen = self._next_floor_ms, now
+        self._next_floor_ms = 0
+        self.stats.decreases += 1
+        self.stats.reorder_deadline_ms = self.deadline_ms
+        return True
 
     def hold_ms(self) -> int:
         return self.deadline_ms + self._hold_margin_ms

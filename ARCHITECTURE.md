@@ -301,6 +301,12 @@ reorder deadline and its derived NACK ceiling together. The progress rule still
 lets a proved loss be requested after the original 60 ms floor. Peers that send
 empty keepalives retain the progress rule without the RTT hint.
 
+The deadline has two parts. The spread between the legs' round trips sets a floor
+at once, and that floor ends 5 seconds after the spread was last seen. What loss
+earns on top of it falls 50 ms per 5 healthy seconds. Kept as one number, a single
+slow reading after a restart held the deadline near one second for 70 seconds
+(#768).
+
 A retransmit is flagged on the wire, so the receiver does not read it as
 evidence that its leg made forward progress - it deliberately went out on a
 different leg and may carry a sequence far ahead of everything that leg is
