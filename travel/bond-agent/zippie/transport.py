@@ -40,6 +40,7 @@ import os
 import selectors
 import socket
 import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -613,6 +614,48 @@ class TransportStats:
         }
 
 
+# How much each of the bond's sockets may hold (#750). The kernel's own default,
+# 212992 bytes, is about 90 full frames, which a satellite link fills in 20 ms.
+# DECISIONS.md D41 says how these were chosen. The Go engine has the same two
+# numbers in travel/datapath-go/zippie/sockbuf.go.
+RECEIVE_BUFFER_BYTES = 2 << 20
+SEND_BUFFER_BYTES = 512 << 10
+
+# Linux only, from asm-generic/socket.h; the socket module does not name them.
+_SO_SNDBUFFORCE = 32
+_SO_RCVBUFFORCE = 33
+
+
+def size_socket_buffers(sock: socket.socket, name: str) -> None:
+    """Ask for the buffers above, and log what the kernel really gave.
+
+    The forced option passes the kernel's limit and needs CAP_NET_ADMIN, which
+    the agent and the home end have. Without it the plain option gives as much
+    as the limit allows.
+    """
+    got = []
+    short = False
+    for forced, plain, asked in (
+        (_SO_RCVBUFFORCE, socket.SO_RCVBUF, RECEIVE_BUFFER_BYTES),
+        (_SO_SNDBUFFORCE, socket.SO_SNDBUF, SEND_BUFFER_BYTES),
+    ):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, forced, asked)
+        except PermissionError:
+            sock.setsockopt(socket.SOL_SOCKET, plain, asked)
+        size = sock.getsockopt(socket.SOL_SOCKET, plain)
+        got.append(size)
+        # The kernel doubles what it is given, to pay for its own bookkeeping.
+        short = short or size < 2 * asked
+    log.log(
+        logging.WARNING if short else logging.INFO,
+        "socket buffers on %s: receive %d, send %d bytes%s",
+        name,
+        *got,
+        ", smaller than asked: raise net.core.rmem_max and wmem_max" if short else "",
+    )
+
+
 def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
     """A non-blocking UDP socket, optionally pinned to one interface.
 
@@ -627,6 +670,8 @@ def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
         if not hasattr(socket, "SO_BINDTODEVICE"):
             raise TransportError("SO_BINDTODEVICE unavailable; cannot pin a link")
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b"\0")
+    if sys.platform == "linux":
+        size_socket_buffers(sock, device or "any interface")
     if bind:
         sock.bind(bind)
     return sock

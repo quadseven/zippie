@@ -310,6 +310,7 @@ func New(cfg Config) (*Transport, error) {
 	if err != nil {
 		return nil, err
 	}
+	SizeSocketBuffers(local, "the WireGuard side")
 	// See NACK_MAX_DELAY_FRACTION: the ceiling on how long a gap may wait for
 	// leg evidence is a property of the reorder deadline, not an independent
 	// knob - an independent knob is how one number ends up being asked a
@@ -408,6 +409,7 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 		log.Printf("link %s: cannot open socket (%v); skipping", ep.Name, err)
 		return err
 	}
+	SizeSocketBuffers(conn, ep.Name)
 	l := &link{ep: ep, conn: conn, lastRemote: udpAddrToAddrPort(ep.Remote)}
 	l.remote.Store(ep.Remote)
 	l.limiter.Store(NewRateLimiter(ep.MaxKbps))
