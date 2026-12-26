@@ -52,6 +52,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from zippie.models import CostClass
 from zippie.transport import LINK_BYTES_DEFINITION
 
 log = logging.getLogger(__name__)
@@ -531,6 +532,15 @@ class LegStore:
 
         legs = raw.get("legs") if isinstance(raw, dict) else None
         parsed = legs if isinstance(legs, dict) else {}
+        # Validate once per file revision, before caching. An invalid entry
+        # must also leave automatic cost detection enabled on a repeater.
+        for name, entry in parsed.items():
+            if isinstance(entry, dict) and "cost_class" in entry:
+                try:
+                    CostClass(entry["cost_class"])
+                except ValueError:
+                    del entry["cost_class"]
+                    log.warning("leg %s: ignoring invalid cost_class in legs.json", name)
         cached = self._clone_legs(parsed)
         with self._cache_lock:
             self._cache_key = key
@@ -554,6 +564,11 @@ class LegStore:
             raise ValueError(f"unknown field(s): {sorted(unknown)}")
         for k, v in fields.items():
             refuse_unstorable(k, v)
+            if k == "cost_class" and v is not None:
+                try:
+                    CostClass(v)
+                except ValueError as exc:
+                    raise ValueError(f"unknown cost_class: {v!r}") from exc
         legs = self.load()
         entry = dict(legs.get(name) or {})
         for k, v in fields.items():
