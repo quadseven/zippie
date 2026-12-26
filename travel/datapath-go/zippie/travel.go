@@ -137,8 +137,11 @@ func orNewEpoch(pinned uint32) (uint32, error) {
 }
 
 // newEpoch never returns 0, so that "unset" stays distinguishable from a legit
-// value. Losing one value out of four billion costs nothing; losing the
+// value. Losing a few values out of four billion costs nothing; losing the
 // distinction would silently reintroduce the bug above.
+//
+// ALWAYS EVEN. The lowest bit is the colour of a version (#801): even is the one in
+// service, and odd is kept for a successor that runs beside it on the same ports.
 //
 // AI-REVIEW(code-review-spec, 2026-08-04, infra#2112): this called log.Fatalf.
 //
@@ -152,7 +155,7 @@ func newEpoch() (uint32, error) {
 		if _, err := rand.Read(b[:]); err != nil {
 			return 0, fmt.Errorf("cannot read randomness for the run epoch: %w", err)
 		}
-		if e := binary.BigEndian.Uint32(b[:]); e != 0 {
+		if e := binary.BigEndian.Uint32(b[:]) &^ 1; e != 0 {
 			return e, nil
 		}
 	}
