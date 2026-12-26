@@ -471,17 +471,17 @@ func TestNoteSourceAddrPortZeroAllocsAndSyncWithNoteSource(t *testing.T) {
 	mapped := netip.MustParseAddrPort("[::ffff:203.0.113.5]:4100")
 
 	// Prime the client's return path.
-	h.home.noteSourceAddrPort(1, v4)
+	h.home.noteReturnAddrPort(Frame{ClientID: 1}, v4)
 
 	if allocs := testing.AllocsPerRun(100, func() {
-		h.home.noteSourceAddrPort(1, v4)
+		h.home.noteReturnAddrPort(Frame{ClientID: 1}, v4)
 	}); allocs != 0 {
-		t.Errorf("steady-state IPv4 noteSourceAddrPort allocs = %v, want 0", allocs)
+		t.Errorf("steady-state IPv4 noteReturnAddrPort allocs = %v, want 0", allocs)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		h.home.noteSourceAddrPort(1, mapped)
+		h.home.noteReturnAddrPort(Frame{ClientID: 1}, mapped)
 	}); allocs != 0 {
-		t.Errorf("steady-state IPv4-mapped noteSourceAddrPort allocs = %v, want 0", allocs)
+		t.Errorf("steady-state IPv4-mapped noteReturnAddrPort allocs = %v, want 0", allocs)
 	}
 
 	// Clearing via NoteSource(1, "") must also clear replyAddrPort so re-seeing
@@ -490,7 +490,7 @@ func TestNoteSourceAddrPortZeroAllocsAndSyncWithNoteSource(t *testing.T) {
 	if got := h.home.ReplyTarget(1); got != "" {
 		t.Fatalf("ReplyTarget after clear = %q, want empty", got)
 	}
-	h.home.noteSourceAddrPort(1, v4)
+	h.home.noteReturnAddrPort(Frame{ClientID: 1}, v4)
 	if got := h.home.ReplyTarget(1); got != "203.0.113.5:4100" {
 		t.Errorf("ReplyTarget after re-learn = %q, want 203.0.113.5:4100", got)
 	}
