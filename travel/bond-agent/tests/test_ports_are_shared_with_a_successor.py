@@ -65,20 +65,23 @@ def test_a_socket_that_cannot_be_shared_is_still_used(caplog):
 
 
 @pytest.mark.parametrize(
-    ("drawn", "epoch"),
+    ("draws", "epoch"),
     [
-        # Even is the version in service and odd its successor (#801), so the lowest
-        # bit is cleared. Zero is kept free: Go reads it as "none was chosen".
-        (b"\x00\x00\x00\x07", 6),
-        (b"\x00\x00\x00\x08", 8),
-        (b"\xff\xff\xff\xff", 0xFFFFFFFE),
-        (b"\x00\x00\x00\x00", 2),
-        (b"\x00\x00\x00\x01", 2),
+        # Even is the version in service and odd its successor (#801). By hand: 7 is
+        # 0b111 and becomes 0b110, 8 is even already, and 32 ones become 31 and a zero.
+        (["00000007"], 6),
+        (["00000008"], 8),
+        (["ffffffff"], 0xFFFFFFFE),
+        # 0 and 1 both become zero, which Go reads as "none was chosen", so the next
+        # draw counts.
+        (["00000000", "00000001", "0000000b"], 10),
     ],
 )
-def test_an_epoch_is_even_and_never_zero(monkeypatch, drawn, epoch):
-    monkeypatch.setattr(transport.os, "urandom", lambda n: drawn[:n])
+def test_an_epoch_is_even_and_never_zero(monkeypatch, draws, epoch):
+    left = [bytes.fromhex(draw) for draw in draws]
+    monkeypatch.setattr(transport.os, "urandom", lambda n: left.pop(0))
     assert transport.new_epoch() == epoch
+    assert not left
 
 
 def _pod_script() -> str:
