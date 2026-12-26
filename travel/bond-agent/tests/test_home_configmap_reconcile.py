@@ -247,7 +247,7 @@ def test_unrelated_stored_keys_survive(home, monkeypatch):
 # of #48 and #50 before it. These drive the real `up` subcommand.
 def _up(mod, monkeypatch):
     """Run `up` with everything that shells out or touches the host stubbed."""
-    for name in ("run", "which", "_write_redirect_script", "_refuse_private"):
+    for name in ("run", "which", "_write_redirect_script", "_refuse_private", "_mark_first"):
         if hasattr(mod, name):
             monkeypatch.setattr(mod, name, lambda *a, **k: None)
     conf = mod.wg_dir() / "pb-home0.conf"

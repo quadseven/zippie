@@ -73,6 +73,9 @@ class HomeTransportConfig:
     max_reorder_deadline_ms: int | None = None
     # See PolicyConfig.overtake_max_bytes.
     overtake_max_bytes: int = 250
+    # See PolicyConfig.first_max_kbps. WireGuard's packets carry the mark that
+    # zippie_home.py sets on the answers to a device that goes first.
+    first_max_kbps: int = 0
     # WHICH RUNG OF THE HEADER-MAC LADDER THIS END STANDS ON (auth.py).
     #
     # OFF IS THE DEFAULT, so a pod that is given no auth configuration behaves
@@ -114,6 +117,7 @@ def build_home_transport(
         "reorder_deadline_ms": cfg.reorder_deadline_ms,
         "max_reorder_deadline_ms": cfg.max_reorder_deadline_ms,
         "overtake_max_bytes": cfg.overtake_max_bytes,
+        "first_max_kbps": cfg.first_max_kbps,
         "roam": True,
         "home_downstream": True,
         "classifier": ClassifierConfig(duplicate_enabled=False),
@@ -269,7 +273,7 @@ def run(cfg: HomeTransportConfig) -> None:
     packet_thread = threading.get_native_id()  # t.run() below runs on this one
     meter = LoadMeter(
         waited=lambda: waited_for_core_s(packet_thread),
-        local=lambda: bytes_waiting(t._local),
+        local=lambda: bytes_waiting(t._local) + t.waiting_bytes,
         leg=lambda: sum(bytes_waiting(sock) for sock in list(t._socks.values())),
     )
 
@@ -342,6 +346,12 @@ def main(argv: list[str] | None = None) -> int:
         "still missing before it; 0 holds every packet",
     )
     ap.add_argument(
+        "--first-max-kbps",
+        type=int,
+        default=2000,
+        help="let packets marked ECT(1) go first, up to this rate; 0 ignores the mark",
+    )
+    ap.add_argument(
         "--auth-level",
         default="off",
         help="header MAC rung: off, observe, sign or require. "
@@ -374,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         reorder_deadline_ms=args.reorder_deadline_ms,
         max_reorder_deadline_ms=args.max_reorder_deadline_ms,
         overtake_max_bytes=args.overtake_max_bytes,
+        first_max_kbps=args.first_max_kbps,
         # parse_auth_level refuses an unrecognised value rather than
         # defaulting, because a typo that silently meant "off" would look
         # exactly like a working rollout.
