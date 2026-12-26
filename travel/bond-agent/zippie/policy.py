@@ -190,14 +190,23 @@ def tier_legs(paths: list[PathRuntime]) -> list[PathRuntime]:
     Split out of packet_mode_legs so the two gates can be reported separately -
     a leg dropped for latency that gets logged as "tier gate excludes" sends the
     reader to legs.json hunting an override that does not exist.
+
+    A LEG ON TRIAL DOES NOT SET THE TIER while another leg is alive (#775). The
+    join gate holds it at weight 0, so letting it set the tier took out the
+    reserve that did carry, and the bond carried nothing until the trial ended.
     """
     usable = [p for p in paths if p.interface]
     if not usable:
         return []
     alive = [p for p in usable if p.state is not PathState.DOWN]
     pool = alive or usable
-    tier = min(p.config.tier for p in pool)
+    tier = min(p.config.tier for p in [p for p in alive if not on_trial(p)] or pool)
     return [p for p in pool if p.config.tier == tier]
+
+
+def on_trial(path: PathRuntime) -> bool:
+    """The join gate holds this leg at weight 0 until it has proven itself."""
+    return path.held_out_since_ms is not None and not path.on_probation
 
 
 def _clear_and_collect(

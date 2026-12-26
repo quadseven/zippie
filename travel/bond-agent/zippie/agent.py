@@ -3802,8 +3802,16 @@ class BondAgent:
         one phone's cellular with nothing anywhere saying a leg had been
         dropped.
         """
-        eligible = {p.name for p in self.paths if p.interface and p.state is not PathState.DOWN}
         gated_names = {p.name for p in gated}
+        # The join gate, not the tier gate, holds a better leg on trial.
+        tier = min((p.config.tier for p in gated), default=0)
+        eligible = {
+            p.name
+            for p in self.paths
+            if p.interface
+            and p.state is not PathState.DOWN
+            and not (policy.on_trial(p) and p.config.tier < tier)
+        }
         tier_excluded = eligible - gated_names
         bloat_excluded = gated_names - active
         excluded = (tier_excluded, bloat_excluded)
@@ -3973,7 +3981,12 @@ class BondAgent:
         """
         # An EVICTED leg stays a link so keepalives keep reaching it and it can
         # earn its way back; it is never carrying (weight 0, out of the bond).
-        if not path.evicted and (not self._withdrawn_for_loss(path) or path.config.tier != tier):
+        if not path.evicted and not self._withdrawn_for_loss(path):
+            return False
+        # Never a reserve while a better leg carries: it is the one with the data
+        # limit. The other way round the socket has to stay, or the better leg
+        # comes back unmeasured on the next pass and the two take turns (#775).
+        if not path.evicted and tier is not None and path.config.tier > tier:
             return False
         if (
             not path.config.enabled
@@ -4039,10 +4052,15 @@ class BondAgent:
             # check applies to a link retained only for keepalives.
             remote = self._leg_remote(path, default_remote)
             member = path.name in gated_names and path.interface is not None
+            # A better leg on trial is a link without payload: it can only prove
+            # itself on probes, while the reserve carries (#775).
+            better = tier is not None and path.config.tier < tier
+            live = path.interface is not None and path.state is not PathState.DOWN
+            trial = better and live and policy.on_trial(path)
             self._reconcile_link(
                 path,
                 pid,
-                usable=member or self._keep_loss_probe(path, pid, remote, tier),
+                usable=member or trial or self._keep_loss_probe(path, pid, remote, tier),
                 carrying=path.name in active,
                 remote=remote,
             )
