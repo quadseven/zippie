@@ -38,6 +38,39 @@ def test_a_successor_joins_both_ports_of_a_running_home_end():
         home.close()
 
 
+def _received(sock: socket.socket) -> int:
+    sock.setblocking(False)
+    count = 0
+    while True:
+        try:
+            sock.recv(16)
+        except BlockingIOError:
+            return count
+        count += 1
+
+
+@linux_only
+def test_a_successor_shares_the_packets_and_gives_them_all_back_when_it_ends():
+    """The option is set after the bind, so this shows that the kernel still counts the
+    running end as one of the group: socket(7) spreads datagrams over a group by their
+    source, and a socket outside a group would get none beside the other, or all."""
+
+    def send_from_64_ports() -> None:
+        for _ in range(64):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as source:
+                source.sendto(b"x", running.getsockname())
+
+    with transport.make_udp_socket(None, ("127.0.0.1", 0)) as running:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as successor:
+            successor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            successor.bind(running.getsockname())
+            send_from_64_ports()
+            kept, taken = _received(running), _received(successor)
+        assert kept > 0 and taken > 0 and kept + taken == 64
+        send_from_64_ports()
+        assert _received(running) == 64
+
+
 @linux_only
 def test_a_second_start_by_mistake_is_refused():
     # Both would open their ports the same way, so the kernel must not let them share.
