@@ -36,6 +36,8 @@ NOW = 2_000_000_000.0
 class _Transport:
     """Just enough of Transport for the status read: stats, links, bytes."""
 
+    engine = "go"
+
     def __init__(self) -> None:
         self.links: set[int] = set()
 

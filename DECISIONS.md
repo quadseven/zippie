@@ -1543,10 +1543,9 @@ now.** The Python datapath remains the router and home default.
 
 What changed instead is the seam. The agent reaches the datapath only through
 `DatapathPort` (travel/bond-agent/zippie/datapath_port.py), and
-`policy.datapath_impl` picks the adapter. `python` is the only adapter built,
-and it is pure delegation, so the wire is unchanged. A name with no adapter
-behind it, `go` included, is refused at load rather than quietly running
-Python under a config that claims a cutover.
+`policy.datapath_impl` picks the adapter. The `python` one is pure delegation,
+so the wire is unchanged. A name with no adapter behind it is refused at load
+rather than quietly running Python under a config that claims a cutover.
 
 Parity is now a test rather than a habit.
 travel/bond-agent/tests/fixtures/datapath_wire_vectors.json pins frame bytes,
@@ -1563,12 +1562,24 @@ out, which is the failure D4 and #92 were written to end.
 **Closed 2026-12-26 (#733).** Go now meets all three, so the vector file has no
 exception left and the Go test has no way to skip a vector.
 
-The adapter is still what is missing. The Go one (over the control socket's
-`sync_links`) joins `DATAPATH_IMPLS` when it exists, as an engine an operator
-can choose; it becomes a default only after it has carried real traffic, since
-its own client-mode manifest says it has not. Retransmit is flagged 0x40 by
-both; the older 0x20 is only still read, by Python, from a peer that predates
-the change.
+**The Go adapter exists since #733, and Python stays the default.**
+`datapath_impl = "go"` runs `zippie-datapath` as a child of the agent
+(travel/bond-agent/zippie/go_datapath.py). It becomes a default only after it
+has carried real traffic, since its own client-mode manifest says it has not.
+Three rules hold it:
+
+- The agent owns the links and the engine is told the whole set each time, so an
+  engine that restarts needs nothing from the agent.
+- An engine that dies, stops answering or passes its memory limit is restarted.
+  Three failures in ten minutes, or a program that cannot start, hand the bond to
+  Python until the agent restarts. Python is the way back because a slow bond
+  beats none on a router that may be somebody's only internet.
+- The status document's `datapath_engine` names what runs now, not what was
+  asked for. A fall back that showed only in a log would read as a working
+  cutover.
+
+Retransmit is flagged 0x40 by both; the older 0x20 is only still read, by
+Python, from a peer that predates the change.
 
 **The Python home end sets the terms (#733).** The vectors pin the frames, not
 what a Python home expects of the end that sends them. A Go travel end now

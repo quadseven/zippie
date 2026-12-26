@@ -489,8 +489,8 @@ class PolicyConfig:
     # off there and on at home. Harmless in route mode.
     transport_roam: bool = False
     # Which adapter behind the datapath seam (datapath_port.py, #376) carries
-    # packet mode. "python" is the only one built; the Go control-socket
-    # adapter stays out of this list until it has carried traffic (see
+    # packet mode: "python", the default, or "go", which runs zippie-datapath as
+    # a child process and falls back to Python when it keeps failing (see
     # DECISIONS.md D38). Validated at load, like auth_level. Unused in route
     # mode.
     datapath_impl: str = "python"
