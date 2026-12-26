@@ -26,6 +26,10 @@ import (
 	"github.com/quadseven/zippie-datapath/zippie"
 )
 
+// silentLinkLimit is how long a link may go unanswered and still carry packets:
+// three probes at the two seconds both apps leave between them.
+const silentLinkLimit = 6 * time.Second
+
 // Client is the phone's datapath handle. One per app; not safe to use after
 // Stop.
 type Client struct {
@@ -194,6 +198,7 @@ func (c *Client) Stop() {
 func (c *Client) SendKeepalives() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.transport.RestSilentLinks(silentLinkLimit)
 	c.transport.SendKeepalives()
 }
 
