@@ -675,15 +675,24 @@ _MEMINFO = struct.Struct("9I")
 
 def receive_drops(sock: socket.socket) -> int:
     """How many datagrams the kernel dropped because this socket was full."""
+    return _meminfo(sock)[-1]
+
+
+def bytes_waiting(sock: socket.socket) -> int:
+    """What the unread datagrams take in the kernel, its bookkeeping included."""
+    return _meminfo(sock)[0]
+
+
+def _meminfo(sock: socket.socket) -> tuple[int, ...]:
     if sys.platform != "linux" or not isinstance(sock, socket.socket):
-        return 0  # Only Linux keeps the count, and a test's stand-in has none.
+        return (0,) * 9  # Only Linux keeps the counts, and a test's stand-in has none.
     try:
         raw = sock.getsockopt(socket.SOL_SOCKET, _SO_MEMINFO, _MEMINFO.size)
     except OSError as exc:
         if exc.errno != errno.EBADF:
             raise
-        return 0  # The packet thread closed it while the agent was asking.
-    return _MEMINFO.unpack(raw)[-1]
+        return (0,) * 9  # The packet thread closed it while the agent was asking.
+    return _MEMINFO.unpack(raw)
 
 
 def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
