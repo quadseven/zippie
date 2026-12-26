@@ -43,26 +43,10 @@ boot_rollback() {
   uptime="${uptime%%.*}"
   case "$uptime" in ''|*[!0-9]*) return 1 ;; esac
   [ "$uptime" -ge "$BOOT_ROLLBACK_GRACE_S" ] || return 0
-  # The restore can take longer than one cron interval. Keep the lock across
-  # exec; it is released by the kernel even when an attempt is interrupted.
-  python3 -c '
-import fcntl, os, stat, subprocess, sys
-lock_path, line, script = sys.argv[1:]
-fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-with os.fdopen(fd, "w") as lock:
-    info = os.fstat(fd)
-    if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode):
-        sys.exit("boot rollback lock is not a service-owned regular file")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(0)
-    tab = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5)
-    if tab.returncode != 0 or line not in tab.stdout.splitlines():
-        sys.exit(0)  # Disarmed after this cron invocation was queued.
-    os.set_inheritable(lock.fileno(), True)
-    os.execv(script, [script, "retry"])
-' /tmp/zippie-boot-rollback.lock "$BOOT_ROLLBACK_CRON" "$ROLLBACK_SCRIPT"
+  # A run queued before the rollback was disarmed finds its line gone. Runs that
+  # overlap are held off by the rollback script's own lock.
+  crontab -l 2>/dev/null | grep -Fqx "$BOOT_ROLLBACK_CRON" || return 0
+  "$ROLLBACK_SCRIPT" retry
 }
 
 start_service() {
