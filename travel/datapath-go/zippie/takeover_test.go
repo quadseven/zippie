@@ -3,6 +3,7 @@ package zippie
 import (
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -37,10 +38,10 @@ func newFar(t *testing.T, epoch uint32) *far {
 			case mute = <-f.mute:
 			default:
 			}
+			f.any <- slices.Clone(buf[:n])
 			if mute {
 				continue
 			}
-			f.any <- slices.Clone(buf[:n])
 			frame, err := Unpack(buf[:n])
 			if err != nil {
 				continue
@@ -211,6 +212,7 @@ func TestASlowLegGetsFourRoundTrips(t *testing.T) {
 	if _, err := tr.SyncLinks([]LinkSpec{first.spec(1, false, 100), reserve.spec(2, true, 0)}); err != nil {
 		t.Fatal(err)
 	}
+	first.mute <- true // an answer would come at the real time, not at the test's
 	now := time.Now()
 	tr.smoothRTT[1] = 200 * time.Millisecond
 	for _, step := range []struct {
@@ -276,7 +278,7 @@ func stepped(t *testing.T, legs int) (tr *Transport, fars []*far) {
 }
 
 func TestALegThatAnsweredOnceAndDiedStaysOutAtTheReturn(t *testing.T) {
-	tr, _ := stepped(t, 2)
+	tr, fars := stepped(t, 2)
 	start := time.Now().Add(time.Second)
 	step := func(after time.Duration, heard ...uint8) {
 		at := start.Add(after)
@@ -297,11 +299,46 @@ func TestALegThatAnsweredOnceAndDiedStaysOutAtTheReturn(t *testing.T) {
 	for at := 800 * time.Millisecond; at <= 2100*time.Millisecond; at += 100 * time.Millisecond {
 		step(at, 1, 3)
 	}
-	tr.linkMu.Lock()
-	got := tr.scheduler.carryingPaths(nil)
-	tr.linkMu.Unlock()
-	if !slices.Equal(got, []uint8{1}) {
-		t.Fatalf("legs %v carry after the return, want the one that answers", got)
+	carry := func(when string, want ...uint8) {
+		t.Helper()
+		tr.linkMu.Lock()
+		defer tr.linkMu.Unlock()
+		if got := tr.scheduler.carryingPaths(nil); !slices.Equal(got, want) {
+			t.Fatalf("legs %v carry %s, want %v", got, when, want)
+		}
+	}
+	// lastProbe is what home was told last on leg 2.
+	lastProbe := func() (payload []byte) {
+		time.Sleep(50 * time.Millisecond)
+		for len(fars[1].any) > 0 {
+			if f, err := Unpack(<-fars[1].any); err == nil && f.IsKeepalive() {
+				payload = append([]byte{}, f.Payload...)
+			}
+		}
+		return payload
+	}
+	carry("after the return", 1)
+	// The agent goes on probing it, and calls it healthy until its own limit is over.
+	lastProbe()
+	tr.SendKeepalives()
+	if got := lastProbe(); len(got) != 9 {
+		t.Fatalf("an ordinary probe, payload %x, tells home to use the dead leg", got)
+	}
+	if _, err := tr.SyncLinks([]LinkSpec{
+		fars[0].spec(1, false, 100), fars[1].spec(2, false, 100), fars[2].spec(3, true, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	carry("after the agent's sync", 1)
+
+	tr.linkMu.RLock()
+	l := tr.links[2]
+	tr.linkMu.RUnlock()
+	tr.creditLink(l, netip.AddrPort{}, 0, false)
+	carry("after it was heard", 1, 2)
+	step(2200 * time.Millisecond)
+	if got := lastProbe(); got == nil || len(got) == 9 {
+		t.Fatalf("payload %x, home was not told that the leg is in use again", got)
 	}
 }
 

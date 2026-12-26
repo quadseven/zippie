@@ -88,6 +88,15 @@ def test_a_late_frame_does_not_bring_a_resting_leg_back(home):
     _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
 
 
+def test_a_data_frame_with_the_bit_of_an_answer_is_a_new_use(home):
+    """The bit means an answer on a probe alone. On data it is free for another use (#816)."""
+    transport, sent, arrive, wait = home
+    arrive(3)
+    arrive(7, seq=11, payload=rest(42))
+    arrive(7, seq=42, payload=b"new", flags=FLAG_KEEPALIVE_REPLY)
+    _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+
 def test_home_leaves_a_silent_leg_alone_until_the_router_uses_it_again(home):
     """Its probes may arrive while its answers do not. The router says on them that it
     does not use the leg, and home still answers, which is how the leg gets back."""
