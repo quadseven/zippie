@@ -769,7 +769,10 @@ def new_epoch() -> int:
     """A random epoch for one run of a transport. Never zero, and ALWAYS EVEN: the
     lowest bit is the colour of a version (#801). Even is the one in service, and odd
     is kept for a successor that runs beside it on the same ports."""
-    return int.from_bytes(os.urandom(4), "big") & ~1 or 2
+    while True:
+        epoch = int.from_bytes(os.urandom(4), "big") & ~1
+        if epoch:
+            return epoch
 
 
 class Transport:
