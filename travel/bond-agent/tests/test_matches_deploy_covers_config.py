@@ -299,8 +299,8 @@ def test_the_model_of_the_rollback_matches_the_rollback():
     alone, because that is what deploy-rollback.sh does. If the rollback ever
     learns to restore the stamp, this fails so the model is taught the same."""
     code = _code(ROLLBACK.read_text())
-    assert 'cp -p "${saved_config}" "${staged_config}" || fail_restore' in code
-    assert 'mv "${staged_config}" "${CONFIG}" || fail_restore' in code
+    assert 'if ! cp -p "${saved_config}" "${staged_config}"; then' in code
+    assert 'os.replace(*sys.argv[1:])\' "${staged_config}" "${CONFIG}"' in code
     assert 'os.rename(*sys.argv[1:])\' "${saved_package}" "${ROOT}/zippie"' in code
     assert "build.json" not in code, (
         "deploy-rollback.sh now touches the stamp; the _Router model above "

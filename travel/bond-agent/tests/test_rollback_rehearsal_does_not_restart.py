@@ -31,6 +31,7 @@ class Router:
         self.calls = base / "calls"
         self.crontab = base / "crontab"
         self.stubs = base / "stubs"
+        self.rollback_log = base / "rollback.log"
         self.live = self.root / "zippie"
         self.snapshot = self.root / "zippie.deploy-rollback"
         self.saved_config = self.etc / "zippie" / "zippie.toml.deploy-rollback"
@@ -64,7 +65,7 @@ class Router:
 
         text = ROLLBACK.read_text(encoding="utf-8")
         text = text.replace("/opt/zippie-agent", str(self.root)).replace("/etc/", f"{self.etc}/")
-        text, moved = re.subn(r"(?m)^LOG_FILE=.*$", f"LOG_FILE={base}/rollback.log", text)
+        text, moved = re.subn(r"(?m)^LOG_FILE=.*$", f"LOG_FILE={self.rollback_log}", text)
         assert moved == 1
         self.script = base / "deploy-rollback.sh"
         self.script.write_text(text, encoding="utf-8")
@@ -212,6 +213,64 @@ def test_failed_stop_kills_the_leftover_process_and_starts_anyway(router):
     finally:
         leftover.kill()
         leftover.wait(timeout=2)
+
+
+def test_low_space_prunes_old_evidence_before_staging_the_restore(router):
+    # #831: the oldest failed tree can be reclaimed before there is room to
+    # stage the config. The newer old tree remains useful evidence.
+    _failed_copies(router, "zippie.failed.900", "zippie.failed.31")
+    oldest = router.root / "zippie.failed.900"
+    Router._program(
+        router.stubs / "df",
+        f'echo "Filesystem 1024-blocks Used Available Capacity Mounted"\n'
+        f'if [ -d "{oldest}" ]; then free=0; else free=256; fi\n'
+        'echo "fixture 1024 0 $free 0% /"',
+    )
+    Router._program(
+        router.stubs / "cp",
+        f'if [ -d "{oldest}" ]; then exit 1; fi\nexec /bin/cp "$@"',
+    )
+
+    calls = router.fire()
+
+    assert "agent start" in calls
+    assert not oldest.exists()
+    assert (router.root / "zippie.failed.31").is_dir()
+
+
+def _refuse_flash_attempt_count(router):
+    Router._program(
+        router.stubs / "mv",
+        'case "$*" in *state/deploy-rollback.attempts.new*) exit 1 ;; esac\nexec /bin/mv "$@"',
+    )
+
+
+def test_a_full_flash_counts_a_restart_in_temporary_storage(router):
+    # #831: storage failure must not prevent startup, and a later retry this
+    # boot must still observe the count.
+    _refuse_flash_attempt_count(router)
+    Router._program(router.stubs / "curl", "exit 1")
+
+    assert "agent start" in router.fire()
+    router.fire("retry")
+
+    assert Path(f"{router.rollback_log}.attempts").read_text().strip() == "2"
+
+
+def test_restore_starts_when_flash_refuses_staging_and_cron_bookkeeping(router):
+    # #831: even with the persistent writes refused, a complete rollback pair
+    # can be moved into place and started without writing another copy.
+    _refuse_flash_attempt_count(router)
+    Router._program(router.stubs / "cp", "exit 1")
+    Router._program(router.stubs / "crontab", f'[ "$1" = -l ] || exit 1\ncat "{router.crontab}"')
+    (router.live / "agent.py").write_text("raise SystemExit('a bad deploy')\n")
+
+    calls = router.fire()
+
+    assert "agent start" in calls
+    assert (router.live / "agent.py").read_bytes() == (PACKAGE / "agent.py").read_bytes()
+    assert router.saved_config.with_name("zippie.toml").read_bytes() == CONFIG.read_bytes()
+    assert "deploy-rollback.sh" in router.crontab.read_text()
 
 
 def test_bad_replacement_snapshot_keeps_the_previous_verified_pair(router):

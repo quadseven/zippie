@@ -75,6 +75,7 @@ ROOT=/opt/zippie-agent
 CONFIG=/etc/zippie/zippie.toml
 BUNDLE="${ROOT}/zippie.deploy-rollback-set"
 PREVIOUS="${BUNDLE}.previous"
+VOLATILE_ATTEMPTS="${LOG_FILE}.attempts"
 
 exec >>"${LOG_FILE}" 2>&1
 
@@ -118,6 +119,8 @@ save_snapshot() {
   fi
   mv "${pending}" "${BUNDLE}" || return 1
   rm -rf "${PREVIOUS}"
+  rm -f "${VOLATILE_ATTEMPTS}" "${VOLATILE_ATTEMPTS}.capped" ||
+    logger -t "${TAG}" "could not clear temporary restart count for new snapshot"
 }
 
 if [ "${MODE}" = snapshot ]; then
@@ -189,6 +192,24 @@ prune_failed_copies() {
   done
 }
 
+space_is_short() {
+  free_kib=$(df -Pk "${CONFIG%/*}" | awk 'NR == 2 {print $4}')
+  case "${free_kib}" in ''|*[!0-9]*) return 1 ;; esac
+  # Reserve room for the small config and changes to directory entries.
+  [ "${free_kib}" -lt 128 ]
+}
+
+make_restore_room() {
+  space_is_short || return 0
+  for old in $(ls -dtr "${ROOT}"/zippie.failed.[0-9]* 2>/dev/null); do
+    case "${old##*/zippie.failed.}" in *[!0-9]*) continue ;; esac
+    if rm -rf "${old}"; then
+      logger -t "${TAG}" "removed older failed copy to make room for rollback"
+    fi
+    space_is_short || break
+  done
+}
+
 rehearse() {
   if [ ! -d "${saved_package}" ]; then
     echo "ok nothing to restore on a first install"
@@ -240,10 +261,28 @@ finish_restore() {
 
 MAX_RESTARTS=3
 attempts=0
-if [ -f "${attempt_file}" ]; then
-  read -r attempts < "${attempt_file}" || fail_restore "cannot read restart attempt count"
-  case "${attempts}" in 1|2|3) ;; *) fail_restore "invalid restart attempt count" ;; esac
+if [ -f "${VOLATILE_ATTEMPTS}" ]; then
+  attempt_file="${VOLATILE_ATTEMPTS}"
 fi
+if [ -f "${attempt_file}" ]; then
+  if ! read -r attempts < "${attempt_file}"; then
+    logger -t "${TAG}" "cannot read restart attempt count; using temporary accounting"
+    attempts=0
+    attempt_file="${VOLATILE_ATTEMPTS}"
+  fi
+  case "${attempts}" in
+    0|1|2|3) ;;
+    *)
+      logger -t "${TAG}" "invalid restart attempt count; using temporary accounting"
+      attempts=0
+      attempt_file="${VOLATILE_ATTEMPTS}"
+      ;;
+  esac
+fi
+
+record_attempt() {
+  (printf '%s\n' "${attempts}" > "$1.new") && mv -f "$1.new" "$1"
+}
 
 restart_cap_reached() {
   if [ ! -f "${attempt_file}.capped" ]; then
@@ -264,13 +303,16 @@ if [ "${attempts}" -ge "${MAX_RESTARTS}" ]; then
   exit 1
 fi
 
-# Stage only the small config, and only if it differs. If the disk is full,
-# fail before moving a package. Keep the saved config for a start retry.
-staged_config="${CONFIG}.restore"
+make_restore_room
+# Stage only a changed config. If there is still no room for a copy, rename
+# the saved config directly. Unlike mv, os.replace refuses to copy across mounts.
+staged_config=""
 if [ -f "${saved_config}" ] && ! cmp -s "${saved_config}" "${CONFIG}"; then
-  cp -p "${saved_config}" "${staged_config}" || fail_restore "cannot stage restored config"
-else
-  rm -f "${staged_config}" || fail_restore "cannot clear stale staged config"
+  staged_config="${CONFIG}.restore"
+  if ! cp -p "${saved_config}" "${staged_config}"; then
+    rm -f "${staged_config}"
+    staged_config="${saved_config}"
+  fi
 fi
 
 if [ -d "${saved_package}" ]; then
@@ -292,16 +334,21 @@ if [ -d "${saved_package}" ]; then
   logger -t "${TAG}" "restored package from ${saved_package}"
 fi
 
-if [ -f "${staged_config}" ]; then
-  mv "${staged_config}" "${CONFIG}" || fail_restore "cannot activate saved config"
+if [ -n "${staged_config}" ]; then
+  python3 -c 'import os, sys; os.replace(*sys.argv[1:])' "${staged_config}" "${CONFIG}" ||
+    fail_restore "cannot activate saved config"
 fi
 
 # The source package is consumed on activation. A retry after this point starts
 # the already restored tree rather than setting it aside a second time.
 attempts=$((attempts + 1))
-if ! (printf '%s\n' "${attempts}" > "${attempt_file}.new") ||
-    ! mv -f "${attempt_file}.new" "${attempt_file}"; then
-  fail_restore "cannot record restart attempt"
+if ! record_attempt "${attempt_file}"; then
+  rm -f "${attempt_file}.new"
+  logger -t "${TAG}" "cannot record restart attempt on flash; using temporary accounting"
+  attempt_file="${VOLATILE_ATTEMPTS}"
+  if ! record_attempt "${attempt_file}"; then
+    logger -t "${TAG}" "cannot record restart attempt; starting the restored agent anyway"
+  fi
 fi
 if ! timeout -k 5 45 /etc/init.d/zippie stop 2>/dev/null ||
     pgrep -f 'python3 -m zippie up' >/dev/null 2>&1; then
