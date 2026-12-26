@@ -13,8 +13,8 @@
 # IN /etc/zippie (overlayfs), NOT /tmp. A reboot mid-deploy must not wipe the
 # thing whose job is to rescue the deploy.
 #
-# Only the rehearsal disarms at entry. The real rollback retains its scheduled
-# retry until the restored agent answers; failures reschedule it every five minutes.
+# Before touching the package, a real rollback changes its daily job to a
+# five-minute retry. Only a restored agent that answers disarms it.
 #
 # ---------------------------------------------------------------------------
 # IT SAYS OUT LOUD THAT IT RAN, IN TWO PLACES THAT SURVIVE (zippie#5).
@@ -144,22 +144,39 @@ else
   logger -t "${TAG}" "deploy rollback FIRED (reason=${REASON}); restoring the previous package and config"
 fi
 
+without_rollback_job() {
+  awk -v mode="$1" '
+    $6 ~ /(^|\/)deploy-rollback\.sh$/ {
+      if (mode == "rehearse" && NF == 7 && $7 == "rehearse") next
+      if (mode == "real" && (NF == 6 || (NF == 7 && $7 == "retry"))) next
+    }
+    mode == "real" && NF == 8 && $7 == "boot_rollback" && $8 ~ /(^|\/)deploy-rollback\.sh$/ { next }
+    { print }
+  '
+}
+
 disarm() {
-  tab=$(crontab -l) || return 1
-  printf '%s\n' "${tab}" | grep -v 'deploy-rollback' | crontab - || return 1
-  /etc/init.d/cron reload
+  original=$(crontab -l) || return 1
+  printf '%s\n' "${original}" | without_rollback_job "$1" | crontab - || return 1
+  if /etc/init.d/cron reload; then
+    return 0
+  fi
+  # The table changed but the reload failed. Reinstall the pending line so a
+  # restart of cron or the router still picks it up.
+  printf '%s\n' "${original}" | crontab - ||
+    logger -t "${TAG}" "could not restore cron table after reload failure"
+  return 1
 }
 
 retry_soon() {
   tab=$(crontab -l) || return 1
-  case "${tab}" in
-    *'deploy-rollback.sh retry'*) return 0 ;;
-    *'deploy-rollback.sh'*) ;;
-    *) return 0 ;; # Deliberately disarmed by the operator or deploy.
-  esac
+  retry_line='*/5 * * * * /etc/zippie/deploy-rollback.sh retry'
+  if printf '%s\n' "${tab}" | grep -Fqx "${retry_line}"; then
+    return 0
+  fi
   {
-    printf '%s\n' "${tab}" | grep -v 'deploy-rollback'
-    printf '%s\n' '*/5 * * * * /etc/zippie/deploy-rollback.sh retry'
+    printf '%s\n' "${tab}" | without_rollback_job real
+    printf '%s\n' "${retry_line}"
   } | crontab - || return 1
   /etc/init.d/cron reload
 }
@@ -232,15 +249,21 @@ rehearse() {
 }
 
 if [ "${MODE}" = rehearse ]; then
-  disarm || exit 1
   verdict="$(rehearse)"
   # Written whole, then renamed: the deploy polls this file.
-  echo "${verdict}" > "${REHEARSED}.new"
-  mv "${REHEARSED}.new" "${REHEARSED}"
+  echo "${verdict}" > "${REHEARSED}.new" && mv "${REHEARSED}.new" "${REHEARSED}" || exit 1
   logger -t "${TAG}" "rollback rehearsal: ${verdict}"
   prune_failed_copies
-  exit 0
+  # An interrupted rehearsal leaves the arming alone. Never strip a real
+  # rollback or retry when removing the successful rehearsal's own job.
+  disarm rehearse
+  exit $?
 fi
+
+# Arm first, even if killed between moving the live tree and installing the
+# saved tree, or after stopping the service. Full flash can still refuse the
+# cron write; the existing job is then the fallback, and startup proceeds.
+retry_soon || logger -t "${TAG}" "could not shorten the rollback retry interval before restore"
 
 fail_restore() {
   logger -t "${TAG}" "$*; rollback remains armed"
@@ -254,7 +277,7 @@ agent_answers() {
 }
 
 finish_restore() {
-  disarm || fail_restore "restored agent answers but cron disarm failed"
+  disarm real || fail_restore "restored agent answers but cron disarm failed"
   logger -t "${TAG}" "restored agent answers; default route: $(ip route show default | tr '\n' ' ')"
   prune_failed_copies
 }

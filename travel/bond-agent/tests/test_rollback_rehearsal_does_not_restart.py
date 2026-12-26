@@ -11,8 +11,10 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -42,7 +44,7 @@ class Router:
         shutil.copytree(self.live, self.snapshot)
         (self.etc / "zippie").mkdir(parents=True)
         shutil.copy(CONFIG, self.saved_config)
-        self.crontab.write_text("5 4 * * * /etc/other\n9 9 * * * deploy-rollback.sh rehearse\n")
+        self.crontab.write_text("5 4 * * * /etc/other\n")
 
         stubs = self.stubs
         stubs.mkdir()
@@ -76,6 +78,9 @@ class Router:
         path.chmod(0o755)
 
     def fire(self, *args: str) -> str:
+        if args == ("rehearse",):
+            with self.crontab.open("a") as table:
+                table.write("9 9 * * * deploy-rollback.sh rehearse\n")
         subprocess.run(["sh", str(self.script), *args], env=self.env, check=False, timeout=25)
         return self.calls.read_text(encoding="utf-8")
 
@@ -260,6 +265,7 @@ def test_a_full_flash_counts_a_restart_in_temporary_storage(router):
 def test_restore_starts_when_flash_refuses_staging_and_cron_bookkeeping(router):
     # #831: even with the persistent writes refused, a complete rollback pair
     # can be moved into place and started without writing another copy.
+    router.crontab.write_text("5 4 * * * /etc/other\n9 9 * * * deploy-rollback.sh\n")
     _refuse_flash_attempt_count(router)
     Router._program(router.stubs / "cp", "exit 1")
     Router._program(router.stubs / "crontab", f'[ "$1" = -l ] || exit 1\ncat "{router.crontab}"')
@@ -271,6 +277,83 @@ def test_restore_starts_when_flash_refuses_staging_and_cron_bookkeeping(router):
     assert (router.live / "agent.py").read_bytes() == (PACKAGE / "agent.py").read_bytes()
     assert router.saved_config.with_name("zippie.toml").read_bytes() == CONFIG.read_bytes()
     assert "deploy-rollback.sh" in router.crontab.read_text()
+
+
+@pytest.mark.parametrize("cut_at", ["package-move", "after-stop"])
+def test_real_rollback_arms_a_near_retry_before_an_interruption(router, cut_at):
+    # #831: SIGKILL bypasses shell cleanup; a new invocation must finish the
+    # restore on the short schedule after either of the destructive steps.
+    router.crontab.write_text("5 4 * * * /etc/other\n9 9 * * * deploy-rollback.sh\n")
+    if cut_at == "package-move":
+        Router._program(
+            router.stubs / "mv",
+            f'if [ "$1" = "{router.live}" ]; then /bin/mv "$@" && kill -9 "$PPID"; '
+            'else exec /bin/mv "$@"; fi',
+        )
+        interrupter = router.stubs / "mv"
+    else:
+        interrupter = router.stubs / "sleep"
+        Router._program(interrupter, '[ "$1" != 2 ] || kill -9 "$PPID"')
+
+    first = subprocess.run(["sh", str(router.script)], env=router.env, check=False, timeout=25)
+
+    assert first.returncode == -signal.SIGKILL
+    assert "*/5 * * * *" in router.crontab.read_text()
+    assert "deploy-rollback.sh retry" in router.crontab.read_text()
+    interrupter.unlink()
+    Router._program(router.stubs / "sleep", "exit 0")
+    Router._program(
+        router.stubs / "curl",
+        f"grep -q '^agent start$' \"{router.calls}\" || exit 1\nprintf '{{\"pid\":1234}}'",
+    )
+
+    calls = router.fire("retry")
+
+    assert "agent start" in calls
+    assert (router.live / "agent.py").read_bytes() == (PACKAGE / "agent.py").read_bytes()
+    assert router.crontab.read_text() == "5 4 * * * /etc/other\n"
+
+
+def test_failed_reload_after_disarm_puts_the_short_retry_back(router):
+    # #831: crontab can accept the removal while the cron service rejects reload.
+    router.crontab.write_text("5 4 * * * /etc/other\n9 9 * * * deploy-rollback.sh\n")
+    Router._program(
+        router.etc / "init.d" / "cron",
+        f'grep -q deploy-rollback "{router.crontab}" || '
+        f'{{ echo "reload failed after removal" >> "{router.calls}"; exit 1; }}',
+    )
+
+    calls = router.fire()
+
+    assert "agent start" in calls and "reload failed after removal" in calls
+    assert "deploy-rollback.sh retry" in router.crontab.read_text()
+    Router._program(router.etc / "init.d" / "cron", "exit 0")
+    assert router.fire("retry").splitlines().count("agent start") == 1
+    assert router.crontab.read_text() == "5 4 * * * /etc/other\n"
+
+
+def test_interrupted_rehearsal_does_not_clear_existing_arming(router):
+    # #831: no cron job should be removed if rehearsal is killed while copying.
+    armed = router.crontab.read_text() + (
+        "9 9 * * * deploy-rollback.sh rehearse\n11 9 * * * deploy-rollback.sh\n"
+    )
+    router.crontab.write_text(armed)
+    copied = router.stubs / "copy-started"
+    Router._program(router.stubs / "cp", f'touch "{copied}"\nexec /bin/sleep 30')
+    proc = subprocess.Popen(
+        ["sh", str(router.script), "rehearse"], env=router.env, start_new_session=True
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not copied.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert copied.exists(), "rehearsal never reached the copy"
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+
+    assert router.crontab.read_text() == armed
 
 
 def test_bad_replacement_snapshot_keeps_the_previous_verified_pair(router):
