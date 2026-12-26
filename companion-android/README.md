@@ -211,8 +211,11 @@ bridge and left DOWN with no interface. Announcing is the only route in.
 - The address is re-read on every pass. An announcement is also a RENEWAL of the
   address: a phone that moves on DHCP must not leave the router dialling the
   endpoint it used to have.
-- `POST /api/legs/withdraw` on stop, so the leg goes at once instead of waiting
-  out the lease. It runs on the announce thread, because `onDestroy` is the main
+- A relay that lost its cellular network or its leg holds a wake lock for at most
+  60 seconds to get back, because its retry timers stop while the phone sleeps.
+- `POST /api/legs/withdraw` with a reason (`user_stop`, `self_check`,
+  `network_lost`, `data_cap`, `service_stopped` or `off_by_choice`) on stop, so
+  the leg goes at once instead of waiting out the lease. It runs on the announce thread, because `onDestroy` is the main
   thread and any network call there is `NetworkOnMainThreadException`.
 - The leg name is `<model>-<4 hex>`, minted once and persisted (`LegName`). It
   satisfies the router's `^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$` exactly - a name

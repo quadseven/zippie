@@ -1,10 +1,11 @@
 package app.zippie.companion
 
-import org.json.JSONException
-import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONException
+import org.json.JSONObject
 
 /**
  * Tells the router this phone is here, and keeps saying so.
@@ -123,6 +124,14 @@ class LegAnnouncer(
          *  router allow-lists this value; anything else is dropped there. */
         const val WITHDRAW_OFF_BY_CHOICE = "off_by_choice"
 
+        /** The other reasons (#777), so a goodbye in the router's log names
+         *  itself. The router's list is WITHDRAW_REASONS in dynamic.py. */
+        const val WITHDRAW_USER_STOP = "user_stop"
+        const val WITHDRAW_SELF_CHECK = "self_check"
+        const val WITHDRAW_SERVICE_STOPPED = "service_stopped"
+        const val WITHDRAW_NETWORK_LOST = "network_lost"
+        const val WITHDRAW_DATA_CAP = "data_cap"
+
         private const val MIN_SLEEP_MS = 1_000L
     }
 
@@ -130,6 +139,9 @@ class LegAnnouncer(
     /** True while the renewal loop is actively running. */
     val isRunning: Boolean get() = running
     private var worker: Thread? = null
+
+    /** Set when the running worker is replaced by one for the same leg. */
+    private var replaced: AtomicBoolean? = null
 
     /** What the renewal loop is currently announcing. Volatile because
      *  [reconfigure] is called from the connectivity callback's thread and read
@@ -226,10 +238,18 @@ class LegAnnouncer(
         ispName: () -> String? = { null },
         report: (Outcome) -> Unit,
     ) {
+        // THE SAME LEG IS NOT WITHDRAWN TO BE ANNOUNCED AGAIN (#777). The old
+        // worker says goodbye on its own thread, so its goodbye could land after
+        // the new worker's announcement and take the leg away.
+        val sameLeg = current.name == config.name && current.consoleHost == config.consoleHost
+        // It hands the duty to say goodbye to the new worker instead.
+        val inherited = sameLeg && running
+        if (inherited) replaced?.set(true)
         stop()
         current = config
         running = true
-        worker = Thread({ loop(address, gate, ispName, report) }, "zippie-relay-announce").apply {
+        val superseded = AtomicBoolean(false).also { replaced = it }
+        worker = Thread({ loop(address, gate, ispName, report, superseded, inherited) }, "zippie-relay-announce").apply {
             isDaemon = true
             start()
         }
@@ -265,6 +285,10 @@ class LegAnnouncer(
         /** Null when the phone may announce; otherwise why it may not. */
         fun closedBecause(): String?
 
+        /** The [WITHDRAW_NETWORK_LOST] kind of word for the router's log, given
+         *  what [closedBecause] just answered. Null sends a plain goodbye. */
+        fun goodbyeReason(closed: String): String? = null
+
         companion object {
             val OPEN = Gate { null }
         }
@@ -295,10 +319,12 @@ class LegAnnouncer(
         gate: Gate,
         ispName: () -> String?,
         report: (Outcome) -> Unit,
+        superseded: AtomicBoolean,
+        inherited: Boolean,
     ) {
         // True from an announce attempt until the withdraw that follows it, so
         // a gate that closes after the leg was announced says goodbye once.
-        var announced = false
+        var announced = inherited
         try {
             while (running) {
                 val startedAtMs = System.currentTimeMillis()
@@ -309,7 +335,7 @@ class LegAnnouncer(
                 } else {
                     if (announced) {
                         announced = false
-                        withdraw(current)
+                        withdraw(current, gate.goodbyeReason(closed))
                     }
                     report(Outcome.Held(closed))
                 }
@@ -334,7 +360,7 @@ class LegAnnouncer(
             // the backstop if the process is killed before this lands.
             val goodbye = current
             // Not when the gate left nothing announced: there is no leg to withdraw.
-            if (goodbye.isUsable && announced) withdraw(goodbye, withdrawReason)
+            if (goodbye.isUsable && announced && !superseded.get()) withdraw(goodbye, withdrawReason)
         }
     }
 

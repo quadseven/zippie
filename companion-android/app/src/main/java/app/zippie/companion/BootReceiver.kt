@@ -8,6 +8,7 @@ import android.content.Intent
 import android.os.SystemClock
 import android.os.UserManager
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -372,7 +373,7 @@ class BootReceiver : BroadcastReceiver() {
         Log.i(TAG, "$source: retrying in ${delay / 1000}s (attempt ${attempt + 1})")
     }
 
-    private fun start(context: Context, source: String, proximity: RouterProximity) {
+    private suspend fun start(context: Context, source: String, proximity: RouterProximity) {
         try {
             // A FROZEN RELAY IS A RUNNING RELAY, and startForegroundService on
             // a live service only delivers another onStartCommand - which is
@@ -384,14 +385,22 @@ class BootReceiver : BroadcastReceiver() {
             // healthy relay would drop the bond's leg for no reason, so
             // RelayLiveness deliberately waits longer than the screen does.
             val report = RelayStatusStore.report.value
-            val liveness = RelayLiveness.evaluate(
-                report, System.currentTimeMillis())
+            val liveness = RelayLiveness.evaluate(report, SystemClock.uptimeMillis())
             if (liveness is RelayLiveness.Frozen) {
                 Log.w(TAG, "$source: relay has not reported for ${liveness.quietForMs}ms " +
                     "- stopping before start, because a no-op onStartCommand cannot revive it")
                 context.startService(
                     Intent(context, RelayService::class.java)
-                        .setAction(RelayService.ACTION_STOP))
+                        .setAction(RelayService.ACTION_STOP)
+                        .putExtra(RelayService.EXTRA_STOP_REASON, LegAnnouncer.WITHDRAW_SELF_CHECK))
+                if (!RelayRestart.awaitStopped(RelayStatusStore.report)) {
+                    // Starting now would race the stop and could be dropped
+                    // with it. The next check, already scheduled by the
+                    // caller, finds the relay gone and starts it.
+                    Log.e(TAG, "$source: the frozen relay did not stop; leaving the start to the next check")
+                    BootLog.record(context, "boot", "$source: the frozen relay did not stop, not starting over it")
+                    return
+                }
             } else if (report != null && report.isAnnounced) {
                 // Recovery leaves a running AND announcing relay untouched (#237).
                 Log.i(TAG, "$source: relay already running and announcing, untouched")
@@ -399,6 +408,9 @@ class BootReceiver : BroadcastReceiver() {
             }
             context.startForegroundService(Intent(context, RelayService::class.java))
             Log.i(TAG, "$source: starting relay, proximity=$proximity, liveness=$liveness")
+        } catch (e: CancellationException) {
+            // The decision ran out of time in the wait above; the caller retries.
+            throw e
         } catch (e: Exception) {
             // ForegroundServiceStartNotAllowedException (API 31+) is exactly
             // what the class doc's exemption reasoning exists to prevent, and
@@ -406,6 +418,7 @@ class BootReceiver : BroadcastReceiver() {
             // device: a caught, logged failure on a locked phone rather than
             // an app record that simply looks dead.
             Log.e(TAG, "$source: startForegroundService failed", e)
+            BootLog.record(context, "boot", "$source: start REFUSED ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 }
