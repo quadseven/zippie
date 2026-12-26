@@ -325,7 +325,7 @@ def _probe_agent(
 
 @pytest.mark.parametrize(
     ("dashboard_host", "own_listener"),
-    [("0.0.0.0", False), ("127.0.0.1", False), ("127.0.0.2", True)],  # noqa: S104
+    [("0.0.0.0", False), ("127.0.0.1", False), ("127.0.0.2", True)],  # noqa: S104  # the router's own setting, the case under test.
 )
 def test_the_running_agent_answers_the_probe_on_the_lan_address(
     tmp_path: Path, dashboard_host: str, own_listener: bool
@@ -334,7 +334,7 @@ def test_the_running_agent_answers_the_probe_on_the_lan_address(
     listener on the LAN address found the port taken and the probe never armed.
     127.0.0.1 stands for the LAN address."""
     with socket.socket() as sock:
-        sock.bind(("0.0.0.0", 0))  # noqa: S104
+        sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     agent = _probe_agent(tmp_path, dashboard_host=dashboard_host, dashboard_port=port)
     probe = agent._bootstrap_probe
