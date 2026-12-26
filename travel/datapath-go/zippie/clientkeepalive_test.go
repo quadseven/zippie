@@ -328,6 +328,14 @@ func TestTheReturnPathFollowsTheLegsThePhoneConfirms(t *testing.T) {
 	probe(1, 5, 1011, true)
 	data(2, 6, 1003)
 	want("a new run of the phone starts without old confirmations", 1003)
+
+	// A probe left over from the old run confirms nothing in the new one.
+	probe(1, 5, 1011, true)
+	want("a late probe of the old run", 1003)
+	data(1, 6, 1021)
+	want("no leg confirmed in the new run: the last one heard", 1021)
+	data(2, 6, 1003)
+	want("and leg 1 has no word from the old run to hold on to", 1003)
 }
 
 // An older home answers no probe. The phone then knows nothing about any leg,
