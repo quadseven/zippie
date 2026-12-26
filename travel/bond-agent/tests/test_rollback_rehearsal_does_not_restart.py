@@ -127,6 +127,43 @@ def test_a_first_install_has_nothing_to_restore_and_passes(router):
     assert router.verdict.read_text().startswith("ok ")
 
 
+def _failed_copies(router, *names):
+    """Folders of earlier rollbacks, the first one the oldest."""
+    for age, name in enumerate(reversed(names), start=1):
+        copy = router.root / name
+        copy.mkdir()
+        (copy / "agent.py").write_text(name)
+        os.utime(copy, (1_700_000_000 - age * 60,) * 2)
+
+
+def _left(router):
+    return {p.name for p in router.root.iterdir() if p.name.startswith("zippie.failed")}
+
+
+def test_a_rollback_keeps_the_newest_two_failed_copies(router):
+    _failed_copies(router, "zippie.failed.900", "zippie.failed.31", "zippie.failed.200")
+    router.fire()
+    left = _left(router)
+    assert len(left) == 2
+    assert "zippie.failed.200" in left, "the newest of the old ones stays"
+    assert not left & {"zippie.failed.900", "zippie.failed.31"}
+
+
+def test_a_rehearsal_clears_old_failed_copies_too(router):
+    """Every install runs it, so the leftovers do not wait for a real rollback."""
+    _failed_copies(router, "zippie.failed.9", "zippie.failed.8", "zippie.failed.7")
+    router.fire("rehearse")
+    assert _left(router) == {"zippie.failed.8", "zippie.failed.7"}
+    assert router.live.is_dir() and router.snapshot.is_dir()
+
+
+def test_only_names_the_rollback_made_itself_are_removed(router):
+    others = ("zippie.failed", "zippie.failed.2x", "zippie.failed.keep", "zippie.failed.1.bak")
+    _failed_copies(router, *others, "zippie.failed.5", "zippie.failed.4", "zippie.failed.3")
+    router.fire("rehearse")
+    assert _left(router) == {*others, "zippie.failed.4", "zippie.failed.3"}
+
+
 def _arm(tmp_path: Path, *args: str) -> subprocess.CompletedProcess:
     """The deploy's own arming function against a crontab in a file."""
     function = re.search(
