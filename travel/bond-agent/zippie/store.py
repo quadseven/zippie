@@ -48,7 +48,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -517,6 +517,29 @@ class UsageStore:
                 stamp,
                 rec.previous_usage_gb,
             )
+        # A count whose period ended more than one period ago is over (#843):
+        # its own period passed, then the one after it did, and the link never
+        # came back. Dropped from the bookkeeping here, from the file at the
+        # next flush - otherwise the record of every link ever seen grows for
+        # the life of the process. A leg that IS present is never touched:
+        # its anchor is this period's, and if it somehow were not, dropping
+        # the only record of its month would be the wrong answer to a bug.
+        for name, rec in list(self.periods.items()):
+            if name in usage:
+                continue
+            stored = _parse_date(rec.period_start)
+            if stored is None:
+                continue
+            day = days.get(name, DEFAULT_BILLING_DAY)
+            current = period_start(today, day)
+            if stored < period_start(current - timedelta(days=1), day):
+                del self.periods[name]
+                log.info(
+                    "leg %s: dropped the count of period %s - its period and the one "
+                    "after it are over",
+                    name,
+                    stored.isoformat(),
+                )
         return out
 
     def mark_dirty(self) -> None:
@@ -548,6 +571,21 @@ class UsageStore:
                     # demoted last month" has no answer once the counter is
                     # zeroed, and a cap alert nobody can explain afterwards
                     # gets ignored.
+                    entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
+                    entry["previous_period_start"] = rec.previous_period_start
+            legs[k] = entry
+        # A link that has left keeps its count here until its period and the
+        # one after it are over (#843). The caller only knows the links that
+        # are there now; writing only those would erase a departed link's
+        # month at the next flush, and the restart after it would send a
+        # capped phone back to zero in the middle of its plan.
+        for k, rec in self.periods.items():
+            if k in legs:
+                continue
+            entry = {"usage_gb": round(rec.usage_gb, 4)}
+            if rec.period_start:
+                entry["period_start"] = rec.period_start
+                if rec.previous_period_start:
                     entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
                     entry["previous_period_start"] = rec.previous_period_start
             legs[k] = entry

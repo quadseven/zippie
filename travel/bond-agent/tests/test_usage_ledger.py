@@ -138,6 +138,18 @@ def _trusted_agent(a) -> None:
         a.roll_usage_period()
 
 
+def _hold(ledger, clock) -> None:
+    """Hold the ledger's fixed date across the trust window (#842).
+
+    The store's period bookkeeping - the kept count a departed link leaves
+    behind - only forms on a trusted roll, so a test that wants it has to
+    hold the date first, exactly as the router does."""
+    ledger.roll([], billing_days={})
+    clock.t += DATE_TRUST_HOLD_S + 1.0
+    for _ in range(DATE_TRUST_MIN_CHECKS):
+        ledger.roll([], billing_days={})
+
+
 # ------------------------------------------- characterization: the agent --
 
 
@@ -374,13 +386,19 @@ def test_transport_adapter_maps_pids_to_leg_names():
 def test_a_link_that_leaves_and_comes_back_keeps_its_count_across_a_restart(tmp_path):
     from zippie.usage_ledger import MemoryLinkCounters
 
-    ledger = _ledger(tmp_path)
+    clock = _Clock()
+    ledger = _ledger(tmp_path, clock=clock)
     att = _leg("att")
     counters = MemoryLinkCounters({"att": (0, 0)})
     ledger.accumulate([att], counters, now=1.0)
     counters.totals["att"] = (4_000_000_000, 0)
     ledger.accumulate([att], counters, now=2.0)
     assert att.usage_gb == pytest.approx(4.0)
+    # The date holds - which is what lets the store's bookkeeping anchor the
+    # count (#842) - and the tick's roll with the leg present, in the order
+    # the agent runs it, is the roll that anchors it.
+    _hold(ledger, clock)
+    ledger.roll([att], billing_days={})
     assert ledger.save([att], force=True) is True
 
     # The link leaves. Nothing about it is in the paths any more, and the
