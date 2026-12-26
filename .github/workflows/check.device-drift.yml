@@ -1,6 +1,19 @@
 name: Check - device drift
 
+# Says what is merged and not on the router (#824). After a merge that could change
+# the router it only says so, because a merge installs nothing. The daily run fails on
+# a difference, so that one cannot be forgotten.
+
 on:
+  push:
+    branches: [main]
+    # The same list as ROUTER_PATHS in scripts/check-device-drift.py.
+    paths:
+      - 'travel/**'
+      - '!travel/**/*.md'
+      - '!travel/**/tests/**'
+      - 'scripts/deploy-openwrt.sh'
+      - 'scripts/lib/**'
   schedule:
     - cron: '31 4 * * *'
   workflow_dispatch:
@@ -20,6 +33,8 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+          # The list of what waits is read from the history.
+          fetch-depth: 0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
@@ -28,4 +43,4 @@ jobs:
           ZIPPIE_STATUS_URLS: ${{ secrets.ZIPPIE_STATUS_URLS }}
         # --skip-unset: with the secret unset the run says so in a warning
         # instead of failing as if a device had drifted.
-        run: python3 scripts/check-device-drift.py --skip-unset
+        run: python3 scripts/check-device-drift.py --skip-unset ${{ github.event_name == 'push' && '--waiting' || '' }}
