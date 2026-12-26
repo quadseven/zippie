@@ -14,8 +14,9 @@
 //
 // The TUN and the NAT are the host's job, not this program's: it opens the
 // device and writes packets, and the pod's init container owns the routing and
-// masquerade rules. Keeping policy out of here means a routing mistake is
-// fixed with kubectl rather than a rebuild.
+// masquerade rules, so a routing mistake is fixed with kubectl rather than a
+// rebuild. One rule does live here (egress.go): a phone reaches the internet and
+// nothing private, whatever the host's routes say.
 package main
 
 import (
@@ -90,12 +91,19 @@ func main() {
 	// second one a configuration change rather than a rewrite.
 	owner := newOwnerTableWithAllowed(allowed)
 
-	home, err := zippie.NewClientHome(registry, *reorderMS, newPacketHandler(owner, tun))
+	own, err := ownAddrs()
+	if err != nil {
+		// Without them a public address of this host would pass as the internet.
+		log.Fatalf("egress: %v", err)
+	}
+	egress := newEgress(own)
+
+	home, err := zippie.NewClientHome(registry, *reorderMS, newPacketHandler(owner, egress, tun))
 	if err != nil {
 		log.Fatalf("client home: %v", err)
 	}
 
-	go serveAdmin(*adminAddr, home)
+	go serveAdmin(*adminAddr, home, egress)
 	go readTUN(tun, home, owner, sock)
 	go tickHome(home, sock)
 
@@ -206,12 +214,13 @@ func send(sock *net.UDPConn, datagrams []zippie.Datagram) {
 	}
 }
 
-// newPacketHandler validates each decapsulated packet's source IP against the
-// client's configured allowlist and ownerTable lease/cap rules before injecting
-// it into the TUN device.
-func newPacketHandler(owner *ownerTable, tun io.Writer) zippie.PacketHandler {
+// newPacketHandler refuses each decapsulated packet that does not go to the
+// internet, then validates its source IP against the client's configured
+// allowlist and ownerTable lease/cap rules, before injecting it into the TUN
+// device. A refused packet takes no lease.
+func newPacketHandler(owner *ownerTable, egress *egress, tun io.Writer) zippie.PacketHandler {
 	return zippie.PacketHandlerFunc(func(clientID uint32, packet []byte) {
-		if !owner.note(packet, clientID) {
+		if !egress.allows(packet) || !owner.note(packet, clientID) {
 			return
 		}
 		if _, err := tun.Write(packet); err != nil {
@@ -300,7 +309,7 @@ func loadClients(path string) (*zippie.ClientRegistry, map[uint32][]netip.Prefix
 
 // serveAdmin exposes the same shape of status the travel agent serves, so one
 // dashboard reads both ends.
-func serveAdmin(addr string, home *zippie.ClientHome) {
+func serveAdmin(addr string, home *zippie.ClientHome, egress *egress) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
 		s := home.Stats()
@@ -320,6 +329,8 @@ func serveAdmin(addr string, home *zippie.ClientHome) {
 			"refused_unknown": r.Unknown,
 			"refused_bad_mac": r.BadMAC,
 			"refused_short":   r.Short,
+			// Packets a paired phone sent somewhere that is not the internet.
+			"refused_private": egress.refused.Load(),
 			"per_client":      perClientStatus(home),
 		}); err != nil {
 			log.Printf("status: %v", err)

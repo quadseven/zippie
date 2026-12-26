@@ -192,7 +192,7 @@ func TestSpoofedSourceIPRejectedAndClientRetainsOwnership(t *testing.T) {
 	owner := newOwnerTableWithAllowed(allowed)
 	tun := &recordingTUN{}
 
-	home, err := zippie.NewClientHome(reg, 250, newPacketHandler(owner, tun))
+	home, err := zippie.NewClientHome(reg, 250, newPacketHandler(owner, newEgress(nil), tun))
 	if err != nil {
 		t.Fatalf("NewClientHome: %v", err)
 	}

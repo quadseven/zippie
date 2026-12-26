@@ -96,6 +96,10 @@ heavy and duplicative). Instead HOME IS THE POLICY ENFORCEMENT POINT:
   per-client policy can only NARROW what home itself may reach, never
   widen it. Co-operator's phone gets Co-operator's destination list; an unpaired client
   gets nothing.
+- State of it (#765): no per-client list exists yet, so `zippie-clienthome`
+  refuses every destination that is not the internet, for every phone
+  (`travel/datapath-go/cmd/zippie-clienthome/egress.go`). A list opens from
+  there, one phone and one destination at a time.
 - Attribution moves to zippie: on the tailnet everything looks like home's
   node, so zippie-home must log flows per client identity or the audit
   trail is lost. Accepted cost, recorded here so it is built, not
