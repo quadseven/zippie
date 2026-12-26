@@ -9,8 +9,8 @@
 Everything here is applied to **k8s-oke** by
 [`.github/workflows/deploy.oke-manifests.yml`](../../.github/workflows/deploy.oke-manifests.yml)
 on push to `main`, **and re-applied every six hours whether anything changed or
-not**. Nothing here is applied by hand, and nothing here is applied by
-`quadseven/infra`'s `sync.k8s-manifests` any more.
+not**. The home end is the exception: it waits for a start by hand. Nothing here
+is applied by `quadseven/infra`'s `sync.k8s-manifests` any more.
 
 ## The fortnight this file exists because of
 
@@ -46,9 +46,23 @@ skipped:
 
 | target | mode | shape | applied by |
 |---|---|---|---|
-| `zippie-home` | `auto` | kustomization dir | push to main when it changed, plus every scheduled reconcile (`kubectl apply -k --server-side --force-conflicts`) |
+| `zippie-home` | `dispatch` | kustomization dir | a start by hand with `target=zippie-home` (`kubectl apply -k --server-side --force-conflicts`), never a push or the schedule |
 | `zippie-hub` | `auto` | kustomization dir | push to main when it changed, plus every scheduled reconcile (`kubectl apply -k`) |
 | `zippie-clienthome` | `auto` | bare `zippie-clienthome.yaml` | push to main when it changed, plus every scheduled reconcile (`kubectl apply -f`) |
+
+### Installing the home end
+
+A merge does not touch the running home end (#829). Its restart cuts every
+connection through the bond, so a person picks the moment, and all merged changes
+go in together as one new revision:
+
+1. Start the workflow from `main` with `target=zippie-home` and `preview=true`,
+   and read the difference.
+2. Start it again without `preview`. It applies what `main` holds at that moment.
+
+Every scheduled run compares the live home end with `main` and warns when it is
+behind. Nothing mends a difference by itself any more, a change made outside git
+included.
 
 `zippie-clienthome` runs beside `zippie-home` (#361). Its client list is the
 `zippie-clienthome-clients` Secret and its image pull secret is `ghcr`, both

@@ -248,14 +248,14 @@ This file holds what is true for the whole repo. A folder with traps of its own 
 | Merged path | What happens by itself |
 |---|---|
 | `travel/**` except `*.md` and `tests/`, `scripts/deploy-openwrt.sh`, `scripts/lib/**` | nothing on the router. `check.device-drift.yml` lists what is merged and not installed |
-| `deploy/oke/zippie-home/**` | the home end restarts, and every live connection through the bond stops until it is back |
+| `deploy/oke/zippie-home/**` | nothing at home. It waits for a start by hand, which cuts every live connection through the bond (`deploy/AGENTS.md`) |
 | `deploy/oke/zippie-hub/**`, `deploy/oke/zippie-clienthome/**` | that pod restarts |
 | `travel/datapath-go/**` | also publishes a `zippie-clienthome` image, which runs only once its digest is pinned |
 | app sources, `travel/datapath-go/**` | nothing at the merge; the daily run (09:07 UTC iOS, 09:17 UTC Android) delivers to the phones |
 
 - There is no staging router. The operator may be traveling on the one that changes.
 - **A merge never installs on the router (#824).** An install restarts the bond, so the operator hears of it first. Then somebody starts `deploy.travel-router.yml` by hand from `main` and names the full commit. It fails when the router does not answer. The router's status names the commit it runs, and only that says what is installed.
-- A push applies only the targets whose own folder changed. A `*.md` under `deploy/oke/` applies nothing. The run every 6 hours applies all targets again.
+- A push applies only the targets whose own folder changed. A `*.md` under `deploy/oke/` applies nothing. The run every 6 hours applies them again, except the home end, and warns when that is behind `main` (#829).
 
 ## Files that exist twice
 
