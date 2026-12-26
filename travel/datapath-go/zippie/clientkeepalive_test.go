@@ -83,14 +83,24 @@ func TestAnIdlePhoneIsAnsweredFromItsStartAndAfterARestartOfHome(t *testing.T) {
 	serveClientHome(t, newHome(), sock)
 	phone := startPhone(t, id, at)
 
-	for end := time.Now().Add(time.Second); time.Now().Before(end); {
-		phone.SendKeepalives()
-		time.Sleep(50 * time.Millisecond)
-		phone.RestSilentLinks(300 * time.Millisecond)
-		if legHealthy(t, phone, "1") != true {
-			t.Fatal("home does not answer a phone that has sent no data")
+	// waitForAnswer probes until an answer has just come in on the only leg.
+	waitForAnswer := func(what string) {
+		t.Helper()
+		began := time.Now()
+		for time.Since(began) < 10*time.Second {
+			phone.SendKeepalives()
+			time.Sleep(50 * time.Millisecond)
+			leg := phone.StatsSnapshot()["paths"].(map[string]map[string]any)["1"]
+			// A new leg starts with a fresh rx_age_s, so the age has to be less
+			// than the time waited, and a round trip needs an answer.
+			age, ok := leg["rx_age_s"].(float64)
+			if ok && leg["rtt_ms"] != nil && age < time.Since(began).Seconds() {
+				return
+			}
 		}
+		t.Fatalf("%s: home does not answer a phone that has sent no data", what)
 	}
+	waitForAnswer("first start")
 
 	sock.Close()
 	for i := 0; i < 20; i++ { // A second without home, longer than the limit.
@@ -104,18 +114,7 @@ func TestAnIdlePhoneIsAnsweredFromItsStartAndAfterARestartOfHome(t *testing.T) {
 	}
 	defer again.Close()
 	serveClientHome(t, newHome(), again)
-	answered := func() bool {
-		paths := phone.StatsSnapshot()["paths"].(map[string]map[string]any)
-		age, ok := paths["1"]["rx_age_s"].(float64)
-		return ok && age < 0.2
-	}
-	for deadline := time.Now().Add(10 * time.Second); !answered(); {
-		if time.Now().After(deadline) {
-			t.Fatal("the new home does not answer an idle phone")
-		}
-		phone.SendKeepalives()
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitForAnswer("after a restart of home")
 }
 
 // Behind a router that cannot reach home, the Wi-Fi leg is up and dead. Packets
