@@ -22,6 +22,9 @@ const (
 	adaptHardCeiling   = time.Second
 	// skewMargin is added to the spread between legs before it sets a floor.
 	skewMargin = 20 * time.Millisecond
+	// skewHold is how long the widest spread still counts after it was last
+	// seen. Home probes every two seconds, so it spans two fresh readings.
+	skewHold = 5 * time.Second
 
 	duplicateLossInterval = 2 * time.Second
 )
@@ -36,6 +39,12 @@ type recoveryEvidence struct {
 
 type adaptiveRecovery struct {
 	baseline, deadline, ceiling time.Duration
+
+	// The deadline is skewFloor plus what loss and round trips have earned on
+	// top of it. skewFloor is a measurement and ends skewHold after it was last
+	// seen; the rest falls in slow steps. nextFloor is the widest floor since.
+	skewFloor, nextFloor time.Duration
+	skewSeen             time.Time
 
 	evaluated                 time.Time
 	lastCapped, lastAbandoned uint64
@@ -53,7 +62,7 @@ func newAdaptiveRecovery(baseline, ceiling time.Duration) (*adaptiveRecovery, er
 	} else if ceiling <= baseline {
 		return nil, fmt.Errorf("the reorder deadline ceiling %v must be above the baseline %v", ceiling, baseline)
 	}
-	return &adaptiveRecovery{baseline: baseline, deadline: baseline, ceiling: ceiling}, nil
+	return &adaptiveRecovery{baseline: baseline, deadline: baseline, ceiling: ceiling, skewFloor: baseline}, nil
 }
 
 // adapt reports whether the deadline moved. The skew floor applies at once; the
@@ -63,28 +72,47 @@ func (r *adaptiveRecovery) adapt(now time.Time, e recoveryEvidence) bool {
 	if e.haveSkew {
 		needed := math.Ceil(milliseconds(e.skew+skewMargin) / NackMaxDelayFraction)
 		floor = min(r.ceiling, max(r.baseline, time.Duration(needed)*time.Millisecond))
-		if floor > r.deadline {
-			r.deadline = floor
-			r.increases++
-			r.healthyEvals = 0
-			return true
-		}
 	}
+	if floor > r.deadline {
+		r.deadline, r.skewFloor, r.skewSeen, r.nextFloor = floor, floor, now, 0
+		r.increases++
+		r.healthyEvals = 0
+		return true
+	}
+	lapsed := r.trackSkew(now, floor)
 	if !r.evaluated.IsZero() && now.Sub(r.evaluated) < adaptInterval {
-		return false
+		return lapsed
 	}
 	first := r.evaluated.IsZero()
 	impaired := e.capped > r.lastCapped || e.abandoned > r.lastAbandoned ||
 		float64(e.worstRTT) > adaptRTTHeadroom*float64(r.deadline)
 	r.evaluated, r.lastCapped, r.lastAbandoned = now, e.capped, e.abandoned
 	if first {
-		return false
+		return lapsed
 	}
 	if impaired {
 		r.healthyEvals = 0
-		return r.widen()
+		return r.widen() || lapsed
 	}
-	return r.relax(floor)
+	return r.relax() || lapsed
+}
+
+// trackSkew follows a floor that is not above the deadline, and reports whether
+// an old, wider one lapsed and took the deadline down with it. Without this one
+// reading with 550 ms of spread would take 70 seconds of slow steps to wear off.
+func (r *adaptiveRecovery) trackSkew(now time.Time, floor time.Duration) bool {
+	if floor >= r.skewFloor {
+		r.skewFloor, r.skewSeen, r.nextFloor = floor, now, 0
+		return false
+	}
+	r.nextFloor = max(r.nextFloor, floor)
+	if now.Sub(r.skewSeen) < skewHold {
+		return false
+	}
+	r.deadline -= r.skewFloor - r.nextFloor
+	r.skewFloor, r.skewSeen, r.nextFloor = r.nextFloor, now, 0
+	r.decreases++
+	return true
 }
 
 func (r *adaptiveRecovery) widen() bool {
@@ -96,8 +124,8 @@ func (r *adaptiveRecovery) widen() bool {
 	return true
 }
 
-func (r *adaptiveRecovery) relax(floor time.Duration) bool {
-	if r.deadline <= floor {
+func (r *adaptiveRecovery) relax() bool {
+	if r.deadline <= r.skewFloor {
 		return false
 	}
 	r.healthyEvals++
@@ -105,7 +133,7 @@ func (r *adaptiveRecovery) relax(floor time.Duration) bool {
 		return false
 	}
 	r.healthyEvals = 0
-	r.deadline = max(floor, r.deadline-adaptStep)
+	r.deadline = max(r.skewFloor, r.deadline-adaptStep)
 	r.decreases++
 	return true
 }

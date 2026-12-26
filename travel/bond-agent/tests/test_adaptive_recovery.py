@@ -408,3 +408,36 @@ class TestTickGating:
         assert tr._adaptive.deadline_ms == 450
         assert scans == 0
         tr.close()
+
+
+class TestTheSpreadBetweenLegsLapses:
+    """(550 + 20) / 0.6 = 950, (200 + 20) / 0.6 = 367. In steps of 50 ms per 5
+    seconds, the way back from 950 to 250 would take 70 seconds."""
+
+    def second(self, ar, clock, skew_ms=None, abandoned=0) -> int:
+        clock.advance(1.0)
+        ar.maybe_adapt(
+            capped_total=0, abandoned_total=abandoned, worst_rtt_ms=1.0, peer_skew_ms=skew_ms
+        )
+        return ar.deadline_ms
+
+    def test_one_slow_reading_is_forgotten_after_five_seconds(self):
+        ar, clock = _make()
+        assert [self.second(ar, clock, 550) for _ in range(2)] == [950, 950]
+        assert [self.second(ar, clock, 40) for _ in range(5)] == [950, 950, 950, 950, 250]
+        assert ar.stats.reorder_deadline_ms == 250
+
+    def test_a_spread_that_comes_and_goes_is_held(self):
+        ar, clock = _make()
+        seen = {self.second(ar, clock, 40 if i % 4 else 200) for i in range(40)}
+        assert seen == {367}
+
+    def test_loss_keeps_its_own_widening_when_the_spread_lapses(self):
+        ar, clock = _make()
+        self.second(ar, clock)
+        self.second(ar, clock, 200)
+        assert self.second(ar, clock, 200, abandoned=1) == 367 + ADAPT_STEP_MS
+        self.second(ar, clock, abandoned=2)
+        after = [self.second(ar, clock, abandoned=2) for _ in range(14)]
+        assert after[3] == 250 + 2 * ADAPT_STEP_MS
+        assert after[-1] == 250

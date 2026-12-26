@@ -74,6 +74,86 @@ func TestRecoveryCoversTheSkewAtOnce(t *testing.T) {
 	}
 }
 
+// recoverySecond judges once a second, as the transport does.
+func recoverySecond(t *testing.T) (*adaptiveRecovery, func(recoveryEvidence)) {
+	t.Helper()
+	r, err := newAdaptiveRecovery(250*time.Millisecond, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	return r, func(e recoveryEvidence) {
+		now = now.Add(time.Second)
+		r.adapt(now, e)
+	}
+}
+
+// (550 + 20) / 0.6 = 950. In steps of 50 ms per 5 seconds, the way back from 950
+// to 250 would take 70 seconds.
+func TestOneSlowReadingIsForgottenAfterFiveSeconds(t *testing.T) {
+	t.Parallel()
+	r, second := recoverySecond(t)
+	slow := recoveryEvidence{skew: 550 * time.Millisecond, haveSkew: true}
+	settled := recoveryEvidence{skew: 40 * time.Millisecond, haveSkew: true}
+	second(slow)
+	second(slow)
+	if r.deadline != 950*time.Millisecond {
+		t.Fatalf("deadline = %v for 550 ms of skew, want 950ms", r.deadline)
+	}
+	for i := 0; i < 4; i++ {
+		second(settled)
+	}
+	if r.deadline != 950*time.Millisecond {
+		t.Fatalf("deadline = %v after four seconds, want it held for five", r.deadline)
+	}
+	second(settled)
+	if r.deadline != 250*time.Millisecond {
+		t.Fatalf("deadline = %v after five seconds without the skew, want 250ms", r.deadline)
+	}
+}
+
+// Readings that swing must not open and close the window: the widest one of
+// the last five seconds holds. (200 + 20) / 0.6 = 367 rounded up.
+func TestASkewThatComesAndGoesIsHeld(t *testing.T) {
+	t.Parallel()
+	r, second := recoverySecond(t)
+	for i := 0; i < 40; i++ {
+		skew := 40 * time.Millisecond
+		if i%4 == 0 {
+			skew = 200 * time.Millisecond
+		}
+		second(recoveryEvidence{skew: skew, haveSkew: true})
+		if r.deadline != 367*time.Millisecond {
+			t.Fatalf("deadline = %v in second %d, want 367ms throughout", r.deadline, i)
+		}
+	}
+}
+
+// What loss earned stays when the skew lapses, and still falls in slow steps.
+func TestLossKeepsItsOwnWideningWhenTheSkewLapses(t *testing.T) {
+	t.Parallel()
+	r, second := recoverySecond(t)
+	second(recoveryEvidence{}) // sets the baseline of the counters
+	second(recoveryEvidence{skew: 200 * time.Millisecond, haveSkew: true})
+	second(recoveryEvidence{skew: 200 * time.Millisecond, haveSkew: true, abandoned: 1})
+	if r.deadline != 417*time.Millisecond {
+		t.Fatalf("deadline = %v, want 367ms of skew and one step of 50ms", r.deadline)
+	}
+	second(recoveryEvidence{abandoned: 2})
+	for i := 0; i < 4; i++ {
+		second(recoveryEvidence{abandoned: 2})
+	}
+	if r.deadline != 350*time.Millisecond {
+		t.Fatalf("deadline = %v, want 250ms and the two steps that loss earned", r.deadline)
+	}
+	for i := 0; i < 10; i++ {
+		second(recoveryEvidence{abandoned: 2})
+	}
+	if r.deadline != 250*time.Millisecond {
+		t.Fatalf("deadline = %v after ten more healthy seconds, want 250ms", r.deadline)
+	}
+}
+
 func TestRecoveryRefusesACeilingAtOrBelowTheBaseline(t *testing.T) {
 	t.Parallel()
 	for _, ceiling := range []time.Duration{250 * time.Millisecond, 100 * time.Millisecond} {
