@@ -167,9 +167,11 @@ fi
 if [ -d "${BUNDLE}" ]; then
   saved_package="${BUNDLE}/zippie"
   saved_config="${BUNDLE}/config"
+  attempt_file="${BUNDLE}/attempts"
 else
   saved_package="${ROOT}/zippie.deploy-rollback"
   saved_config=/etc/zippie/zippie.toml.deploy-rollback
+  attempt_file="${STATE_DIR}/deploy-rollback.attempts"
 fi
 
 # THE NEWEST TWO FAILED COPIES STAY AS EVIDENCE, older ones go: each is about 5 MB on
@@ -225,6 +227,43 @@ fail_restore() {
   exit 1
 }
 
+agent_answers() {
+  status=$(curl -fsS --max-time 2 'http://localhost:8787/api/status') || return 1
+  printf '%s' "${status}" | python3 -c 'import json, sys; sys.exit(0 if int(json.load(sys.stdin)["pid"]) > 0 else 1)'
+}
+
+finish_restore() {
+  disarm || fail_restore "restored agent answers but cron disarm failed"
+  logger -t "${TAG}" "restored agent answers; default route: $(ip route show default | tr '\n' ' ')"
+  prune_failed_copies
+}
+
+MAX_RESTARTS=3
+attempts=0
+if [ -f "${attempt_file}" ]; then
+  read -r attempts < "${attempt_file}" || fail_restore "cannot read restart attempt count"
+  case "${attempts}" in 1|2|3) ;; *) fail_restore "invalid restart attempt count" ;; esac
+fi
+
+restart_cap_reached() {
+  if [ ! -f "${attempt_file}.capped" ]; then
+    logger -t "${TAG}" "restart budget exhausted (${MAX_RESTARTS}); leaving the agent running and checking for an answer only"
+    : > "${attempt_file}.capped"
+  fi
+  retry_soon || logger -t "${TAG}" "could not schedule the follow-up status check"
+}
+
+# An earlier attempt may have started the agent just before the status deadline.
+# Keep checking after the cap, but never stop a recovered agent or restart it again.
+if [ "${attempts}" -gt 0 ] && agent_answers; then
+  finish_restore
+  exit 0
+fi
+if [ "${attempts}" -ge "${MAX_RESTARTS}" ]; then
+  restart_cap_reached
+  exit 1
+fi
+
 # Stage only the small config, and only if it differs. If the disk is full,
 # fail before moving a package. Keep the saved config for a start retry.
 staged_config="${CONFIG}.restore"
@@ -259,21 +298,28 @@ fi
 
 # The source package is consumed on activation. A retry after this point starts
 # the already restored tree rather than setting it aside a second time.
-timeout 45 /etc/init.d/zippie stop 2>/dev/null || fail_restore "cannot stop the agent"
-if pgrep -f 'python3 -m zippie up' >/dev/null 2>&1; then
-  fail_restore "the previous agent is still running"
+attempts=$((attempts + 1))
+if ! (printf '%s\n' "${attempts}" > "${attempt_file}.new") ||
+    ! mv -f "${attempt_file}.new" "${attempt_file}"; then
+  fail_restore "cannot record restart attempt"
 fi
+if ! timeout -k 5 45 /etc/init.d/zippie stop 2>/dev/null ||
+    pgrep -f 'python3 -m zippie up' >/dev/null 2>&1; then
+  logger -t "${TAG}" "stop did not finish cleanly; removing leftover agent processes before start"
+  for pid in $(pgrep -f 'python3 -m zippie up'); do
+    kill -9 "${pid}" 2>/dev/null || true
+  done
+fi
+
 sleep 2
-timeout 15 /etc/init.d/zippie start || fail_restore "cannot start the restored agent"
-for attempt in 1 2 3 4 5; do
-  if status=$(curl -fsS --max-time 2 'http://localhost:8787/api/status') &&
-    printf '%s' "${status}" | python3 -c 'import json, sys; sys.exit(0 if int(json.load(sys.stdin)["pid"]) > 0 else 1)'
-  then
-    disarm || fail_restore "restored agent answers but cron disarm failed"
-    logger -t "${TAG}" "restored agent answers; default route: $(ip route show default | tr '\n' ' ')"
-    prune_failed_copies
-    exit 0
-  fi
-  sleep 2
-done
+timeout -k 5 15 /etc/init.d/zippie start || logger -t "${TAG}" "start did not finish cleanly; waiting for the restored agent anyway"
+sleep 90
+if agent_answers; then
+  finish_restore
+  exit 0
+fi
+if [ "${attempts}" -ge "${MAX_RESTARTS}" ]; then
+  restart_cap_reached
+  exit 1
+fi
 fail_restore "restored agent did not answer"

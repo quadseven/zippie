@@ -47,7 +47,7 @@ class Router:
         stubs.mkdir()
         self._program(stubs / "logger", f'echo "log $*" >> {self.calls}')
         self._program(stubs / "ip", "exit 0")
-        self._program(stubs / "sleep", "exit 0")
+        self._program(stubs / "sleep", f'echo "sleep $1" >> {self.calls}')
         self._program(stubs / "curl", "printf '{\"pid\":1234}'")
         self._program(stubs / "pgrep", "exit 1")
         self._program(
@@ -160,6 +160,58 @@ def test_failed_start_keeps_the_rollback_armed_until_the_agent_answers(router):
     router.fire()
 
     assert router.crontab.read_text() == "5 4 * * * /etc/other\n"
+
+
+def test_retry_disarms_without_restarting_an_agent_that_now_answers(router):
+    # #831: a slow startup may answer by the next retry without another stop.
+    Router._program(router.stubs / "curl", "exit 1")
+    router.fire()
+    assert "sleep 90" in router.calls.read_text()
+    assert "deploy-rollback.sh retry" in router.crontab.read_text()
+
+    Router._program(router.stubs / "curl", "printf '{\"pid\":1234}'")
+    calls = router.fire("retry")
+
+    assert calls.splitlines().count("agent stop") == 1
+    assert calls.splitlines().count("agent start") == 1
+    assert "deploy-rollback.sh" not in router.crontab.read_text()
+
+
+def test_retry_stops_restarting_after_three_unanswered_starts(router):
+    # #831: leave the agent running after three attempts. A later response can
+    # still clear the retry, but absence of one must not cause another restart.
+    Router._program(router.stubs / "curl", "exit 1")
+    router.fire()
+    for _ in range(4):
+        router.fire("retry")
+
+    calls = router.calls.read_text().splitlines()
+    assert calls.count("agent stop") == 3
+    assert calls.count("agent start") == 3
+    assert calls.count("sleep 90") == 3
+    assert sum("leaving the agent running" in line for line in calls) == 1
+
+    Router._program(router.stubs / "curl", "printf '{\"pid\":1234}'")
+    assert router.fire("retry").splitlines().count("agent stop") == 3
+    assert "deploy-rollback.sh" not in router.crontab.read_text()
+
+
+def test_failed_stop_kills_the_leftover_process_and_starts_anyway(router):
+    # #831: the interrupted stop leaves a process, but may not suppress start.
+    leftover = subprocess.Popen(["sleep", "30"])
+    try:
+        init = router.etc / "init.d" / "zippie"
+        Router._program(init, f'echo "agent $1" >> {router.calls}\n[ "$1" != stop ]')
+        Router._program(router.stubs / "pgrep", f"echo {leftover.pid}")
+
+        calls = router.fire()
+
+        assert "agent start" in calls
+        assert leftover.wait(timeout=2) < 0
+        assert "deploy-rollback.sh" not in router.crontab.read_text()
+    finally:
+        leftover.kill()
+        leftover.wait(timeout=2)
 
 
 def test_bad_replacement_snapshot_keeps_the_previous_verified_pair(router):
