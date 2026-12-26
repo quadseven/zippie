@@ -103,6 +103,18 @@ class BootReceiver : BroadcastReceiver() {
             pi.cancel()
         }
 
+        /**
+         * Arm the 15-minute check of a relay that has just started.
+         *
+         * The relay calls this itself, so every way of starting it is covered.
+         * Only the receiver's own pass used to arm it, and the owner's switch
+         * cancels it: off and on again left a relay that nothing would restart.
+         * One alarm at most, because a new one replaces the pending one.
+         */
+        fun superviseRunningRelay(context: Context) {
+            BootReceiver().scheduleRetry(context, "relay start", SUPERVISION_ATTEMPT)
+        }
+
         // Named, because [decide] now branches on which pass it is - and a
         // typo'd string literal there would silently stop refreshing the boot
         // mirror while still logging the right-looking source.

@@ -312,6 +312,7 @@ class RelayService : Service() {
         carrier = CarrierInfo.read(this)
 
         running = true
+        BootReceiver.superviseRunningRelay(this)
         stayAwakeToRecover()
         // REGISTERED AT RUNTIME, not in the manifest.
         // ACTION_APPLICATION_RESTRICTIONS_CHANGED is delivered only to
