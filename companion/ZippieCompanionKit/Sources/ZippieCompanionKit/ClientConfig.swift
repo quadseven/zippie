@@ -226,6 +226,13 @@ public struct ClientConfig: Sendable, Equatable {
     /// Worth naming: it is the setting that costs the user their tailnet.
     public var isFullTunnel: Bool { routes.contains(where: \.isDefaultRoute) }
 
+    /// Whether the routes are taken down while home is silent.
+    ///
+    /// Only a full tunnel gains by it: the phone gets its own internet back. A
+    /// private address has no other way to go, and without its route no packet
+    /// enters the tunnel, which is all an older home would ever answer.
+    public var releasesRoutesWhenHomeIsSilent: Bool { isFullTunnel }
+
     /// The same configuration with every leg pinned to the interface that
     /// plays its ROLE right now.
     ///

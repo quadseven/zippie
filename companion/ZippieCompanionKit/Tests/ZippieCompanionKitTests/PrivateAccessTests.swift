@@ -88,6 +88,12 @@ final class PrivateAccessTests: XCTestCase {
         XCTAssertEqual(Set(config.routes.map(\.mask)), ["255.255.255.255"])
         XCTAssertEqual(config.keyHex, String(repeating: "ab", count: 32))
         XCTAssertTrue(config.dnsServers.isEmpty, "the phone's own resolver stays in place")
+        // An older home answers no keepalive. Without its routes the tunnel would
+        // never see the packet that home does answer.
+        XCTAssertFalse(config.releasesRoutesWhenHomeIsSilent)
+        XCTAssertTrue(ClientConfig(clientID: 7, keyHex: config.keyHex, homeHost: "home.example",
+                                   homePort: 1, tunnelAddress: "198.51.100.2", links: config.links,
+                                   routes: [.everything]).releasesRoutesWhenHomeIsSilent)
         // The system refuses a name here.
         XCTAssertEqual(config.tunnelRemoteAddress, "192.0.2.1")
     }

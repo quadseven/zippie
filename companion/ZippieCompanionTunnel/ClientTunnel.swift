@@ -59,8 +59,8 @@ final class ClientTunnel {
     private var applyingRoutes = false
     private var reportedFirstAnswer = false
     var applyRouteState: ((ClientRouteRecovery.State, @escaping (Error?) -> Void) -> Void)?
-    /// Told when home has answered for the first time, and whenever the routes
-    /// have moved since.
+    /// Told when home has answered for the first time, and whenever it falls
+    /// silent or answers again since.
     var routeStateChanged: ((ClientRouteRecovery.State) -> Void)?
 
     // MARK: - path observation (#64) and rebuild (#65)
@@ -246,6 +246,12 @@ final class ClientTunnel {
             routeStateChanged?(.capturing)
         }
         guard desired != appliedRouteState, !applyingRoutes else { return }
+        guard config.releasesRoutesWhenHomeIsSilent else {
+            // The routes stay. Only what the screen says changes.
+            appliedRouteState = desired
+            routeStateChanged?(desired)
+            return
+        }
         guard let applyRouteState else {
             Self.log.error("client route change has no settings handler")
             return

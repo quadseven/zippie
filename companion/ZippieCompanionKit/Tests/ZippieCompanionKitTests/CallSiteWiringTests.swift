@@ -329,6 +329,10 @@ final class CallSiteWiringTests: XCTestCase {
         let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
         assertCalls(ext, "PhoneKey.load().frameKey(for: access)", "the tunnel does not agree the key itself")
         assertCalls(ext, "startPrivateAccess(access, done: completionHandler)", "private pages never run alone")
+        let client = codeOnly(try source("ZippieCompanionTunnel/ClientTunnel.swift"), commentPrefix: "//")
+        let kept = try XCTUnwrap(client.range(of: "guard config.releasesRoutesWhenHomeIsSilent else {"))
+        let released = try XCTUnwrap(client.range(of: "applyRouteState(desired)"))
+        XCTAssertLessThan(kept.lowerBound, released.lowerBound, "a silent home takes the private routes down")
         // The relay is up and has said so before anything can go wrong here.
         let relayUp = try XCTUnwrap(ext.range(of: "Self.log.log(\"relay started\")"))
         let added = try XCTUnwrap(ext.range(of: "self.addPrivateAccess(access)"))
