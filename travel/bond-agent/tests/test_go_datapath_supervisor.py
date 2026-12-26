@@ -172,10 +172,10 @@ def test_an_engine_that_cannot_run_leaves_python_carrying(start, far, tmp_path, 
 )
 def test_an_engine_whose_answers_make_no_sense_is_a_failed_one(
     start,
-    far,
+    far,  # noqa: F811
     tmp_path,
     answer,
-    caplog,  # noqa: F811
+    caplog,
 ):
     """Not a crash of the thread that watches it, which would end the bond."""
     line = json.dumps(answer).encode() + b"\n"
