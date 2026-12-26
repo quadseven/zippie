@@ -186,8 +186,8 @@ Measurements: [docs/state-of-play.md](docs/state-of-play.md). Conventions:
 
 This section describes the maintainer's automated reference deployment to a
 live router and private OKE cluster; self-hosted users deploy manually using
-the [Quick start](#quick-start) installers or scripts. A merge deploys to two
-things and releases the two apps. There is no staging device.
+the [Quick start](#quick-start) installers or scripts. Merges can deploy to
+two live targets. The apps check for changes daily. There is no staging device.
 
 | Change | After a merge |
 |---|---|
@@ -197,8 +197,12 @@ things and releases the two apps. There is no staging device.
 | App sources in `companion-android/`, the Go core in `travel/datapath-go/` | `app.companion-android.release.yml` publishes a signed APK as a GitHub release |
 | App sources in `companion/`, the Go core in `travel/datapath-go/` | `app.companion-ios.testflight.yml` releases a build to the internal testers |
 
-The exact paths are the `paths` lists in those two workflows; docs and tests are
-not in them. Both can also be started by hand from `main`. No workflow uploads to
+The daily checks run at 09:07 UTC for iOS and 09:17 UTC for Android. Each
+compares `main` with its last successful delivery using the signing job's
+`sparse-checkout` list up to `/.gitignore`. A successful publish or distribution job marks the delivered revision.
+Unchanged inputs skip the build. Missing history requests a build. A failed
+release leaves its changes for the next check.
+Both can also be started by hand from `main`. No workflow uploads to
 Google Play, so a Play release is a manual console upload.
 
 ## Contributing

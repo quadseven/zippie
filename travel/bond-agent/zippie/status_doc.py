@@ -133,6 +133,7 @@ class StatusSnapshot:
     build: dict[str, Any]
     mode: str
     datapath: str
+    datapath_engine: str | None
     transport_stats: dict[str, Any] | None
     economy: EconomyFacts | None
     metered_while_free: tuple[str, ...]
@@ -351,6 +352,10 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "build": snap.build,
         "mode": snap.mode,
         "datapath": snap.datapath,
+        # WHICH ENGINE MOVES THE PACKETS NOW, "python" or "go", and None in route
+        # mode. Not policy.datapath_impl: a Go engine that keeps failing hands
+        # the bond to Python, and only this says so.
+        "datapath_engine": snap.datapath_engine,
         # Present only in packet mode; the spray/reorder/retransmit
         # counters the epic (#2112) requires for observability parity.
         # None in route mode so the console can tell the modes apart.

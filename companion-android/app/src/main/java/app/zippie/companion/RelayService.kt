@@ -158,6 +158,8 @@ class RelayService : Service() {
      *  quadseven/zippie#44). */
     @Volatile private var lastRouterInboundAtMs: Long? = null
 
+    private val ispResolver = IspResolver()
+
     /**
      * Telling the router this phone exists. Without it the relay comes up,
      * carries perfectly and is invisible to the bond - which is what the deleted
@@ -361,6 +363,7 @@ class RelayService : Service() {
             // leg is one the router counts. Re-read every pass, and woken by the
             // bind, bind failure and loss callbacks so a change is not left
             // waiting out a renewal interval.
+            ispName = { ispResolver.name() },
             gate = { if (cellularReady) null else CELLULAR_UNBOUND },
         ) { outcome -> onAnnounced(name, outcome) }
     }
@@ -599,6 +602,7 @@ class RelayService : Service() {
     ): Boolean {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                ispResolver.onRoute(CellularDnsRoute(network))
                 controller.onAvailable(network)
             }
 
@@ -682,10 +686,12 @@ class RelayService : Service() {
                 }
 
                 override fun onLost() {
+                    ispResolver.onRoute(null)
                     onCellularLost()
                 }
 
                 override fun onStopped() {
+                    ispResolver.onRoute(null)
                     cellularGate.set(null)
                     homeAddress = null
                     cellularReady = false
@@ -922,6 +928,7 @@ class RelayService : Service() {
                 // Binder IPC.
                 batteryExemptionCache.get()
                 publish()
+                ispResolver.update()
                 sinceSaveMs += RelayReport.HEARTBEAT_MS
                 if (sinceSaveMs >= LEDGER_SAVE_INTERVAL_MS) {
                     saveLedger()

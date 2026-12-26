@@ -249,7 +249,9 @@ carrying:
    TCP/80 traffic for `198.18.0.204/32` to the zippie console port, leaving the
    router's own admin UI on port 80 untouched.
 3. The console answers `GET` and `HEAD` for `/generate_204` and `/gen_204` with
-   `HTTP/1.1 204 No Content`, empty body, and `Cache-Control: no-store`.
+   `HTTP/1.1 204 No Content`, empty body, and `Cache-Control: no-store`. A
+   console that does not listen on the LAN address (`dashboard_host`) cannot, so
+   there the probe opens a listener of its own that serves only those paths.
 
 Expected Android `NetworkMonitor` behavior during bootstrap (not yet observed
 on a handset; confirm it with the `wifi_assoc_diag` capture above):

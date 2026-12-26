@@ -15,7 +15,8 @@ symptom that followed came from the mismatch:
     checks that only ask whether an interface exists
   - renaming needing an ssh session, because the name lived in a file
 
-A LEASE, NOT A REGISTRATION. An announcement is a claim that expires. A phone
+A LEASE, NOT A REGISTRATION. A standby answering local echoes from its original
+neighbor gets bounded grace for a late announcement. A phone
 that goes into a tunnel, runs out of battery, or is simply put in a bag stops
 announcing, and its leg then GOES AWAY rather than becoming another permanent
 address nothing answers. That is the entire difference from the config file.
@@ -29,14 +30,26 @@ its phone did not.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field as data_field
+from pathlib import Path
 
 # A phone announces every few seconds; three missed announcements is a leg that
 # has genuinely gone rather than one that missed a tick behind a bad radio.
 DEFAULT_LEASE_S = 45.0
+# Cover a delayed renewal of more than twelve minutes, even across promotion.
+MAX_STANDBY_AGE_S = 15 * 60
+# Five default passes tolerate short radio sleeps and bound silence to about
+# 20 seconds for one reserve (three seconds between passes plus one per timeout).
+STANDBY_MISS_LIMIT = 5
+STANDBY_TIMEOUT_S = 1
+# Admission, neighbor identity and echoes must agree on the local interface.
+RELAY_BRIDGE = "br-lan"
+
+log = logging.getLogger(__name__)
 
 # Deliberately strict. This name becomes a path name, a metric tag, and a
 # dict key, and it arrives over the network.
@@ -93,6 +106,25 @@ def withdraw_reason(value: object) -> str | None:
     return value if isinstance(value, str) and value in WITHDRAW_REASONS else None
 
 
+def lan_neighbor(host: str) -> str | None:
+    """Pin the complete local bridge entry at announcement. Never learn it from a probe."""
+    try:
+        lines = Path("/proc/net/arp").read_text().splitlines()
+    except OSError as exc:
+        log.debug("cannot check relay neighbor: %s", exc)
+        return None
+    for line in lines:
+        fields = line.split()
+        if (
+            len(fields) == 6
+            and fields[0] == host
+            and fields[5] == RELAY_BRIDGE
+            and fields[2] == "0x2"
+        ):
+            return fields[3]
+    return None
+
+
 @dataclass
 class DynamicLeg:
     name: str
@@ -113,6 +145,16 @@ class DynamicLeg:
     relay_stats: dict | None = None
     managed: bool = False
     announced_at: float = 0.0
+    neighbor: str | None = data_field(default=None, repr=False)
+    lease_until: float = 0.0
+    standby_misses: int = 0
+
+    def same_neighbor(self) -> bool:
+        return self.neighbor is not None and lan_neighbor(self.host) == self.neighbor
+
+    def available(self, now: float) -> bool:
+        # Recheck at admission: the address may change hands between probes.
+        return now < self.expires_at and (now < self.lease_until or self.same_neighbor())
 
     @property
     def relay_endpoint(self) -> str:
@@ -252,6 +294,8 @@ class DynamicLegs:
         isp_name = _normalize_isp_name(isp_name)
         lease = max(5.0, min(float(lease_s), 300.0))
 
+        neighbor = lan_neighbor(host)
+        now = self._clock()
         leg = DynamicLeg(
             name=name,
             label=(label or name)[:64],
@@ -261,13 +305,43 @@ class DynamicLegs:
             tier=(None if tier is None else int(tier)),
             isp_name=isp_name,
             relay_stats=_relay_stats(relay_stats),
-            expires_at=self._clock() + lease,
+            neighbor=neighbor,
+            lease_until=now + lease,
+            expires_at=now + lease,
             managed=managed,
-            announced_at=self._clock(),
+            announced_at=now,
         )
         with self._lock:
             self._legs[name] = leg
         return leg
+
+    def confirm_standby(
+        self, leg: DynamicLeg, replied: bool, interval: float, *, promoted: bool = False
+    ) -> None:
+        """Only a reply earns grace. Misses spend the existing time budget."""
+        with self._lock:
+            now = self._clock()
+            if self._legs.get(leg.name) is not leg or now >= leg.expires_at:
+                return
+            if not leg.same_neighbor():
+                leg.expires_at = leg.lease_until
+                return
+            if promoted:
+                # A silent handoff may shorten grace, never slide it forward.
+                deadline = now + 2 * interval
+                if not replied:
+                    leg.expires_at = min(leg.expires_at, max(leg.lease_until, deadline))
+                    return
+            elif replied:
+                leg.standby_misses = 0
+                deadline = now + STANDBY_MISS_LIMIT * (interval + STANDBY_TIMEOUT_S)
+            else:
+                leg.standby_misses += 1
+                if leg.standby_misses >= STANDBY_MISS_LIMIT:
+                    leg.expires_at = leg.lease_until
+                return
+            limit = leg.announced_at + MAX_STANDBY_AGE_S
+            leg.expires_at = max(leg.lease_until, min(deadline, limit))
 
     def require_rejoin(self, answered: set[str], *, paused: bool) -> list[str]:
         """Expire only a managed leg renewed through a full unanswered lease.
@@ -302,9 +376,9 @@ class DynamicLegs:
     def live(self) -> list[DynamicLeg]:
         """Unexpired legs. Expiry happens HERE rather than on a timer, so there
         is no window where a caller sees a leg the clock has already killed."""
-        now = self._clock()
         with self._lock:
-            gone = [n for n, leg in self._legs.items() if leg.expires_at <= now]
+            now = self._clock()
+            gone = [n for n, leg in self._legs.items() if not leg.available(now)]
             for n in gone:
                 del self._legs[n]
                 self._waiting.pop(n, None)
@@ -314,7 +388,7 @@ class DynamicLegs:
         """Check a lease and its address together without advancing expiry."""
         with self._lock:
             leg = self._legs.get(name)
-            return bool(leg and leg.expires_at > self._clock() and leg.relay_endpoint == endpoint)
+            return bool(leg and leg.relay_endpoint == endpoint and leg.available(self._clock()))
 
     def remaining(self, name: str) -> float | None:
         return self.lease_snapshot(name)[0]
@@ -325,7 +399,8 @@ class DynamicLegs:
             leg = self._legs.get(name)
             if leg is None:
                 return None, None
-            remaining = max(0.0, leg.expires_at - self._clock())
+            now = self._clock()
+            remaining = leg.expires_at - now if leg.available(now) else 0.0
             if remaining and leg.relay_endpoint == endpoint and leg.relay_stats:
                 return remaining, leg.relay_stats.copy()
             return remaining, None

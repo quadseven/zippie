@@ -15,25 +15,35 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 
 	"github.com/quadseven/zippie-datapath/zippie"
 )
 
+// commit is the tree this program was built from, set by the deploy's build
+// (scripts/lib/ship-engine.sh).
+var commit = "unknown"
+
 func main() {
+	version := flag.Bool("version", false, "print the commit this program was built from, and exit")
 	role := flag.String("role", "home", "home or travel")
 	listen := flag.Int("listen-port", 51901, "home: port to bind; this is the REDIRECT TARGET, not the public port")
 	local := flag.Int("local-port", 0, "loopback socket facing the local wg endpoint (default 51831 home, 51830 travel)")
 	wgPort := flag.Int("wg-server-port", 51820, "home: where decoded datagrams are delivered")
 	wanDev := flag.String("wan-device", "", "home: SO_BINDTODEVICE target for the listening link")
 	reorder := flag.Duration("reorder-deadline", 0, "how long to hold a gap (default 250ms)")
-	statsEvery := flag.Duration("stats-interval", 60*time.Second, "how often to log counters")
+	statsEvery := flag.Duration("stats-interval", 60*time.Second, "how often to log counters; 0 never does")
 	control := flag.String("control-socket", "", "travel: unix socket the agent drives links through")
 	// THE ROLLOUT KNOB (infra#2172). Default off, so deploying this binary
 	// changes nothing until somebody deliberately moves a rung, at one end at
@@ -45,7 +55,27 @@ func main() {
 			"(the WireGuard preshared key is the intended source). Required above -auth=off")
 	authPeerID := flag.Uint("auth-peer-id", 1,
 		"the wire-v3 peer id both ends of this bond put on the frame; must match at both ends")
+	maxReorder := flag.Duration("max-reorder-deadline", 0,
+		"travel: how far adaptive recovery may widen -reorder-deadline (default: derived from it)")
+	duplicate := zippie.DefaultClassifierConfig()
+	flag.BoolVar(&duplicate.DuplicateEnabled, "duplicate", duplicate.DuplicateEnabled, "travel: duplicate small packets")
+	flag.IntVar(&duplicate.DuplicateMaxBytes, "duplicate-max-bytes", duplicate.DuplicateMaxBytes,
+		"travel: the largest packet that counts as small")
+	flag.BoolVar(&duplicate.DuplicateAll, "duplicate-all", duplicate.DuplicateAll, "travel: duplicate every packet")
+	fanout := flag.Int("duplicate-fanout", 2, "travel: how many legs a duplicate goes on")
+	duplicateLoss := flag.Float64("adaptive-duplicate-loss-pct", 10,
+		"travel: duplicate on every leg while all of them lose more than this; 0 never does")
+	memoryLimit := flag.Int64("memory-limit-mib", 0, "soft limit on this process's memory; 0 sets none")
+	exitOnStdinClose := flag.Bool("exit-on-stdin-close", false,
+		"stop when standard input closes, which is how the engine notices that its agent has died")
 	flag.Parse()
+	if *version {
+		fmt.Printf("zippie-datapath %s %s/%s\n", commit, runtime.GOOS, runtime.GOARCH)
+		return
+	}
+	if *memoryLimit > 0 {
+		debug.SetMemoryLimit(*memoryLimit << 20)
+	}
 
 	// NO FLAG CARRIES THE KEY ITSELF, only a path to it: a secret on the
 	// command line is visible in /proc/<pid>/cmdline and in ps to every user
@@ -67,20 +97,10 @@ func main() {
 		if *authPeerID == 0 || *authPeerID != uint(uint32(*authPeerID)) {
 			log.Fatalf("-auth-peer-id must be between 1 and 4294967295, not %d", *authPeerID)
 		}
-		secret, err := zippie.LoadBondSecret(*authKeyFile)
-		if err != nil {
+		if ident, err = bondIdentity(*authKeyFile, uint32(*authPeerID)); err != nil {
 			// FATAL, not a fallback to off. Silently dropping to
 			// unauthenticated because a file was unreadable is precisely the
 			// failure this whole change exists to remove.
-			log.Fatalf("auth key: %v", err)
-		}
-		ident, err = zippie.NewBondIdentity(uint32(*authPeerID), secret)
-		// The secret is not held beyond this point; only the derived key is,
-		// inside the identity, and nothing prints either.
-		for i := range secret {
-			secret[i] = 0
-		}
-		if err != nil {
 			log.Fatalf("auth key: %v", err)
 		}
 	}
@@ -112,6 +132,9 @@ func main() {
 			cfg.ReorderDeadline = *reorder
 		}
 		cfg.Identity, cfg.Auth = ident, auth
+		cfg.Classifier = duplicate
+		cfg.AdaptiveRecovery, cfg.MaxReorderDeadline = true, *maxReorder
+		cfg.DuplicateFanout, cfg.DuplicateLossPct = *fanout, *duplicateLoss
 		t, err = zippie.NewTravel(cfg)
 	default:
 		log.Fatalf("role %q is not a role; want home or travel", *role)
@@ -136,19 +159,27 @@ func main() {
 	// One line a minute, unconditionally. This end had no periodic visibility
 	// at all, and the night that cost was reconstructed from WireGuard byte
 	// counters and hand-inserted iptables counting rules.
-	go func() {
-		tk := time.NewTicker(*statsEvery)
-		defer tk.Stop()
-		for range tk.C {
-			b, _ := json.Marshal(t.StatsSnapshot())
-			log.Printf("stats %s", b)
-		}
-	}()
+	if *statsEvery > 0 {
+		go logStats(t, *statsEvery)
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	stdinClosed := make(chan struct{})
+	if *exitOnStdinClose {
+		go func() {
+			// Nothing is ever sent, so any end of the read is the parent's.
+			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+				log.Printf("standard input: %v", err)
+			}
+			close(stdinClosed)
+		}()
+	}
 	go func() {
-		<-sig
+		select {
+		case <-sig:
+		case <-stdinClosed:
+		}
 		log.Print("shutting down")
 		if srv != nil {
 			srv.Close() // unlink the socket, so the next run does not find a stale one
@@ -158,4 +189,49 @@ func main() {
 
 	log.Printf("%s datapath running", *role)
 	t.Run()
+}
+
+func logStats(t *zippie.Transport, every time.Duration) {
+	tk := time.NewTicker(every)
+	defer tk.Stop()
+	for range tk.C {
+		b, err := json.Marshal(t.StatsSnapshot())
+		if err != nil {
+			log.Printf("stats: %v", err)
+			continue
+		}
+		log.Printf("stats %s", b)
+	}
+}
+
+// previousKeySuffix names the retired key, which exists only during a rotation
+// and which this end then still accepts. PREVIOUS_KEY_SUFFIX in auth.py.
+const previousKeySuffix = ".previous"
+
+// bondIdentity reads the key, and the retired one beside it if there is one. No
+// secret is held beyond this call: only derived keys are, inside the identity,
+// and nothing prints either.
+func bondIdentity(keyFile string, peerID uint32) (*zippie.Identity, error) {
+	secret, err := zippie.LoadBondSecret(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(secret)
+	ident, err := zippie.NewBondIdentity(peerID, secret)
+	if err != nil {
+		return nil, err
+	}
+	retired, err := zippie.LoadBondSecret(keyFile + previousKeySuffix)
+	if errors.Is(err, os.ErrNotExist) {
+		return ident, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("retired key: %w", err)
+	}
+	defer clear(retired)
+	key, err := zippie.DeriveBondKey(retired)
+	if err != nil {
+		return nil, fmt.Errorf("retired key: %w", err)
+	}
+	return ident.WithPreviousKey(key), nil
 }

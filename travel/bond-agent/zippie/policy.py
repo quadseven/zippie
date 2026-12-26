@@ -241,6 +241,83 @@ def _clear_and_collect(
     return measured
 
 
+def _diverges_from_itself(path: PathRuntime, latency_ms: float, policy: PolicyConfig) -> bool:
+    """THE SELF-REFERENTIAL HALF OF THE SHED TEST (#82).
+
+    A cross-leg ratio cannot tell "this leg is slow" from "this leg is
+    bufferbloating next to a fast one" - both look like a large tail-to-best-leg
+    ratio. What tells them apart is whether THIS leg's own latency has diverged
+    from THIS leg's own recent typical latency: ordinary radio distance raises
+    rtt_ewma_ms and rtt_tail_ms together, bufferbloat raises rtt_tail_ms while
+    rtt_ewma_ms stays low (#81's measured 159 ms EWMA under a 524 ms tail).
+
+    A spread ratio of 0 OR BELOW DISABLES THIS HALF, falling back to the
+    cross-leg ratio alone - the behaviour before the field existed - never the
+    reverse.
+
+    ABSENCE OF A BASELINE IS NEVER EVIDENCE OF BUFFERBLOAT. A leg with no
+    rtt_ewma_ms yet (just joined, between samples) cannot fail this test -
+    deferring entirely to the cross-leg result - because "we cannot tell" must
+    never shed MORE readily than "we can tell it is fine".
+    """
+    spread_ratio = max(0.0, policy.bufferbloat_spread_ratio)
+    return (
+        spread_ratio <= 0.0
+        or path.rtt_ewma_ms is None
+        or latency_ms > path.rtt_ewma_ms * spread_ratio
+    )
+
+
+def _slow_probe_window(policy: PolicyConfig) -> tuple[int, int]:
+    """(slow answers needed, passes they must fall in), clamped as
+    PolicyConfig.shed_slow_probes describes."""
+    needed = max(1, policy.shed_slow_probes)
+    return needed, max(needed, policy.shed_window_passes)
+
+
+def _note_slow_probes(paths: list[PathRuntime], policy: PolicyConfig) -> None:
+    """Age every leg's window by one pass and record this pass's slow answers.
+
+    An answer is slow when it fails, by itself, the tests the tail has to fail:
+    far over the best leg's tail and well over this leg's own average (#697).
+
+    EACH ANSWER COUNTS ONCE. The transport repeats its last answer until the
+    next one arrives, and an idle bond is probed every 2 s but judged every
+    0.5 s, so counting passes would turn one slow answer into four.
+
+    EVERY LEG, INCLUDING A DOWN ONE. Bufferbloat bad enough to push the average
+    over failover_rtt_ms makes a leg blink DOWN for a pass at a time. Dropping
+    the evidence at each blink would let the worst legs avoid being shed.
+    """
+    needed, window = _slow_probe_window(policy)
+    tails = [p.rtt_tail_ms for p in tier_legs(paths) if p.rtt_tail_ms is not None]
+    bar = (
+        max(min(tails) * max(1.0, policy.bufferbloat_shed_ratio), policy.degraded_rtt_ms)
+        if tails
+        else None
+    )
+    for p in paths:
+        ages = [age + 1 for age in p.slow_probe_ages if age + 1 < window]
+        fresh = p.rtt_probe_id is None or p.rtt_probe_id != p.judged_probe_id
+        p.judged_probe_id = p.rtt_probe_id
+        if fresh and bar is not None and p.rtt_ms is not None and p.rtt_ms > bar:
+            if _diverges_from_itself(p, p.rtt_ms, policy):
+                ages.append(0)
+        # Only the newest `needed` can matter, which also bounds the list.
+        p.slow_probe_ages = ages[-needed:]
+
+
+def _slowness_has_lasted(path: PathRuntime, policy: PolicyConfig) -> bool:
+    """Whether a carrying leg has given enough slow answers to be shed.
+
+    A leg with no average yet has no normal to compare an answer with, so it is
+    left to the cross-leg ratio alone, as in _diverges_from_itself. The agent
+    folds the average and the tail together, so it never has one without the other.
+    """
+    needed, _ = _slow_probe_window(policy)
+    return path.rtt_ewma_ms is None or len(path.slow_probe_ages) >= needed
+
+
 def update_shed_state(paths: list[PathRuntime], policy: PolicyConfig) -> None:
     """THE ONLY WRITER of shed_for_latency. Call once per probe pass.
 
@@ -262,7 +339,15 @@ def update_shed_state(paths: list[PathRuntime], policy: PolicyConfig) -> None:
     path.shed_for_latency is a published metric whose whole job is to say
     "held out for latency, NOT for the tier gate". A stale 1 on a tier-excluded
     leg says exactly the thing it exists to deny.
+
+    A LEG THAT CARRIES NEEDS MORE THAN ITS TAIL TO BE SHED (#697). The tail
+    rises to one slow answer at once, so the tail alone shed quiet legs for
+    single stray answers. _slowness_has_lasted asks for several. A leg already shed
+    is judged on the tail alone, so its way back is the same as it was.
     """
+    # First, and unconditionally: the windows age even on a pass that has
+    # nothing to compare.
+    _note_slow_probes(paths, policy)
     measured = _clear_and_collect(paths, policy)
     if len(measured) < 2:
         # Nothing to be an outlier against; _clear_and_collect already cleared.
@@ -279,18 +364,6 @@ def update_shed_state(paths: list[PathRuntime], policy: PolicyConfig) -> None:
     # couple of probes, which is worse than never shedding it.
     margin = min(1.0, max(0.1, policy.recovery_margin))
 
-    # THE SELF-REFERENTIAL HALF OF THE TEST (#82). A cross-leg ratio cannot
-    # tell "this leg is slow" from "this leg is bufferbloating next to a fast
-    # one" - both look like a large tail-to-best-leg ratio. What tells them
-    # apart is whether THIS leg's own tail has diverged from THIS leg's own
-    # recent typical latency: ordinary radio distance raises rtt_ewma_ms and
-    # rtt_tail_ms together, bufferbloat raises rtt_tail_ms while rtt_ewma_ms
-    # stays low (#81's measured 159 ms EWMA under a 524 ms tail).
-    #
-    # 0 OR BELOW DISABLES THIS HALF, falling back to the cross-leg ratio alone
-    # - the behaviour before this field existed - never the reverse.
-    spread_ratio = max(0.0, policy.bufferbloat_spread_ratio)
-
     for path, tail in measured:
         # BOTH CROSS-LEG TESTS STAY RELATIVE, and that is the fix for a leg
         # getting stuck out. An absolute-only rejoin bar meant a leg that
@@ -300,19 +373,10 @@ def update_shed_state(paths: list[PathRuntime], policy: PolicyConfig) -> None:
         # supposed to prevent.
         bar = best * ratio * (margin if path.shed_for_latency else 1.0)
         cross_leg_says_bad = tail > bar and tail > floor
-
-        # ABSENCE OF A BASELINE IS NEVER EVIDENCE OF BUFFERBLOAT. A leg with
-        # no rtt_ewma_ms yet (just joined, between samples) cannot fail this
-        # test - deferring entirely to the cross-leg result, exactly as this
-        # ran before the field existed - because "we cannot tell" must never
-        # shed MORE readily than "we can tell it is fine".
-        self_says_bad = (
-            spread_ratio <= 0.0
-            or path.rtt_ewma_ms is None
-            or tail > path.rtt_ewma_ms * spread_ratio
+        tail_says_bad = cross_leg_says_bad and _diverges_from_itself(path, tail, policy)
+        path.shed_for_latency = tail_says_bad and (
+            path.shed_for_latency or _slowness_has_lasted(path, policy)
         )
-
-        path.shed_for_latency = cross_leg_says_bad and self_says_bad
 
 
 def shed_bufferbloated(legs: list[PathRuntime], policy: PolicyConfig) -> list[PathRuntime]:
@@ -557,9 +621,34 @@ def effective_weight(
     return new
 
 
-def _sort_key(path: PathRuntime) -> tuple:
+# Out-of-range eviction settings degrade toward evicting SOONER, never toward
+# never: a typo must not switch the guard off. The window is capped (a huge
+# window is "never" in practice) and the loss threshold is held to [1, 100]
+# (0 would count a healthy leg as dead; above 100 nothing could ever reach it).
+EVICT_AFTER_MS_MAX = 900_000
+
+
+def evict_after_ms_for(policy: PolicyConfig) -> int:
+    """The eviction window in ms, clamped to [0, EVICT_AFTER_MS_MAX]."""
+    return max(0, min(int(policy.evict_after_ms), EVICT_AFTER_MS_MAX))
+
+
+def evict_loss_pct_for(policy: PolicyConfig | None) -> float:
+    """The loss reading that counts as dead, clamped to [1, 100]."""
+    if policy is None:
+        return 100.0
+    return max(1.0, min(float(policy.evict_loss_pct), 100.0))
+
+
+def _is_clean(path: PathRuntime, policy: PolicyConfig | None) -> bool:
+    """A leg a new flow may start on: not evicted, not on probation, below the dead-loss line."""
+    return not (path.evicted or path.on_probation or path.loss_pct >= evict_loss_pct_for(policy))
+
+
+def _sort_key(path: PathRuntime, policy: PolicyConfig | None = None) -> tuple:
     """Lower tuple = better choice for prefer/failover primary."""
     return (
+        0 if _is_clean(path, policy) else 1,
         _STATE_RANK.get(path.state, 9),
         1 if path.over_soft_limit else 0,
         cost_rank(path),
@@ -577,16 +666,21 @@ def select_primary(
     current: str | None = None,
     policy: PolicyConfig | None = None,
 ) -> str | None:
-    usable = [p for p in paths if p.effective_weight > 0]
+    # An evicted leg is never a primary or a new-flow choice, whatever its
+    # weight says: the join gate zeroes it, but selection must not depend on
+    # the order the gate and the recompute ran in.
+    usable = [p for p in paths if p.effective_weight > 0 and not p.evicted]
     if not usable:
         return None
 
     if mode in _SINGLE_PATH_MODES:
-        usable.sort(key=_sort_key)
+        usable.sort(key=lambda p: _sort_key(p, policy))
         best = usable[0]
         if current and policy and policy.sticky_primary_ms > 0:
             cur = next((p for p in usable if p.name == current), None)
-            if cur is not None:
+            # Stickiness never holds traffic on a leg that is worse by the
+            # clean/unclean measure than the best choice.
+            if cur is not None and _is_clean(cur, policy) == _is_clean(best, policy):
                 # Sticky: keep current if same health/cost tier and RTT not much worse
                 same_tier = (
                     _STATE_RANK.get(cur.state, 9) == _STATE_RANK.get(best.state, 9)
@@ -602,7 +696,14 @@ def select_primary(
         return best.name
 
     # aggregate / redundant: prefer best effective weight then priority
-    usable.sort(key=lambda p: (-p.effective_weight, p.config.priority, p.rtt_ms or 9999))
+    usable.sort(
+        key=lambda p: (
+            0 if _is_clean(p, policy) else 1,
+            -p.effective_weight,
+            p.config.priority,
+            p.rtt_ms or 9999,
+        )
+    )
     return usable[0].name
 
 

@@ -37,12 +37,13 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 
 from zippie.auth import AuthLevel, build_identity, parse_auth_level
 from zippie.classify import ClassifierConfig
 from zippie.egress import EgressPolicy
-from zippie.transport import LinkEndpoint, Transport
+from zippie.transport import LinkEndpoint, Transport, bytes_waiting
 
 log = logging.getLogger("zippie.home_transport")
 
@@ -196,6 +197,38 @@ class HomeTransport(Transport):
 STATS_INTERVAL_S = 60.0
 
 
+class LoadMeter:
+    """The busiest second since the last report: cores used and bytes waiting.
+
+    A minute's average hides a download of a few seconds, so it keeps the highest.
+    """
+
+    def __init__(self, local, leg, clock=time.monotonic, cpu_clock=time.process_time) -> None:
+        self._local, self._leg = local, leg
+        self._clock, self._cpu_clock = clock, cpu_clock
+        self._at, self._cpu = clock(), cpu_clock()
+        self._cores = 0.0
+        self._local_bytes = self._leg_bytes = 0
+
+    def sample(self) -> None:
+        now, cpu = self._clock(), self._cpu_clock()
+        if now > self._at:
+            self._cores = max(self._cores, (cpu - self._cpu) / (now - self._at))
+        self._at, self._cpu = now, cpu
+        self._local_bytes = max(self._local_bytes, self._local())
+        self._leg_bytes = max(self._leg_bytes, self._leg())
+
+    def take(self) -> dict[str, float]:
+        out = {
+            "busiest_second_cores": round(self._cores, 2),
+            "most_waiting_wireguard_bytes": self._local_bytes,
+            "most_waiting_leg_bytes": self._leg_bytes,
+        }
+        self._cores = 0.0
+        self._local_bytes = self._leg_bytes = 0
+        return out
+
+
 def run(cfg: HomeTransportConfig) -> None:
     """Build and run the home transport until stopped. Blocks.
 
@@ -208,9 +241,19 @@ def run(cfg: HomeTransportConfig) -> None:
     t = build_home_transport(cfg)
     stop = threading.Event()
 
+    meter = LoadMeter(
+        local=lambda: bytes_waiting(t._local),
+        leg=lambda: sum(bytes_waiting(sock) for sock in list(t._socks.values())),
+    )
+
     def _report() -> None:
-        while not stop.wait(STATS_INTERVAL_S):
+        while True:
+            for _ in range(round(STATS_INTERVAL_S)):
+                if stop.wait(1.0):
+                    return
+                meter.sample()
             log.info("stats %s", t.stats_dict())
+            log.info("load %s", meter.take())
 
     threading.Thread(target=_report, name="stats-report", daemon=True).start()
     try:

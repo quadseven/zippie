@@ -1,12 +1,7 @@
-"""The router exposes the provider name an iOS companion announces (#359).
+"""The router exposes ISP names supplied by companion relays (#359, #506).
 
-The iOS companion (`LegAnnouncer.swift`) renews its lease every 15 seconds with
-a JSON body of exactly these keys, plus `isp_name` when its cellular resolver
-has a name for the phone's public IP. These tests post that body over a real
-socket to the real console handler and read the name back from the agent's
-path, which is what the status page and dashboard show. They pin the receiving
-contract from #172 to the sending side, so a rename on either end fails here
-rather than silently leaving every iOS leg unnamed.
+Post the companion lease fields to the console over a loopback socket and
+read the resulting path back through the status API.
 """
 
 from __future__ import annotations
@@ -86,6 +81,30 @@ def _announce(base, token, body):
 def _leg(agent):
     agent.reconcile_dynamic_legs()
     return next((p for p in agent.paths if p.name == "operator-iphone"), None)
+
+
+def test_android_relay_renewal_updates_the_displayed_provider(served):
+    """Match the optional field and lease sent by Android's IspAnnounceTest."""
+    agent, base = served
+    token = agent.console_token()
+    body = {
+        "name": "test-android",
+        "host": PHONE,
+        "port": 51999,
+        "label": "Example phone",
+        "lease_s": 45,
+    }
+
+    def providers():
+        agent.reconcile_dynamic_legs()
+        return {path["name"]: path.get("isp_name") for path in agent.status_dict()["paths"]}
+
+    assert _announce(base, token, body) == 200
+    assert providers()["test-android"] is None
+    assert _announce(base, token, dict(body, isp_name="Example Broadband")) == 200
+    assert providers()["test-android"] == "Example Broadband"
+    assert _announce(base, token, body) == 200
+    assert providers()["test-android"] is None
 
 
 def test_an_announced_ios_relay_exposes_its_isp_name(served):

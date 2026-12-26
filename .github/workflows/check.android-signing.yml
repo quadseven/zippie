@@ -14,10 +14,8 @@ name: Check - android release signing (throwaway key)
 # reference anywhere in this file, deliberately, so a PR from any branch cannot
 # reach release key material by editing a workflow.
 #
-# The real key is used by app.companion-android.release.yml, which releases on a
-# merge to main (operator decision of 2026-12-22). So this job builds from exactly
-# the files that release is built from: a source its `paths` do not name fails here,
-# before the merge.
+# The real key is used by app.companion-android.release.yml, which checks main
+# daily. This job builds from the same inputs as the signing checkout.
 #
 # The APK it uploads IS installable and is the fastest way to get the app onto a
 # Pixel today. What it is not is upgradeable: a later build signed with the real
@@ -29,7 +27,7 @@ on:
   pull_request:
     paths:
       - 'companion-android/**'
-      # The shared Go core and its bind script: a merge there releases the app too.
+      # The shared Go core and its bind script: changes here count in the daily check.
       - 'companion/scripts/setup-gomobile.sh'
       - 'travel/datapath-go/**'
       - '.github/workflows/app.companion-android.release.yml'

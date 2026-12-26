@@ -35,11 +35,13 @@ is being told to stop.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import selectors
 import socket
 import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -125,6 +127,10 @@ RECV_BATCH = 32
 # NACK tracker's own ceiling, because scanning further than it will accept is
 # definitionally wasted work. See Transport._note_gaps.
 MAX_GAP_SCAN = NackTracker.MAX_PENDING
+
+# How long a gap waits while one leg carries (#757). It forgives the small
+# reordering inside one leg. Go: QuickNackDelay.
+QUICK_NACK_DELAY_MS = 2
 
 # HOW LONG A GAP MAY BE HELD WAITING FOR A LEG TO PROVE IT MOVED PAST, as a
 # fraction of the reorder deadline (#108).
@@ -590,6 +596,10 @@ class TransportStats:
     mac_verified: int = 0
     mac_legacy: int = 0
     mac_rejected: int = 0
+    # Packets lost inside this machine, which every counter above reads as loss
+    # on the link (#750). `send_buffer_full` is also in `send_errors`.
+    send_buffer_full: int = 0
+    local_send_errors: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -610,7 +620,79 @@ class TransportStats:
             # epoch gate runs at EVERY rung, so this one is never not the
             # answer to "is something spraying this port".
             "unauthenticated": self.unauthenticated,
+            "send_buffer_full": self.send_buffer_full,
+            "local_send_errors": self.local_send_errors,
         }
+
+
+# How much each of the bond's sockets may hold (#750). The kernel's own default,
+# 212992 bytes, is about 90 full frames, which a satellite link fills in 20 ms.
+# DECISIONS.md D41 says how these were chosen. The Go engine has the same two
+# numbers in travel/datapath-go/zippie/sockbuf.go.
+RECEIVE_BUFFER_BYTES = 2 << 20
+SEND_BUFFER_BYTES = 512 << 10
+
+# Linux only, from asm-generic/socket.h; the socket module does not name them.
+_SO_SNDBUFFORCE = 32
+_SO_RCVBUFFORCE = 33
+
+
+def size_socket_buffers(sock: socket.socket, name: str) -> None:
+    """Ask for the buffers above, and log what the kernel really gave.
+
+    The forced option passes the kernel's limit and needs CAP_NET_ADMIN, which
+    the agent and the home end have. Without it the plain option gives as much
+    as the limit allows.
+    """
+    got = []
+    short = False
+    for forced, plain, asked in (
+        (_SO_RCVBUFFORCE, socket.SO_RCVBUF, RECEIVE_BUFFER_BYTES),
+        (_SO_SNDBUFFORCE, socket.SO_SNDBUF, SEND_BUFFER_BYTES),
+    ):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, forced, asked)
+        except PermissionError:
+            sock.setsockopt(socket.SOL_SOCKET, plain, asked)
+        size = sock.getsockopt(socket.SOL_SOCKET, plain)
+        got.append(size)
+        # The kernel doubles what it is given, to pay for its own bookkeeping.
+        short = short or size < 2 * asked
+    log.log(
+        logging.WARNING if short else logging.INFO,
+        "socket buffers on %s: receive %d, send %d bytes%s",
+        name,
+        *got,
+        ", smaller than asked: raise net.core.rmem_max and wmem_max" if short else "",
+    )
+
+
+# Linux only, from asm-generic/socket.h and linux/sock_diag.h: nine counters of
+# four bytes, of which the last is the datagrams dropped for a full buffer.
+_SO_MEMINFO = 55
+_MEMINFO = struct.Struct("9I")
+
+
+def receive_drops(sock: socket.socket) -> int:
+    """How many datagrams the kernel dropped because this socket was full."""
+    return _meminfo(sock)[-1]
+
+
+def bytes_waiting(sock: socket.socket) -> int:
+    """What the unread datagrams take in the kernel, its bookkeeping included."""
+    return _meminfo(sock)[0]
+
+
+def _meminfo(sock: socket.socket) -> tuple[int, ...]:
+    if sys.platform != "linux" or not isinstance(sock, socket.socket):
+        return (0,) * 9  # Only Linux keeps the counts, and a test's stand-in has none.
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_MEMINFO, _MEMINFO.size)
+    except OSError as exc:
+        if exc.errno != errno.EBADF:
+            raise
+        return (0,) * 9  # The packet thread closed it while the agent was asking.
+    return _MEMINFO.unpack(raw)
 
 
 def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
@@ -627,6 +709,8 @@ def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
         if not hasattr(socket, "SO_BINDTODEVICE"):
             raise TransportError("SO_BINDTODEVICE unavailable; cannot pin a link")
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b"\0")
+    if sys.platform == "linux":
+        size_socket_buffers(sock, device or "any interface")
     if bind:
         sock.bind(bind)
     return sock
@@ -741,6 +825,7 @@ class Transport:
             # being asked a question it cannot answer, which is the whole shape
             # of #108.
             max_delay_ms=max(nack_delay_ms, int(reorder_deadline_ms * NACK_MAX_DELAY_FRACTION)),
+            quick_delay_ms=QUICK_NACK_DELAY_MS,
             _clock=_clock,
         )
         # THE MARGIN retransmit hold_ms KEEPS ABOVE THE REORDER DEADLINE,
@@ -772,6 +857,9 @@ class Transport:
 
         self._links: dict[int, LinkEndpoint] = {}
         self._socks: dict[int, socket.socket] = {}
+        # Receive drops of leg sockets that are closed. A leg that flaps gets a
+        # new socket, whose own count starts at zero.
+        self._closed_leg_drops = 0
         # One token bucket per capped link. Absent means uncapped, which is
         # most links - so the send path pays one dict lookup and no arithmetic.
         self._buckets: dict[int, _TokenBucket] = {}
@@ -898,6 +986,7 @@ class Transport:
                 self._sel.unregister(sock)
             except (KeyError, ValueError):
                 pass
+            self._closed_leg_drops += receive_drops(sock)
             sock.close()
         self._links.pop(path_id, None)
         # Dropped with the link. A surviving bucket would silently re-apply an
@@ -1208,6 +1297,8 @@ class Transport:
             # the scheduler stops choosing it, and carry on -- one dead link is
             # the situation this whole system exists to survive.
             self.stats.send_errors += 1
+            if exc.errno in (errno.EAGAIN, errno.ENOBUFS):
+                self.stats.send_buffer_full += 1
             self.set_link_health(path_id, False)
             log.debug("send failed on %s: %s", link.name, exc)
             return False
@@ -1836,6 +1927,7 @@ class Transport:
                     self.stats.client_payload_rx_bytes += client_bytes
                     self._last_client_payload_at = self._clock()
             except OSError as exc:
+                self.stats.local_send_errors += 1
                 log.debug("local delivery failed: %s", exc)
 
     def client_idle_for_s(self) -> float:
@@ -2028,7 +2120,12 @@ class Transport:
             self.stats.client_payload_tx_bytes + self.stats.client_payload_rx_bytes
         )
         out: dict[str, object] = {
-            "transport": self.stats.as_dict(),
+            "transport": {
+                **self.stats.as_dict(),
+                "leg_receive_drops": self._closed_leg_drops
+                + sum(receive_drops(sock) for sock in list(self._socks.values())),
+                "local_receive_drops": receive_drops(self._local),
+            },
             "reassembly": self.reassembler.stats.as_dict(),
             "retransmit": self.retransmit.stats.as_dict(),
             "nacks": self.nacks.stats.as_dict(),

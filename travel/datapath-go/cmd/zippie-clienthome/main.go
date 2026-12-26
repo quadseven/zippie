@@ -82,6 +82,7 @@ func main() {
 		log.Fatalf("listen: %v", err)
 	}
 	defer sock.Close()
+	zippie.SizeSocketBuffers(sock, "the client port")
 
 	// OWNER TRACKING. A raw IP packet coming back off the TUN says nothing
 	// about which phone it belongs to, so the reply path needs the association

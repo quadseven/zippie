@@ -44,7 +44,10 @@ func TestTransportStatsSnapshot(t *testing.T) {
 	want := map[string]uint64{
 		"sent": 0, "received": 0, "send_errors": 0, "malformed": 0,
 		"nacks_received": 0, "no_path": 0,
+		"client_payload_tx_bytes": 0, "client_payload_rx_bytes": 0,
 		"rate_limited": 7, "unauthenticated": 11,
+		"leg_receive_drops": 0, "local_receive_drops": 0,
+		"send_buffer_full": 0, "local_send_errors": 0,
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("transport stats = %v, want %v", got, want)

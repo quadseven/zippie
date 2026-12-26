@@ -151,6 +151,7 @@ def _steady(a: BondAgent):
     leg.effective_weight = 100
     leg.has_ever_answered = True
     leg.rtt_ms = 30.0
+    leg.loss_pct = 0.0
     return leg
 
 
@@ -178,6 +179,9 @@ def _lossy_pass(leg, i: int, *, miss_every: int) -> None:
     gate. That IS the failure mode: the loop hands the gate DOWN on the passes
     the probe was lost, and DEGRADED-but-alive on the rest.
     """
+    # A measured partial loss, never the unmeasured default of 100: total loss
+    # for a whole window is the dead-leg case, pinned in test_dead_leg_eviction.
+    leg.loss_pct = 100.0 / miss_every
     if i % miss_every == 0:
         leg.state = PathState.DOWN
         leg.effective_weight = 0

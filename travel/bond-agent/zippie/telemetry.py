@@ -253,6 +253,11 @@ _TRANSPORT_COUNTERS = {
         "nacks_received",
         "no_path",
         "rate_limited",
+        # Lost in the bond's own sockets, not on a link (#750).
+        "leg_receive_drops",
+        "local_receive_drops",
+        "send_buffer_full",
+        "local_send_errors",
     ),
     "reassembly": (
         "delivered",
@@ -281,6 +286,7 @@ _TRANSPORT_COUNTERS = {
     # in a step rather than drifting" episode on the travel router the first time.
     "nacks": (
         "nacks_sent",
+        "repeated",
         "abandoned",
         "dropped",
         "reordered",
@@ -435,6 +441,11 @@ def _path_samples(
     # failing its streak and keeps being let back in on the bound, which is the
     # bond quietly running on a floor share.
     out.append(("path.on_probation", 1 if p.get("on_probation") else 0, tags))
+    # 1 while a leg is EVICTED: it answered once, then read total loss for the
+    # eviction window, and only the proving ladder can bring it back. Distinct
+    # from on_probation (a leg that is still being judged and carries a share).
+    # The transitions are the leg_evicted and leg_readmitted counts.
+    out.append(("path.evicted", 1 if p.get("evicted") else 0, tags))
     out.append(("path.tx_bytes", p.get("tx_bytes", 0), tags))
     out.append(("path.rx_bytes", p.get("rx_bytes", 0), tags))
     # Rates, not just totals: the counters are per-wg-interface and RESET on

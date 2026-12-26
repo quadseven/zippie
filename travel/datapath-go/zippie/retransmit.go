@@ -25,11 +25,25 @@ import (
 // slow has not, so its frames are waited out for as long as they actually
 // take; a leg that dropped the packet has, with its very next frame, so
 // genuine loss is still asked for at the same nackDelay it always was.
+//
+// WITH ONE LEG CARRYING there is no slower leg, so a gap is a loss: it is asked
+// for after quickDelay, and asked for again when no answer comes (#757).
 type NackTracker struct {
 	delay    time.Duration
 	maxDelay time.Duration
 	pending  map[uint64]time.Time
-	asked    map[uint64]struct{}
+	asked    map[uint64]askRecord
+	// quickDelay replaces delay while one leg carries. Zero keeps the ordinary
+	// wait and asks for each sequence once.
+	quickDelay time.Duration
+	// answerTime and answerVar are the smoothed time from a request to its
+	// answer and how far it strays, kept the way RFC 6298 keeps a round trip.
+	answerTime time.Duration
+	answerVar  time.Duration
+	// streamSince is when the first leg of this stream was heard.
+	streamSince time.Time
+	// retryQueue holds the open requests in the order they were sent.
+	retryQueue []gapEntry
 	// Sequence min-heap for O(1) non-expiring and O((k + stale) log N)
 	// expiring ForgetBefore without scanning pending. Lazy-deleted: Resolve
 	// leaves stale entries in place, and empty/reset/reanchor clear the slice.
@@ -62,6 +76,9 @@ type NackTracker struct {
 	legWatch map[uint8]legMark
 
 	NacksSent uint64
+	// Repeated counts the requests sent again because no answer came. NacksSent
+	// counts each sequence once.
+	Repeated  uint64
 	Abandoned uint64
 	// Reordered counts gaps that closed on their own before any NACK went
 	// out: reordering absorbed rather than paid for. Under skew this is one
@@ -72,6 +89,10 @@ type NackTracker struct {
 	// Climbing means the spread between legs has outgrown what the reorder
 	// deadline leaves room to wait out.
 	Capped uint64
+	// Recovery* time the gaps that were asked for and then filled.
+	RecoveryCount   uint64
+	RecoveryTotalMs uint64
+	RecoveryMaxMs   uint64
 
 	now func() time.Time
 }
@@ -82,6 +103,28 @@ type legMark struct {
 	seq   uint64
 	since time.Time
 }
+
+// askRecord is what is known about a sequence that was asked for.
+type askRecord struct {
+	first, last time.Time
+	times       int
+}
+
+const (
+	// QuickNackDelay forgives the small reordering inside one leg.
+	QuickNackDelay = 2 * time.Millisecond
+	// legQuiet is how long a leg must have carried nothing before the bond
+	// counts as having one leg. A leg with little traffic must not look gone. A
+	// new stream waits as long, because a slower leg may not have been heard yet.
+	legQuiet = time.Second
+	// maxAsks is one more than the sender answers, for a request that was lost.
+	maxAsks = MaxResendsPerSeq + 1
+	// The wait before a repeat: firstRetry until an answer was timed, then the
+	// answer time and a margin, kept between the other two.
+	firstRetry = 100 * time.Millisecond
+	minRetry   = 20 * time.Millisecond
+	maxRetry   = 250 * time.Millisecond
+)
 
 type gapEntry struct {
 	seq   uint64
@@ -100,17 +143,17 @@ func NewNackTracker(delay, maxDelay time.Duration) *NackTracker {
 		maxDelay = delay
 	}
 	return &NackTracker{
-		delay:    delay,
-		maxDelay: maxDelay,
+		delay:         delay,
+		maxDelay:      maxDelay,
 		pending:       make(map[uint64]time.Time, 256),
-		asked:         make(map[uint64]struct{}, 256),
+		asked:         make(map[uint64]askRecord, 256),
 		seqHeap:       make([]uint64, 0, 256),
 		delayQueue:    make([]gapEntry, 0, 256),
 		gatedHeap:     make([]uint64, 0, 256),
 		maxDelayQueue: make([]gapEntry, 0, 256),
 		legSeq:        make(map[uint8]uint64, 4),
-		legWatch: make(map[uint8]legMark, 4),
-		now:      time.Now,
+		legWatch:      make(map[uint8]legMark, 4),
+		now:           time.Now,
 	}
 }
 
@@ -132,6 +175,100 @@ func (n *NackTracker) clearIndexes() {
 	n.gatedHeap = n.gatedHeap[:0]
 	n.maxDelayQueue = n.maxDelayQueue[:0]
 	n.maxDelayHead = 0
+	n.retryQueue = n.retryQueue[:0]
+}
+
+// quick reports whether the quick request applies: it is switched on, and
+// exactly one leg carries.
+func (n *NackTracker) quick(now time.Time) bool {
+	if n.quickDelay <= 0 || now.Sub(n.streamSince) <= legQuiet {
+		return false
+	}
+	carrying := 0
+	for pathID, seq := range n.legSeq {
+		mark, seen := n.legWatch[pathID]
+		if !seen || mark.seq != seq || now.Sub(mark.since) <= legQuiet {
+			carrying++
+		}
+	}
+	return carrying == 1
+}
+
+// floor is how long a gap waits before anything is asked for.
+func (n *NackTracker) floor(quick bool) time.Duration {
+	if quick {
+		return min(n.quickDelay, n.delay)
+	}
+	return n.delay
+}
+
+// noteAnswer times the answer to a request. Which of several requests was
+// answered is not known, so then only the mean moves, by the time since the
+// first: were it ignored, a link that slowed down would never be learned.
+func (n *NackTracker) noteAnswer(a askRecord, now time.Time) {
+	took := now.Sub(a.first)
+	if n.answerTime == 0 {
+		n.answerTime, n.answerVar = took, took/2
+		return
+	}
+	off := took - n.answerTime
+	n.answerTime += off / 8
+	if a.times == 1 {
+		n.answerVar += (max(off, -off) - n.answerVar) / 4
+	}
+}
+
+func (n *NackTracker) retryAfter() time.Duration {
+	if n.answerTime == 0 {
+		return firstRetry
+	}
+	return min(maxRetry, max(minRetry, n.answerTime+max(4*n.answerVar, 10*time.Millisecond)))
+}
+
+// ask marks seq as asked for now.
+func (n *NackTracker) ask(seq uint64, now time.Time, out []uint64) []uint64 {
+	a, again := n.asked[seq]
+	if again {
+		n.Repeated++
+	} else {
+		n.NacksSent++
+		a.first = now
+	}
+	a.last = now
+	a.times++
+	n.asked[seq] = a
+	if n.quickDelay > 0 && a.times < maxAsks {
+		n.retryQueue = append(n.retryQueue, gapEntry{seq: seq, since: now})
+	}
+	return append(out, seq)
+}
+
+// pruneRetries drops requests that were answered or given up, and returns the
+// oldest one still open.
+func (n *NackTracker) pruneRetries() (gapEntry, bool) {
+	for i, e := range n.retryQueue {
+		if a, open := n.asked[e.seq]; open && a.last.Equal(e.since) {
+			n.retryQueue = n.retryQueue[i:]
+			return e, true
+		}
+	}
+	n.retryQueue = n.retryQueue[:0]
+	return gapEntry{}, false
+}
+
+// drainRetries repeats the requests whose answer is overdue. With more than one
+// leg carrying it lets them go: the answer may be on a slower leg.
+func (n *NackTracker) drainRetries(now time.Time, quick bool, out []uint64) []uint64 {
+	for {
+		e, open := n.pruneRetries()
+		if !open || now.Sub(e.since) < n.retryAfter() {
+			return out
+		}
+		n.retryQueue = n.retryQueue[1:]
+		if quick {
+			out = n.ask(e.seq, now, out)
+		}
+	}
 }
 
 func (n *NackTracker) isUnaskedPending(seq uint64) bool {
@@ -202,8 +339,15 @@ func heapifyUint64(h []uint64) {
 // behind it and restart the storm this gate exists to stop. pathID is
 // ignored when provesLeg is false.
 func (n *NackTracker) Resolve(seq uint64, pathID uint8, provesLeg bool) {
-	if _, pending := n.pending[seq]; pending {
-		if _, asked := n.asked[seq]; !asked {
+	if since, pending := n.pending[seq]; pending {
+		if a, asked := n.asked[seq]; asked {
+			now := n.now()
+			n.noteAnswer(a, now)
+			took := uint64(max(0, now.Sub(since).Round(time.Millisecond).Milliseconds()))
+			n.RecoveryCount++
+			n.RecoveryTotalMs += took
+			n.RecoveryMaxMs = max(n.RecoveryMaxMs, took)
+		} else {
 			// Missing, never asked for, and here it is: reordering absorbed
 			// rather than paid for.
 			n.Reordered++
@@ -223,6 +367,9 @@ func (n *NackTracker) Resolve(seq uint64, pathID uint8, provesLeg bool) {
 		// mark that refused to move for an asked sequence would never be set
 		// at all, and the leg would sit permanently outside the gate: the one
 		// case this exists for would be the one case it never reached.
+		if len(n.legSeq) == 0 {
+			n.streamSince = n.now()
+		}
 		if cur, ok := n.legSeq[pathID]; !ok || seq > cur {
 			n.legSeq[pathID] = seq
 		}
@@ -339,7 +486,7 @@ func (n *NackTracker) pruneGatedHead() (uint64, bool) {
 // delay expiry, maxDelay expiry, and active legWatch stalls), or false when no
 // unasked gaps remain pending.
 func (n *NackTracker) NextDeadline() (time.Time, bool) {
-	if len(n.pending) == 0 || len(n.pending) == len(n.asked) {
+	if len(n.pending) == 0 {
 		return time.Time{}, false
 	}
 	var earliest time.Time
@@ -350,11 +497,18 @@ func (n *NackTracker) NextDeadline() (time.Time, bool) {
 		}
 	}
 
+	if e, open := n.pruneRetries(); open {
+		consider(e.since.Add(n.retryAfter()))
+	}
+	if len(n.pending) == len(n.asked) {
+		return earliest, have
+	}
+
 	var e gapEntry
 	var ok bool
 	n.delayQueue, n.delayHead, e, ok = n.pruneGapHead(n.delayQueue, n.delayHead)
 	if ok {
-		consider(e.since.Add(n.delay))
+		consider(e.since.Add(n.floor(n.quick(n.now()))))
 	}
 
 	n.maxDelayQueue, n.maxDelayHead, e, ok = n.pruneGapHead(n.maxDelayQueue, n.maxDelayHead)
@@ -409,7 +563,7 @@ func (n *NackTracker) nextGatedDeadline(minSeq uint64) (time.Time, bool) {
 }
 
 // Due appends sequences that have been missing long enough to be worth asking
-// for, and marks them asked so they are not requested twice. Returned in
+// for, and marks them asked. Only drainRetries asks for one again. Returned in
 // sequence order, for a deterministic read from callers and tests alike.
 //
 // THE FORWARD-PROGRESS GATE (#108). A sequence becomes eligible at n.delay
@@ -417,10 +571,15 @@ func (n *NackTracker) nextGatedDeadline(minSeq uint64) (time.Time, bool) {
 // for THEN, or must wait until n.maxDelay because some leg still in play has
 // not yet proven it moved past it. See progressGate.
 func (n *NackTracker) Due(out []uint64) []uint64 {
-	if len(n.pending) == 0 || len(n.pending) == len(n.asked) {
+	if len(n.pending) == 0 {
 		return out
 	}
 	now := n.now()
+	quick := n.quick(now)
+	out = n.drainRetries(now, quick, out)
+	if len(n.pending) == len(n.asked) {
+		return sortSeqs(out)
+	}
 	var gate uint64
 	haveGate, gateComputed := false, false
 	ensureGate := func() {
@@ -432,10 +591,14 @@ func (n *NackTracker) Due(out []uint64) []uint64 {
 		}
 	}
 
-	out = n.drainDelayQueue(now, ensureGate, &gate, &haveGate, out)
-	out = n.drainGatedHeap(ensureGate, &gate, &haveGate, out)
+	out = n.drainDelayQueue(now, n.floor(quick), ensureGate, &gate, &haveGate, out)
+	out = n.drainGatedHeap(now, ensureGate, &gate, &haveGate, out)
 	out = n.drainMaxDelayQueue(now, out)
 
+	return sortSeqs(out)
+}
+
+func sortSeqs(out []uint64) []uint64 {
 	if len(out) > 1 {
 		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	}
@@ -444,6 +607,7 @@ func (n *NackTracker) Due(out []uint64) []uint64 {
 
 func (n *NackTracker) drainDelayQueue(
 	now time.Time,
+	floor time.Duration,
 	ensureGate func(),
 	gate *uint64,
 	haveGate *bool,
@@ -456,7 +620,7 @@ func (n *NackTracker) drainDelayQueue(
 			continue
 		}
 		age := now.Sub(e.since)
-		if age < n.delay {
+		if age < floor {
 			break
 		}
 		n.delayHead++
@@ -474,9 +638,7 @@ func (n *NackTracker) drainDelayQueue(
 			// on the gap, which is a frame bought for nothing.
 			n.Capped++
 		}
-		n.asked[e.seq] = struct{}{}
-		n.NacksSent++
-		out = append(out, e.seq)
+		out = n.ask(e.seq, now, out)
 	}
 	if n.delayHead == len(n.delayQueue) {
 		n.delayQueue = n.delayQueue[:0]
@@ -490,6 +652,7 @@ func (n *NackTracker) drainDelayQueue(
 }
 
 func (n *NackTracker) drainGatedHeap(
+	now time.Time,
 	ensureGate func(),
 	gate *uint64,
 	haveGate *bool,
@@ -506,9 +669,7 @@ func (n *NackTracker) drainGatedHeap(
 			break
 		}
 		n.gatedHeap, _ = heapPopUint64(n.gatedHeap)
-		n.asked[s] = struct{}{}
-		n.NacksSent++
-		out = append(out, s)
+		out = n.ask(s, now, out)
 	}
 	if len(n.gatedHeap) == 0 {
 		n.maxDelayQueue = n.maxDelayQueue[:0]
@@ -529,9 +690,7 @@ func (n *NackTracker) drainMaxDelayQueue(now time.Time, out []uint64) []uint64 {
 		}
 		n.maxDelayHead++
 		n.Capped++
-		n.asked[e.seq] = struct{}{}
-		n.NacksSent++
-		out = append(out, e.seq)
+		out = n.ask(e.seq, now, out)
 	}
 	if n.maxDelayHead == len(n.maxDelayQueue) {
 		n.maxDelayQueue = n.maxDelayQueue[:0]
@@ -555,7 +714,7 @@ func (n *NackTracker) drainMaxDelayQueue(now time.Time, out []uint64) []uint64 {
 func (n *NackTracker) ForgetBefore(seq uint64) {
 	if seq < n.forgottenBelow {
 		n.pending = make(map[uint64]time.Time, 256)
-		n.asked = make(map[uint64]struct{}, 256)
+		n.asked = make(map[uint64]askRecord, 256)
 		n.clearIndexes()
 		now := n.now()
 		for pathID := range n.legSeq {
@@ -595,7 +754,7 @@ func (n *NackTracker) ForgetBefore(seq uint64) {
 // move forward, would wave every gap through for the rest of the session.
 func (n *NackTracker) ResetStream() {
 	n.pending = make(map[uint64]time.Time, 256)
-	n.asked = make(map[uint64]struct{}, 256)
+	n.asked = make(map[uint64]askRecord, 256)
 	n.clearIndexes()
 	n.forgottenBelow = 0
 	n.legSeq = make(map[uint8]uint64, 4)

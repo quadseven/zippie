@@ -42,7 +42,7 @@ type LinkSpec struct {
 	// it", which on a bond is almost always wrong - see LinkEndpoint.Device.
 	Device  string `json:"device"`
 	Remote  string `json:"remote"` // host:port
-	Weight  int    `json:"weight"` // at least 1
+	Weight  int    `json:"weight"` // 0 holds the leg out of the bond
 	Healthy bool   `json:"healthy"`
 	// MaxKbps is the leg's deliberate throughput ceiling, the agent's
 	// PathConfig.max_kbps. Zero or absent means uncapped; see ratelimit.go.
@@ -107,8 +107,8 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 		if _, dup := desired[id]; dup {
 			return res, fmt.Errorf("path_id %d appears twice; one leg would shadow the other", id)
 		}
-		if s.Weight < 1 {
-			return res, fmt.Errorf("link %q: weight %d must be positive", s.Name, s.Weight)
+		if s.Weight < 0 {
+			return res, fmt.Errorf("link %q: weight %d is negative", s.Name, s.Weight)
 		}
 		if s.MaxKbps < 0 {
 			// Zero already means uncapped. A negative ceiling means the agent
@@ -233,11 +233,11 @@ func (t *Transport) applyLinkAttrs(id uint8, weight int, healthy bool) bool {
 	}
 	changed := false
 	if ps.Weight != weight {
-		t.scheduler.SetWeight(id, weight)
+		t.setWeightLocked(id, weight)
 		changed = true
 	}
 	if ps.Healthy != healthy {
-		t.scheduler.SetHealthy(id, healthy)
+		t.setHealthLocked(id, healthy)
 		changed = true
 	}
 	// Deliberately NOT mirrored onto the link's LinkEndpoint. The scheduler is
@@ -277,6 +277,9 @@ func (t *Transport) applyLinkCap(id uint8, kbps int) bool {
 type controlRequest struct {
 	Cmd   string     `json:"cmd"`
 	Links []LinkSpec `json:"links"`
+	// PathID names the leg for forget_link. A pointer, because 0 is a real leg
+	// and a request that left it out must not clear that one.
+	PathID *int `json:"path_id"`
 }
 
 type controlResponse struct {
@@ -290,8 +293,11 @@ type controlResponse struct {
 	Failed  []string `json:"failed,omitempty"`
 	// Stats / ping
 	Stats map[string]any `json:"stats,omitempty"`
-	Role  string         `json:"role,omitempty"`
-	Epoch uint32         `json:"epoch,omitempty"`
+	// Legs is every leg by path id, including detached ones: their bytes and
+	// loss are still theirs. See LegReport.
+	Legs  map[string]LegReport `json:"legs,omitempty"`
+	Role  string               `json:"role,omitempty"`
+	Epoch uint32               `json:"epoch,omitempty"`
 }
 
 // ControlServer accepts agent connections and applies their commands.
@@ -396,7 +402,16 @@ func (c *ControlServer) dispatch(line []byte) controlResponse {
 		}
 
 	case "stats":
-		return controlResponse{OK: true, Stats: c.tr.StatsSnapshot()}
+		return controlResponse{
+			OK: true, Stats: c.tr.StatsSnapshot(), Legs: c.tr.LegReports(), Epoch: c.tr.cfg.Epoch,
+		}
+
+	case "forget_link":
+		if req.PathID == nil || *req.PathID < 0 || *req.PathID > 255 {
+			return controlResponse{OK: false, Error: "forget_link needs a path_id from 0 to 255"}
+		}
+		c.tr.ForgetLink(uint8(*req.PathID))
+		return controlResponse{OK: true}
 
 	case "keepalives":
 		// The agent's control loop decides the probe cadence, because it is the

@@ -1,8 +1,15 @@
 # How a release reaches the iPhone
 
-A merge to `main` that changes the iPhone app uploads a build and releases it to
-the internal testers (`.github/workflows/app.companion-ios.testflight.yml`). From
-there TestFlight has to install it on the phone.
+At 09:07 UTC each day, `app.companion-ios.testflight.yml` checks the latest
+`main` against the last build released to internal testers. A merge waits
+for this check. A manual run from `main` can release immediately.
+
+An unchanged check reports **No build** in the run summary. Look for a
+successful **Release to the internal testers** job to confirm delivery.
+If history is unavailable the check builds. A failed delivery leaves
+the changes eligible for the next daily check.
+
+TestFlight then installs the delivered build on the phone.
 
 ## When the release to the testers fails
 
