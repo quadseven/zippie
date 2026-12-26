@@ -193,7 +193,7 @@ func TestSpoofedSourceIPRejectedAndClientRetainsOwnership(t *testing.T) {
 	owner := newOwnerTableWithAllowed(allowed)
 	tun := &recordingTUN{}
 
-	home, err := zippie.NewClientHome(reg, 250, newPacketHandler(owner, newEgress(nil), tun))
+	home, err := zippie.NewClientHome(reg, 250, newPacketHandler(owner, newEgress(nil, map[uint32]reach{1: {internet: true}, 2: {internet: true}}), tun))
 	if err != nil {
 		t.Fatalf("NewClientHome: %v", err)
 	}
@@ -409,7 +409,7 @@ func TestLoadClientsValidation(t *testing.T) {
 			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32", "2001:db8:1::/64"]},
 			{"id": 2, "name": "phone-b", "public_key": "`+validKey2+`", "allowed_ips": ["::ffff:198.51.100.2/128"]}
 		]`)
-		reg, allowed, names, err := loadClients(p, testHomeKey(t))
+		reg, allowed, _, names, err := loadClients(p, testHomeKey(t))
 		if err != nil {
 			t.Fatalf("loadClients valid config: %v", err)
 		}
@@ -430,7 +430,7 @@ func TestLoadClientsValidation(t *testing.T) {
 		p := writeClientsFile(t, `[
 			{"id": 1, "name": "legacy-phone", "public_key": "`+validKey1+`"}
 		]`)
-		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
+		if _, _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for missing allowed_ips, got nil")
 		}
 	})
@@ -439,7 +439,7 @@ func TestLoadClientsValidation(t *testing.T) {
 		p := writeClientsFile(t, `[
 			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["not-a-cidr"]}
 		]`)
-		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
+		if _, _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for invalid CIDR, got nil")
 		}
 	})
@@ -448,7 +448,7 @@ func TestLoadClientsValidation(t *testing.T) {
 		p := writeClientsFile(t, `[
 			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["::ffff:198.51.100.0/64"]}
 		]`)
-		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
+		if _, _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for 4-in-6 prefix shorter than /96, got nil")
 		}
 	})
@@ -458,7 +458,7 @@ func TestLoadClientsValidation(t *testing.T) {
 			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["198.51.100.0/24"]},
 			{"id": 2, "name": "phone-b", "public_key": "`+validKey2+`", "allowed_ips": ["198.51.100.2/32"]}
 		]`)
-		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
+		if _, _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for overlapping allowed_ips across clients, got nil")
 		}
 	})
@@ -468,7 +468,7 @@ func TestLoadClientsValidation(t *testing.T) {
 			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32"]},
 			{"id": 2, "name": "phone-b", "public_key": "`+validKey2+`", "allowed_ips": ["::ffff:198.51.100.1/128"]}
 		]`)
-		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
+		if _, _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for overlapping IPv4 and 4-in-6 allowed_ips across clients, got nil")
 		}
 	})
@@ -478,7 +478,7 @@ func TestLoadClientsValidation(t *testing.T) {
 			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32"]},
 			{"id": 1, "name": "phone-b", "public_key": "`+validKey2+`", "allowed_ips": ["198.51.100.2/32"]}
 		]`)
-		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
+		if _, _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for duplicate client id, got nil")
 		}
 	})
@@ -499,13 +499,16 @@ func TestLoadClientsValidation(t *testing.T) {
 		{"a point that is not on the curve",
 			`{"id": 1, "name": "a", "public_key": "` + strings.TrimSuffix(validKey1, "UfU=") + `UfQ=", "allowed_ips": ["198.51.100.1/32"]}`,
 			"not an uncompressed P-256 public key"},
+		{"a reach entry that is not one place",
+			`{"id": 1, "name": "a", "public_key": "` + validKey1 + `", "allowed_ips": ["198.51.100.1/32"], "reach": ["192.0.2.0/24"]}`,
+			"reach"},
 		{"the public key of another client",
 			`{"id": 1, "name": "a", "public_key": "` + validKey1 + `", "allowed_ips": ["198.51.100.1/32"]},
 			 {"id": 2, "name": "b", "public_key": "` + validKey1 + `", "allowed_ips": ["198.51.100.2/32"]}`,
 			`has the public_key of client "a"`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, _, _, err := loadClients(writeClientsFile(t, "["+c.record+"]"), testHomeKey(t))
+			_, _, _, _, err := loadClients(writeClientsFile(t, "["+c.record+"]"), testHomeKey(t))
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want one that says %q", err, c.want)
 			}
@@ -513,7 +516,7 @@ func TestLoadClientsValidation(t *testing.T) {
 	}
 
 	t.Run("a second list in the file", func(t *testing.T) {
-		if _, _, _, err := loadClients(writeClientsFile(t, "[] []"), testHomeKey(t)); err == nil {
+		if _, _, _, _, err := loadClients(writeClientsFile(t, "[] []"), testHomeKey(t)); err == nil {
 			t.Fatal("a second list was ignored without an error")
 		}
 	})
