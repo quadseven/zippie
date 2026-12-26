@@ -1767,6 +1767,11 @@ than 2.5 s behind the leg heard last, or loses over 10% of its probes. The
 silence is relative because an idle bond probes less often. With no round trip
 known, everything is chosen as before.
 
+The home end sends its small packets once, so a quickest leg that falls silent takes
+a call with it. Home therefore waits only 2.5 times the longest pause that leg showed
+in the last two to four seconds, from 0.4 s up to the 2.5 s above. The router sends
+two copies and keeps the fixed limit.
+
 ### D45. The engine lets a reserve carry after half a second of silence
 
 **What:** The agent hands the Go engine the next tier in advance. The engine keeps

@@ -485,7 +485,9 @@ PEER_SILENT_S = 30.0
 # six seconds stand a path down even if it still sends frames upstream.
 HOME_PROBE_INTERVAL_S = 2.0
 # How often the leg for small packets is judged again: the agent's probe interval.
-QUICKEST_JUDGE_S = 0.5
+QUICKEST_JUDGE_S = 0.1
+# A leg's longest pause is kept for one to two of these.
+GAP_WINDOW_S = 2.0
 HOME_STANDDOWN_S = 6.0
 HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
 # The router's quick takeover (takeover.go). A probe with this payload says that the
@@ -980,6 +982,8 @@ class Transport:
         # datapath regression shows up as a number instead of a field trip.
         self._loop_us = 0.0
         self._link_rx: dict[int, float] = {}
+        # Per leg: when this window began, its longest pause, and that of the one before.
+        self._rx_gaps: dict[int, tuple[float, float, float | None]] = {}
         # peer_silent_s counts from here until the first frame arrives, so a
         # transport that has never heard its peer reports how long it has been
         # waiting rather than nothing at all.
@@ -1092,6 +1096,7 @@ class Transport:
         # old cap if the same path id came back with a different config.
         self._buckets.pop(path_id, None)
         self._link_rx.pop(path_id, None)
+        self._rx_gaps.pop(path_id, None)
         self._resting.pop(path_id, None)
         self._link_rtt.pop(path_id, None)
         self._smooth_rtt.pop(path_id, None)
@@ -1802,7 +1807,9 @@ class Transport:
         carrying traffic.
         """
         fresh = path_id not in self._link_rx
-        self._link_rx[path_id] = self._clock()
+        now = self._clock()
+        self._note_gap(path_id, now)
+        self._link_rx[path_id] = now
         # Estimated bytes the metered IP link carried. The socket exposes
         # UDP payload only, so add its fixed IPv4+UDP headers; the payload
         # after reassembly would also miss every zippie header and duplicate.
@@ -1839,6 +1846,18 @@ class Transport:
             if fresh:
                 self._came_in = path_id, self._clock()
                 self._replace_silent_legs()
+
+    def _note_gap(self, path_id: int, now: float) -> None:
+        gap = now - self._link_rx.get(path_id, now)
+        began, longest, before = self._rx_gaps.get(path_id, (now, 0.0, None))
+        if now - began >= GAP_WINDOW_S:
+            began, longest, before = now, 0.0, max(longest, gap)
+        self._rx_gaps[path_id] = began, max(longest, gap), before
+
+    def _usual_gap_s(self, path_id: int) -> float | None:
+        """The longest pause between two frames of this leg in the last seconds."""
+        _began, longest, before = self._rx_gaps.get(path_id, (0.0, 0.0, None))
+        return None if before is None else max(longest, before)
 
     def _note_rest(self, path_id: int, frame: Frame) -> bool:
         """Does the router leave this leg out, as far as this frame can say?
@@ -2191,7 +2210,13 @@ class Transport:
         """Judge the carrying legs again and tell the scheduler."""
         with self._adaptive_lock:
             legs = [
-                LegReading(p.path_id, rtt, self._link_rx[p.path_id], self.link_loss_pct(p.path_id))
+                LegReading(
+                    p.path_id,
+                    rtt,
+                    self._link_rx[p.path_id],
+                    self.link_loss_pct(p.path_id),
+                    self._usual_gap_s(p.path_id),
+                )
                 for p in self.scheduler.carrying_paths
                 if (rtt := self._smooth_rtt.get(p.path_id)) is not None
                 and p.path_id in self._link_rx
