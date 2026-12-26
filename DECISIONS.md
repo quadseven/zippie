@@ -1576,6 +1576,11 @@ exception left and the Go test has no way to skip a vector.
 `datapath_impl = "go"` runs `zippie-datapath` as a child of the agent
 (travel/bond-agent/zippie/go_datapath.py). It becomes a default only after it
 has carried real traffic, since its own client-mode manifest says it has not.
+The travel router alone names it, in travel/gl-mt3000/zippie.toml, since
+2026-12-26. Measured there with two parallel downloads on one satellite leg:
+the Python packet thread used 74% of a core at 1183 received frames a second,
+the Go process 15% at 1057. The link limited both runs, so this shows a lower
+processor cost and no gain in throughput.
 Three rules hold it:
 
 - The agent owns the links and the engine is told the whole set each time, so an
