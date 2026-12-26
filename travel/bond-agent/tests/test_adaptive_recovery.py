@@ -411,8 +411,8 @@ class TestTickGating:
 
 
 class TestTheSpreadBetweenLegsLapses:
-    """Seen on a router after a restart on 2026-12-26: 950 ms, and 70 seconds of
-    50 ms steps back to 250. (550 + 20) / 0.6 = 950, (200 + 20) / 0.6 = 367."""
+    """(550 + 20) / 0.6 = 950, (200 + 20) / 0.6 = 367. In steps of 50 ms per 5
+    seconds, the way back from 950 to 250 would take 70 seconds."""
 
     def second(self, ar, clock, skew_ms=None, abandoned=0) -> int:
         clock.advance(1.0)

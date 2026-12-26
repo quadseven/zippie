@@ -304,8 +304,7 @@ empty keepalives retain the progress rule without the RTT hint.
 The deadline has two parts. The spread between the legs' round trips sets a floor
 at once, and that floor ends 5 seconds after the spread was last seen. What loss
 earns on top of it falls 50 ms per 5 healthy seconds. Kept as one number, a single
-slow reading after a restart held the deadline near one second for 70 seconds
-(#768).
+reading with 550 ms of spread would take 70 seconds to wear off (#768).
 
 A retransmit is flagged on the wire, so the receiver does not read it as
 evidence that its leg made forward progress - it deliberately went out on a

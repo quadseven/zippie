@@ -98,8 +98,8 @@ func (r *adaptiveRecovery) adapt(now time.Time, e recoveryEvidence) bool {
 }
 
 // trackSkew follows a floor that is not above the deadline, and reports whether
-// an old, wider one lapsed and took the deadline down with it. Without this a
-// single slow reading after a restart cost 70 seconds of slow steps.
+// an old, wider one lapsed and took the deadline down with it. Without this one
+// reading with 550 ms of spread would take 70 seconds of slow steps to wear off.
 func (r *adaptiveRecovery) trackSkew(now time.Time, floor time.Duration) bool {
 	if floor >= r.skewFloor {
 		r.skewFloor, r.skewSeen, r.nextFloor = floor, now, 0

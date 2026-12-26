@@ -88,8 +88,8 @@ func recoverySecond(t *testing.T) (*adaptiveRecovery, func(recoveryEvidence)) {
 	}
 }
 
-// Seen on a router after a restart on 2026-12-26: 950 ms, and 70 seconds of
-// 50 ms steps back to 250. (550 + 20) / 0.6 = 950.
+// (550 + 20) / 0.6 = 950. In steps of 50 ms per 5 seconds, the way back from 950
+// to 250 would take 70 seconds.
 func TestOneSlowReadingIsForgottenAfterFiveSeconds(t *testing.T) {
 	t.Parallel()
 	r, second := recoverySecond(t)

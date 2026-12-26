@@ -198,8 +198,8 @@ ADAPT_EVAL_INTERVAL_S = 1.0
 # How long the widest spread between the legs still counts after it was last
 # seen. Home probes every HOME_PROBE_INTERVAL_S (2 s), so it spans two fresh
 # readings. A spread is a measurement, so it ends when the readings stop showing
-# it; only what loss earned falls in the slow steps below. When both fell that
-# way, one slow reading after a restart held the deadline up for 70 seconds.
+# it; only what loss earned falls in the slow steps below. If both fell that
+# way, one reading with 550 ms of spread would take 70 seconds to wear off.
 ADAPT_SKEW_HOLD_S = 5.0
 
 # How far one evaluation may move the deadline, in either direction. Bounded
