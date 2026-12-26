@@ -107,7 +107,8 @@ def test_once_the_route_is_earned_the_check_keeps_its_old_pace(bond):
     opened = _run(bond, 60)
     late = [at for at in _rounds(bond) if at > 1000.0 + opened]
     assert len(late) >= 5
-    assert all(b - a == PACKET_PROVE_INTERVAL_S for a, b in zip(late, late[1:]))  # noqa: B905
+    expected = [late[0] + n * PACKET_PROVE_INTERVAL_S for n in range(len(late))]
+    assert late == expected
 
 
 def test_without_a_carrying_leg_the_check_is_not_hurried(bond):
