@@ -1,0 +1,26 @@
+name: check - shared documentation
+
+# Thin caller for the shared public-repo documentation check (#540). Reports a
+# failed check on a pull request when the shared block in AGENTS.md or
+# CLAUDE.md drifts from the pinned canonical template; branch protection
+# decides whether that check blocks merge. Runs the same check on main. The
+# templates and checker live in quadseven/infra-public; the workflow and
+# template checkout share one pinned commit SHA.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: shared documentation check
+    permissions:
+      contents: read
+    uses: quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@8b7e75477d319c5fe4fd8f77daa2f666614f50e0
+    with:
+      script-ref: 8b7e75477d319c5fe4fd8f77daa2f666614f50e0
+    secrets: {}

@@ -45,6 +45,7 @@ NOT_IN_LANE = {
     "deploy.oke-manifests.yml:render": "needs kubectl and kustomize",
     "deploy.oke-manifests.yml:deploy": "needs the cluster; not run on a pull request",
     "build.clienthome-image.yml:build": "publishes an image; needs the registry",
+    "check.template-drift.yml:docs": "reusable docs check reads the pinned template",
 }
 
 
