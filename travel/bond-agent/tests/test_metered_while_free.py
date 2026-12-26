@@ -35,7 +35,6 @@ def agent_with_paths(tmp_path):
                 "probe_interval_ms": 1000,
                 "idle_after_s": 60,
                 # An unsafe operator value must still not lengthen failover.
-                "idle_probe_interval_ms": 60000,
                 "idle_persistent_keepalive": 25,
             },
             "paths": [

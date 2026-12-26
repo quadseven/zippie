@@ -121,7 +121,6 @@ class EconomyFacts:
     idle: bool
     probe_interval_s: float
     persistent_keepalive_s: int
-    idle_probe_interval_s: float
     idle_persistent_keepalive_s: int
 
 
@@ -328,7 +327,7 @@ def economy_status(facts: EconomyFacts | None, legs: tuple[LegFacts, ...]) -> di
         "projected_idle_mb_day": round(
             projected_idle_mb_per_day(
                 metered_legs,
-                facts.idle_probe_interval_s,
+                facts.probe_interval_s,
                 facts.idle_persistent_keepalive_s,
             ),
             2,

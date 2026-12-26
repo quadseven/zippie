@@ -1,10 +1,12 @@
-"""Idle packet bonds spend less without becoming blind (#260)."""
+"""What an idle packet bond does and says about itself (#260, #701)."""
 
 from __future__ import annotations
 
 import inspect
 import re
 from pathlib import Path
+
+import pytest
 
 from zippie import agent as agent_mod
 from zippie import net
@@ -75,8 +77,6 @@ def _agent(tmp_path):
                 "mode": "aggregate",
                 "probe_interval_ms": 1000,
                 "idle_after_s": 60,
-                # An unsafe operator value must still not lengthen failover.
-                "idle_probe_interval_ms": 60000,
                 "idle_persistent_keepalive": 25,
             },
             "paths": [
@@ -95,62 +95,104 @@ def _agent(tmp_path):
     return bond
 
 
-def test_idle_cadence_backs_off_wakes_and_cannot_extend_failover(tmp_path, monkeypatch):
-    now = {"value": 100.0}
-    monkeypatch.setattr(agent_mod.time, "monotonic", lambda: now["value"])
+class _Clock:
+    def __init__(self, t: float = 1000.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _drive(bond, clock, seconds, client_bytes_per_s=0, checks=True):
+    """Control passes one second apart, as on the router, with the agent's own
+    delivery check every PACKET_PROVE_INTERVAL_S beside any client traffic."""
+    for _ in range(seconds):
+        clock.t += 1.0
+        if checks and clock.t % agent_mod.PACKET_PROVE_INTERVAL_S == 0:
+            bond._prover_rounds += 1
+            bond._transport.payload_bytes += agent_mod.PACKET_PROVE_ROUND_BYTES
+            bond._transport.idle_s = 0.0
+        if client_bytes_per_s:
+            bond._transport.payload_bytes += client_bytes_per_s
+            bond._transport.idle_s = 0.0
+        bond.sync_transport()
+
+
+@pytest.fixture
+def driven(tmp_path, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(agent_mod.time, "monotonic", clock)
     keepalives = []
     monkeypatch.setattr(
         net,
         "set_wg_persistent_keepalive",
-        lambda iface, peer, seconds: keepalives.append((iface, peer, seconds)),
-        raising=False,
+        lambda _iface, _peer, seconds: keepalives.append(seconds),
     )
     bond = _agent(tmp_path)
-    transport = _IdleTransport()
-    bond._transport = transport
-
-    bond.sync_transport()
-    assert transport.probes == 1
-    assert keepalives[-1][2] == 25
-
-    now["value"] += 1.0
-    bond.sync_transport()
-    assert transport.probes == 1, "idle bond still probed at the active cadence"
-
-    now["value"] += agent_mod.PACKET_LINK_STALE_S / 3
-    bond.sync_transport()
-    assert transport.probes == 2, "idle probe was backed off past the failover budget"
-
-    transport.idle_s = 0.0
-    bond.sync_transport()
-    assert keepalives[-1][2] == 3, "real traffic did not restore active keepalive cadence"
+    bond._transport = _IdleTransport()
+    return bond, clock, keepalives
 
 
-def test_idle_probe_backoff_still_downs_a_dead_leg_inside_the_existing_window(
-    tmp_path, monkeypatch
-):
-    now = {"value": 100.0}
-    monkeypatch.setattr(agent_mod.time, "monotonic", lambda: now["value"])
-    monkeypatch.setattr(net, "set_wg_persistent_keepalive", lambda *_: None, raising=False)
-    bond = _agent(tmp_path)
-    transport = _IdleTransport(idle_s=120.0)
-    bond._transport = transport
-    bond.sync_transport()
+def test_an_idle_bond_is_probed_at_the_active_rate(driven):
+    """#701: slower idle probes throw a healthy leg out on a lossy link and
+    blind the shed rule, so every control pass probes, idle or not."""
+    bond, clock, _ = driven
+    _drive(bond, clock, 120)
+    assert bond.status_dict()["economy"]["idle"] is True
 
-    assert bond._transport_probe_interval_s() == agent_mod.PACKET_LINK_STALE_S / 3
-    detected_at = None
-    for elapsed in range(1, int(agent_mod.PACKET_LINK_STALE_S) + 1):
-        now["value"] = 100.0 + elapsed
-        transport.link_age_s = float(elapsed)
-        bond.probe_paths()
-        if all(path.state is PathState.DOWN for path in bond.paths):
-            detected_at = elapsed
-            break
-        bond.sync_transport()
+    before = bond._transport.probes
+    _drive(bond, clock, 30)
 
-    assert transport.probes == 3, "test did not exercise the reduced cadence"
-    assert detected_at is not None
-    assert detected_at <= agent_mod.PACKET_LINK_STALE_S
+    assert bond._transport.probes - before == 30
+    assert bond.status_dict()["economy"]["probe_interval_ms"] == 1000
+
+
+def test_the_delivery_check_does_not_count_as_client_use(driven):
+    bond, clock, _ = driven
+    _drive(bond, clock, 120)
+    assert bond._transport.idle_s == 0.0, "the transport's own clock is reset by the check"
+    assert bond.status_dict()["economy"]["idle"] is True
+
+    _drive(bond, clock, 5, client_bytes_per_s=20_000)
+    assert bond.status_dict()["economy"]["idle"] is False
+
+    _drive(bond, clock, 50)
+    assert bond.status_dict()["economy"]["idle"] is False, "idle before idle_after_s was up"
+    _drive(bond, clock, 30)
+    assert bond.status_dict()["economy"]["idle"] is True
+
+
+def test_light_client_traffic_beside_the_delivery_check_is_not_idle(driven):
+    bond, clock, _ = driven
+    _drive(bond, clock, 120, client_bytes_per_s=600)
+    assert bond.status_dict()["economy"]["idle"] is False
+
+
+def test_a_bond_is_not_called_idle_before_it_was_watched_that_long(driven):
+    bond, clock, _ = driven
+    assert bond.status_dict()["economy"]["idle"] is False
+    _drive(bond, clock, 59)
+    assert bond.status_dict()["economy"]["idle"] is False
+    _drive(bond, clock, 5)
+    assert bond.status_dict()["economy"]["idle"] is True
+
+
+def test_a_restarted_transport_does_not_hide_client_traffic(driven):
+    """Its byte total starts again from zero, below the last one seen."""
+    bond, clock, _ = driven
+    _drive(bond, clock, 120, client_bytes_per_s=20_000)
+    bond._transport.payload_bytes = 0
+    _drive(bond, clock, 120, client_bytes_per_s=2_000)
+    assert bond.status_dict()["economy"]["idle"] is False
+
+
+def test_only_the_wireguard_keepalive_slows_while_idle(driven):
+    bond, clock, keepalives = driven
+    _drive(bond, clock, 120)
+    assert keepalives == [25]
+
+    _drive(bond, clock, 5, client_bytes_per_s=20_000)
+    assert keepalives == [25, 3], "real traffic did not restore active keepalive cadence"
 
 
 def test_console_reports_client_payload_to_metered_spend_ratio(tmp_path):
@@ -215,8 +257,8 @@ def test_console_page_renders_the_bytes_definition(tmp_path):
 
 
 def test_three_metered_idle_legs_project_below_100_mb_per_day():
-    achieved = projected_idle_mb_per_day(metered_legs=3, probe_interval_s=2.0, keepalive_s=25)
-    assert round(achieved, 2) == 12.19
+    achieved = projected_idle_mb_per_day(metered_legs=3, probe_interval_s=1.0, keepalive_s=25)
+    assert round(achieved, 2) == 24.11
     assert achieved < 100
 
 
@@ -233,10 +275,10 @@ _ROUTER_TOML = Path(__file__).resolve().parents[2] / "gl-mt3000" / "zippie.toml"
 
 
 def test_router_toml_idle_floor_comment_matches_the_projection():
-    """#235: the deployed config's idle-economy comment is arithmetic about
+    """#235: the deployed config's idle comment is arithmetic about
     the projection above. Every number in it must follow from the code and
     from the settings right below it, or it drifts the way "about 51 B/s"
-    did (3 legs x (19 + 17) B / 2 s is 54 B/s)."""
+    once did (3 legs x (19 + 17) B / 2 s was 54 B/s)."""
     text = _ROUTER_TOML.read_text(encoding="utf-8")
     comment = " ".join(
         line.lstrip("# ").strip() for line in text.splitlines() if line.startswith("#")
@@ -247,12 +289,12 @@ def test_router_toml_idle_floor_comment_matches_the_projection():
         r"headers and one (\d+) s WireGuard keepalive",
         comment,
     )
-    assert claim, "idle-economy comment in zippie.toml no longer states the floor"
+    assert claim, "the idle comment in zippie.toml no longer states the floor"
     rate, legs, request, reply, every_s, mb_day, keepalive_s = claim.groups()
     legs, request, reply, every_s = int(legs), int(request), int(reply), int(every_s)
 
     policy = parse_config(load_toml(_ROUTER_TOML)).policy
-    assert every_s * 1000 == policy.idle_probe_interval_ms
+    assert every_s * 1000 == policy.probe_interval_ms
     assert int(keepalive_s) == policy.idle_persistent_keepalive
     assert request == HEADER_LEN + 2  # framed probe plus the 2-byte RTT hint
     assert reply == HEADER_LEN
@@ -280,14 +322,12 @@ def test_live_wireguard_keepalive_is_changed_without_rebuilding(monkeypatch):
     ]
 
 
-def test_idle_settings_can_never_increase_probe_or_keepalive_traffic(tmp_path):
+def test_the_idle_setting_can_never_increase_keepalive_traffic(tmp_path):
     bond = _agent(tmp_path)
     bond._transport = _IdleTransport()
-    bond.config.policy.idle_probe_interval_ms = 100
     bond.config.home.persistent_keepalive = 30
     bond.config.policy.idle_persistent_keepalive = 10
 
-    assert bond._transport_probe_interval_s() == 1.0
     assert bond._idle_persistent_keepalive_s() == 30
 
 
@@ -363,21 +403,10 @@ class _FakeSelector:
         self._registered.clear()
 
 
-class _Clock:
-    def __init__(self):
-        self.t = 1000.0
-
-    def __call__(self):
-        return self.t
-
-
 _IDLE_LEGS = 3
-# The clamp the agent schedules idle probes at (see
-# BondAgent._idle_transport_probe_interval_s): two missed probe opportunities
-# inside the six-second stale window. The test drives the transport at this
-# cadence rather than inventing its own, so a cadence change in the agent
-# shows up here as a wrong tick count, not a silent pass.
-_IDLE_PROBE_S = agent_mod.PACKET_LINK_STALE_S / 3
+# The router's control pass, which is what schedules probes, idle or not. Read
+# from its config, so a cadence change there shows up here as a wrong total.
+_IDLE_PROBE_S = parse_config(load_toml(_ROUTER_TOML)).policy.probe_interval_ms / 1000.0
 
 
 def _idle_transport():
@@ -500,6 +529,7 @@ def test_idle_day_measures_emitted_wire_bytes():
     assert probes_sent == _IDLE_LEGS * int(86400 / _IDLE_PROBE_S)
     # 11.66 MB/day until #232 (skew-aware NACK delay) began carrying the
     # leg's 2-byte RTT in every probe once that leg has an RTT sample:
-    # 3 legs x 43,200 probes x 2 bytes = 0.26 MB/day. A deliberate wire-format
-    # change, re-pinned on purpose - the case this test exists to surface.
-    assert round(measured / 1_000_000, 2) == 11.92
+    # 3 legs x 43,200 probes x 2 bytes = 0.26 MB/day. 11.92 until #701 retired
+    # the 2 s idle cadence. Both re-pinned on
+    # purpose - the case this test exists to surface.
+    assert round(measured / 1_000_000, 2) == 23.85

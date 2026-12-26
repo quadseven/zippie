@@ -24,6 +24,7 @@ from zippie import (
     leg_verdict,
     net,
     policy,
+    relay_wake,
     shaper,
     status_doc,
     telemetry,
@@ -200,8 +201,8 @@ def _now_ms() -> int:
     """Wall clock in milliseconds, for the anti-flap gate's own bounds.
 
     A NAMED SEAM, not a tidy-up. The probation bound (#61) is measured in
-    wall-clock time - a hold that lasts 30 s must last 30 s whether the probe
-    cadence is the active 500 ms or the idle economy's 2000 ms - and a test
+    wall-clock time - a hold that lasts 30 s must last 30 s whatever the probe
+    cadence is, 500 ms by default and 1000 ms on the travel router - and a test
     that drives six hundred simulated passes cannot wait five real minutes for
     it. Patching `time.time` itself would move the clock under `logging` too,
     which timestamps every record this gate emits.
@@ -470,6 +471,7 @@ class BondAgent:
         # policy.datapath = packet; harmless otherwise.
         self._transport = None
         self._transport_thread = None
+        # RETIRED with idle_probe_interval_ms (#701), and goes when that does.
         self._last_transport_probe_at = float("-inf")
         # Keeps relay phones' Wi-Fi awake (#699). None in route mode and when
         # the policy switches it off.
@@ -485,6 +487,10 @@ class BondAgent:
         # new leg inherits it (#163). Bounded by the pid space itself (0..255),
         # so it cannot grow without limit however long the agent runs.
         self._pid_owner: dict[int, str] = {}
+        # When client traffic was last seen, and since when it has been watched
+        # for: what `economy.idle` in the status document says (#701).
+        self._client_activity = relay_wake.ClientActivity(PACKET_PROVE_ROUND_BYTES)
+        self._client_watched_since: float | None = None
         # Durable per-leg state. usage.json is what we MEASURED; legs.json is
         # what the operator TOLD us and overrides the config file.
         # The usage ledger owns usage.json, the delta marks and the throughput
@@ -3040,9 +3046,8 @@ class BondAgent:
         return status_doc.EconomyFacts(
             client_payload_bytes=int(transport_stats.get("client_payload_bytes", 0) or 0),
             idle=self._packet_is_idle(),
-            probe_interval_s=self._transport_probe_interval_s(),
+            probe_interval_s=max(0.2, self.config.policy.probe_interval_ms / 1000.0),
             persistent_keepalive_s=self._packet_keepalive_s,
-            idle_probe_interval_s=self._idle_transport_probe_interval_s(),
             idle_persistent_keepalive_s=self._idle_persistent_keepalive_s(),
         )
 
@@ -3722,25 +3727,28 @@ class BondAgent:
                 log.info("leg %s completed its first round trip", path.name)
 
     def _packet_is_idle(self) -> bool:
-        transport = getattr(self, "_transport", None)
-        idle_for = getattr(transport, "client_idle_for_s", None)
-        if idle_for is None:
+        """No client traffic for `idle_after_s`, not counting the delivery check.
+
+        The transport's own `client_idle_for_s` cannot say this: the check's
+        pings are encrypted client data to it, so they reset that clock every
+        few seconds and it never got near a minute (#701). A bond that has not
+        been watched for that long yet is not called idle.
+        """
+        if self._client_watched_since is None:
             return False
-        return idle_for() >= max(0.0, self.config.policy.idle_after_s)
+        now = time.monotonic()
+        quiet_s = min(now - self._client_watched_since, self._client_activity.idle_for_s(now))
+        return quiet_s >= max(0.0, self.config.policy.idle_after_s)
 
-    def _transport_probe_interval_s(self) -> float:
-        active = max(0.2, self.config.policy.probe_interval_ms / 1000.0)
-        if not self._packet_is_idle():
-            return active
-        return self._idle_transport_probe_interval_s()
-
-    def _idle_transport_probe_interval_s(self) -> float:
-        active = max(0.2, self.config.policy.probe_interval_ms / 1000.0)
-        requested = max(active, self.config.policy.idle_probe_interval_ms / 1000.0)
-        # Liveness is still checked every active control tick. Keeping at
-        # two missed probe opportunities inside the six-second stale window
-        # reduces spend without extending the existing failover deadline.
-        return max(active, min(requested, PACKET_LINK_STALE_S / 3))
+    def _watch_client_traffic(self, transport) -> None:
+        read = getattr(transport, "stats_dict", None)
+        client_bytes = read().get("client_payload_bytes") if read is not None else None
+        if client_bytes is None:
+            return
+        now = time.monotonic()
+        if self._client_watched_since is None:
+            self._client_watched_since = now
+        self._client_activity.sample(now, client_bytes, self._prover_rounds)
 
     def _idle_persistent_keepalive_s(self) -> int:
         active = max(0, self.config.home.persistent_keepalive)
@@ -3752,6 +3760,7 @@ class BondAgent:
         transport = getattr(self, "_transport", None)
         if transport is None:
             return
+        self._watch_client_traffic(transport)
         idle = self._packet_is_idle()
         desired_keepalive = (
             self._idle_persistent_keepalive_s() if idle else self.config.home.persistent_keepalive
@@ -3770,15 +3779,11 @@ class BondAgent:
             else:
                 self._packet_keepalive_s = desired_keepalive
 
-        now = time.monotonic()
-        if not idle:
-            transport.send_keepalives()
-            self._last_transport_probe_at = now
-            return
-        if now - self._last_transport_probe_at < self._transport_probe_interval_s():
-            return
+        # EVERY PASS, IDLE OR NOT (#701). At half this rate a leg that loses two
+        # probes in a row is past PACKET_LINK_STALE_S and leaves the bond, where
+        # it now takes five, and the latency shed sees too few answers in its
+        # window to act. Slowing down would save about 4 MB a day per metered leg.
         transport.send_keepalives()
-        self._last_transport_probe_at = now
 
     def _withdrawn_for_loss(self, path: PathRuntime) -> bool:
         # A stale link has no measured RTT. Keep that withdrawal unchanged.

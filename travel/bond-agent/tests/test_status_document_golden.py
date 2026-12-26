@@ -106,7 +106,6 @@ def fixed_agent(tmp_path, monkeypatch):
                 "mode": "aggregate",
                 "probe_interval_ms": 1000,
                 "idle_after_s": 60,
-                "idle_probe_interval_ms": 60000,
                 "idle_persistent_keepalive": 25,
             },
             "paths": [
@@ -127,6 +126,8 @@ def fixed_agent(tmp_path, monkeypatch):
     # fields are pinned too; the wan leg sits on the paired LAN.
     bond._leg_store.update("cell", {"tier": 1, "carrier": "Example Mobile"})
     bond._transport = _Transport()
+    # Watched for longer than idle_after_s, with no client traffic seen.
+    bond._client_watched_since = float("-inf")
     bond._transport_ids = {"cell": 0, "wan": 1}
     bond._transport_links = {0, 1}
     bond._metered_while_free_last = {"cell"}

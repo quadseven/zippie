@@ -22,9 +22,9 @@
     "metered_bytes": 1000,
     "bytes_definition": "v2-includes-ipv4-udp",
     "metered_amplification": 5.0,
-    "probe_interval_ms": 2000,
+    "probe_interval_ms": 1000,
     "persistent_keepalive_s": 3,
-    "projected_idle_mb_day": 4.24
+    "projected_idle_mb_day": 8.21
   },
   "metered_while_free": [
     "cell"

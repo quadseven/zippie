@@ -540,7 +540,7 @@
       const ratio = e.metered_amplification == null
         ? "—" : Number(e.metered_amplification).toFixed(2) + "×";
       economy.textContent =
-        (e.idle ? "idle economy" : "active")
+        (e.idle ? "idle" : "active")
         + " · client" + (e.client_payload_estimated ? " (est.) " : " ")
         + fmtBytes(e.client_payload_bytes)
         + " · metered " + fmtBytes(e.metered_bytes)
