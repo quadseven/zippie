@@ -126,7 +126,7 @@ class Harness:
             "initd",
             f'echo "INITD $1" >> "{self.calls}"\n'
             f'case "$1" in\n'
-            f'  start) touch "{tmp}/running" ;;\n'
+            f'  start) [ ! -f "{tmp}/start_fails" ] || exit 1; touch "{tmp}/running" ;;\n'
             f'  stop) rm -f "{tmp}/running" ;;\n'
             f'  enable) touch "{tmp}/enabled" ;;\n'
             f'  disable) rm -f "{tmp}/enabled" ;;\n'
@@ -277,6 +277,47 @@ def test_re_arms_once_the_streak_is_met(hz):
     assert "alert_type" in hz.dd and "re-armed" in hz.dd
 
 
+@pytest.mark.parametrize("sole", [False, True], ids=["fallback", "sole-uplink"])
+@pytest.mark.parametrize("retry_works", [False, True], ids=["budget-capped", "recovers"])
+def test_failed_start_retries_after_the_recovery_wait(hz, sole, retry_works):
+    # #837: automatic recovery remains owed until start succeeds, subject to
+    # the existing per-path wait and the existing two-attempt budget.
+    hz.set_sole_uplink(sole)
+    hz.set_reachable(not sole)
+    hz.set_tripped()
+    hz.set_running(False)
+    failure = hz.tmp / "start_fails"
+    failure.touch()
+    wait = SOLE_REARM_AFTER if sole else STABLE_MIN
+    if sole:
+        (hz.volatile / "zippie-watchdog.soledown").write_text(str(wait - 1))
+    else:
+        hz.set_stable(wait - 1)
+
+    hz.run()
+
+    assert hz.tripped
+    assert not hz.running
+    assert hz.log.count("INITD start") == 1
+    assert hz.budget == (1, hz.NOW)
+    if retry_works:
+        failure.unlink()
+
+    for _ in range(wait - 1):
+        hz.run()
+    assert hz.log.count("INITD start") == 1
+    hz.run()
+    assert hz.running is retry_works
+    assert hz.tripped is not retry_works
+    assert hz.budget == (MAX_REARMS, hz.NOW)
+
+    for _ in range(wait):
+        hz.run()
+    assert hz.log.count("INITD start") == MAX_REARMS
+    if not retry_works:
+        assert "budget exhausted" in hz.log
+
+
 def test_budget_is_capped_so_a_flapping_device_stays_down(hz):
     """The original anti-flap intent, preserved."""
     hz.set_tripped()
@@ -288,6 +329,21 @@ def test_budget_is_capped_so_a_flapping_device_stays_down(hz):
     assert hz.tripped, "stays tripped until a human intervenes"
     assert "budget exhausted" in hz.log
     assert "error" in hz.dd
+
+
+def test_rearm_does_not_start_if_the_attempt_cannot_be_recorded(hz):
+    # The existing retry cap must still hold if the durable budget can't be saved.
+    hz.set_tripped()
+    hz.set_running(False)
+    hz.set_stable(STABLE_MIN - 1)
+    hz.set_budget(1)
+    hz._stub("mv", "exit 1\n")
+
+    hz.run()
+
+    assert hz.tripped and not hz.running
+    assert hz.budget == (1, hz.NOW)
+    assert "INITD start" not in hz.log
 
 
 def test_cap_message_is_not_repeated_every_minute(hz):
