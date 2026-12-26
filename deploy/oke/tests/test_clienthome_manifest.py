@@ -1,8 +1,7 @@
 """zippie-clienthome.yaml takes its credentials from Secrets, never from git (#361).
 
 Both the client list and the image pull credential are created out of band.
-The target is auto-applied, so a committed client list would overwrite live
-pairing state on every push and every scheduled reconcile.
+A committed client list would overwrite live pairing state on every apply.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ MANIFEST = OKE / "zippie-clienthome" / "zippie-clienthome.yaml"
 TARGETS = OKE / "targets.tsv"
 
 
-def test_clienthome_is_auto_applied_and_not_marked_parked():
+def test_clienthome_waits_for_a_start_by_hand_and_is_not_marked_parked():
     """The manifest header and deploy target must describe the live state."""
     rows = [
         line.split()
@@ -23,7 +22,7 @@ def test_clienthome_is_auto_applied_and_not_marked_parked():
     ]
     clienthome = [row for row in rows if row[0] == "zippie-clienthome"]
     assert len(clienthome) == 1
-    assert clienthome[0][1] == "auto"
+    assert clienthome[0][1] == "dispatch"
 
     header = "\n".join(MANIFEST.read_text().splitlines()[:12])
     assert "PARKED" not in header
