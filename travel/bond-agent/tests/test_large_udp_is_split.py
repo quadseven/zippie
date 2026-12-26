@@ -151,11 +151,34 @@ def road():
             assert said == "", "the agent's own warning"
 
         def state():
-            looks = [
-                _sudo("ip", "netns", "exec", name, *look, check=False).stdout
-                for name in (router, far)
-                for look in (["nft", "list", "ruleset"], ["nstat", "-az", "Ip*", "Udp*", "Icmp*"])
-            ]
+            """What each hook saw, and which way to write the rule works here."""
+
+            def nft(text):
+                return _sudo("ip", "netns", "exec", router, "nft", "--debug=netlink", "-f", "-",
+                             input=text, check=False)  # fmt: skip
+
+            big = "ip protocol udp ip length > 1263"
+            marked = f"{big} ip frag-off & 0x4000 != 0"
+            looks = [_sudo("uname", "-r").stdout, _sudo("nft", "--version").stdout]
+            tries = {
+                "as shipped": ("-150", f"{marked} udp dport != 443 ip frag-off set 0"),
+                "no port": ("-150", f"{big} ip frag-off set 0"),
+                "raw bits": ("-150", f"{big} @nh,48,16 set 0"),
+                "very early": ("-450", f"{big} ip frag-off set 0"),
+                "in forward": (None, f"{big} ip frag-off set 0"),
+            }
+            for name, (priority, rule) in tries.items():
+                hook = f"prerouting priority {priority}" if priority else "forward priority 0"
+                _sudo("ip", "netns", "exec", router, "nft", "flush", "ruleset")
+                done = nft(
+                    f"table ip t {{\n chain a {{ type filter hook {hook}; counter {rule} counter; }}\n"
+                    f" chain b {{ type filter hook prerouting priority -100; {big} counter; {marked} counter; }}\n"
+                    f" chain c {{ type filter hook forward priority 10; {big} counter; {marked} counter; }}\n"
+                    f" chain d {{ type filter hook postrouting priority 10; {big} counter; {marked} counter; }}\n"
+                    "}\n"
+                )
+                looks += [f"== {name}: {arrived()}", done.stdout + done.stderr]
+                looks.append(_sudo("ip", "netns", "exec", router, "nft", "list", "ruleset").stdout)
             return "\n".join(looks)
 
         yield arrived, split_over, state
