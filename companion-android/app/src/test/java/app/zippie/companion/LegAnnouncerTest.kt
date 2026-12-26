@@ -8,6 +8,7 @@ import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Announcing is what replaces the static leg entry that used to be required -
@@ -383,6 +384,71 @@ class LegAnnouncerTest {
         announcer.stop()
         Thread.sleep(100)
         assertEquals("stopping a withdrawn leg withdrew it again", 1, http.withdrawals.get())
+    }
+
+    /** Every request in order, as "announce" or "withdraw:reason" (#777). */
+    private class Ledger : ConsolePost {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+        override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
+            val reason = JSONObject(body).optString("reason", "none")
+            sent.add(if (url.endsWith(LegAnnouncer.WITHDRAW_PATH)) "withdraw:$reason" else "announce")
+            return ConsoleReply(200, """{"lease_s":45}""")
+        }
+    }
+
+    @Test
+    fun `a gate that closes names the reason in the goodbye`() {
+        val http = Ledger()
+        val open = AtomicBoolean(true)
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = object : LegAnnouncer.Gate {
+                override fun closedBecause() = if (open.get()) null else "cellular lost"
+                override fun goodbyeReason(closed: String) =
+                    if (closed == "cellular lost") "network_lost" else "other"
+            },
+            report = {},
+        )
+        waitUntil("the announce") { http.sent.size == 1 }
+        open.set(false)
+        announcer.wake()
+        waitUntil("the goodbye") { http.sent.size == 2 }
+        assertEquals(listOf("announce", "withdraw:network_lost"), http.sent.toList())
+        announcer.stop()
+    }
+
+    @Test
+    fun `starting again for the same leg sends no goodbye`() {
+        // The goodbye of the replaced worker could land after the new announce
+        // and take the leg away until the next renewal.
+        val http = Ledger()
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(config(), address = { "192.0.2.151" }, report = {})
+        waitUntil("the first announce") { http.sent.size == 1 }
+        announcer.start(config(token = "renewed"), address = { "192.0.2.151" }, report = {})
+        waitUntil("the second announce") { http.sent.size == 2 }
+        announcer.stop(LegAnnouncer.WITHDRAW_USER_STOP)
+        waitUntil("the goodbye") { http.sent.size == 3 }
+        assertEquals(listOf("announce", "announce", "withdraw:user_stop"), http.sent.toList())
+    }
+
+    @Test
+    fun `a replacement that finds the gate closed still says goodbye`() {
+        val http = Ledger()
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(config(), address = { "192.0.2.151" }, report = {})
+        waitUntil("the announce") { http.sent.size == 1 }
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { "cellular lost" },
+            report = {},
+        )
+        waitUntil("the goodbye") { http.sent.size == 2 }
+        assertEquals(listOf("announce", "withdraw:none"), http.sent.toList())
+        announcer.stop()
     }
 }
 

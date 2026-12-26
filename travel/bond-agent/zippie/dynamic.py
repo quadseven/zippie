@@ -98,7 +98,18 @@ def is_leg_name(name: str) -> bool:
 # owner or by muster says goodbye with reason "off_by_choice". This is an allow-list:
 # the reason is only ever logged and echoed back, so an unknown one is dropped rather
 # than trusted. A leg that left by choice is not a failed path, and nothing here wakes it.
-WITHDRAW_REASONS = frozenset({"off_by_choice"})
+# The rest name what ended a relay nobody switched off (#777); the words are the app's
+# WITHDRAW_ constants in LegAnnouncer.kt.
+WITHDRAW_REASONS = frozenset(
+    {
+        "off_by_choice",
+        "user_stop",
+        "self_check",
+        "service_stopped",
+        "network_lost",
+        "data_cap",
+    }
+)
 
 
 def withdraw_reason(value: object) -> str | None:

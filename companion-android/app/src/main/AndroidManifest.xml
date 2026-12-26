@@ -35,6 +35,9 @@
          Declaring it does NOT enable anything by itself. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Held for at most a minute at a time, while a relay that lost its
+         cellular network gets it back (#777). Never held while carrying. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- ACCESS_FINE_LOCATION and ACCESS_WIFI_STATE are deliberately NOT
          declared. They would be needed to read the current SSID, which is how

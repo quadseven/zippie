@@ -1,6 +1,7 @@
 package app.zippie.companion
 
 import java.io.File
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -163,6 +164,29 @@ class CellularHandoverWiringTest {
         assertTrue(
             "the held text must start with Not announcing",
             held.substringBefore("}").contains("\"Not announcing: "),
+        )
+    }
+
+    /** #777. The bind retry, its watchdog and the renewal run on clocks that
+     *  stop in sleep, so each way out of the bond buys a bounded minute awake. */
+    @Test
+    fun losingCellularKeepsThePhoneAwakeForABoundedTime() {
+        val src = source()
+        assertTrue(codeOnly(body(src, "private fun onCellularLost(")).contains("stayAwakeToRecover()"))
+        assertTrue(
+            codeOnly(body(src, "private fun registerCellularCallbackLocked("))
+                .contains("if (!cellularReady) stayAwakeToRecover()"),
+        )
+        assertTrue(codeOnly(body(src, "override fun onStartCommand(")).contains("recoverLegIfAbsent()"))
+        assertTrue(codeOnly(body(src, "private fun recoverLegIfAbsent(")).contains("stayAwakeToRecover()"))
+        assertTrue(codeOnly(body(src, "private fun stayAwakeToRecover(")).contains("acquire(RECOVERY_AWAKE_MS)"))
+        assertFalse(
+            "a failed bind repeats without coverage and would hold the phone awake",
+            codeOnly(body(src, "private fun onCellularBindFailed(")).contains("stayAwakeToRecover()"),
+        )
+        assertTrue(codeOnly(body(src, "override fun onDestroy(")).contains("releaseRecovery()"))
+        assertTrue(
+            java.io.File("src/main/AndroidManifest.xml").readText().contains("android.permission.WAKE_LOCK"),
         )
     }
 }
