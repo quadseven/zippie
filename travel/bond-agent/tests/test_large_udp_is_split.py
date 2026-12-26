@@ -138,14 +138,27 @@ def road():
             return ["ip", "netns", "exec", name, sys.executable, "-c", code, *args]
 
         def arrived() -> dict:
-            receiver = subprocess.Popen(
+            with subprocess.Popen(
                 ["sudo", "-n", *inside(far, RECEIVE)], stdout=subprocess.PIPE, text=True
-            )
-            assert receiver.stdout.readline() == "ready\n"
-            _sudo(*inside(dev, SEND))
-            return ast.literal_eval(receiver.communicate(timeout=20)[0])
+            ) as receiver:
+                # It ends by itself two seconds after the last packet.
+                assert receiver.stdout.readline() == "ready\n"
+                _sudo(*inside(dev, SEND))
+                return ast.literal_eval(receiver.communicate(timeout=20)[0])
 
-        yield arrived, lambda mtu: _sudo(*inside(router, RULE, str(AGENT), str(mtu)))
+        def split_over(mtu):
+            said = _sudo(*inside(router, RULE, str(AGENT), str(mtu))).stderr
+            assert said == "", "the agent's own warning"
+
+        def state():
+            looks = [
+                _sudo("ip", "netns", "exec", name, *look, check=False).stdout
+                for name in (router, far)
+                for look in (["nft", "list", "ruleset"], ["nstat", "-az", "Ip*", "Udp*", "Icmp*"])
+            ]
+            return "\n".join(looks)
+
+        yield arrived, split_over, state
     finally:
         for name in names:
             _sudo("ip", "netns", "del", name, check=False)
@@ -154,9 +167,9 @@ def road():
 def test_a_real_router_passes_a_large_packet_that_must_not_be_split(road):
     """1312 bytes of UDP payload make a packet of 1340, as a VPN app with a tunnel of
     1280 sends. 1280 + 32 of WireGuard + 8 + 20."""
-    arrived, split_over = road
+    arrived, split_over, state = road
     small = {(41641, 100): 5}
     assert arrived() == small, "the router carries it by itself, so there is no fault"
     split_over(MTU)
     split_over(MTU)
-    assert arrived() == {(41641, 1312): 5, **small}, "HTTP/3 finds its own size"
+    assert arrived() == {(41641, 1312): 5, **small}, state()  # HTTP/3 finds its own size
