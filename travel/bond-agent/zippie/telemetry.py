@@ -258,6 +258,8 @@ _TRANSPORT_COUNTERS = {
         "local_receive_drops",
         "send_buffer_full",
         "local_send_errors",
+        # A reserve leg stepped in within a second.
+        "takeovers",
     ),
     "reassembly": (
         "delivered",

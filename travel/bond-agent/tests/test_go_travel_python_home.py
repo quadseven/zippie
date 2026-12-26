@@ -12,6 +12,7 @@ The numbers asserted are the ones the design states: NACK recovery hides loss
 
 from __future__ import annotations
 
+import collections
 import heapq
 import random
 import selectors
@@ -51,12 +52,18 @@ class Road:
         self._open = True
         self.dropped = 0
         self.legs = []
+        self.muted = set()  # legs that carry nothing, by number
+        self.used = collections.Counter()  # datagrams offered to each leg
         self._socks = []
-        for delay in delays_s:
+        for number, delay in enumerate(delays_s):
             front, back = self._udp(), self._udp()
             travel = [None]
-            self._sel.register(front, selectors.EVENT_READ, (front, back, travel, home, delay))
-            self._sel.register(back, selectors.EVENT_READ, (back, front, None, travel, delay))
+            self._sel.register(
+                front, selectors.EVENT_READ, (front, back, travel, home, delay, number)
+            )
+            self._sel.register(
+                back, selectors.EVENT_READ, (back, front, None, travel, delay, number)
+            )
             self.legs.append(front.getsockname())
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -76,11 +83,14 @@ class Road:
                 out.sendto(raw, to)
             wait = self._due[0][0] - now if self._due else 0.05
             for key, _ in self._sel.select(max(0.0, min(wait, 0.05))):
-                source, out, learn, to, delay = key.data
+                source, out, learn, to, delay, number = key.data
                 raw, peer = source.recvfrom(65535)
                 if learn is not None:
                     learn[0] = peer
                 target = to[0] if isinstance(to, list) else to
+                self.used[number] += 1
+                if number in self.muted:
+                    continue
                 if self._rng.random() < LOSS:
                     self.dropped += 1
                     continue
@@ -170,7 +180,12 @@ def bond(request, go_binary, socket_path, tmp_path):  # noqa: F811
         reorder_deadline_ms=100,
         auth_level=level,
         identity=build_identity(level, key_file, 1),
-        go_engine=GoEngine(socket_path=socket_path, binary=go_binary, auth_key_file=key_file),
+        go_engine=GoEngine(
+            socket_path=socket_path,
+            binary=go_binary,
+            auth_key_file=key_file,
+            takeover_after_ms=500,
+        ),
     )
     threads = [threading.Thread(target=end.run, daemon=True) for end in (home, travel)]
     for thread in threads:
@@ -272,3 +287,70 @@ def test_home_shares_the_download_by_the_round_trip_go_reports(bond):
         return len(weights) == 2 and (weights[0].weight == 100 and weights[1].weight <= 45)
 
     wait_for("home to prefer the fast leg", weighed)
+
+
+def _call(bond, seconds, during=lambda elapsed: None):
+    """A packet each 10 ms that the far side sends back: number -> (sent, answered)."""
+    done = threading.Event()
+    sent, answered = {}, {}
+    home = bond.home._local.getsockname()
+
+    def far_side():
+        while not done.is_set():
+            try:
+                bond.server.sendto(bond.server.recv(65535), home)
+            except socket.timeout:
+                continue
+
+    def near_side():
+        while not done.is_set():
+            try:
+                number = struct.unpack("<II", bond.client.recv(65535)[:8])[1]
+            except socket.timeout:
+                continue
+            answered.setdefault(number, time.monotonic())
+
+    threads = [threading.Thread(target=side, daemon=True) for side in (far_side, near_side)]
+    for thread in threads:
+        thread.start()
+    start = time.monotonic()
+    while (elapsed := time.monotonic() - start) < seconds:
+        during(elapsed)
+        sent[len(sent)] = time.monotonic()
+        bond.client.send(struct.pack("<II", 4, len(sent) - 1) + b"\0" * 192)
+        time.sleep(0.01)
+    time.sleep(0.5)
+    done.set()
+    for thread in threads:
+        thread.join()
+    return start, sent, answered
+
+
+@pytest.mark.parametrize("bond", ["off", "require"], indirect=True)
+def test_a_reserve_carries_a_call_within_a_second_and_is_silent_otherwise(bond):
+    """The only carrying leg falls silent for four seconds in a call. The bound is the
+    one the operator's calls need; the agent alone would take six seconds."""
+    travel, road = bond.travel, bond.road
+    travel.remove_link(1)
+    travel.set_reserves([LinkEndpoint(1, "leg1", None, road.legs[1], weight=0)])
+    time.sleep(1)  # home hears that the leg rests now
+    travel.send_keepalives()
+    road.used.clear()
+    _call(bond, 1)
+    assert road.used[1] == 0, "a reserve nobody needs costs data"
+
+    def gap(elapsed):
+        road.muted = {0} if 1 <= elapsed < 5 else set()
+
+    start, sent, answered = _call(bond, 9, gap)
+    after = [number for number, at in sent.items() if 2 <= at - start < 5]
+    held = [number for number in after if number in answered]
+    # Both ways over a leg that loses 3%: at least 0.97 * 0.97 before any repair.
+    assert len(held) >= 0.94 * len(after), f"{len(after) - len(held)} of {len(after)} lost"
+    assert travel.stats_dict()["transport"]["takeovers"] == 1
+
+    back = [number for number, at in sent.items() if at - start >= 7]
+    assert sum(number in answered for number in back) >= 0.94 * len(back)
+    road.used.clear()
+    _call(bond, 2)
+    assert road.used[1] == 0, "the reserve still carries after the leg came back"

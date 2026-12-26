@@ -524,6 +524,11 @@ class PolicyConfig:
     # for older ones on a slower leg. Same size as duplicate_max_bytes, for the
     # same traffic. 0 holds every packet, as before.
     overtake_max_bytes: int = 250
+    # When nothing at all has come back for this long, although packets went out and
+    # the legs were asked, the Go engine lets the next reserve tier carry without
+    # waiting for the agent (PACKET_LINK_STALE_S, 6 s). Longer on a slow leg. Until
+    # then the reserve costs no data. 0 leaves the takeover to the agent.
+    takeover_after_ms: int = 500
     # Home-side transport roams each link's reply target to the last source it
     # heard from, so replies follow whichever ISP delivered last with zero
     # routing churn. Travel side keeps fixed remotes (it dials out), so this is

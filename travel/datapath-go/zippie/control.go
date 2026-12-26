@@ -47,6 +47,8 @@ type LinkSpec struct {
 	// MaxKbps is the leg's deliberate throughput ceiling, the agent's
 	// PathConfig.max_kbps. Zero or absent means uncapped; see ratelimit.go.
 	MaxKbps int `json:"max_kbps"`
+	// Reserve is LinkEndpoint.Reserve.
+	Reserve bool `json:"reserve"`
 }
 
 // SyncResult reports what the reconcile actually did. The agent logs it, and
@@ -145,6 +147,7 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 		ep := LinkEndpoint{
 			PathID: id, Name: d.spec.Name, Device: d.spec.Device,
 			Remote: d.remote, Weight: d.spec.Weight, MaxKbps: d.spec.MaxKbps,
+			Reserve: d.spec.Reserve,
 		}
 
 		cur, exists := live[id]
@@ -173,6 +176,7 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 			// would move the source port every tick, reset the per-leg RTT and
 			// last-heard clocks so every leg read as brand new forever, and
 			// show the far end a permanently roaming endpoint.
+			t.setReserve(id, ep.Reserve)
 			attrs := t.applyLinkAttrs(id, ep.Weight, d.spec.Healthy)
 			capped := t.applyLinkCap(id, ep.MaxKbps)
 			if attrs || capped {
@@ -231,6 +235,7 @@ func (t *Transport) applyLinkAttrs(id uint8, weight int, healthy bool) bool {
 	if !ok {
 		return false
 	}
+	healthy = healthy && t.mayCarryLocked(id)
 	changed := false
 	if ps.Weight != weight {
 		t.setWeightLocked(id, weight)

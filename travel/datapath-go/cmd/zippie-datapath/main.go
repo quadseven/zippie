@@ -59,6 +59,8 @@ func main() {
 		"travel: how far adaptive recovery may widen -reorder-deadline (default: derived from it)")
 	overtake := flag.Int("overtake-max-bytes", 0,
 		"hand a packet up to this size to the tunnel at once, whatever is still missing before it; 0 holds every packet")
+	takeover := flag.Duration("takeover-after", 0,
+		"travel: let a reserve leg carry when nothing has come back for this long; 0 leaves it to the agent")
 	duplicate := zippie.DefaultClassifierConfig()
 	flag.BoolVar(&duplicate.DuplicateEnabled, "duplicate", duplicate.DuplicateEnabled, "travel: duplicate small packets")
 	flag.IntVar(&duplicate.DuplicateMaxBytes, "duplicate-max-bytes", duplicate.DuplicateMaxBytes,
@@ -136,6 +138,7 @@ func main() {
 		}
 		cfg.Identity, cfg.Auth = ident, auth
 		cfg.Classifier = duplicate
+		cfg.TakeoverAfter = *takeover
 		cfg.OvertakeMaxBytes = *overtake
 		cfg.AdaptiveRecovery, cfg.MaxReorderDeadline = true, *maxReorder
 		cfg.DuplicateFanout, cfg.DuplicateLossPct = *fanout, *duplicateLoss

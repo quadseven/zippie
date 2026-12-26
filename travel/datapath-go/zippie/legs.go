@@ -126,6 +126,7 @@ func (t *Transport) recordLocked(id uint8) *legRecord {
 // either, so its evidence is dropped whenever it enters or leaves use.
 // Both require linkMu.
 func (t *Transport) setHealthLocked(id uint8, healthy bool) {
+	healthy = healthy && t.mayCarryLocked(id)
 	if ps, ok := t.scheduler.Path(id); ok && ps.Healthy != healthy {
 		t.recordLocked(id).clearEvidence()
 	}
