@@ -15,14 +15,18 @@ import (
 // the TUN cannot be forwarded, whatever routes and rules the host carries.
 
 // notInternet is the special-purpose ranges of RFC 6890, and multicast and above.
+// Its three documentation ranges are left out: no network carries them.
 var notInternet = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("10.0.0.0/8"),    // leak-guard-allow: a standard range
 	netip.MustParsePrefix("100.64.0.0/10"), // leak-guard-allow: a standard range
 	netip.MustParsePrefix("127.0.0.0/8"),
 	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("172.16.0.0/12"),  // leak-guard-allow: a standard range
+	netip.MustParsePrefix("172.16.0.0/12"), // leak-guard-allow: a standard range
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
 	netip.MustParsePrefix("192.168.0.0/16"), // leak-guard-allow: a standard range
+	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("224.0.0.0/3"),
 }
 

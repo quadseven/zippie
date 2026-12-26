@@ -45,3 +45,9 @@ def test_the_private_image_is_pulled_with_the_namespace_pull_secret():
     """The private GHCR image is pulled with the namespace `ghcr` Secret."""
     text = MANIFEST.read_text()
     assert "imagePullSecrets:\n        - name: ghcr\n" in text
+
+
+def test_the_pod_sees_the_hosts_own_addresses():
+    """The program refuses packets to the host it runs on, and reads the host's
+    addresses from its own network namespace (egress.go, #765)."""
+    assert MANIFEST.read_text().count("\n      hostNetwork: true\n") == 1

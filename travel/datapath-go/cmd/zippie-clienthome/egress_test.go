@@ -5,7 +5,8 @@ import (
 	"testing"
 )
 
-// The special-purpose ranges of RFC 6890, and multicast and above (RFC 5771).
+// The special-purpose ranges of RFC 6890 without its three documentation ranges,
+// which these tests use as the internet, and multicast and above (RFC 5771).
 // Written out here, not taken from the program, so losing one there turns red.
 var privateRanges = []string{
 	"0.0.0.0/8",
@@ -13,8 +14,11 @@ var privateRanges = []string{
 	"100.64.0.0/10", // leak-guard-allow: a standard range
 	"127.0.0.0/8",
 	"169.254.0.0/16",
-	"172.16.0.0/12",  // leak-guard-allow: a standard range
+	"172.16.0.0/12", // leak-guard-allow: a standard range
+	"192.0.0.0/24",
+	"192.88.99.0/24",
 	"192.168.0.0/16", // leak-guard-allow: a standard range
+	"198.18.0.0/15",
 	"224.0.0.0/3",
 }
 
@@ -49,7 +53,9 @@ func TestAPhoneReachesTheInternet(t *testing.T) {
 	for _, dst := range []string{
 		"198.51.100.10", "1.0.0.0", "9.255.255.255", "11.0.0.0", "100.63.255.255",
 		"100.128.0.0", "126.255.255.255", "128.0.0.0", "169.253.255.255", "169.255.0.0",
-		"172.15.255.255", "172.32.0.0", "192.167.255.255", "192.169.0.0", "223.255.255.255",
+		"172.15.255.255", "172.32.0.0", "191.255.255.255", "192.0.1.0",
+		"192.88.98.255", "192.88.100.0", "192.167.255.255", "192.169.0.0",
+		"198.17.255.255", "198.20.0.0", "223.255.255.255",
 	} {
 		if !written(t, nil, toDest(netip.MustParseAddr(dst))) {
 			t.Errorf("%s is on the internet and was refused", dst)
