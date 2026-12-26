@@ -35,6 +35,7 @@ is being told to stop.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import logging
 import os
@@ -56,6 +57,7 @@ from zippie.auth import (
 )
 from zippie.classify import Classifier, ClassifierConfig
 from zippie.datapath import (
+    HEADER_LEN,
     DEFAULT_DUPLICATE_FANOUT,
     FLAG_DUPLICATE,
     FLAG_KEEPALIVE,
@@ -770,8 +772,13 @@ def _meminfo(sock: socket.socket) -> tuple[int, ...]:
     return _MEMINFO.unpack(raw)
 
 
-def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
+def make_udp_socket(
+    device: str | None, bind: tuple[str, int] | None = None, *, join: str | None = None
+):
     """A non-blocking UDP socket, optionally pinned to one interface.
+
+    With `join`, "even" or "odd", it opens a port another process already holds, and
+    takes the frames of that colour from it (join_port).
 
     SO_BINDTODEVICE is what makes a bond a bond: without it the kernel picks a
     source interface by its own routing table, and every "path" would leave via
@@ -786,6 +793,11 @@ def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b"\0")
     if sys.platform == "linux":
         size_socket_buffers(sock, device or "any interface")
+    if join:
+        if not bind:
+            raise TransportError("a port to join is needed")
+        join_port(sock, bind, join)
+        return sock
     if bind:
         sock.bind(bind)
         # A leg without a fixed port has none before its first send. Only this engine's
@@ -793,6 +805,43 @@ def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
         if sys.platform == "linux":
             share_port(sock, device or "any interface")
     return sock
+
+
+# asm-generic/socket.h. The socket module does not have it.
+_SO_ATTACH_REUSEPORT_CBPF = 51
+
+
+def join_port(sock: socket.socket, bind: tuple[str, int], colour: str) -> None:
+    """Open a port beside the process that holds it, for the frames of one colour.
+
+    A filter in the kernel picks the process by the lowest bit of the epoch, which
+    every frame carries, as colour.go does for the router. This socket is the second
+    of its group, number 1, and gets its own colour. Everything else goes to number 0,
+    the process that was there first, a datagram too short to be a frame included.
+    When one of the two ends, the kernel gives everything to the other.
+
+    A kernel without the filter raises, because the two would then take each other's
+    frames.
+    """
+    wanted = {"even": 0, "odd": 1}[colour]
+    program = [
+        (0x30, 0, 0, HEADER_LEN - 1),  # A = the last byte of the epoch
+        (0x54, 0, 0, 1),  # A &= 1
+        (0x15, 0, 1, wanted),  # skip none if A is the wanted bit, else one
+        (0x06, 0, 0, 1),  # answer: socket 1
+        (0x06, 0, 0, 0),  # answer: socket 0
+    ]
+    code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *op) for op in program))
+    fprog = struct.pack("HL", len(program), ctypes.addressof(code))
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        # Nothing between these two: until the filter is on, the kernel spreads frames
+        # over both processes by their source.
+        sock.bind(bind)
+        sock.setsockopt(socket.SOL_SOCKET, _SO_ATTACH_REUSEPORT_CBPF, fprog)
+    except OSError:
+        sock.close()
+        raise
 
 
 def share_port(sock: socket.socket, name: str) -> None:
@@ -812,14 +861,14 @@ def share_port(sock: socket.socket, name: str) -> None:
         log.warning("the port on %s cannot be shared with a successor", name, exc_info=True)
 
 
-def new_epoch() -> int:
-    """A random epoch for one run of a transport. Never zero, and ALWAYS EVEN: the
-    lowest bit is the colour of a version (#801). Even is the one in service, and odd
-    is kept for a successor that runs beside it on the same ports."""
+def new_epoch(colour: str | None = None) -> int:
+    """A random epoch for one run of a transport. Never zero, and EVEN unless it joins
+    another one as "odd": the lowest bit is the colour of a version (#801), and two
+    that share a port have different ones."""
     while True:
         epoch = int.from_bytes(os.urandom(4), "big") & ~1
         if epoch:
-            return epoch
+            return epoch | (colour == "odd")
 
 
 class Transport:
