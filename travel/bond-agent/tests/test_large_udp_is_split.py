@@ -150,38 +150,20 @@ def road():
             said = _sudo(*inside(router, RULE, str(AGENT), str(mtu))).stderr
             assert said == "", "the agent's own warning"
 
-        def state():
-            """What each hook saw, and which way to write the rule works here."""
+        def kernel_takes_the_mark_off():
+            """Some kernels stop a rule at a write to this field: ask a rule of our own."""
+            table = (
+                "table ip probe { chain p { type filter hook prerouting priority -400; "
+                "ip length > 1263 ip frag-off set 0 counter; }; }"
+            )
+            nft = ("ip", "netns", "exec", router, "nft")
+            _sudo(*nft, "-f", "-", input=table)
+            arrived()
+            seen = _sudo(*nft, "list", "table", "ip", "probe").stdout
+            _sudo(*nft, "delete", "table", "ip", "probe")
+            return "counter packets 0 " not in seen
 
-            def nft(text):
-                return _sudo("ip", "netns", "exec", router, "nft", "--debug=netlink", "-f", "-",
-                             input=text, check=False)  # fmt: skip
-
-            big = "ip protocol udp ip length > 1263"
-            marked = f"{big} ip frag-off & 0x4000 != 0"
-            looks = [_sudo("uname", "-r").stdout, _sudo("nft", "--version").stdout]
-            tries = {
-                "as shipped": ("-150", f"{marked} udp dport != 443 ip frag-off set 0"),
-                "no port": ("-150", f"{big} ip frag-off set 0"),
-                "raw bits": ("-150", f"{big} @nh,48,16 set 0"),
-                "very early": ("-450", f"{big} ip frag-off set 0"),
-                "in forward": (None, f"{big} ip frag-off set 0"),
-            }
-            for name, (priority, rule) in tries.items():
-                hook = f"prerouting priority {priority}" if priority else "forward priority 0"
-                _sudo("ip", "netns", "exec", router, "nft", "flush", "ruleset")
-                done = nft(
-                    f"table ip t {{\n chain a {{ type filter hook {hook}; counter {rule} counter; }}\n"
-                    f" chain b {{ type filter hook prerouting priority -100; {big} counter; {marked} counter; }}\n"
-                    f" chain c {{ type filter hook forward priority 10; {big} counter; {marked} counter; }}\n"
-                    f" chain d {{ type filter hook postrouting priority 10; {big} counter; {marked} counter; }}\n"
-                    "}\n"
-                )
-                looks += [f"== {name}: {arrived()}", done.stdout + done.stderr]
-                looks.append(_sudo("ip", "netns", "exec", router, "nft", "list", "ruleset").stdout)
-            return "\n".join(looks)
-
-        yield arrived, split_over, state
+        yield arrived, split_over, kernel_takes_the_mark_off
     finally:
         for name in names:
             _sudo("ip", "netns", "del", name, check=False)
@@ -190,9 +172,11 @@ def road():
 def test_a_real_router_passes_a_large_packet_that_must_not_be_split(road):
     """1312 bytes of UDP payload make a packet of 1340, as a VPN app with a tunnel of
     1280 sends. 1280 + 32 of WireGuard + 8 + 20."""
-    arrived, split_over, state = road
+    arrived, split_over, kernel_takes_the_mark_off = road
     small = {(41641, 100): 5}
     assert arrived() == small, "the router carries it by itself, so there is no fault"
+    if not kernel_takes_the_mark_off():
+        pytest.skip(f"kernel {os.uname().release} does not let a rule change the mark")
     split_over(MTU)
     split_over(MTU)
-    assert arrived() == {(41641, 1312): 5, **small}, state()  # HTTP/3 finds its own size
+    assert arrived() == {(41641, 1312): 5, **small}, "HTTP/3 finds its own size"

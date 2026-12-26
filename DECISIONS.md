@@ -1825,6 +1825,10 @@ Splitting costs a second packet, and the loss of either half loses both. HTTP/3 
 its own size, so it is better off without. iptables cannot change the mark, so this one
 rule needs `nft`. Without it the router works as before and logs one warning.
 
+**Limit:** Kernel 7.0 loads the rule but stops it at the write, so it does nothing there.
+The router's kernel 5.4 makes the change: a second counter behind the rule saw no large
+packet with the mark. Count behind such a statement, since a match proves nothing.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.
