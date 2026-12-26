@@ -45,6 +45,7 @@ def test_the_rule_follows_the_tunnel_and_goes_with_the_firewall(calls):
     net.ensure_firewall(["pbz0"], split_over=1251, force=True)
     texts = [text for _cmd, text in _nft(calls)]
     assert ["ip length > 1251" in text for text in texts] == [False, True, True]
+    assert all('iifname != { "pbz0" }' in text for text in texts), "answers are left alone"
     net.clear_firewall()
     assert _nft(calls)[-1][0] == ["nft", "delete", "table", "ip", "zippie_split"]
 
@@ -94,7 +95,7 @@ RULE = """
 import sys
 sys.path.insert(0, sys.argv[1])
 from zippie import net
-net._split_large_udp(int(sys.argv[2]))
+net._split_large_udp(int(sys.argv[2]), ["pbz0"])
 """
 
 

@@ -1815,7 +1815,7 @@ probe. So an older end treats the packet like any other.
 ### D47. The router splits large UDP packets that forbid it
 
 **What:** The agent keeps an nftables rule that takes "do not fragment" off UDP packets
-larger than the tunnel, before routing. HTTP/3 keeps the mark.
+larger than the tunnel, before routing. HTTP/3 and what comes out of the bond keep it.
 
 **Why:** A VPN app with a tunnel of 1280 sends packets of 1340 bytes, and the bond
 carries 1263. The kernel drops them with an ICMP message that such an app may ignore,

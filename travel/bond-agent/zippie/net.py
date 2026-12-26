@@ -1188,22 +1188,24 @@ _SPLIT_TABLE = "zippie_split"
 _split_warned = False
 
 
-def _split_large_udp(limit: int) -> None:
+def _split_large_udp(limit: int, tunnels: Sequence[str]) -> None:
     """Let the router split UDP packets the tunnel cannot carry whole.
 
     A VPN app behind the router sends packets of about 1340 bytes marked "do not
     fragment", and may ignore the ICMP message that they are too large. TCP has its
     MSS clamp; this is the same for UDP. The mark has to go before routing, where the
     kernel drops the packet, and iptables cannot change it. HTTP/3 keeps its mark: it
-    finds its own size, and a split packet is lost when either half is.
+    finds its own size, and a split packet is lost when either half is. What comes out
+    of a tunnel has fitted it, so it is left alone.
     """
     global _split_warned
+    inward = ", ".join(f'"{name}"' for name in tunnels)
     rules = f"""table ip {_SPLIT_TABLE}
 delete table ip {_SPLIT_TABLE}
 table ip {_SPLIT_TABLE} {{
   chain pre {{
     type filter hook prerouting priority -150; policy accept;
-    ip protocol udp ip length > {limit} udp dport != 443 ip frag-off & 0x4000 != 0 ip frag-off set 0
+    iifname != {{ {inward} }} ip protocol udp ip length > {limit} udp dport != 443 ip frag-off & 0x4000 != 0 ip frag-off set 0
   }}
 }}
 """
@@ -1298,7 +1300,7 @@ def ensure_firewall(
         for mac in first:
             _iptables(*to_bond, "-m", "mac", "--mac-source", mac, *tos, "0x01/0x03")
     if split_over is not None:
-        _split_large_udp(split_over)
+        _split_large_udp(split_over, ifaces)
     # LOG THE CHANGE, NOT THE REBUILD (#87). The agent calls this with
     # force=True periodically as self-heal, so the rebuild happens whether or
     # not anything moved - and announcing each one put a line in the router's
