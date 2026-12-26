@@ -3549,6 +3549,7 @@ class BondAgent:
             go_engine=GoEngine(
                 socket_path=self._state_paths()[1] / "datapath.sock",
                 auth_key_file=self.config.policy.auth_key_file,
+                takeover_after_ms=self.config.policy.takeover_after_ms,
             ),
         )
         self._transport_thread = threading.Thread(
@@ -4172,6 +4173,9 @@ class BondAgent:
         # every leg, and the whole point of caching it is to keep name lookups
         # away from anything hot.
         home = self._resolve_home_ip() or self.config.home.endpoint
+        # BEFORE the links, so that a leg which stops carrying keeps its socket. A phone
+        # refuses a new port for five seconds (#734).
+        self._sync_reserves(tier, home)
 
         for path in self.paths:
             # NOT enumerate(): the index is a seat in a list that shrinks when a
@@ -4206,6 +4210,43 @@ class BondAgent:
             else:
                 self._standby = ()
             self._sync_relay_waker()
+
+    def _sync_reserves(self, tier: int | None, home: str) -> None:
+        """Hand the engine the next tier, for the gap between silence and our verdict.
+
+        They are not links here: the engine keeps them silent, so there is nothing to
+        judge, and the tier rules above still decide who carries for good.
+        """
+        policy_config = self.config.policy
+        if policy_config.datapath_impl != "go" or policy_config.takeover_after_ms <= 0:
+            return
+        from zippie.datapath_port import LinkEndpoint
+
+        waiting = [
+            p
+            for p in self.paths
+            if tier is not None
+            and p.config.tier > tier
+            and p.config.enabled
+            and p.interface
+            and p.state is not PathState.DOWN
+            and not p.evicted
+        ]
+        following = min((p.config.tier for p in waiting), default=None)
+        self._transport.set_reserves(
+            [
+                LinkEndpoint(
+                    path_id=self._allocate_transport_pid(p.name),
+                    name=p.name,
+                    device=p.interface,
+                    remote=self._leg_remote(p, (home, policy_config.home_port or p.port or 51820)),
+                    weight=0,
+                    max_kbps=p.config.max_kbps,
+                )
+                for p in waiting
+                if p.config.tier == following
+            ]
+        )
 
     @staticmethod
     def _carrying_tier(carrying: list[PathRuntime]) -> int | None:

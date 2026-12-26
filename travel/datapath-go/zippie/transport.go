@@ -61,6 +61,8 @@ type LinkEndpoint struct {
 	// bond still moves real volume - and on a 5 GB plan, a small share of a lot
 	// is the whole month. Zero means uncapped. See ratelimit.go.
 	MaxKbps int
+	// Reserve is a leg that waits, open and silent, for a takeover (takeover.go).
+	Reserve bool
 	// Listen is set on the HOME side only. The travel side dials out on
 	// ephemeral source ports; home must listen on a known port because the
 	// travel router cannot know an ephemeral one.
@@ -101,7 +103,9 @@ type TransportStats struct {
 
 	// Packets lost inside this machine, which every counter above reads as loss
 	// on the link (#750). SendBufferFull is also in SendErrors.
-	SendBufferFull  atomic.Uint64
+	SendBufferFull atomic.Uint64
+	// Takeovers counts how often a reserve stepped in (takeover.go).
+	Takeovers       atomic.Uint64
 	LocalSendErrors atomic.Uint64
 }
 
@@ -121,6 +125,7 @@ type link struct {
 	// lastRXNano tracks the last linkRX update timestamp (UnixNano) so
 	// creditLink can avoid taking linkMu.Lock on every steady-state packet.
 	lastRXNano atomic.Int64
+	reserve    atomic.Bool
 	// rec is the leg's durable record, reached from the hot path without a map.
 	rec atomic.Pointer[legRecord]
 }
@@ -198,6 +203,9 @@ type Config struct {
 	// OvertakeMaxBytes is the largest packet handed up without waiting for older
 	// ones (Reassembler.overtakeMaxBytes). Zero holds every packet.
 	OvertakeMaxBytes int
+	// TakeoverAfter is how long nothing may come back before a reserve leg
+	// carries. Zero never does (takeover.go).
+	TakeoverAfter time.Duration
 }
 
 // Transport owns the sockets and moves the packets.
@@ -267,9 +275,12 @@ type Transport struct {
 	legs             map[uint8]*legRecord
 	peerRTT          map[uint8]peerReading
 	duplicateSampled time.Time
+	takeover         takeover
 
 	started        time.Time
 	lastClientNano atomic.Int64
+	// When readLocal last had a packet to send, for the takeover.
+	lastPayloadNano atomic.Int64
 
 	// retxMu guards the retransmit ring buffer.
 	retxMu     sync.Mutex
@@ -357,6 +368,7 @@ func New(cfg Config) (*Transport, error) {
 		t.nacks.quickDelay = QuickNackDelay
 	}
 	t.lastClientNano.Store(t.started.UnixNano())
+	t.takeover.notices = make(map[uint8]int)
 	t.scheduler.SetDuplicateFanout(cfg.DuplicateFanout)
 	t.reassembler.overtakeMaxBytes = cfg.OvertakeMaxBytes
 	if cfg.WGPeer != nil {
@@ -433,6 +445,7 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 	l := &link{ep: ep, conn: conn, lastRemote: udpAddrToAddrPort(ep.Remote)}
 	l.remote.Store(ep.Remote)
 	l.limiter.Store(NewRateLimiter(ep.MaxKbps))
+	l.reserve.Store(ep.Reserve)
 
 	var oldConn *net.UDPConn
 	t.linkMu.Lock()
@@ -449,7 +462,9 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 	rec.clearEvidence()
 	l.rec.Store(rec)
 	t.links[ep.PathID] = l
-	t.scheduler.AddPath(PathState{PathID: ep.PathID, Name: ep.Name, Weight: ep.Weight, Healthy: true})
+	t.restUsedLocked(l)
+	t.scheduler.AddPath(PathState{PathID: ep.PathID, Name: ep.Name, Weight: ep.Weight,
+		Healthy: t.mayCarryLocked(ep.PathID)})
 	// Seed the clock so a brand-new link does not read as "stale since the
 	// epoch" for the one tick before its first keepalive is answered, which
 	// would evict it before it ever had a chance to prove itself.
@@ -535,6 +550,10 @@ func (t *Transport) Start() {
 	t.wg.Add(2)
 	go t.readLocal()
 	go t.ticker()
+	if t.cfg.TakeoverAfter > 0 {
+		t.wg.Add(1)
+		go t.watchTakeover()
+	}
 }
 
 // Run is Start for a caller that has nothing else to do. Blocks until Close.
@@ -600,6 +619,8 @@ func (t *Transport) readLocal() {
 		var flags uint8
 		ids, seq, flags = t.scheduler.Plan(mode, ids[:0])
 		t.linkMu.Unlock()
+		// Also when no leg would take it: that is silence too.
+		t.lastPayloadNano.Store(start.UnixNano())
 		if len(ids) == 0 {
 			t.Stats.NoPath.Add(1)
 			continue
@@ -779,8 +800,9 @@ func (t *Transport) creditLink(l *link, addr netip.AddrPort, kaReplySeq uint64, 
 	// again, so one transient send error would otherwise be permanent.
 	t.linkRX[l.ep.PathID] = now
 	l.lastRXNano.Store(nowNano)
+	t.heardLocked(l.ep.PathID)
 	// Not for a leg the agent holds at zero: that one is out on purpose.
-	if ps, ok := t.scheduler.Path(l.ep.PathID); ok && ps.Weight > 0 {
+	if ps, ok := t.scheduler.Path(l.ep.PathID); ok && (ps.Weight > 0 || l.reserve.Load()) {
 		t.setHealthLocked(l.ep.PathID, true)
 	}
 	if isKAReply {
@@ -907,7 +929,7 @@ func (t *Transport) readLink(l *link) {
 				continue
 			}
 			t.notePeerRTT(f)
-			if !f.IsKeepaliveReply() {
+			if !f.IsKeepaliveReply() && !t.resting(l) {
 				// Answer on the SAME leg it arrived on. Replying over whichever
 				// link the scheduler likes would measure that link instead.
 				reply := Frame{Seq: f.Seq, PathID: l.ep.PathID,
@@ -1241,6 +1263,9 @@ func (t *Transport) SendKeepalives() {
 	t.linkMu.Lock()
 	targets := make([]kaTarget, 0, len(t.links))
 	for id, l := range t.links {
+		if l.reserve.Load() && !t.takeover.active {
+			continue // it stays silent
+		}
 		t.kaProbe++
 		probe := t.kaProbe
 		targets = append(targets, kaTarget{l: l, id: id, probe: probe, payload: t.probePayloadLocked(id)})
@@ -1503,6 +1528,7 @@ func (t *Transport) statsSnapshotLocked() map[string]any {
 			"client_payload_tx_bytes": clientTX, "client_payload_rx_bytes": clientRX,
 			"leg_receive_drops": legDrops, "local_receive_drops": receiveDrops(t.local),
 			"send_buffer_full":  t.Stats.SendBufferFull.Load(),
+			"takeovers":         t.Stats.Takeovers.Load(),
 			"local_send_errors": t.Stats.LocalSendErrors.Load(),
 		},
 		"reassembly": map[string]uint64{

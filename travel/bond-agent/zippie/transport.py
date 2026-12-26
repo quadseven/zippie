@@ -480,6 +480,11 @@ HOME_PROBE_INTERVAL_S = 2.0
 QUICKEST_JUDGE_S = 0.5
 HOME_STANDDOWN_S = 6.0
 HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
+# The router's quick takeover (takeover.go). A probe with this payload says that the
+# leg rests. A leg that comes into use while others have been silent for this long
+# replaces them, until they are heard again.
+_REST = struct.Struct("!BQ")  # zero, then the number of the router's next packet
+REPLACED_SILENT_S = 0.4
 
 # WireGuard's public wire format leaves its message type and total length
 # visible. That is enough to separate its own handshakes and empty transport
@@ -936,6 +941,8 @@ class Transport:
         self._link_rtt: dict[int, float] = {}
         self._smooth_rtt: dict[int, float] = {}
         self._quickest_judged_at = self._clock()
+        # path_id -> (the router's next packet, its probe) at the last rest notice
+        self._resting: dict[int, tuple[int, int]] = {}
         self._link_reply_id: dict[int, int] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
         self._peer_rtt_dirty = False
@@ -1029,6 +1036,7 @@ class Transport:
         # old cap if the same path id came back with a different config.
         self._buckets.pop(path_id, None)
         self._link_rx.pop(path_id, None)
+        self._resting.pop(path_id, None)
         self._link_rtt.pop(path_id, None)
         self._smooth_rtt.pop(path_id, None)
         with self._adaptive_lock:
@@ -1120,7 +1128,9 @@ class Transport:
 
     def _should_skip_home_probe(self, path_id: int) -> bool:
         return self._home_downstream and (
-            path_id not in self._link_rx_bytes or not self._heard_recently(path_id)
+            path_id not in self._link_rx_bytes
+            or path_id in self._resting
+            or not self._heard_recently(path_id)
         )
 
     def send_keepalives(self) -> None:
@@ -1490,7 +1500,7 @@ class Transport:
         if self._roam and addr is not None and path_id is not None:
             self._roam_link(path_id, addr)
         if path_id is not None:
-            self._credit_leg(path_id, len(raw))
+            self._credit_leg(path_id, len(raw), resting=self._note_rest(path_id, frame))
         if self._answer_control(frame, path_id):
             return []
 
@@ -1660,6 +1670,7 @@ class Transport:
             )
             self.reassembler.reset_stream()
             self._reset_gap_tracking()
+            self._resting.clear()  # its numbers start over
             self._peer_rtt.clear()
             self._peer_rtt_dirty = False
             keep_probe = (path_id, frame.seq) if answered and path_id is not None else None
@@ -1691,7 +1702,7 @@ class Transport:
             if keep_probe is not None and preserved is not None:
                 self._ka_sent[keep_probe[0]] = {keep_probe[1]: preserved}
 
-    def _credit_leg(self, path_id: int, wire_len: int) -> None:
+    def _credit_leg(self, path_id: int, wire_len: int, *, resting: bool = False) -> None:
         """Owns the decision "this leg round-trips". Sits after the gate
         because a stranger's datagram must not keep a dead leg looking alive,
         and BEFORE the frame type is inspected: any well-formed frame proves
@@ -1700,6 +1711,7 @@ class Transport:
         liveness on keepalives alone would call a leg dead while it was
         carrying traffic.
         """
+        fresh = path_id not in self._link_rx
         self._link_rx[path_id] = self._clock()
         # Estimated bytes the metered IP link carried. The socket exposes
         # UDP payload only, so add its fixed IPv4+UDP headers; the payload
@@ -1707,6 +1719,9 @@ class Transport:
         self._link_rx_bytes[path_id] = (
             self._link_rx_bytes.get(path_id, 0) + wire_len + _IPV4_UDP_HEADER_BYTES
         )
+        if resting:
+            self._rest_leg(path_id)
+            return
         # RECEIVING IS PROOF, so it must be able to UNDO a demotion.
         #
         # `_send_on` marks a link unhealthy on any send error, and nothing
@@ -1724,10 +1739,59 @@ class Transport:
         # nothing.
         with self._adaptive_lock:
             path = self.scheduler._paths.get(path_id)
-            if path is None or path.healthy or path.weight <= 0:
+            if path is None or path.weight <= 0 or (path.healthy and not fresh):
                 return
-        if not self._home_downstream or not self._home_probe_overdue(path_id):
+        if not self._home_downstream:
             self.set_link_health(path_id, True)
+        elif not self._home_probe_overdue(path_id):
+            self.set_link_health(path_id, True)
+            self._replace_silent_legs(path_id)
+
+    def _note_rest(self, path_id: int, frame: Frame) -> bool:
+        """Does the router leave this leg out, as far as this frame can say?
+
+        A frame that left before the last notice may arrive after it. Taken for a new
+        use, it would keep home sending on a reserve with a data limit, and the router
+        has no notice left to send. Answers and requests say nothing about use.
+        """
+        if not self._home_downstream:
+            return False
+        if frame.is_keepalive and len(frame.payload) == _REST.size and frame.payload[0] == 0:
+            self._resting[path_id] = (_REST.unpack(frame.payload)[1], frame.seq)
+            return True
+        if path_id not in self._resting:
+            return False
+        next_seq, probe = self._resting[path_id]
+        if frame.is_keepalive:
+            late = frame.is_keepalive_reply or frame.seq <= probe
+        else:
+            late = bool(frame.flags & FLAG_NACK) or frame.seq < next_seq
+        if late:
+            return True
+        del self._resting[path_id]
+        return False
+
+    def _rest_leg(self, path_id: int) -> None:
+        """The router keeps this leg in reserve: send nothing on it, not even a probe.
+
+        A probe would stay unanswered, and that would hold the leg down at the
+        moment it is needed again.
+        """
+        self.set_link_health(path_id, False)
+        with self._adaptive_lock:
+            self._ka_sent.pop(path_id, None)
+
+    def _replace_silent_legs(self, path_id: int) -> None:
+        """Stop sending into legs that went silent before this one came into use.
+
+        The router brings a reserve in when the other legs stop answering, and home
+        would otherwise share its downstream with them for seconds more. Any frame
+        on such a leg puts it back.
+        """
+        now = self._clock()
+        for other, heard in list(self._link_rx.items()):
+            if other != path_id and now - heard > REPLACED_SILENT_S:
+                self.set_link_health(other, False)
 
     def _home_probe_overdue(self, path_id: int) -> bool:
         """True when this path's probes have gone unanswered long enough to

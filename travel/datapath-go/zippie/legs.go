@@ -126,6 +126,7 @@ func (t *Transport) recordLocked(id uint8) *legRecord {
 // either, so its evidence is dropped whenever it enters or leaves use.
 // Both require linkMu.
 func (t *Transport) setHealthLocked(id uint8, healthy bool) {
+	healthy = healthy && t.mayCarryLocked(id)
 	if ps, ok := t.scheduler.Path(id); ok && ps.Healthy != healthy {
 		t.recordLocked(id).clearEvidence()
 	}
@@ -201,6 +202,9 @@ func milliseconds(d time.Duration) float64 { return float64(d.Microseconds()) / 
 // probePayload is the round trip this end last measured on the leg, in whole
 // milliseconds. A Python home shares its downstream by it. Requires linkMu.
 func (t *Transport) probePayloadLocked(id uint8) []byte {
+	if t.toldToRestLocked(id) {
+		return t.restPayloadLocked()
+	}
 	rtt, ok := t.linkRTT[id]
 	if !ok {
 		return nil

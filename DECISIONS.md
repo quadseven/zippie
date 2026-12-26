@@ -1767,6 +1767,27 @@ than 2.5 s behind the leg heard last, or loses over 10% of its probes. The
 silence is relative because an idle bond probes less often. With no round trip
 known, everything is chosen as before.
 
+### D45. The engine lets a reserve carry after half a second of silence
+
+**What:** The agent hands the Go engine the next tier in advance. The engine keeps
+those sockets open and silent. When packets go out and nothing comes back on any
+carrying leg for `takeover_after_ms` (500), the reserve carries until one of those
+legs has answered steadily for a second, or until the agent has decided. Zero turns
+it off.
+
+**Why:** The agent calls a leg dead after six seconds, which is right for one leg
+among several and too long for a call when it was the only one. Only the engine sees
+every packet. It asks the silent legs before it acts, since not every packet has an
+answer, and it waits four round trips on a slow leg, up to one second.
+
+A reserve stays fully silent because home shares its downstream with every leg it
+hears, and the reserve is the leg with the data limit. So one byte that is no frame
+wakes the phone's radio shortly before a takeover, and a probe tells home afterwards
+that the leg rests. It names the router's next packet, because a packet that arrives
+after it may only be late, and home would go on using the reserve. Home stops sending into legs that
+fell silent before the reserve came in. An older home answers that probe like any
+other, and finds the new leg by itself, only more slowly.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.

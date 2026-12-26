@@ -289,6 +289,7 @@ def parse_config(
             else None
         ),
         overtake_max_bytes=int(policy_raw.get("overtake_max_bytes", 250)),
+        takeover_after_ms=max(0, int(policy_raw.get("takeover_after_ms", 500))),
         transport_roam=bool(policy_raw.get("transport_roam", False)),
         # Refused at load when no adapter has that name, so a typo stops the
         # agent instead of quietly running the Python datapath under a config
