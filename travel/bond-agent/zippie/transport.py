@@ -35,6 +35,7 @@ is being told to stop.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import logging
 import os
@@ -56,6 +57,7 @@ from zippie.auth import (
 )
 from zippie.classify import Classifier, ClassifierConfig
 from zippie.datapath import (
+    HEADER_LEN,
     DEFAULT_DUPLICATE_FANOUT,
     FLAG_DUPLICATE,
     FLAG_KEEPALIVE,
@@ -770,8 +772,13 @@ def _meminfo(sock: socket.socket) -> tuple[int, ...]:
     return _MEMINFO.unpack(raw)
 
 
-def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
+def make_udp_socket(
+    device: str | None, bind: tuple[str, int] | None = None, *, join: str | None = None
+):
     """A non-blocking UDP socket, optionally pinned to one interface.
+
+    With `join`, "even" or "odd", it opens a port another process already holds, and
+    takes the frames of that colour from it (join_port).
 
     SO_BINDTODEVICE is what makes a bond a bond: without it the kernel picks a
     source interface by its own routing table, and every "path" would leave via
@@ -786,9 +793,82 @@ def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b"\0")
     if sys.platform == "linux":
         size_socket_buffers(sock, device or "any interface")
+    if join:
+        if not bind:
+            raise TransportError("a port to join is needed")
+        join_port(sock, bind, join)
+        return sock
     if bind:
         sock.bind(bind)
+        # A leg without a fixed port has none before its first send. Only this engine's
+        # travel end has such legs, and the router runs the Go engine.
+        if sys.platform == "linux":
+            share_port(sock, device or "any interface")
     return sock
+
+
+# asm-generic/socket.h. The socket module does not have it.
+_SO_ATTACH_REUSEPORT_CBPF = 51
+
+
+def join_port(sock: socket.socket, bind: tuple[str, int], colour: str) -> None:
+    """Open a port beside the process that holds it, for the frames of one colour.
+
+    A filter in the kernel picks the process by the lowest bit of the epoch, which
+    every frame carries, as colour.go does for the router. This socket is the second
+    of its group, number 1, and gets its own colour. Everything else goes to number 0,
+    the process that was there first, a datagram too short to be a frame included.
+    When one of the two ends, the kernel gives everything to the other.
+
+    A kernel without the filter raises, because the two would then take each other's
+    frames.
+    """
+    wanted = {"even": 0, "odd": 1}[colour]
+    program = [
+        (0x30, 0, 0, HEADER_LEN - 1),  # A = the last byte of the epoch
+        (0x54, 0, 0, 1),  # A &= 1
+        (0x15, 0, 1, wanted),  # skip none if A is the wanted bit, else one
+        (0x06, 0, 0, 1),  # answer: socket 1
+        (0x06, 0, 0, 0),  # answer: socket 0
+    ]
+    code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *op) for op in program))
+    fprog = struct.pack("HL", len(program), ctypes.addressof(code))
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        # Nothing between these two: until the filter is on, the kernel spreads frames
+        # over both processes by their source.
+        sock.bind(bind)
+        sock.setsockopt(socket.SOL_SOCKET, _SO_ATTACH_REUSEPORT_CBPF, fprog)
+    except OSError:
+        sock.close()
+        raise
+
+
+def share_port(sock: socket.socket, name: str) -> None:
+    """Let a successor of this process open the same UDP port, so that a new
+    version can start beside the one in service (#802).
+
+    AFTER THE BIND, NEVER BEFORE. Set before it, the option would also let this
+    process in beside another one, and a second start by mistake would take packets
+    away unseen. This way such a start still fails with "address already in use",
+    and only a process that asks to join can.
+
+    A socket that cannot be shared still carries the bond, so a failure is only logged.
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    except OSError:
+        log.warning("the port on %s cannot be shared with a successor", name, exc_info=True)
+
+
+def new_epoch(colour: str | None = None) -> int:
+    """A random epoch for one run of a transport. Never zero, and EVEN unless it joins
+    another one as "odd": the lowest bit is the colour of a version (#801), and two
+    that share a port have different ones."""
+    while True:
+        epoch = int.from_bytes(os.urandom(4), "big") & ~1
+        if epoch:
+            return epoch | (colour == "odd")
 
 
 class Transport:
@@ -844,6 +924,9 @@ class Transport:
         # longer to handshake), short enough that a genuine restart is not
         # stalled for a human-noticeable time. Injectable for tests only.
         epoch_takeover_idle_s: float = EPOCH_TAKEOVER_IDLE_S,
+        # Set for an end that joined another one on its port (join_port): it hears only
+        # frames whose epoch has the same lowest bit as its own.
+        own_colour_only: bool = False,
     ) -> None:
         self._clock = _clock
         # BOTH INCONSISTENT COMBINATIONS ARE REFUSED, not silently resolved,
@@ -861,6 +944,7 @@ class Transport:
         self._auth = auth_level
         self._identity = identity
         self._epoch_takeover_idle_s = epoch_takeover_idle_s
+        self._own_colour_only = own_colour_only
         # When a frame last PASSED the epoch check. Only a frame that passed
         # updates it, so a flood of rejected frames cannot hold the takeover
         # window open forever and wedge a genuine restart out.
@@ -877,7 +961,7 @@ class Transport:
         # counter because there is nowhere durable to keep a counter on a
         # router whose /tmp is wiped, and a repeated epoch after a reboot
         # would look like no restart at all.
-        self._epoch = int.from_bytes(os.urandom(4), "big") if epoch is None else epoch
+        self._epoch = new_epoch() if epoch is None else epoch
         self._peer_epoch: int | None = None
         self._socket_factory = socket_factory
         # ENDPOINT ROAMING. Home hears every travel leg on one socket but keeps
@@ -1708,6 +1792,11 @@ class Transport:
         is outstanding. It still waits for the takeover window, and a
         reply triggers no send, so it is no reflector.
         """
+        if self._own_colour_only and (frame.epoch ^ self._epoch) & 1:
+            # Handed over between the bind and the filter. The first epoch heard is
+            # believed, so this one would have the end follow the wrong far end.
+            self.stats.unauthenticated += 1
+            return False
         known = self._peer_epoch is not None and frame.epoch == self._peer_epoch
         if not known and not self._adopt_epoch(frame, path_id):
             # Wrong epoch on a live tunnel: someone else's packet.

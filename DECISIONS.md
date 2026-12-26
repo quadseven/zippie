@@ -1812,6 +1812,29 @@ again. Judged packet by packet, half of one stream would pass the other half.
 The flag shares its bit with the answer to a probe, which older ends read only on a
 probe. So an older end treats the packet like any other.
 
+### D47. Two versions of an engine share every port, and the kernel tells them apart
+
+**What:** A new engine starts beside the one in service with `-join`, and a new home
+end with `--join`. It opens the same UDP ports. Each version has a colour, the lowest
+bit of the epoch that every frame carries, and a filter in the kernel hands a frame to
+the engine of its sender's colour. On the router's WireGuard side a filter gives the
+newcomer a share of the packets, from none to all, over the control socket.
+
+**Why not a second port:** A phone relay sends to one home port and answers the router
+port that spoke last. A second pair on other ports would never get a phone's leg, or
+would take it from the first.
+
+**Going back is the end of the newcomer.** Its sockets close, the filters name a
+process that is not there, and the kernel gives everything to the one that is left. No
+message and no decision is needed, so it also works when the newcomer crashes.
+
+**A newcomer refuses the other colour from the start.** For some microseconds between
+its bind and its filter the kernel spreads frames over both. An end believes the first
+epoch it hears, so one such frame made it follow the wrong far end and refuse its own.
+
+A kernel without the filter refuses the newcomer and leaves the first engine alone. The
+filter knows two sockets of a group, so a third version waits until one has ended.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.

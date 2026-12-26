@@ -67,6 +67,8 @@ type LinkEndpoint struct {
 	// ephemeral source ports; home must listen on a known port because the
 	// travel router cannot know an ephemeral one.
 	Listen *net.UDPAddr
+	// JoinPort is the port of this leg in the engine this one joins (colour.go).
+	JoinPort int
 }
 
 type TransportStats struct {
@@ -211,7 +213,14 @@ type Config struct {
 	// FirstMaxKbps is how much of what WireGuard marks as first may go first
 	// (first.go). Zero ignores the mark.
 	FirstMaxKbps int
+	// Join opens every port beside the engine that already holds it (colour.go).
+	Join Colour
 }
+
+// sharesTunnelSide says whether WireGuard's port is one that the other engine holds.
+// Only on the router: there WireGuard has one fixed address to send to. At home each
+// engine has a port of its own, and WireGuard answers the one that delivered last.
+func (c Config) sharesTunnelSide() bool { return c.Join != Alone && !c.Roam }
 
 // Transport owns the sockets and moves the packets.
 //
@@ -336,11 +345,20 @@ func New(cfg Config) (*Transport, error) {
 			return nil, err
 		}
 	}
-	local, err := net.ListenUDP("udp4", cfg.LocalBind)
+	var local *net.UDPConn
+	var err error
+	cfg.Epoch = cfg.Join.epoch(cfg.Epoch)
+	if cfg.sharesTunnelSide() {
+		// No share of the packets until somebody gives it one.
+		local, err = joinUDP(cfg.LocalBind, "", shareFilter(0))
+	} else {
+		local, err = net.ListenUDP("udp4", cfg.LocalBind)
+	}
 	if err != nil {
 		return nil, err
 	}
 	SizeSocketBuffers(local, "the WireGuard side")
+	sharePort(local, "the WireGuard side")
 	// See NACK_MAX_DELAY_FRACTION: the ceiling on how long a gap may wait for
 	// leg evidence is a property of the reorder deadline, not an independent
 	// knob - an independent knob is how one number ends up being asked a
@@ -448,13 +466,32 @@ var writeToUDPFn = func(conn *net.UDPConn, b []byte, addr *net.UDPAddr) (int, er
 	return conn.WriteToUDP(b, addr)
 }
 
+// joinLeg opens the port the other engine uses for this leg, or listens on at home.
+func (t *Transport) joinLeg(ep LinkEndpoint) (*net.UDPConn, error) {
+	addr := &net.UDPAddr{IP: net.IPv4zero, Port: ep.JoinPort}
+	if ep.Listen != nil {
+		addr = ep.Listen
+	}
+	if addr.Port == 0 {
+		return nil, fmt.Errorf("no port of the other engine to join")
+	}
+	return joinUDP(addr, ep.Device, colourFilter(t.cfg.Join))
+}
+
 func (t *Transport) AddLink(ep LinkEndpoint) error {
-	conn, err := dialFn(ep)
+	var conn *net.UDPConn
+	var err error
+	if t.cfg.Join == Alone {
+		conn, err = dialFn(ep)
+	} else {
+		conn, err = t.joinLeg(ep)
+	}
 	if err != nil {
 		log.Printf("link %s: cannot open socket (%v); skipping", ep.Name, err)
 		return err
 	}
 	SizeSocketBuffers(conn, ep.Name)
+	sharePort(conn, ep.Name)
 	l := &link{ep: ep, conn: conn, lastRemote: udpAddrToAddrPort(ep.Remote)}
 	l.remote.Store(ep.Remote)
 	l.limiter.Store(NewRateLimiter(ep.MaxKbps))
@@ -746,6 +783,9 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 // Requires t.rxMu. Any pooled buffers discarded by ResetStream are appended to
 // owned so the caller can return them to oooBufPool after releasing t.rxMu.
 func (t *Transport) acceptEpochLocked(f Frame, l *link, owned *[]*[]byte) bool {
+	if t.cfg.Join.foreign(f.Epoch) {
+		return false
+	}
 	known := t.havePeerEpoch && f.Epoch == t.peerEpoch
 	if !known {
 		idle := t.lastGoodFrame.IsZero() || time.Since(t.lastGoodFrame) > epochTakeoverIdle

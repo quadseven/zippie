@@ -49,6 +49,33 @@ type LinkSpec struct {
 	MaxKbps int `json:"max_kbps"`
 	// Reserve is LinkEndpoint.Reserve.
 	Reserve bool `json:"reserve"`
+	// Port is the leg's own UDP port in the answer to "links". An engine that joins
+	// another one is told it, to open the same port; any other engine ignores it.
+	Port int `json:"port,omitempty"`
+}
+
+// LinkSpecs is the live leg set as SyncLinks would be told it, with each leg's own
+// port. A successor needs both to open the same sockets beside this engine (#801).
+func (t *Transport) LinkSpecs() []LinkSpec {
+	t.linkMu.RLock()
+	defer t.linkMu.RUnlock()
+	specs := make([]LinkSpec, 0, len(t.links))
+	for id, l := range t.links {
+		spec := LinkSpec{
+			PathID: int(id), Name: l.ep.Name, Device: l.ep.Device,
+			MaxKbps: l.ep.MaxKbps, Reserve: l.reserve.Load(),
+			Port: l.conn.LocalAddr().(*net.UDPAddr).Port,
+		}
+		if remote := l.remote.Load(); remote != nil {
+			spec.Remote = remote.String()
+		}
+		if ps, ok := t.scheduler.Path(id); ok {
+			spec.Weight, spec.Healthy = ps.Weight, ps.Healthy
+		}
+		specs = append(specs, spec)
+	}
+	sort.Slice(specs, func(i, j int) bool { return specs[i].PathID < specs[j].PathID })
+	return specs
 }
 
 // SyncResult reports what the reconcile actually did. The agent logs it, and
@@ -149,6 +176,9 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 			Remote: d.remote, Weight: d.spec.Weight, MaxKbps: d.spec.MaxKbps,
 			Reserve: d.spec.Reserve,
 		}
+		if t.cfg.Join != Alone {
+			ep.JoinPort = d.spec.Port
+		}
 
 		cur, exists := live[id]
 		switch {
@@ -217,7 +247,7 @@ func (t *Transport) dialLink(ep LinkEndpoint, healthy bool) bool {
 // endpointMoved reports whether a leg's IDENTITY changed, as opposed to its
 // tunable attributes. Only identity forces a re-dial.
 func endpointMoved(a, b LinkEndpoint) bool {
-	if a.Device != b.Device {
+	if a.Device != b.Device || a.JoinPort != b.JoinPort {
 		return true
 	}
 	if (a.Remote == nil) != (b.Remote == nil) {
@@ -285,6 +315,8 @@ type controlRequest struct {
 	// PathID names the leg for forget_link. A pointer, because 0 is a real leg
 	// and a request that left it out must not clear that one.
 	PathID *int `json:"path_id"`
+	// Percent is the share for "share". A pointer, because 0 is a real share.
+	Percent *int `json:"percent"`
 }
 
 type controlResponse struct {
@@ -300,9 +332,11 @@ type controlResponse struct {
 	Stats map[string]any `json:"stats,omitempty"`
 	// Legs is every leg by path id, including detached ones: their bytes and
 	// loss are still theirs. See LegReport.
-	Legs  map[string]LegReport `json:"legs,omitempty"`
-	Role  string               `json:"role,omitempty"`
-	Epoch uint32               `json:"epoch,omitempty"`
+	Legs map[string]LegReport `json:"legs,omitempty"`
+	// Links is the answer to "links".
+	Links []LinkSpec `json:"links,omitempty"`
+	Role  string     `json:"role,omitempty"`
+	Epoch uint32     `json:"epoch,omitempty"`
 }
 
 // ControlServer accepts agent connections and applies their commands.
@@ -410,6 +444,18 @@ func (c *ControlServer) dispatch(line []byte) controlResponse {
 		return controlResponse{
 			OK: true, Stats: c.tr.StatsSnapshot(), Legs: c.tr.LegReports(), Epoch: c.tr.cfg.Epoch,
 		}
+
+	case "links":
+		return controlResponse{OK: true, Links: c.tr.LinkSpecs(), Epoch: c.tr.cfg.Epoch}
+
+	case "share":
+		if req.Percent == nil {
+			return controlResponse{OK: false, Error: "share needs a percent from 0 to 100"}
+		}
+		if err := c.tr.SetShare(*req.Percent); err != nil {
+			return controlResponse{OK: false, Error: err.Error()}
+		}
+		return controlResponse{OK: true}
 
 	case "forget_link":
 		if req.PathID == nil || *req.PathID < 0 || *req.PathID > 255 {
