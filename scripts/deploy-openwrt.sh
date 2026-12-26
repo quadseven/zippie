@@ -515,6 +515,24 @@ if theirs_home_port is not None and mine_home_port:
             sys.exit("could not substitute home_port")
         print("  home_port: preserved the router's value")
 
+# The devices that go first inside the bond (D46). The repo is public, so their
+# addresses are on the router alone. The agent refuses to start on a wrong entry,
+# so one stops the deploy here. The output names none of them.
+first_devices = live_policy.get("first_devices")
+if first_devices:
+    mac = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.I)
+    if not isinstance(first_devices, list) or not all(
+        isinstance(device, str) and mac.fullmatch(device) for device in first_devices
+    ):
+        sys.exit("[policy] first_devices on the router must be a list of MAC addresses. "
+                 "NOTHING was sent - the router is untouched.")
+    line = f"first_devices = {json.dumps(first_devices)}"
+    repo, count = re.subn(r"^\[policy\][ \t]*$", lambda m: m[0] + "\n" + line,
+                          repo, count=1, flags=re.M)
+    if not count:
+        sys.exit("missing [policy] in the router template")
+    print(f"  first_devices: preserved {len(first_devices)} from the router")
+
 # A home identity refresh must not drop the phone console or its client policy.
 agent = live_parsed.get("agent", {})
 tls_fields = ("dashboard_tls_port", "dashboard_tls_cert", "dashboard_tls_key")

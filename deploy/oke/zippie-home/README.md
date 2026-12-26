@@ -149,3 +149,7 @@ The bond is an internet exit. `zippie-home up` installs a chain, `ZIPPIE-PRIVATE
 
 - If the IPv4 chain cannot be installed, `pb-home0` is kept down. A failing IPv6 chain is only logged: every peer is listed with one IPv4 address, so no IPv6 can arrive from the bond.
 - `zippie-home down` removes the chain once `pb-home0` is gone, so going back to an older script leaves nothing behind. The pod does not run it when it stops, so run it before you remove the Deployment for good. Without the pod, take `pb-home0` away on the host first (`ip link del pb-home0`), then the chain with `iptables -t mangle -D PREROUTING -i pb-home0 -j ZIPPIE-PRIVATE`, and the same with `ip6tables`.
+
+## Which answers go first
+
+The travel router marks the packets of the devices in its `first_devices` setting with ECT(1). `zippie-home up` installs a chain, `ZIPPIE-FIRST`, that remembers the mark for the connection, takes it off before the packet leaves the bond, and sets it on the answers. The transport sends those before everything that waits, up to `--first-max-kbps` (2000). If the chain cannot be installed, `up` says so and every answer is treated alike. `sent_first` in the stats line counts the packets that went first. `zippie-home down` removes the chain.

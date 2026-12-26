@@ -66,6 +66,7 @@ type TravelConfig struct {
 	DuplicateLossPct   float64
 	OvertakeMaxBytes   int
 	TakeoverAfter      time.Duration
+	FirstMaxKbps       int
 }
 
 // DefaultTravelConfig mirrors the defaults the PYTHON AGENT has been running in
@@ -107,6 +108,7 @@ func NewTravel(cfg TravelConfig) (*Transport, error) {
 		DuplicateLossPct:   cfg.DuplicateLossPct,
 		OvertakeMaxBytes:   cfg.OvertakeMaxBytes,
 		TakeoverAfter:      cfg.TakeoverAfter,
+		FirstMaxKbps:       cfg.FirstMaxKbps,
 	})
 	if err != nil {
 		return nil, err

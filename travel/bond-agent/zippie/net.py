@@ -1185,7 +1185,7 @@ def _place_jump(table: str, parent: str, ifaces: list[str]) -> None:
 _fw_applied: set | None = None
 
 
-def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
+def ensure_firewall(ifaces: list[str], *, force: bool = False, first: Sequence[str] = ()) -> None:
     """Let LAN clients actually USE the tunnels.
 
     pb* interfaces belong to no firewall zone. With the router's FORWARD policy
@@ -1205,9 +1205,14 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
     Skips the rebuild entirely when the iface set is unchanged (see
     _fw_applied above). `force=True` rebuilds regardless -- the agent uses it
     periodically as self-heal in case something else flushed the chains.
+
+    `first` names the MAC addresses whose packets go first inside the bond. WireGuard
+    copies only the two ECN bits to the outside, so ECT(1) is the mark the engine can
+    read. It is taken off everybody else's packets first.
     """
     global _fw_applied
-    if not force and _fw_applied == set(ifaces):
+    wanted = {*ifaces, *first}
+    if not force and _fw_applied == wanted:
         return
     for table, parent in _FW_SPECS:
         # Create the chain if absent, then flush so this call is declarative.
@@ -1250,6 +1255,11 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
                 "TCPMSS",
                 "--clamp-mss-to-pmtu",
             )
+        to_bond = ("mangle", "-A", _FW_CHAIN, "-o", iface)
+        tos = ("-j", "TOS", "--set-tos")
+        _iptables(*to_bond, "-m", "tos", "--tos", "0x01/0x03", *tos, "0x00/0x03")
+        for mac in first:
+            _iptables(*to_bond, "-m", "mac", "--mac-source", mac, *tos, "0x01/0x03")
     # LOG THE CHANGE, NOT THE REBUILD (#87). The agent calls this with
     # force=True periodically as self-heal, so the rebuild happens whether or
     # not anything moved - and announcing each one put a line in the router's
@@ -1258,8 +1268,8 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
     #
     # Which tunnels are masqueraded IS worth a line when it changes; that the
     # same set was reapplied is the mechanism working.
-    changed = _fw_applied != set(ifaces)
-    _fw_applied = set(ifaces)
+    changed = _fw_applied != wanted
+    _fw_applied = wanted
     if ifaces and changed:
         log.info("firewall: tunnels %s masqueraded, forwarded and MSS-clamped", ", ".join(ifaces))
     elif ifaces:
@@ -1793,9 +1803,13 @@ def netifd_up(logical: str) -> bool:
 
 
 def netifd_restart(logical: str) -> bool:
-    """Down and up. False when the up was refused, which leaves it down."""
-    run_or_dry(["ubus", "call", f"network.interface.{logical}", "down"], check=False)
-    return netifd_up(logical)
+    """Down and up. False when the up was refused, which leaves it down.
+
+    One command, so that the up still comes when this process is killed in between.
+    """
+    script = 'ubus call "$1" down >/dev/null 2>&1; exec ubus call "$1" up >/dev/null 2>&1'
+    proc = run_or_dry(["sh", "-c", script, "restart", f"network.interface.{logical}"], check=False)
+    return proc.returncode == 0
 
 
 def netifd_logical_for(ifname: str) -> str | None:

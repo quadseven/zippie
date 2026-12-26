@@ -105,7 +105,9 @@ type TransportStats struct {
 	// on the link (#750). SendBufferFull is also in SendErrors.
 	SendBufferFull atomic.Uint64
 	// Takeovers counts how often a reserve stepped in (takeover.go).
-	Takeovers       atomic.Uint64
+	Takeovers atomic.Uint64
+	// SentFirst counts packets of the named devices that went first (first.go).
+	SentFirst       atomic.Uint64
 	LocalSendErrors atomic.Uint64
 }
 
@@ -206,6 +208,9 @@ type Config struct {
 	// TakeoverAfter is how long nothing may come back before a reserve leg
 	// carries. Zero never does (takeover.go).
 	TakeoverAfter time.Duration
+	// FirstMaxKbps is how much of what WireGuard marks as first may go first
+	// (first.go). Zero ignores the mark.
+	FirstMaxKbps int
 }
 
 // Transport owns the sockets and moves the packets.
@@ -275,6 +280,7 @@ type Transport struct {
 	legs             map[uint8]*legRecord
 	peerRTT          map[uint8]peerReading
 	duplicateSampled time.Time
+	first            *firstLane // nil when no packet may go first
 	takeover         takeover
 
 	started        time.Time
@@ -372,6 +378,13 @@ func New(cfg Config) (*Transport, error) {
 	t.takeover.notices = make(map[uint8]int)
 	t.scheduler.SetDuplicateFanout(cfg.DuplicateFanout)
 	t.reassembler.overtakeMaxBytes = cfg.OvertakeMaxBytes
+	if cfg.FirstMaxKbps > 0 {
+		if err := receiveTOS(local); err != nil {
+			log.Printf("no packet goes first: the socket does not show its marks: %v", err)
+		} else {
+			t.first = newFirstLane(cfg.FirstMaxKbps, time.Now)
+		}
+	}
 	if cfg.WGPeer != nil {
 		t.wgPeer.Store(cfg.WGPeer)
 	}
@@ -586,12 +599,13 @@ func (t *Transport) Close() {
 func (t *Transport) readLocal() {
 	defer t.wg.Done()
 	buf := make([]byte, 65535)
+	oob := make([]byte, 64)
 	wire := make([]byte, 0, 65535)
 	var ids []uint8
 	var frames [][]byte
 	lastPeer := udpAddrToAddrPort(t.cfg.WGPeer)
 	for {
-		n, rawAddr, err := t.local.ReadFromUDPAddrPort(buf)
+		n, first, rawAddr, err := t.readWireGuard(buf, oob)
 		if err != nil {
 			select {
 			case <-t.stop:
@@ -616,7 +630,11 @@ func (t *Transport) readLocal() {
 		}
 
 		t.linkMu.Lock()
-		mode := t.classifier.ModeFor(n, t.scheduler.HealthyCount(), !isClient && !t.cfg.Roam, t.scheduler.hasQuickest)
+		size := n
+		if first {
+			size = 0 // whatever its size, like the smallest: at once, on the quickest leg
+		}
+		mode := t.classifier.ModeFor(size, t.scheduler.HealthyCount(), !isClient && !t.cfg.Roam, t.scheduler.hasQuickest)
 		var seq uint64
 		var flags uint8
 		ids, seq, flags = t.scheduler.Plan(mode, ids[:0])
@@ -626,6 +644,10 @@ func (t *Transport) readLocal() {
 		if len(ids) == 0 {
 			t.Stats.NoPath.Add(1)
 			continue
+		}
+		if first {
+			flags |= FlagFirst
+			t.Stats.SentFirst.Add(1)
 		}
 
 		// Frame and encrypt/sign completely outside all locks.
@@ -690,7 +712,7 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 				Seq:     seq,
 				PathID:  backupID,
 				Payload: payload,
-				Flags:   0,
+				Flags:   frames[firstEncoded][3] & FlagFirst,
 				Epoch:   t.cfg.Epoch,
 			}.PackAuth(ident, t.auth)
 			if t.sendOn(backupID, wire) {
@@ -1092,7 +1114,11 @@ func (t *Transport) sendOnLink(l *link, wire []byte) bool {
 		t.Stats.RateLimited.Add(1)
 		return false
 	}
-	if _, err := writeToUDPFn(l.conn, wire, remote); err != nil {
+	write := writeToUDPFn
+	if goesFirst(wire) {
+		write = writeFirst
+	}
+	if _, err := write(l.conn, wire, remote); err != nil {
 		// Expected whenever a link drops mid-flight. Mark it unhealthy so the
 		// scheduler stops choosing it and carry on - one dead link is the
 		// situation this whole system exists to survive.
@@ -1531,6 +1557,7 @@ func (t *Transport) statsSnapshotLocked() map[string]any {
 			"leg_receive_drops": legDrops, "local_receive_drops": receiveDrops(t.local),
 			"send_buffer_full":  t.Stats.SendBufferFull.Load(),
 			"takeovers":         t.Stats.Takeovers.Load(),
+			"sent_first":        t.Stats.SentFirst.Load(),
 			"local_send_errors": t.Stats.LocalSendErrors.Load(),
 		},
 		"reassembly": map[string]uint64{

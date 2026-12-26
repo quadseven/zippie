@@ -158,6 +158,9 @@ PACKET_PROVE_HURRY_ROUNDS = 20
 # after 5 seconds. Created before any leg can send, that first one is always lost. So
 # after a start the tunnel waits for a carrying leg, but never longer than this.
 PACKET_TUNNEL_HOLD_S = 10.0
+# A stopping agent waits this long for a running uplink repair. The router's service
+# manager kills what is still there after five seconds.
+UPLINK_REPAIR_STOP_S = 3.0
 # The most one prover round can add to the transport's client byte count: a
 # small and a bulk ping, each out and back. Each is its payload (56 by default)
 # plus 28 bytes of IP and ICMP header, padded by WireGuard to a multiple of 16:
@@ -656,7 +659,8 @@ class BondAgent:
         # The tick can escalate to a bounce. Its state is separate from the
         # monitor thread's renews.
         self._route_tunnels = RouteTunnels(self.config, heal_cooldown_s=self._renew_cooldown_s)
-        self._uplink_repair = UplinkRepair()
+        self._uplink_repair = UplinkRepair(owed_file=Path(self.config.run_dir) / "uplink-owed.json")
+        self._repair_thread: threading.Thread | None = None
         # Anti-flap membership gate (join_streak_min): paths that failed must
         # rebuild a healthy streak before rejoining; tracked here, not in the
         # pure policy layer, because it is stateful across loop passes.
@@ -800,27 +804,55 @@ class BondAgent:
         self.leg_roster.match(self.paths, station_cache=getattr(self, "_tick_station_cache", None))
 
     def repair_uplinks(self) -> None:
-        """Packet mode: bring back an uplink that lost its route. See UplinkRepair."""
+        """Packet mode: bring back an uplink that lost its route. See UplinkRepair.
+
+        In a thread of its own, one at a time. The router's network manager can hold a
+        command for 30 s, and this pass is what hands a dying link over.
+        """
+        if self._repair_thread is not None and self._repair_thread.is_alive():
+            return
         gateways = net.wan_gateways()
-        for path in self.paths:
-            # A relay's interface is the local network, which is not ours to restart.
-            if not path.config.enabled or path.config.relay_endpoint:
-                continue
-            age = None
-            if self._transport is not None:
-                pid = self._transport_ids.get(path.name)
-                age = None if pid is None else self._transport.link_rx_age_s(pid)
+        # A relay's interface is the local network, which is not ours to restart.
+        ours = [p for p in self.paths if p.config.enabled and not p.config.relay_endpoint]
+        due = [p for p in ours if not self._uplink_settled(p, gateways)]
+        if due:
+            self._repair_thread = threading.Thread(
+                target=self._check_uplinks, args=(due,), name="uplink-repair", daemon=True
+            )
+            self._repair_thread.start()
+
+    def _uplink_facts(self, path: PathRuntime, gateways: dict[str, str]) -> dict[str, Any]:
+        age = None
+        if self._transport is not None:
+            pid = self._transport_ids.get(path.name)
+            age = None if pid is None else self._transport.link_rx_age_s(pid)
+        return {
+            "has_route": path.interface in gateways,
+            "answering": age is not None and age < PACKET_LINK_STALE_S,
+            "now": time.monotonic(),
+        }
+
+    def _uplink_settled(self, path: PathRuntime, gateways: dict[str, str]) -> bool:
+        facts = self._uplink_facts(path, gateways)
+        return self._uplink_repair.settled(path.name, path.interface, **facts)
+
+    def _check_uplinks(self, due: list[PathRuntime]) -> None:
+        for path in due:
+            if self._stop.is_set():
+                return
             try:
-                self._uplink_repair.check(
-                    path.name,
-                    path.interface,
-                    has_route=path.interface in gateways,
-                    answering=age is not None and age < PACKET_LINK_STALE_S,
-                    now=time.monotonic(),
-                )
+                # Read again: the repair before this one can have taken half a minute.
+                facts = self._uplink_facts(path, net.wan_gateways())
+                self._uplink_repair.check(path.name, path.interface, **facts)
             except net.NetError as exc:
-                # The tunnel and the other legs must not wait for this one.
                 log.warning("uplink repair of %s failed: %s", path.name, exc)
+
+    def finish_uplink_repair(self, timeout_s: float) -> bool:
+        """Wait for a running repair. False when it is still not done."""
+        if self._repair_thread is not None:
+            self._repair_thread.join(timeout_s)
+            return not self._repair_thread.is_alive()
+        return True
 
     def apply_auto_labels(self) -> None:
         """Repeater legs label themselves from the live SSID (#153)."""
@@ -2468,7 +2500,11 @@ class BondAgent:
                     self._fw_pass += 1
                     # Periodic force: self-heal if GL's firewall machinery
                     # flushed our chains; the memo alone would never notice.
-                    net.ensure_firewall(usable, force=self._fw_pass % 30 == 1)
+                    net.ensure_firewall(
+                        usable,
+                        force=self._fw_pass % 30 == 1,
+                        first=self.config.policy.first_devices,
+                    )
                     # ONLY replace the route when the nexthop set actually
                     # changed. This used to run unconditionally on every pass:
                     # at probe_interval_ms=500 that is a multipath route
@@ -3531,6 +3567,9 @@ class BondAgent:
             reorder_deadline_ms=self.config.policy.reorder_deadline_ms,
             max_reorder_deadline_ms=self.config.policy.max_reorder_deadline_ms,
             overtake_max_bytes=self.config.policy.overtake_max_bytes,
+            first_max_kbps=(
+                self.config.policy.first_max_kbps if self.config.policy.first_devices else 0
+            ),
             roam=self.config.policy.transport_roam,
             classifier=ClassifierConfig(
                 duplicate_enabled=self.config.policy.duplicate_enabled,
@@ -4574,6 +4613,10 @@ class BondAgent:
             # stop once this one is gone.
             self.stop_transport()
             self.stop_dashboard()
+            # A restart ended between down and up leaves the interface down, and the
+            # next agent never saw it with a route.
+            if not self.finish_uplink_repair(UPLINK_REPAIR_STOP_S):
+                log.warning("stopping while an uplink repair still runs")
 
     def request_stop(self) -> None:
         self._stop.set()
