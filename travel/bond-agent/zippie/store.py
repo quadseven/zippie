@@ -476,12 +476,18 @@ class UsageStore:
             if stored > start:
                 # TAKE-BACK (#842). The trusted date names a period earlier
                 # than the one recorded, which only a clock that ran ahead can
-                # have written: fold the moved-out count back in and re-anchor
-                # where the date actually is. Loud - this is the mending of
-                # damage, and the next human to read the file should know why
-                # the number changed under it.
+                # have written: move the count the bogus roll set aside back
+                # into the period, and re-anchor where the date actually is.
+                # ASSIGNMENT, NOT ADDITION: the bogus roll moved the old count
+                # into previous_usage_gb while the live counter above kept
+                # counting the very same bytes into usage_gb, so the count of
+                # that one month already sits in both fields. Adding them
+                # would charge the month twice; moving the set-aside total
+                # back is the take-back the situation asks for.
+                # Loud - this is the mending of damage, and the next human to
+                # read the file should know why the number changed under it.
                 recorded = rec.period_start
-                rec.usage_gb += rec.previous_usage_gb
+                rec.usage_gb = rec.previous_usage_gb
                 rec.previous_usage_gb = 0.0
                 rec.previous_period_start = ""
                 rec.period_start = stamp

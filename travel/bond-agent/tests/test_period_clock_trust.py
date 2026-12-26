@@ -129,6 +129,40 @@ def test_a_stored_period_in_the_future_is_mended_with_no_loss_of_count(tmp_path)
     assert rec.previous_usage_gb == 0.0, "the mend kept a previous total it had folded in"
 
 
+def test_the_take_back_does_not_count_one_month_twice(tmp_path):
+    """A bogus roll made while the counter was live leaves the month's count
+    in both fields: the roll moved it into "previous" while the counter never
+    stopped counting the very same bytes. The take-back moves the set-aside
+    total back into the period - it must not add the two together."""
+    (tmp_path / "usage.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "legs": {
+                    "hotspot": {
+                        "usage_gb": 4.355,
+                        "period_start": "2026-09-01",
+                        "previous_usage_gb": 4.355,
+                        "previous_period_start": "2026-08-01",
+                    }
+                },
+            }
+        )
+    )
+    today = FrozenToday(date(2026, 8, 10))
+    clock = FakeClock()
+    s = UsageStore(tmp_path, clock=clock, today=today)
+    assert s.load() == {"hotspot": 4.355}
+    # The caller's counter kept counting the same bytes - one month of them.
+    assert _trusted(s, today, clock, {"hotspot": 4.355}) == {"hotspot": 4.355}, (
+        "the take-back did not restore the month's count intact"
+    )
+    rec = s.periods["hotspot"]
+    assert rec.usage_gb == pytest.approx(4.355), "the month was counted twice"
+    assert rec.period_start == "2026-08-01"
+    assert rec.previous_usage_gb == 0.0, "the mend kept a previous total it had folded in"
+
+
 def test_the_log_says_once_that_a_date_was_not_trusted(tmp_path, caplog):
     """A deferral nobody can see is a deferral that looks like a hang. One
     line per episode - this runs twice a second, not once."""
