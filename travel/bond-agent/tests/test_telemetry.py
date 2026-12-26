@@ -334,6 +334,10 @@ class TestDatapathObservability:
                 "malformed": 2,
                 "nacks_received": 1,
                 "no_path": 5,
+                "leg_receive_drops": 6,
+                "local_receive_drops": 0,
+                "send_buffer_full": 0,
+                "local_send_errors": 0,
             },
             "reassembly": {
                 "delivered": 70,
@@ -374,6 +378,12 @@ class TestDatapathObservability:
             "transport.send_errors",
             "transport.malformed",
             "transport.nacks_received",
+            # Packets the bond's own sockets lost, which every other counter
+            # reads as loss on the link (#750).
+            "transport.leg_receive_drops",
+            "transport.local_receive_drops",
+            "transport.send_buffer_full",
+            "transport.local_send_errors",
             "reassembly.delivered",
             "reassembly.duplicates_dropped",
             "reassembly.too_late_dropped",

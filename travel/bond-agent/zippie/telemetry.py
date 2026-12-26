@@ -253,6 +253,11 @@ _TRANSPORT_COUNTERS = {
         "nacks_received",
         "no_path",
         "rate_limited",
+        # Lost in the bond's own sockets, not on a link (#750).
+        "leg_receive_drops",
+        "local_receive_drops",
+        "send_buffer_full",
+        "local_send_errors",
     ),
     "reassembly": (
         "delivered",
