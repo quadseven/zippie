@@ -742,9 +742,8 @@ PRETEST_MIN="${ZIPPIE_ROLLBACK_PRETEST_MINUTES:-2}"
 # from what is RUNNING, which is what makes the pre-test safe: restoring this
 # snapshot puts the router back into the state it is already in.
 snapshot_for_rollback() {
-  ssh_run "rm -rf ${REMOTE_ROOT}/zippie.deploy-rollback; \
-           [ -d ${REMOTE_PKG} ] && cp -a ${REMOTE_PKG} ${REMOTE_ROOT}/zippie.deploy-rollback || true"
-  ssh_run "[ -f ${REMOTE_CONFIG} ] && cp ${REMOTE_CONFIG} ${REMOTE_CONFIG}.deploy-rollback || true"
+  ssh_run "/etc/zippie/deploy-rollback.sh snapshot" \
+    || die "could not verify a replacement rollback snapshot; stopping before cutover"
 }
 
 # How many times the rollback has EVER fired, from the append-only marker on
@@ -822,7 +821,6 @@ disarm_rollback() {
 say "arming the rollback"
 
 ssh_run "mkdir -p /etc/zippie /etc/zippie/state ${REMOTE_ROOT}"
-snapshot_for_rollback
 
 # The rollback script itself, from the repo, so it is reviewable and not a heredoc.
 # OWNED BY root AFTER EXTRACTION. busybox tar keeps the uid from the archive, so
@@ -836,6 +834,7 @@ snapshot_for_rollback
 COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh \
   | ssh_run "tar -C /etc/zippie -xf - && chmod +x /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh && chown root:root /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh" \
   || die "could not install the rollback script. NOTHING has been changed."
+snapshot_for_rollback
 
 # ------------------------------------------------------ PRE-TEST THE ROLLBACK
 # "ARMED" IS A CLAIM. THIS IS THE STEP THAT MAKES IT A FACT.

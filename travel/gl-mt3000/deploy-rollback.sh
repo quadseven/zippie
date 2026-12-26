@@ -13,8 +13,8 @@
 # IN /etc/zippie (overlayfs), NOT /tmp. A reboot mid-deploy must not wipe the
 # thing whose job is to rescue the deploy.
 #
-# IT DISARMS ITSELF FIRST. A slow restore must not be started twice by the next
-# minute's cron tick.
+# Only the rehearsal disarms at entry. The real rollback retains its scheduled
+# retry until the restored agent answers; failures reschedule it every five minutes.
 #
 # ---------------------------------------------------------------------------
 # IT SAYS OUT LOUD THAT IT RAN, IN TWO PLACES THAT SURVIVE (zippie#5).
@@ -71,8 +71,56 @@ TAG=zippie-rollback
 MODE="${1:-}"
 REASON="${ZIPPIE_ROLLBACK_REASON:-deploy}"
 [ "${MODE}" = rehearse ] && REASON=rehearsal
+ROOT=/opt/zippie-agent
+CONFIG=/etc/zippie/zippie.toml
+BUNDLE="${ROOT}/zippie.deploy-rollback-set"
+PREVIOUS="${BUNDLE}.previous"
 
 exec >>"${LOG_FILE}" 2>&1
+
+# Compare file contents before publishing a staged snapshot. The package and
+# config are one generation, so a failed refresh can't pair a new config with
+# an earlier package. The previous directory also covers a cut between moves.
+contents() {
+  (cd "$1" && find . -type f -exec md5sum {} \; | sort)
+}
+
+check_package() {
+  (cd "$1" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$1" python3 -c '
+import os, sys
+import zippie.agent
+if os.path.exists(sys.argv[1]):
+    from zippie.config import load_config
+    load_config(sys.argv[1])
+' "$2")
+}
+
+save_snapshot() {
+  pending=$(mktemp -d "${BUNDLE}.new.XXXXXX") || return 1
+  trap 'rm -rf "${pending}"' EXIT
+  if [ -d "${ROOT}/zippie" ]; then
+    cp -a "${ROOT}/zippie" "${pending}/zippie" || return 1
+    [ "$(contents "${ROOT}/zippie")" = "$(contents "${pending}/zippie")" ] || return 1
+  fi
+  if [ -f "${CONFIG}" ]; then
+    cp -p "${CONFIG}" "${pending}/config" || return 1
+    cmp -s "${CONFIG}" "${pending}/config" || return 1
+  fi
+  if [ -d "${pending}/zippie" ]; then
+    check_package "${pending}" "${pending}/config" || return 1
+  fi
+  if [ -d "${BUNDLE}" ]; then
+    rm -rf "${PREVIOUS}" && mv "${BUNDLE}" "${PREVIOUS}" || return 1
+  fi
+  mv "${pending}" "${BUNDLE}" || return 1
+  rm -rf "${PREVIOUS}"
+}
+
+if [ "${MODE}" = snapshot ]; then
+  save_snapshot
+  exit $?
+fi
+
 echo "=== deploy rollback fired $(date) ==="
 
 # BOTH RECORDS ARE WRITTEN BEFORE ANY RESTORE IS ATTEMPTED, not after. A restore
@@ -89,16 +137,36 @@ else
   logger -t "${TAG}" "deploy rollback FIRED (reason=${REASON}); restoring the previous package and config"
 fi
 
-crontab -l 2>/dev/null | grep -v 'deploy-rollback' | crontab -
-/etc/init.d/cron reload 2>/dev/null || true
-echo "disarmed"
-
-ROOT=/opt/zippie-agent
-
-# One line per file, so a copy that stopped part way does not match.
-contents() {
-  (cd "$1" && find . -type f -exec md5sum {} \; | sort)
+disarm() {
+  tab=$(crontab -l) || return 1
+  printf '%s\n' "${tab}" | grep -v 'deploy-rollback' | crontab - || return 1
+  /etc/init.d/cron reload
 }
+
+retry_soon() {
+  tab=$(crontab -l) || return 1
+  case "${tab}" in
+    *'deploy-rollback.sh retry'*) return 0 ;;
+    *'deploy-rollback.sh'*) ;;
+    *) return 0 ;; # Deliberately disarmed by the operator or deploy.
+  esac
+  {
+    printf '%s\n' "${tab}" | grep -v 'deploy-rollback'
+    printf '%s\n' '*/5 * * * * /etc/zippie/deploy-rollback.sh retry'
+  } | crontab - || return 1
+  /etc/init.d/cron reload
+}
+
+if [ ! -d "${BUNDLE}" ] && [ -d "${PREVIOUS}" ]; then
+  BUNDLE="${PREVIOUS}"
+fi
+if [ -d "${BUNDLE}" ]; then
+  saved_package="${BUNDLE}/zippie"
+  saved_config="${BUNDLE}/config"
+else
+  saved_package="${ROOT}/zippie.deploy-rollback"
+  saved_config=/etc/zippie/zippie.toml.deploy-rollback
+fi
 
 # THE NEWEST TWO FAILED COPIES STAY AS EVIDENCE, older ones go: each is about 5 MB on
 # a small overlay. Only names this script makes itself, zippie.failed.<number>, so a
@@ -116,25 +184,19 @@ prune_failed_copies() {
 }
 
 rehearse() {
-  if [ ! -d "${ROOT}/zippie.deploy-rollback" ]; then
+  if [ ! -d "${saved_package}" ]; then
     echo "ok nothing to restore on a first install"
     return
   fi
   copy="${ROOT}/zippie.rehearsal"
   rm -rf "${copy}"
   mkdir -p "${copy}"
-  if ! cp -a "${ROOT}/zippie.deploy-rollback" "${copy}/zippie"; then
+  if ! cp -a "${saved_package}" "${copy}/zippie"; then
     echo "failed: the package could not be copied"
-  elif [ "$(contents "${ROOT}/zippie.deploy-rollback")" != "$(contents "${copy}/zippie")" ]; then
+  elif [ "$(contents "${saved_package}")" != "$(contents "${copy}/zippie")" ]; then
     echo "failed: the restored copy differs from the snapshot"
   # FROM INSIDE THE COPY: `python3 -c` looks in the current folder before PYTHONPATH.
-  elif ! (cd "${copy}" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${copy}" python3 -c '
-import os, sys
-import zippie.agent
-from zippie.config import load_config
-if os.path.exists(sys.argv[1]):
-    load_config(sys.argv[1])
-' /etc/zippie/zippie.toml.deploy-rollback >&2); then
+  elif ! check_package "${copy}" "${saved_config}" >&2; then
     echo "failed: the restored package does not import or cannot read the saved config"
   else
     echo "ok the restored package imports and reads the saved config"
@@ -143,6 +205,7 @@ if os.path.exists(sys.argv[1]):
 }
 
 if [ "${MODE}" = rehearse ]; then
+  disarm || exit 1
   verdict="$(rehearse)"
   # Written whole, then renamed: the deploy polls this file.
   echo "${verdict}" > "${REHEARSED}.new"
@@ -152,47 +215,61 @@ if [ "${MODE}" = rehearse ]; then
   exit 0
 fi
 
-if [ -d "${ROOT}/zippie.deploy-rollback" ]; then
-  # MOVE ASIDE, NEVER DELETE FIRST. The old order removed the package and
-  # then copied the backup, so a copy that failed part way (the overlay
-  # has about 8 MB free) left no package at all for the restart below:
-  # the rescuer stranded the router it was armed to rescue. A move costs
-  # no extra space, keeps a restorable copy, and keeps the evidence of
-  # what was installed when the deploy went wrong.
-  if [ -d "${ROOT}/zippie" ]; then
-    mv "${ROOT}/zippie" "${ROOT}/zippie.failed.$$"
-    # A move keeps the old time, and the pruning below goes by age.
-    touch "${ROOT}/zippie.failed.$$"
-    echo "moved the installed package aside to ${ROOT}/zippie.failed.$$"
-  fi
-  cp -a "${ROOT}/zippie.deploy-rollback" "${ROOT}/zippie"
-  echo "restored package from ${ROOT}/zippie.deploy-rollback"
-  logger -t "${TAG}" "restored package from ${ROOT}/zippie.deploy-rollback"
+fail_restore() {
+  logger -t "${TAG}" "$*; rollback remains armed"
+  retry_soon || logger -t "${TAG}" "could not shorten the rollback retry interval"
+  exit 1
+}
+
+# Stage only the small config, and only if it differs. If the disk is full,
+# fail before moving a package. Keep the saved config for a start retry.
+staged_config="${CONFIG}.restore"
+if [ -f "${saved_config}" ] && ! cmp -s "${saved_config}" "${CONFIG}"; then
+  cp -p "${saved_config}" "${staged_config}" || fail_restore "cannot stage restored config"
 else
-  echo "NO PACKAGE SNAPSHOT - leaving the package alone"
-  # NOT SILENT. A rollback with nothing to restore still has to restart the
-  # agent, and an operator reading logread needs to know it restarted onto
-  # whatever was already there rather than onto a known-good copy.
-  logger -t "${TAG}" "NO PACKAGE SNAPSHOT - restarting on whatever is installed"
+  rm -f "${staged_config}" || fail_restore "cannot clear stale staged config"
 fi
 
-if [ -f /etc/zippie/zippie.toml.deploy-rollback ]; then
-  cp /etc/zippie/zippie.toml.deploy-rollback /etc/zippie/zippie.toml
-  echo "restored config"
-  logger -t "${TAG}" "restored /etc/zippie/zippie.toml"
+if [ -d "${saved_package}" ]; then
+  failed="${ROOT}/zippie.failed.$$"
+  if [ -d "${ROOT}/zippie" ]; then
+    [ ! -e "${failed}" ] || fail_restore "failed-package slot already exists"
+    mv "${ROOT}/zippie" "${failed}" || fail_restore "cannot set aside installed package"
+    touch "${failed}"
+  fi
+  # Both paths are under ROOT. Move the complete tree rather than copying it
+  # into the live path, which both needs space and exposes a partial install.
+  # os.rename refuses a cross-filesystem move instead of silently copying.
+  if ! python3 -c 'import os, sys; os.rename(*sys.argv[1:])' "${saved_package}" "${ROOT}/zippie"; then
+    if [ -d "${failed}" ] && [ ! -e "${ROOT}/zippie" ]; then
+      mv "${failed}" "${ROOT}/zippie" || fail_restore "cannot put installed package back"
+    fi
+    fail_restore "cannot activate saved package"
+  fi
+  logger -t "${TAG}" "restored package from ${saved_package}"
 fi
 
-# RESTART LAST, and unconditionally. Even with nothing to restore, an agent that
-# was stopped by a half-finished deploy has to be started again - that is the
-# state this fired for.
-/etc/init.d/zippie stop 2>/dev/null || true
+if [ -f "${staged_config}" ]; then
+  mv "${staged_config}" "${CONFIG}" || fail_restore "cannot activate saved config"
+fi
+
+# The source package is consumed on activation. A retry after this point starts
+# the already restored tree rather than setting it aside a second time.
+timeout 45 /etc/init.d/zippie stop 2>/dev/null || fail_restore "cannot stop the agent"
+if pgrep -f 'python3 -m zippie up' >/dev/null 2>&1; then
+  fail_restore "the previous agent is still running"
+fi
 sleep 2
-/etc/init.d/zippie start
-echo "agent restarted"
-ip route show default
-
-# THE LAST LINE, AFTER THE RESTART, AND IT CARRIES THE DEFAULT ROUTE. "The
-# rollback finished" and "the router has a way out again" are different claims,
-# and the second is the one anybody actually cares about at 23:47.
-logger -t "${TAG}" "agent restarted; default route: $(ip route show default | tr '\n' ' ')"
-prune_failed_copies
+timeout 15 /etc/init.d/zippie start || fail_restore "cannot start the restored agent"
+for attempt in 1 2 3 4 5; do
+  if status=$(curl -fsS --max-time 2 'http://localhost:8787/api/status') &&
+    printf '%s' "${status}" | python3 -c 'import json, sys; sys.exit(0 if int(json.load(sys.stdin)["pid"]) > 0 else 1)'
+  then
+    disarm || fail_restore "restored agent answers but cron disarm failed"
+    logger -t "${TAG}" "restored agent answers; default route: $(ip route show default | tr '\n' ' ')"
+    prune_failed_copies
+    exit 0
+  fi
+  sleep 2
+done
+fail_restore "restored agent did not answer"

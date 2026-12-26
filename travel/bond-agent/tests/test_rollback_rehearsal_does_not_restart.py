@@ -30,6 +30,7 @@ class Router:
         self.etc = base / "etc"
         self.calls = base / "calls"
         self.crontab = base / "crontab"
+        self.stubs = base / "stubs"
         self.live = self.root / "zippie"
         self.snapshot = self.root / "zippie.deploy-rollback"
         self.saved_config = self.etc / "zippie" / "zippie.toml.deploy-rollback"
@@ -42,11 +43,13 @@ class Router:
         shutil.copy(CONFIG, self.saved_config)
         self.crontab.write_text("5 4 * * * /etc/other\n9 9 * * * deploy-rollback.sh rehearse\n")
 
-        stubs = base / "stubs"
+        stubs = self.stubs
         stubs.mkdir()
         self._program(stubs / "logger", f'echo "log $*" >> {self.calls}')
         self._program(stubs / "ip", "exit 0")
         self._program(stubs / "sleep", "exit 0")
+        self._program(stubs / "curl", 'printf \'{"pid":1234}\'')
+        self._program(stubs / "pgrep", "exit 1")
         self._program(
             stubs / "crontab",
             f'if [ "$1" = -l ]; then cat {self.crontab}; '
@@ -72,7 +75,7 @@ class Router:
         path.chmod(0o755)
 
     def fire(self, *args: str) -> str:
-        subprocess.run(["sh", str(self.script), *args], env=self.env, check=False)
+        subprocess.run(["sh", str(self.script), *args], env=self.env, check=False, timeout=25)
         return self.calls.read_text(encoding="utf-8")
 
 
@@ -106,6 +109,58 @@ def test_a_real_rollback_still_restores_and_restarts(router):
     assert (router.live / "agent.py").read_text() == (PACKAGE / "agent.py").read_text()
     assert "fired reason=deploy" in router.marker.read_text()
     assert not router.verdict.exists()
+
+
+def test_full_disk_still_activates_the_complete_snapshot(router):
+    # #831: the installed and saved packages share a filesystem, so rollback
+    # must not need room for a second full package to get the old one running.
+    (router.live / "agent.py").write_text("raise SystemExit('a bad deploy')\n")
+    Router._program(
+        router.stubs / "cp",
+        'if [ "$1" = -a ]; then mkdir -p "$3"; echo "No space left" >&2; exit 1; fi\n'
+        'exec /bin/cp "$@"',
+    )
+
+    router.fire()
+
+    assert (router.live / "agent.py").read_bytes() == (PACKAGE / "agent.py").read_bytes()
+
+
+def test_failed_start_keeps_the_rollback_armed_until_the_agent_answers(router):
+    # #831: the first start can fail temporarily after a complete restore.
+    init = router.etc / "init.d" / "zippie"
+    Router._program(router.stubs / "curl", "exit 1")
+    Router._program(init, f'echo "agent $1" >> {router.calls}\n[ "$1" != start ]')
+
+    router.fire()
+
+    assert "*/5 * * * *" in router.crontab.read_text()
+    assert "deploy-rollback.sh retry" in router.crontab.read_text()
+    assert router.live.is_dir()
+
+    Router._program(init, f'echo "agent $1" >> {router.calls}')
+    Router._program(router.stubs / "curl", 'printf \'{"pid":1234}\'')
+    router.fire()
+
+    assert router.crontab.read_text() == "5 4 * * * /etc/other\n"
+
+
+def test_bad_replacement_snapshot_keeps_the_previous_verified_pair(router):
+    config = router.saved_config.with_name("zippie.toml")
+    shutil.copy(CONFIG, config)
+    # #831: the first verified package and config must survive a failed refresh.
+    command = ["sh", str(router.script), "snapshot"]
+    subprocess.run(command, env=router.env, check=True, timeout=25)
+    (router.live / "agent.py").write_text("def invalid(:\n")
+    config.write_text("[[invalid]\n")
+
+    failed = subprocess.run(command, env=router.env, check=False, timeout=25)
+    assert failed.returncode != 0
+
+    router.fire()
+
+    assert (router.live / "agent.py").read_bytes() == (PACKAGE / "agent.py").read_bytes()
+    assert config.read_bytes() == CONFIG.read_bytes()
 
 
 def test_a_snapshot_that_cannot_run_fails_the_rehearsal(router):
