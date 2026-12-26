@@ -76,6 +76,10 @@ PRETEST=1
 # shape as the live config (server_public_key, endpoint, optional lan_endpoints).
 IDENTITY_FILE=""
 CLIENT_BUNDLE_FILE=""
+# The router's complete login key set: an authorized_keys file kept in the
+# operator's secret store, never in this repository (the comments name the
+# estate's machines). ZIPPIE_AUTHORIZED_KEYS_FILE is the same thing for CI.
+SSH_KEYS_FILE="${ZIPPIE_AUTHORIZED_KEYS_FILE:-}"
 
 while [[ $# -gt 0 ]]; do
   arg="$1"; shift
@@ -84,6 +88,8 @@ while [[ $# -gt 0 ]]; do
                 IDENTITY_FILE="$1"; shift ;;
     --client-bundle) [[ $# -gt 0 ]] || { echo "--client-bundle needs a file" >&2; exit 2; }
                      CLIENT_BUNDLE_FILE="$1"; shift ;;
+    --ssh-keys) [[ $# -gt 0 ]] || { echo "--ssh-keys needs a file" >&2; exit 2; }
+                SSH_KEYS_FILE="$1"; shift ;;
     --dry-run)     DRY_RUN=1 ;;
     --prune)       PRUNE=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
@@ -99,7 +105,7 @@ if [[ -n "${IDENTITY_FILE}" && -n "${CLIENT_BUNDLE_FILE}" ]]; then
 fi
 
 if [[ -z "${HOST}" ]]; then
-  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE | --client-bundle FILE]" >&2
+  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE | --client-bundle FILE] [--ssh-keys FILE]" >&2
   exit 2
 fi
 
@@ -129,7 +135,7 @@ fi
 HELPER_SCRIPTS=(watchdog.sh lan-guard.sh lan-health.sh config-snapshot.sh
                 m2000-join.sh carrying.sh
                 autotest.sh autotest-arm.sh coldboot-trace.sh drift-check.sh
-                muster-refresh.sh)
+                muster-refresh.sh identity-check.sh)
 
 # md5 is spelled differently on macOS and Linux, and this script is run from
 # both a laptop and a CI runner.
@@ -699,6 +705,89 @@ ssh_run "command -v python3 >/dev/null" \
   the vendor firmware has no usable Python and needs scripts/install-runtime.sh <host>.
   NOTHING has been changed."
 
+# ------------------------------------- what the identity steps below can refuse
+# EVERY KEY AND PROFILE INPUT IS JUDGED HERE, before the rollback is armed. The
+# steps that use them run after the agent has been restarted, so a refusal there
+# costs the bond two restarts: the deploy's own, and the rollback's ten minutes
+# later. A CI deploy passes neither input, so it would have paid that every time.
+#
+# Only counts and line numbers are printed. This output can land in a public CI
+# log, the key comments name the estate's machines and the profile id is an
+# account secret.
+IDENTITY_LIB="${REPO_ROOT}/travel/gl-mt3000/identity-check.sh"
+say "checking the login keys and the resolver profile"
+for src in identity-check.sh client-names.sh guest-deny.sh guest-deny.hotplug; do
+  [[ -f "${REPO_ROOT}/travel/gl-mt3000/${src}" ]] || die "missing travel/gl-mt3000/${src}. NOTHING was sent."
+done
+# This tree's helper, run on the router from standard input: the installed copy
+# may be older or absent, and nothing may be written there yet.
+probe_idc() { { cat "${IDENTITY_LIB}"; printf '%s\n' "$1"; } | ssh_run "sh -s"; }
+
+if [[ -n "${SSH_KEYS_FILE}" ]]; then
+  problem=$(sh -c '. "$1"; key_set_problem "$2"' _ "${IDENTITY_LIB}" "${SSH_KEYS_FILE}") \
+    || die "--ssh-keys ${SSH_KEYS_FILE} ${problem:-could not be checked}. NOTHING was sent."
+  KEYS_MODE=install
+  echo "  login keys: the supplied set will be installed"
+else
+  recorded=$(ssh_run "[ -s /etc/zippie/ssh-key-comments ] && echo yes || echo no") \
+    || die "could not read which login keys the router records. NOTHING was sent."
+  if [[ "${recorded}" == "yes" ]]; then
+    drift_lines=$(probe_idc "ssh_keys_drift_count /etc/zippie/ssh-key-comments /etc/dropbear/authorized_keys") \
+      || die "could not check the router's login keys. NOTHING was sent."
+    [[ "${drift_lines//[[:space:]]/}" == "0" ]] \
+      || die "the login keys on the router are not the set it records (${drift_lines//[[:space:]]/} differ).
+  /etc/zippie/drift-check.sh on the router names them. Pass --ssh-keys FILE with the
+  complete set to put it right. NOTHING was sent."
+    KEYS_MODE=recorded
+    echo "  login keys: the router still holds the set it records"
+  else
+    problem=$(probe_idc "key_set_problem /etc/dropbear/authorized_keys") \
+      || die "no --ssh-keys was given, the router records no set, and its own
+  /etc/dropbear/authorized_keys ${problem:-could not be checked}, so there is nothing to
+  adopt. Pass --ssh-keys FILE with the complete set. NOTHING was sent."
+    KEYS_MODE=adopt
+    echo "  login keys: none supplied or recorded; the router's own set will be adopted"
+  fi
+fi
+
+live_profile=$(ssh_run "uci -q get nextdns.main.config || true") \
+  || die "could not read the router's resolver profile. NOTHING was sent."
+want_profile="${NEXTDNS_PROFILE:-${live_profile}}"
+[[ -n "${want_profile}" ]] \
+  || die "no resolver profile. Set NEXTDNS_PROFILE from the secret store: without one no
+  query lands in any profile and no client is named. NOTHING was sent."
+[[ "${want_profile}" =~ ^[A-Za-z0-9]+$ ]] \
+  || die "the resolver profile (NEXTDNS_PROFILE, else the router's own) is not a plain profile id. NOTHING was sent."
+if [[ -n "${NEXTDNS_PROFILE:-}" ]]; then
+  echo "  resolver profile: supplied"
+else
+  echo "  resolver profile: NEXTDNS_PROFILE is not set, keeping the router's own"
+fi
+
+# WHAT DNSMASQ ALREADY FORWARDS TO. The deploy sets the resolver client's
+# options, and restarting the client then writes its own dnsmasq drop-in. It
+# removes nobody else's upstream, so a second one is refused whatever happens
+# below. When every option is already as wanted the client is not restarted at
+# all, so any other drift would still be there after the restart too.
+ports=$(probe_idc "second_upstream_ports") \
+  || die "could not read what dnsmasq forwards to. NOTHING was sent."
+[[ -z "${ports}" ]] \
+  || die "dnsmasq already has another upstream (port ${ports//$'\n'/, }), so some queries would
+  go around the resolver client. This deploy does not remove it: take it out of
+  dhcp.@dnsmasq[0].server or the dnsmasq drop-in that sets it. NOTHING was sent."
+options=$(ssh_run "for o in enabled setup_router report_client_info; do uci -q get nextdns.main.\$o || echo unset; done") \
+  || die "could not read the resolver client's options. NOTHING was sent."
+if [[ "${want_profile}" == "${live_profile}" && "${options}" == $'1\n1\n1' ]]; then
+  already=$(probe_idc "resolver_drift || true") \
+    || die "could not check the resolver client. NOTHING was sent."
+  [[ -z "${already}" ]] || die "the resolver is already not as wanted, and this deploy would not fix it:
+${already}
+  NOTHING was sent."
+  echo "  resolver client: already as wanted"
+else
+  echo "  resolver client: its options will be set and it will be restarted"
+fi
+
 ROLLBACK_MIN="${ZIPPIE_ROLLBACK_MINUTES:-10}"
 # How far ahead the PRE-TEST schedules its deliberate firing. Two minutes, not
 # one: an entry written at hh:mm:59 for hh:mm+1 is a race, and losing it would
@@ -1010,6 +1099,21 @@ if [[ -f "${REPO_ROOT}/travel/gl-mt3000/zippie.wrapper" ]]; then
   echo "  /usr/bin/zippie installed"
 fi
 
+# THE KEEP LIST. A firmware upgrade that keeps settings keeps only what
+# /etc/sysupgrade.conf and /lib/upgrade/keep.d/* name. Nothing named the agent,
+# so the 2026-12-19 upgrade on the travel router dropped all of it: package,
+# config, keys, runtime, boot service. The crontab survived and kept calling
+# scripts that were gone. Installed with the boot service because it is the
+# same promise: the agent comes back after the router restarts.
+KEEP_SRC="${REPO_ROOT}/travel/gl-mt3000/zippie.keep"
+[[ -f "${KEEP_SRC}" ]] || die "missing ${KEEP_SRC}"
+ssh_run "mkdir -p /lib/upgrade/keep.d && cat > /lib/upgrade/keep.d/zippie" < "${KEEP_SRC}" \
+  || die "could not write /lib/upgrade/keep.d/zippie"
+want=$(md5_of "${KEEP_SRC}")
+got=$(ssh_run "md5sum /lib/upgrade/keep.d/zippie 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] || die "/lib/upgrade/keep.d/zippie differs after copy"
+echo "  upgrade keep list: ${got}"
+
 # ------------------------------------------------------------ the config file
 # THE CONFIG IS PART OF THE DEPLOY. It was not until #228, and that cost was not
 # theoretical: on 2026-08-18 the router reported `matches_deploy: true` while
@@ -1243,6 +1347,131 @@ for f in "${HELPER_SCRIPTS[@]}"; do
   echo "  ${f}: ${got}"
 done
 
+
+# ------------------------------------------------- who may log in, and DNS names
+# Both of these used to vanish on a flash: /etc/sysupgrade.conf kept neither the
+# login keys nor the resolver client's config, so a flashed router had no key
+# for the operator and a resolver with no profile, and every query landed in no
+# profile. The keep list now carries both; this block WRITES them from a secret
+# source and READS THEM BACK, and refuses to finish if either is not as wanted.
+# With no key set supplied or recorded it adopts the router's own, and says so.
+# The values never come from this repository: the key comments name the
+# estate's machines and the profile id is an account secret. Both inputs, and
+# KEYS_MODE, were settled before the rollback was armed.
+remote_idc() { ssh_run ". /etc/zippie/identity-check.sh; $1"; }
+
+say "ssh login keys"
+if [[ "${KEYS_MODE}" == "install" ]]; then
+  want_comments=$(sh -c '. "$1"; key_comments "$2"' _ "${IDENTITY_LIB}" "${SSH_KEYS_FILE}")
+  # Staged beside the live file and checked by comment BEFORE it replaces it, so
+  # a short write on the pipe cannot become the router's only login file.
+  ssh_run "umask 077; mkdir -p /etc/dropbear && cat > /etc/dropbear/authorized_keys.new" < "${SSH_KEYS_FILE}" \
+    || die "could not stage the login keys"
+  staged=$(remote_idc "key_comments /etc/dropbear/authorized_keys.new")
+  [[ "${staged}" == "${want_comments}" ]] \
+    || die "the staged login keys differ from ${SSH_KEYS_FILE} by comment. The live file was not touched."
+  # The router puts the old file back by itself unless a NEW login, made with
+  # the new file in place, says to keep it. ControlPath=none: a reused
+  # connection would authenticate nothing and prove nothing.
+  remote_idc "keys_swap /etc/dropbear/authorized_keys 60" || die "could not install the login keys"
+  ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=15 -o BatchMode=yes \
+    ${SSH_EXTRA[@]+"${SSH_EXTRA[@]}"} "root@${HOST}" \
+    ". /etc/zippie/identity-check.sh; keys_confirm /etc/dropbear/authorized_keys" \
+    || die "a fresh login with ${SSH_KEYS_FILE} in place failed. The router restores the previous keys within 60 s."
+  printf '%s\n' "${want_comments}" | ssh_run "umask 077; cat > /etc/zippie/ssh-key-comments" \
+    || die "could not record the key set"
+elif [[ "${KEYS_MODE}" == "adopt" ]]; then
+  remote_idc "keys_adopt /etc/dropbear/authorized_keys /etc/zippie/ssh-key-comments" \
+    || die "could not record the router's own login keys"
+  echo "  WARNING: the router's own login key set was adopted, not supplied. Nothing has"
+  echo "  checked that it is complete or that every key belongs there. Pass --ssh-keys FILE"
+  echo "  (or ZIPPIE_AUTHORIZED_KEYS_FILE) once to install and record the intended set."
+else
+  echo "  no --ssh-keys: keeping the key set this router already records"
+fi
+key_drift=$(remote_idc "ssh_keys_drift_count /etc/zippie/ssh-key-comments /etc/dropbear/authorized_keys") \
+  || die "could not read the login keys back"
+[[ "${key_drift//[[:space:]]/}" == "0" ]] \
+  || die "the login keys differ from the recorded set (${key_drift//[[:space:]]/} by comment). /etc/zippie/drift-check.sh on the router names them."
+echo "  login keys: $(ssh_run "wc -l < /etc/zippie/ssh-key-comments" | tr -d ' ') recorded and present, by comment"
+
+say "resolver client: profile, client names, sole dnsmasq upstream"
+before=$(ssh_run "uci show nextdns.main 2>/dev/null | md5sum | cut -d' ' -f1")
+printf '%s\n' "${want_profile}" \
+  | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci set nextdns.main.enabled=1 \
+             && uci set nextdns.main.setup_router=1 && uci set nextdns.main.report_client_info=1 \
+             && uci commit nextdns" \
+  || die "could not set the resolver client's options"
+[[ "$(ssh_run "uci -q get nextdns.main.config")" == "${want_profile}" ]] \
+  || die "the resolver profile did not read back"
+after=$(ssh_run "uci show nextdns.main 2>/dev/null | md5sum | cut -d' ' -f1")
+if [[ "${before}" != "${after}" ]]; then
+  ssh_run "/etc/init.d/nextdns restart" || die "could not restart the resolver client to apply its options"
+  echo "  resolver client options changed: restarted"
+fi
+resolver_drift=""
+resolver_ok=0
+# Judged on the exit code, not on empty output: a connection that drops prints
+# nothing either, and that is not a resolver as wanted.
+for _ in $(seq 1 15); do
+  if resolver_drift=$(remote_idc "resolver_drift"); then resolver_ok=1; break; fi
+  sleep 2
+done
+[[ "${resolver_ok}" -eq 1 || -n "${resolver_drift}" ]] || die "could not check the resolver client"
+# An upstream is shown by its port only: this can land in a public CI log.
+[[ "${resolver_ok}" -eq 1 ]] || die "the resolver is not as wanted:
+$(sed -E 's/(second upstream) .*#/\1 on port /; s/(second upstream) [^ ]+$/\1 on port 53/' <<<"${resolver_drift}")"
+echo "  profile set, report_client_info=1, dnsmasq forwards only to the client with add-mac"
+
+# CLIENT NAMES. The resolver client names clients only from the dnsmasq lease
+# file, so a device that sends no DHCP hostname leases as "*" and reports with
+# no name, while the panel's alias for it sits in the gl-client config the client
+# never reads. This mirrors each alias into a dhcp host section (cron, every 10
+# minutes), is run once here, and the lease file is read back.
+say "client names"
+NAMES_SRC="${REPO_ROOT}/travel/gl-mt3000/client-names.sh"
+ssh_run "cat > /usr/bin/zippie-client-names && chmod +x /usr/bin/zippie-client-names" < "${NAMES_SRC}" \
+  || die "could not write /usr/bin/zippie-client-names"
+want=$(md5_of "${NAMES_SRC}")
+got=$(ssh_run "md5sum /usr/bin/zippie-client-names 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] || die "/usr/bin/zippie-client-names differs after copy"
+ssh_run "crontab -l 2>/dev/null | grep -v 'zippie-client-names' > /tmp/ct.names || true
+         { cat /tmp/ct.names; echo '*/10 * * * * /usr/bin/zippie-client-names >/dev/null 2>&1 # zippie-client-names'; } | grep -v '^\$' > /tmp/ct.names.new
+         crontab /tmp/ct.names.new; rm -f /tmp/ct.names /tmp/ct.names.new" \
+  || die "could not schedule zippie-client-names"
+ssh_run "crontab -l | grep -q 'zippie-client-names'" || die "the client names cron entry did not stick"
+ssh_run "/usr/bin/zippie-client-names" || die "zippie-client-names failed on its first run"
+
+# Guest radio deny list (row 52 follow-up). The vendor Wi-Fi driver's config
+# path has no MAC filter, so the hook re-applies the driver's runtime access
+# list whenever a guest radio appears. The list itself is router-local state
+# in /etc/zippie/guest-deny.list and is never committed.
+for pair in "guest-deny.sh:/usr/bin/zippie-guest-deny:755" "guest-deny.hotplug:/etc/hotplug.d/net/90-zippie-guest-deny:644"; do
+  IFS=: read -r src dst mode <<<"${pair}"
+  ssh_run "mkdir -p \"\$(dirname ${dst})\" && cat > ${dst} && chmod ${mode} ${dst}" < "${REPO_ROOT}/travel/gl-mt3000/${src}" \
+    || die "could not write ${dst}"
+  [[ "$(md5sum < "${REPO_ROOT}/travel/gl-mt3000/${src}" | cut -d' ' -f1)" == "$(ssh_run "md5sum ${dst} | cut -d' ' -f1")" ]] \
+    || die "${dst} differs after copy"
+done
+ssh_run "/usr/bin/zippie-guest-deny" || die "zippie-guest-deny failed on its first run"
+names_drift=""
+names_ok=0
+for _ in $(seq 1 15); do
+  if names_drift=$(remote_idc "client_names_drift"); then names_ok=1; break; fi
+  sleep 2
+done
+# NOT A FAILURE. A device keeps its old lease until it renews, and one unnamed
+# client is no reason to roll the router back. It is said at the very end, where
+# it is read, and drift-check.sh keeps reporting it until it clears.
+UNNAMED=0
+if [[ -n "${names_drift}" ]]; then
+  UNNAMED=$(wc -l <<<"${names_drift}" | tr -d ' ')
+  echo "  client names mirrored; ${UNNAMED} aliased client(s) not named yet"
+elif [[ "${names_ok}" -eq 0 ]]; then
+  echo "  client names mirrored; the leases could not be checked"
+else
+  echo "  client names mirrored; no aliased client's lease reads '*'"
+fi
 
 # Web root guard against TESTKEY / throwaway APKs (zippie#241).
 # A TESTKEY APK in /www previously reached production handsets over HTTP.
@@ -1603,3 +1832,8 @@ echo
 echo "Deploy stamp on the router: ${STAMP}"
 echo "matches_deploy is absent when no stamp exists yet, and false when the"
 echo "running copy was edited after this deploy."
+if [[ "${UNNAMED}" -gt 0 ]]; then
+  echo
+  echo "WARNING: ${UNNAMED} aliased client(s) still lease as '*', so the resolver reports"
+  echo "them with no name until they renew. /etc/zippie/drift-check.sh lists them."
+fi

@@ -659,6 +659,8 @@ class BondAgent:
             interval_s=30.0,
             query_timeout_s=2.0,
             cooldown_s=300.0,
+            upstream_port=self.config.policy.resolver_probe_port,
+            upstream_name=self.config.policy.resolver_probe_name,
         )
         # A bond with one dying leg beats an idle healthy WAN, and takes the
         # LAN with it (#124). See BondStanddown and _install_default_route.

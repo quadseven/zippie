@@ -488,6 +488,13 @@ class PolicyConfig:
     # restarts a minute in the worst case. Zero means every flip kicks - to
     # turn the mechanism off, empty the service path above rather than this.
     resolver_kick_min_interval_s: float = 10.0
+    # The resolver watchdog's upstream probe: a real query through the client's
+    # own local listener (the dnsmasq upstream), once a minute. The client wedged
+    # three times on 2026-12-21 with its process up and port 53 answering, which
+    # no other check saw. An empty name turns the probe off. See
+    # net.resolver_query_answers.
+    resolver_probe_port: int = 5342
+    resolver_probe_name: str = "example.com"
     # Which datapath carries traffic. See Datapath. Default keeps the kernel
     # ECMP behaviour, so enabling the per-packet transport is a deliberate act.
     datapath: Datapath = Datapath.ROUTE

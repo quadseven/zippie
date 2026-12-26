@@ -1,0 +1,49 @@
+# Installed by scripts/deploy-openwrt.sh as /lib/upgrade/keep.d/zippie.
+#
+# A firmware upgrade that keeps settings keeps only the paths listed in
+# /etc/sysupgrade.conf and /lib/upgrade/keep.d/*. On 2026-12-19 the travel
+# router took a vendor firmware upgrade with settings kept, and every path
+# below was gone afterwards: the agent, its config and keys, the pinned
+# runtime, the boot service. The crontab survived (base-files keeps it), so
+# cron kept calling scripts that no longer existed, and the bond stayed down
+# until the router was reprovisioned by hand.
+#
+# One path per line. A directory ends in a slash. This file lists itself, so
+# the upgrade after next still finds it.
+
+# The agent: package, config, path keys, telemetry env, state, helpers.
+/opt/zippie-agent/
+/etc/zippie/
+
+# The pinned runtime (scripts/install-runtime.sh) and the links that select it.
+/opt/python/
+/usr/bin/python3
+/usr/bin/python
+
+# The boot service and the command it calls.
+/etc/init.d/zippie
+/etc/rc.d/S99zippie
+/etc/rc.d/K10zippie
+/usr/bin/zippie
+
+# Who may log in, and the resolver client's config. Neither was kept: after a
+# flash the router had no login key and the resolver had no profile, so queries
+# landed in no profile and clients went unnamed. The deploy writes both from a
+# secret source and records the key comments in /etc/zippie/ssh-key-comments
+# (under /etc/zippie/ above); the drift check compares against that record.
+/etc/dropbear/authorized_keys
+/etc/config/nextdns
+/etc/zippie/identity-check.sh
+
+# The panel's client aliases, and the script that mirrors them into dhcp host
+# names so the resolver client can name every device (the dhcp sections are
+# regenerated from the aliases, so only the aliases need keeping).
+/etc/config/gl-client
+/usr/bin/zippie-client-names
+
+# Guest radio deny list hook (its list lives in /etc/zippie/guest-deny.list).
+/usr/bin/zippie-guest-deny
+/etc/hotplug.d/net/90-zippie-guest-deny
+
+# This list.
+/lib/upgrade/keep.d/zippie

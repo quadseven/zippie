@@ -263,6 +263,8 @@ def parse_config(
         # stop the agent booting on a router in a car.
         resolver_kick_service=str(policy_raw.get("resolver_kick_service", "/etc/init.d/nextdns")),
         resolver_kick_min_interval_s=float(policy_raw.get("resolver_kick_min_interval_s", 10.0)),
+        resolver_probe_port=int(policy_raw.get("resolver_probe_port", 5342)),
+        resolver_probe_name=str(policy_raw.get("resolver_probe_name", "example.com")),
         # Packet datapath (#2112). Absent / "route" keeps kernel ECMP; "packet"
         # routes every byte through the per-packet transport. A bad value fails
         # LOUD at load rather than silently falling back, because the two modes
