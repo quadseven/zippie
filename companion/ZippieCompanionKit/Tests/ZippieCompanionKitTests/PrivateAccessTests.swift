@@ -144,13 +144,31 @@ final class PrivateAccessTests: XCTestCase {
 
     // MARK: - what the screen says
 
+    private func leg(_ age: Double, _ rtt: Double?) -> String {
+        #"{"paths":{"1":{"rx_age_s":\#(age),"rtt_ms":\#(rtt.map { String($0) } ?? "null")}}}"#
+    }
+
     func testOnlyAnAnswerFromHomeCountsAsConnected() throws {
         var recovery = ClientRouteRecovery()
-        // A new leg: its clock has just started and it has no round trip.
-        try recovery.observe(statsJSON: #"{"paths":{"1":{"rx_age_s":0.1,"rtt_ms":null}}}"#)
-        XCTAssertFalse(recovery.homeHasAnswered)
-        try recovery.observe(statsJSON: #"{"paths":{"1":{"rx_age_s":0.1,"rtt_ms":31.5}}}"#)
-        XCTAssertTrue(recovery.homeHasAnswered)
+        let start = Date(timeIntervalSince1970: 1_000)
+        func report(_ stats: String, _ seconds: TimeInterval) throws -> ClientRouteRecovery.State? {
+            try recovery.observe(statsJSON: stats, at: start.addingTimeInterval(seconds))
+            return recovery.reportChange()
+        }
+        XCTAssertNil(try report(leg(0.1, nil), 0), "a new leg has a fresh clock and no round trip")
+        XCTAssertEqual(try report(leg(0.1, 31.5), 2), .capturing)
+        XCTAssertNil(try report(leg(0.2, 30), 4), "nothing new")
+        XCTAssertNil(try report(leg(6, 30), 10), "silent, but not for the whole interval")
+        XCTAssertEqual(try report(leg(16, nil), 20), .released)
+        XCTAssertNil(try report(leg(0.1, nil), 22), "a leg that came with a new network proves nothing")
+        XCTAssertEqual(try report(leg(0.1, 40), 24), .capturing)
+    }
+
+    func testOnlyALockedKeychainIsWorthWaitingFor() {
+        XCTAssertTrue(PhoneKey.Failure.keychain(errSecInteractionNotAllowed).endsWithTheFirstUnlock)
+        for other in [PhoneKey.Failure.missing, .noSecureHardware, .keychain(errSecMissingEntitlement)] {
+            XCTAssertFalse(other.endsWithTheFirstUnlock)
+        }
     }
 
     func testTheStatusSurvivesTheStore() throws {
@@ -158,7 +176,7 @@ final class PrivateAccessTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { store.removePersistentDomain(forName: name) }
         XCTAssertNil(PrivateAccessStatus.read(from: store))
-        for status in [PrivateAccessStatus.connected, .homeSilent, .failed("why: x")] {
+        for status in [PrivateAccessStatus.keyWorks, .connected, .homeSilent, .failed("why: x")] {
             PrivateAccessStatus.write(status, to: store)
             XCTAssertEqual(PrivateAccessStatus.read(from: store), status)
         }

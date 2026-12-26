@@ -57,11 +57,11 @@ final class ClientTunnel {
     private var recovery = ClientRouteRecovery()
     private var appliedRouteState = ClientRouteRecovery.State.capturing
     private var applyingRoutes = false
-    private var reportedFirstAnswer = false
     var applyRouteState: ((ClientRouteRecovery.State, @escaping (Error?) -> Void) -> Void)?
-    /// Told when home has answered for the first time, and whenever it falls
-    /// silent or answers again since.
+    /// A full tunnel: told when its routes have moved.
     var routeStateChanged: ((ClientRouteRecovery.State) -> Void)?
+    /// Told when home answers, and when it has fallen silent.
+    var homeStateChanged: ((ClientRouteRecovery.State) -> Void)?
 
     // MARK: - path observation (#64) and rebuild (#65)
 
@@ -241,17 +241,10 @@ final class ClientTunnel {
             Self.log.error("client reachability stats invalid: \(error.localizedDescription, privacy: .public)")
             return
         }
-        if recovery.homeHasAnswered, !reportedFirstAnswer, desired == .capturing {
-            reportedFirstAnswer = true
-            routeStateChanged?(.capturing)
-        }
+        if let change = recovery.reportChange() { homeStateChanged?(change) }
+        // Otherwise the routes stay, whatever home does.
+        guard config.releasesRoutesWhenHomeIsSilent else { return }
         guard desired != appliedRouteState, !applyingRoutes else { return }
-        guard config.releasesRoutesWhenHomeIsSilent else {
-            // The routes stay. Only what the screen says changes.
-            appliedRouteState = desired
-            routeStateChanged?(desired)
-            return
-        }
         guard let applyRouteState else {
             Self.log.error("client route change has no settings handler")
             return

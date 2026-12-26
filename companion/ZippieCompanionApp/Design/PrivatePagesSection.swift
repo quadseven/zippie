@@ -52,7 +52,7 @@ struct PrivatePagesSection: View {
                     UIPasteboard.general.string = keyCode
                 }
             }
-            if let status { Note(text: status.sentence, tone: status == .connected ? .plain : .warning) }
+            if let status { Note(text: status.sentence, tone: status == .connected || status == .keyWorks ? .plain : .warning) }
             if let problem { Note(text: problem, tone: .warning) }
         }
         .sheet(isPresented: $scanning) {

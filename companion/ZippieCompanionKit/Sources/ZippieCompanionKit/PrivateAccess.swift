@@ -121,6 +121,8 @@ extension PrivateAccess: Codable {
 /// How the private path is doing, for the screen. The tunnel writes it, because
 /// nothing else can see it.
 public enum PrivateAccessStatus: Equatable {
+    /// The tunnel's own process has used the phone's key. Home has not answered.
+    case keyWorks
     case connected
     case homeSilent
     case failed(String)
@@ -129,6 +131,7 @@ public enum PrivateAccessStatus: Equatable {
 
     public static func write(_ status: PrivateAccessStatus, to defaults: UserDefaults) {
         switch status {
+        case .keyWorks: defaults.set("key", forKey: key)
         case .connected: defaults.set("connected", forKey: key)
         case .homeSilent: defaults.set("silent", forKey: key)
         case let .failed(why): defaults.set("failed:" + why, forKey: key)
@@ -138,6 +141,7 @@ public enum PrivateAccessStatus: Equatable {
     public static func read(from defaults: UserDefaults) -> PrivateAccessStatus? {
         guard let raw = defaults.string(forKey: key) else { return nil }
         switch raw {
+        case "key": return .keyWorks
         case "connected": return .connected
         case "silent": return .homeSilent
         default:
@@ -149,8 +153,9 @@ public enum PrivateAccessStatus: Equatable {
 
     public var sentence: String {
         switch self {
-        case .connected: return "Private pages are open."
-        case .homeSilent: return "Home does not answer this phone. Private pages do not open now."
+        case .keyWorks: return "This phone's key works in the background. Waiting for home."
+        case .connected: return "Home answers this phone."
+        case .homeSilent: return "Home does not answer this phone. Private pages may not open."
         case let .failed(why): return "Private pages could not start: \(why)"
         }
     }

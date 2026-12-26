@@ -93,11 +93,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // and drops the ones that no longer resolve. It logs what it admitted.
         Self.log.log("starting CLIENT mode home=\(config.homeEndpoint, privacy: .public) configured legs=\(config.links.count, privacy: .public)")
 
-        startCapturing(config, routeStateChanged: { state in
+        startCapturing(config, prepare: { $0.routeStateChanged = { state in
             if let defaults = RelayConfiguration.sharedDefaults {
                 ClientProtectionStore.write(state, to: defaults)
             }
-        }, started: { error in
+        } }, started: { error in
             if error == nil, let defaults = RelayConfiguration.sharedDefaults {
                 ClientProtectionStore.clear(from: defaults)
             }
@@ -107,11 +107,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Install the routes of `config` and carry what they capture.
     private func startCapturing(_ config: ClientConfig,
-                                routeStateChanged: @escaping (ClientRouteRecovery.State) -> Void,
+                                prepare: (ClientTunnel) -> Void,
                                 started: @escaping (Error?) -> Void) {
         let tunnel = ClientTunnel(config: config, packetFlow: packetFlow)
         clientTunnel = tunnel
-        tunnel.routeStateChanged = routeStateChanged
+        prepare(tunnel)
         // A refused settings change is logged here and handed to `done`.
         // `ClientTunnel.probeHome` then keeps the previous route state, so it
         // does not claim the routes moved, and the next probe tries again.
@@ -168,15 +168,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let config: ClientConfig
         do {
             config = access.clientConfig(frameKey: try PhoneKey.load().frameKey(for: access))
+            // Said before home can answer: it proves that this process, which
+            // runs behind a locked screen, can use the key the app made.
+            report(.keyWorks)
         } catch {
             Self.log.error("private pages: no key: \(error.localizedDescription, privacy: .public)")
             report(.failed(error.localizedDescription))
             done(error)
             return
         }
-        startCapturing(config, routeStateChanged: { state in
+        startCapturing(config, prepare: { $0.homeStateChanged = { state in
             report(state == .capturing ? .connected : .homeSilent)
-        }, started: { error in
+        } }, started: { error in
             if let error { report(.failed(error.localizedDescription)) }
             done(error)
         })
@@ -186,7 +189,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// when this fails, the tunnel goes back to carrying nothing.
     private func addPrivateAccess(_ access: PrivateAccess) {
         startPrivateAccess(access) { [weak self] error in
-            guard error != nil else { return }
+            guard let error else { return }
+            if (error as? PhoneKey.Failure)?.endsWithTheFirstUnlock == true {
+                // The relay can start by itself before the phone has been
+                // unlocked once after a restart. The key is readable after that.
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard let self, self.relay != nil, self.clientTunnel == nil else { return }
+                    self.addPrivateAccess(access)
+                }
+                return
+            }
             self?.setTunnelNetworkSettings(Self.inertNetworkSettings()) { error in
                 if let error {
                     Self.log.error("restoring the relay's settings failed: \(error.localizedDescription, privacy: .public)")

@@ -43,8 +43,14 @@ public struct PhoneKey {
         case missing
         case keychain(OSStatus)
 
+        /// The Keychain is closed until the first unlock after a restart. Any
+        /// other failure stays, however long one waits.
+        public var endsWithTheFirstUnlock: Bool { self == .keychain(errSecInteractionNotAllowed) }
+
         public var errorDescription: String? {
             switch self {
+            case .keychain(errSecInteractionNotAllowed):
+                return "This phone has to be unlocked once after its restart."
             case .noSecureHardware: return "This device cannot keep a key in secure hardware."
             case .missing: return "This phone has no key yet. Open Zippie and add the setup code again."
             case let .keychain(status): return "The phone's key could not be read or stored (\(status))."
