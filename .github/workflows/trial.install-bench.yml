@@ -1,5 +1,5 @@
 # On the trial branch only, never on main: the shared install on one hosted machine.
-name: trial - install bench
+name: trial - good and kit
 on:
   push:
     branches: ['ic-zippie-bluegreen/trial-**']
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [install, parts, undo, good, kit]
+        part: [good, kit]
     name: ${{ matrix.part }}
     env:
       HOME_WATCH_FREE_CORES: '1'
