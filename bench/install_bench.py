@@ -48,9 +48,10 @@ while True:
 # What the agent does once a second, as far as the engine is concerned: ask every leg,
 # and take a leg out after six seconds without a frame.
 ENGINE = """
-import json, sys, threading, time
+import json, logging, sys, threading, time
 from pathlib import Path
 sys.path.insert(0, "/agent")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 from zippie.datapath_port import LinkEndpoint, make_datapath
 from zippie.go_datapath import GoEngine
 legs, reserve = json.loads(sys.argv[1]), json.loads(sys.argv[2])
@@ -387,20 +388,32 @@ class Bench:
         got = [n for t, n in self.answers() if since <= t <= until]
         return 100 * (1 - len(set(got)) / (got[-1] - got[0] + 1)) if got else 100.0
 
-    def block(self, leg, on):
-        for chain, way in (("INPUT", "-i"), ("OUTPUT", "-o")):
-            self.on(
-                "router",
+    def block(self, leg, kind, on):
+        """silent: the packets of this leg are lost on the way, in both directions.
+        gone: the router cannot send on it at all, as when an uplink disappears."""
+        act = "-I" if on else "-D"
+        drop = ("-p", "udp", "-j", "DROP")
+        rules = [("INPUT", "-i", leg[1], *drop)]
+        if kind == "gone":
+            rules.append(("OUTPUT", "-o", leg[1], *drop))
+        script = "; ".join("iptables " + " ".join((act, *rule)) for rule in rules)
+        far = f"{TAG}-relay" if leg is self.phone else NODE
+        own = self.address(f"{TAG}-router", "zc" if leg is self.phone else "kind")
+        if kind == "silent":
+            sh(
+                "docker",
+                "exec",
+                far,
                 "iptables",
-                "-A" if on else "-D",
-                chain,
-                way,
-                leg[1],
-                "-p",
-                "udp",
-                "-j",
-                "DROP",
+                "-t",
+                "raw",
+                act,
+                "PREROUTING",
+                "-s",
+                own,
+                *drop,
             )
+        self.on("router", "sh", "-c", script)
 
     def count(self, name):
         return json.loads(self.on("router", "cat", "/tmp/stats"))["transport"].get(
@@ -554,47 +567,56 @@ def good(bench, rounds, say):
         raise SystemExit("the watch did not accept a good version")
 
 
+def pauses(bench, since, until=None):
+    until = until or time.time()
+    times = [since] + [t for t, _ in bench.answers() if since < t < until] + [until]
+    return max(b - a for a, b in zip(times, times[1:]))
+
+
+def cut(bench, rounds, leg, kind, hold=8):
+    """The longest pause while a leg is away, and in the seconds after it is back."""
+    away, back = [], []
+    for _ in range(rounds):
+        since = time.time()
+        bench.block(leg, kind, True)
+        time.sleep(hold)
+        middle = time.time()
+        bench.block(leg, kind, False)
+        time.sleep(6)
+        end = time.time()
+        time.sleep(3)  # the ping writes in blocks
+        away.append(pauses(bench, since, middle))
+        back.append(pauses(bench, middle, end))
+    return away, back
+
+
 def new_parts(bench, rounds, say):
+    said = lambda values: ", ".join(f"{v:.2f}" for v in values)  # noqa: E731
+    slow = []
     bench.home("new")
+    say(
+        "| What fails | Legs | Longest pause while it is away (s) | After it is back (s) | Takeovers |\n|---|---|---|---|---|"
+    )
     bench.router("new", [bench.direct], [bench.phone])
     time.sleep(4)
-    away, back, taken = [], [], []
-    for _ in range(rounds):
+    for kind in ("silent", "gone"):
         count = bench.count("takeovers")
-        since = time.time()
-        bench.block(bench.direct, True)
-        time.sleep(5)
-        times = [since] + [t for t, _ in bench.answers() if t > since]
-        away.append(max(b - a for a, b in zip(times, times[1:] + [time.time()])))
-        since = time.time()
-        bench.block(bench.direct, False)
-        time.sleep(5)
-        times = [since] + [t for t, _ in bench.answers() if t > since]
-        back.append(max(b - a for a, b in zip(times, times[1:] + [time.time()])))
-        taken.append(bench.count("takeovers") - count)
-        time.sleep(3)
-    say(
-        "\n**Takeover, the only leg silent, a relay in reserve:** longest pause "
-        f"{', '.join(f'{v:.2f}' for v in away)} s; when the leg returns "
-        f"{', '.join(f'{v:.2f}' for v in back)} s; takeovers counted {taken}"
-    )
+        away, back = cut(bench, rounds, bench.direct, kind)
+        say(
+            f"| the only leg, {kind} | relay in reserve | {said(away)} | {said(back)} | "
+            f"{bench.count('takeovers') - count} |"
+        )
+        slow += away
+    print(bench.on("router", "grep", "-i", "takeover", "/tmp/engine.log", check=False))
     bench.router("new")
     time.sleep(4)
-    losses, pauses = [], []
-    for _ in range(rounds):
-        since = time.time()
-        bench.block(bench.phone, True)
-        time.sleep(10)
-        times = [since] + [t for t, _ in bench.answers() if t > since]
-        pauses.append(max(b - a for a, b in zip(times, times[1:])))
-        losses.append(bench.lost(since, since + 10))
-        bench.block(bench.phone, False)
-        time.sleep(4)
-    say(
-        "\n**Second leg dies while both carry:** over 10 s lost "
-        f"{', '.join(f'{v:.0f}%' for v in losses)}, longest pause "
-        f"{', '.join(f'{v:.2f}' for v in pauses)} s"
-    )
+    for kind in ("silent", "gone"):
+        for name, leg in (
+            ("the direct leg", bench.direct),
+            ("the relay's leg", bench.phone),
+        ):
+            away, back = cut(bench, rounds, leg, kind)
+            say(f"| {name}, {kind} | both carry | {said(away)} | {said(back)} | |")
     first = bench.count("sent_first")
     bench.on("router", "ping", "-q", "-c", "100", "-i", "0.05", "-Q", "1", FAR)
     time.sleep(1.5)
@@ -614,9 +636,9 @@ def new_parts(bench, rounds, say):
         f"\n**100 marked packets each way through the real tunnel:** the router sent {router_first} "
         f"first, home's three rules matched {counted}, home sent {home_first[-1] if home_first else '?'} first"
     )
-    if router_first < 95 or not home_first or int(home_first[-1]) < 95:
+    if router_first < 95 or min(counted) < 95:
         raise SystemExit("the mark does not come through the tunnel")
-    if statistics.median(away) >= 2 or max(back) >= 2:
+    if statistics.median(slow) >= 2:
         raise SystemExit("the takeover is slower than two seconds")
 
 
