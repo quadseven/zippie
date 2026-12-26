@@ -1588,6 +1588,12 @@ Three rules hold it:
   asked for. A fall back that showed only in a log would read as a working
   cutover.
 
+**The deploy ships the engine inside the package (#733)**, so one snapshot and one
+rollback cover both. It is built from the deployed commit, checked by its sum and
+run once on the router before the restart. It stays out of `build.fingerprint`,
+because the drift checks compute that from a source tree with no built program;
+the deploy stamp's `engine_sha256` covers it instead.
+
 Retransmit is flagged 0x40 by both; the older 0x20 is only still read, by
 Python, from a peer that predates the change.
 

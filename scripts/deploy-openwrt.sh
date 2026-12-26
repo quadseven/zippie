@@ -159,6 +159,9 @@ die() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
 read -r -a SSH_EXTRA <<< "${ZIPPIE_SSH_OPTS:-}"
 ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTRA[@]}"} "root@${HOST}" "$@"; }
 
+# The Go packet engine: engine_arch, build_engine, check_engine_space, ship_engine.
+. "${REPO_ROOT}/scripts/lib/ship-engine.sh"
+
 # --------------------------------------------------------------- identify it
 # A deploy you cannot name later is how the drift started. The commit is
 # recorded in the stamp on the router, so `matches_deploy` can be traced back to
@@ -168,7 +171,7 @@ COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unkno
 # deployed too. Leaving it out would mean an uncommitted `zippie.toml` could
 # reshape the live bond while the stamp recorded a clean commit - the drift this
 # whole change exists to make impossible.
-if git -C "${REPO_ROOT}" diff --quiet HEAD -- "${PKG_SRC}" "${CONFIG_SRC}" 2>/dev/null; then
+if git -C "${REPO_ROOT}" diff --quiet HEAD -- "${PKG_SRC}" "${ENGINE_SRC}" "${CONFIG_SRC}" 2>/dev/null; then
   DIRTY=0
 else
   DIRTY=1
@@ -176,7 +179,7 @@ else
 fi
 
 if [[ "${DIRTY}" -eq 1 && "${ALLOW_DIRTY}" -eq 0 && "${DRY_RUN}" -eq 0 ]]; then
-  die "the agent package or its config has uncommitted changes. Commit them, or
+  die "the agent package, its engine or its config has uncommitted changes. Commit them, or
   pass --allow-dirty to deploy anyway (the stamp will record '${COMMIT}')."
 fi
 
@@ -258,7 +261,7 @@ INSTALLED_CONFIG="$(mktemp)"
 # The stamp is composed locally too, so its bytes can be hashed before and
 # after the trip over the pipe - see "record what we did" at the bottom.
 STAMP_LOCAL="$(mktemp)"
-trap 'rm -f "${RENDERED_CONFIG}" "${LIVE_CONFIG}" "${INSTALLED_CONFIG}" "${STAMP_LOCAL}"' EXIT
+trap 'rm -f "${RENDERED_CONFIG}" "${LIVE_CONFIG}" "${INSTALLED_CONFIG}" "${STAMP_LOCAL}"; rm -rf "${ENGINE_DIR:-}"' EXIT
 
 # What the router is running now, which is the only place the real values exist.
 # An empty file is legitimate - a router that has never had a config - and the
@@ -656,8 +659,12 @@ ssh_run "PYTHONPATH=${REMOTE_ROOT} python3 -c \
 # operator most wants to know in advance.
 CONFIG_WAS="$(ssh_run "sha256sum ${REMOTE_CONFIG} 2>/dev/null | cut -d' ' -f1" || true)"
 
+ENGINE_ARCH="$(engine_arch)"
+ENGINE_SHA=""
+
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   say "dry run - nothing was changed"
+  echo "  would build and install the Go engine for ${ENGINE_ARCH:-no known processor, so none}"
   echo "  would install fingerprint ${LOCAL_FP} (${LOCAL_COUNT} modules)"
   if [[ -z "${CONFIG_WAS}" ]]; then
     echo "  would install ${REMOTE_CONFIG} (there is none)"
@@ -669,6 +676,18 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   fi
   [[ -n "${EXTRA//[[:space:]]/}" ]] && echo "  would prune: ${EXTRA}"
   exit 0
+fi
+
+# ----------------------------------------------------------- build the engine
+# BEFORE ANYTHING IS ARMED OR CHANGED, so a build that fails costs nothing.
+if [[ -n "${ENGINE_ARCH}" ]]; then
+  say "building the Go engine (linux/${ENGINE_ARCH})"
+  ENGINE_DIR="$(mktemp -d)"
+  build_engine "${ENGINE_ARCH}" "${ENGINE_DIR}"
+  echo "  sha256 ${ENGINE_SHA}"
+  check_engine_space
+else
+  echo "  no Go engine is built for this router's processor; it keeps the Python one"
 fi
 
 # ------------------------------------------------------- arm the dead man switch
@@ -983,6 +1002,11 @@ echo "  match"
 # becomes a dead bond.
 ssh_run "PYTHONPATH=${REMOTE_ROOT} python3 -c 'import zippie.agent, zippie.telemetry'" \
   || die "the deployed package does not import. Agent NOT restarted."
+
+if [[ -n "${ENGINE_ARCH}" ]]; then
+  say "installing the Go engine"
+  ship_engine
+fi
 
 # THE BOOT SERVICE AND THE WRAPPER GO IN BEFORE THE RESTART, NOT AFTER IT. A
 # router that already runs the agent has both, so installing them late looked
@@ -1566,9 +1590,9 @@ fi
 if [[ "${DISARMED}" -eq 1 ]]; then
   ROLLBACKS_NOW="$(ssh_run "wc -l < ${FIRED_MARKER} 2>/dev/null | tr -d ' '" 2>/dev/null || true)"
   ROLLBACKS_NOW="${ROLLBACKS_NOW:-0}"
-  printf '{"commit":"%s","deployed_at":"%s","fingerprint":"%s","modules":%s,"config_sha256":"%s","rollbacks_fired":%s}\n' \
+  printf '{"commit":"%s","deployed_at":"%s","fingerprint":"%s","modules":%s,"config_sha256":"%s","engine_sha256":"%s","rollbacks_fired":%s}\n' \
     "${COMMIT}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${LOCAL_FP}" "${LOCAL_COUNT}" \
-    "${CONFIG_SHA}" "${ROLLBACKS_NOW}" > "${STAMP_LOCAL}"
+    "${CONFIG_SHA}" "${ENGINE_SHA}" "${ROLLBACKS_NOW}" > "${STAMP_LOCAL}"
   ssh_run "cat > ${STAMP}.new" < "${STAMP_LOCAL}" \
     || die "could not write ${STAMP}.new. The router IS running ${LOCAL_FP} and the
   rollback is disarmed; only the record of it failed. The previous stamp is

@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"runtime/debug"
 	"syscall"
 	"time"
@@ -30,7 +31,12 @@ import (
 	"github.com/quadseven/zippie-datapath/zippie"
 )
 
+// commit is the tree this program was built from, set by the deploy's build
+// (scripts/lib/ship-engine.sh).
+var commit = "unknown"
+
 func main() {
+	version := flag.Bool("version", false, "print the commit this program was built from, and exit")
 	role := flag.String("role", "home", "home or travel")
 	listen := flag.Int("listen-port", 51901, "home: port to bind; this is the REDIRECT TARGET, not the public port")
 	local := flag.Int("local-port", 0, "loopback socket facing the local wg endpoint (default 51831 home, 51830 travel)")
@@ -63,6 +69,10 @@ func main() {
 	exitOnStdinClose := flag.Bool("exit-on-stdin-close", false,
 		"stop when standard input closes, which is how the engine notices that its agent has died")
 	flag.Parse()
+	if *version {
+		fmt.Printf("zippie-datapath %s %s/%s\n", commit, runtime.GOOS, runtime.GOARCH)
+		return
+	}
 	if *memoryLimit > 0 {
 		debug.SetMemoryLimit(*memoryLimit << 20)
 	}
