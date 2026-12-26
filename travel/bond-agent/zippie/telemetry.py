@@ -286,6 +286,7 @@ _TRANSPORT_COUNTERS = {
     # in a step rather than drifting" episode on the travel router the first time.
     "nacks": (
         "nacks_sent",
+        "repeated",
         "abandoned",
         "dropped",
         "reordered",

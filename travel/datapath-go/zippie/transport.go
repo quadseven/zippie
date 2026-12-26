@@ -346,6 +346,11 @@ func New(cfg Config) (*Transport, error) {
 		wake:        make(chan struct{}, 1),
 		stop:        make(chan struct{}),
 	}
+	// Parity repairs a loss a few frames later. A quick request would buy the
+	// same packet twice, so FEC keeps the ordinary wait.
+	if !cfg.FEC.Enabled() {
+		t.nacks.quickDelay = QuickNackDelay
+	}
 	t.lastClientNano.Store(t.started.UnixNano())
 	t.scheduler.SetDuplicateFanout(cfg.DuplicateFanout)
 	if cfg.WGPeer != nil {
@@ -1475,6 +1480,7 @@ func (t *Transport) statsSnapshotLocked() map[string]any {
 		},
 		"nacks": map[string]uint64{
 			"nacks_sent": t.nacks.NacksSent, "abandoned": t.nacks.Abandoned,
+			"repeated": t.nacks.Repeated,
 			// reordered/capped are what make the #108 fix visible from
 			// outside: reordered is skew absorbed for free, capped is a NACK
 			// sent without proof because the wait ran out. Mirrors Python's

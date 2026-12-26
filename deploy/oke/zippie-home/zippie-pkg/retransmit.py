@@ -210,7 +210,23 @@ class NackTracker:
     reorder deadline will have given up on the gap. See Transport, which
     derives the ceiling from that deadline rather than inventing a second
     constant.
+
+    WITH ONE LEG CARRYING there is no slower leg, so a gap is a loss: it is
+    asked for after `quick_delay_ms`, and asked for again when no answer comes
+    (#757).
     """
+
+    # How long a leg must have carried nothing before the bond counts as having
+    # one leg. A leg with little traffic must not look gone. A new stream waits as
+    # long, because a slower leg may not have been heard yet.
+    LEG_QUIET_S = 1.0
+    # One more than the sender answers, for a request that was lost itself.
+    MAX_ASKS = RetransmitConfig.max_resends_per_seq + 1
+    # The wait before a repeat: FIRST_RETRY_S until an answer was timed, then
+    # the answer time and a margin, kept between the other two.
+    FIRST_RETRY_S = 0.1
+    MIN_RETRY_S = 0.02
+    MAX_RETRY_S = 0.25
 
     # HOW MANY MISSING SEQUENCES MAY BE OUTSTANDING AT ONCE.
     #
@@ -236,6 +252,7 @@ class NackTracker:
         *,
         max_delay_ms: int | None = None,
         max_pending: int = MAX_PENDING,
+        quick_delay_ms: int | None = None,
         _clock=time.monotonic,
     ):
         self.initial_delay_s = initial_delay_ms / 1000.0
@@ -252,6 +269,10 @@ class NackTracker:
             else max(self.initial_delay_s, max_delay_ms / 1000.0)
         )
         self.max_pending = max_pending
+        # None keeps the ordinary wait and asks for each sequence once.
+        self.quick_delay_s = (
+            None if quick_delay_ms is None else min(self.initial_delay_s, quick_delay_ms / 1000.0)
+        )
         self._clock = _clock
         self._pending: dict[int, float] = {}
         # Sequences in the order they were noted, which is also the order they
@@ -264,7 +285,17 @@ class NackTracker:
         # `resolve` leaves stale entries in place, and `forget_before` clears
         # the list whenever `_pending` empties.
         self._seq_heap: list[int] = []
-        self._asked: set[int] = set()
+        # seq -> (first request, last request, how many)
+        self._asked: dict[int, tuple[float, float, int]] = {}
+        # The open requests in the order they were sent, as (seq, sent at). An
+        # entry whose sequence was answered, given up or asked for again since
+        # is dropped when it reaches the head.
+        self._retries: deque[tuple[int, float]] = deque()
+        # The smoothed time from a request to its answer and how far it strays,
+        # kept the way RFC 6298 keeps a round trip.
+        self._answer_s: float | None = None
+        self._answer_var_s = 0.0
+        self._stream_since = 0.0
         # How far forget_before has already purged. See forget_before.
         self._forgotten_below = 0
         # HIGHEST SEQUENCE EACH LEG HAS BEEN SEEN TO CARRY, keyed by the leg the
@@ -276,6 +307,69 @@ class NackTracker:
         # `resolve` so the receive hot path pays a dict store and no clock read.
         self._leg_watch: dict[int, list] = {}
         self.stats = NackStats()
+
+    def _quick(self, now: float) -> bool:
+        """The quick request is switched on and exactly one leg carries."""
+        if self.quick_delay_s is None or now - self._stream_since <= self.LEG_QUIET_S:
+            return False
+        carrying = 0
+        for path_id, seq in self._leg_seq.items():
+            seen = self._leg_watch.get(path_id)
+            if seen is None or seen[0] != seq or now - seen[1] <= self.LEG_QUIET_S:
+                carrying += 1
+        return carrying == 1
+
+    def _note_answer(self, first: float, times: int, now: float) -> None:
+        """Time the answer to a request.
+
+        Which of several requests was answered is not known, so then only the
+        mean moves, by the time since the first: were it ignored, a link that
+        slowed down would never be learned.
+        """
+        took = now - first
+        if self._answer_s is None:
+            self._answer_s, self._answer_var_s = took, took / 2
+            return
+        off = took - self._answer_s
+        self._answer_s += off / 8
+        if times == 1:
+            self._answer_var_s += (abs(off) - self._answer_var_s) / 4
+
+    def _retry_after_s(self) -> float:
+        if self._answer_s is None:
+            return self.FIRST_RETRY_S
+        wait = self._answer_s + max(4 * self._answer_var_s, 0.01)
+        return min(self.MAX_RETRY_S, max(self.MIN_RETRY_S, wait))
+
+    def _ask(self, seq: int, now: float) -> None:
+        first, _, times = self._asked.get(seq, (now, now, 0))
+        if times:
+            self.stats.repeated += 1
+        else:
+            self.stats.nacks_sent += 1
+        self._asked[seq] = (first, now, times + 1)
+        if self.quick_delay_s is not None and times + 1 < self.MAX_ASKS:
+            self._retries.append((seq, now))
+
+    def _due_retries(self, now: float, quick: bool) -> list[int]:
+        """Repeat the requests whose answer is overdue.
+
+        With more than one leg carrying they are let go: the answer may be on a
+        slower leg.
+        """
+        out: list[int] = []
+        retries = self._retries
+        while retries:
+            seq, sent = retries[0]
+            asked = self._asked.get(seq)
+            if asked is not None and asked[1] == sent:
+                if now - sent < self._retry_after_s():
+                    break
+                if quick:
+                    self._ask(seq, now)
+                    out.append(seq)
+            retries.popleft()
+        return out
 
     def note_gap(self, missing_seqs: list[int]) -> None:
         now = self._clock()
@@ -315,17 +409,19 @@ class NackTracker:
         and is deliberately kept ignorant of wire flags.
         """
         first_seen = self._pending.pop(seq, None)
-        if first_seen is not None and seq in self._asked:
-            recovery_ms = max(0, round((self._clock() - first_seen) * 1000))
+        asked = self._asked.pop(seq, None)
+        if first_seen is not None and asked is not None:
+            now = self._clock()
+            self._note_answer(asked[0], asked[2], now)
+            recovery_ms = max(0, round((now - first_seen) * 1000))
             self.stats.recovery_count += 1
             self.stats.recovery_total_ms += recovery_ms
             self.stats.recovery_max_ms = max(self.stats.recovery_max_ms, recovery_ms)
-        if first_seen is not None and seq not in self._asked:
+        if first_seen is not None and asked is None:
             # It was missing, we had not asked for it, and here it is: that is
             # reordering absorbed rather than paid for. Under skew this is one
             # for one what `nacks_sent` used to be.
             self.stats.reordered += 1
-        self._asked.discard(seq)
         if path_id is not None:
             # MONOTONE, and never conditioned on whether we asked for this
             # sequence. Under a leg slow enough that every one of its frames
@@ -333,6 +429,8 @@ class NackTracker:
             # asked sequences would never be set at ALL - the leg would sit
             # permanently outside the gate and the fix would not apply to the
             # one case it exists for.
+            if not self._leg_seq:
+                self._stream_since = self._clock()
             known = self._leg_seq.get(path_id)
             if known is None or seq > known:
                 self._leg_seq[path_id] = seq
@@ -351,6 +449,7 @@ class NackTracker:
         self._order.clear()
         self._seq_heap.clear()
         self._asked.clear()
+        self._retries.clear()
         self._forgotten_below = 0
         self._leg_seq.clear()
         self._leg_watch.clear()
@@ -408,14 +507,15 @@ class NackTracker:
         along the deque. So the head is still the only entry worth looking at.
         """
         order = self._order
-        if not order:
+        if not order and not self._retries:
             return []
         now = self._clock()
-        cutoff = now - self.initial_delay_s
+        quick = self._quick(now)
+        cutoff = now - (self.quick_delay_s if quick else self.initial_delay_s)
         latest = now - self.max_delay_s
         pending = self._pending
         asked = self._asked
-        out: list[int] = []
+        out = self._due_retries(now, quick)
         gate = None
         gate_known = False
         while order:
@@ -449,8 +549,7 @@ class NackTracker:
                 self.stats.capped += 1
             order.popleft()
             if seq not in asked:
-                asked.add(seq)
-                self.stats.nacks_sent += 1
+                self._ask(seq, now)
                 out.append(seq)
         return sorted(out)
 
@@ -481,7 +580,7 @@ class NackTracker:
         while heap and heap[0] < seq:
             s = heappop(heap)
             if pending.pop(s, None) is not None:
-                asked.discard(s)
+                asked.pop(s, None)
                 self.stats.abandoned += 1
         if not pending:
             heap.clear()
@@ -517,6 +616,9 @@ class RetransmitStats:
 @dataclass
 class NackStats:
     nacks_sent: int = 0
+    # Requests sent again because no answer came. `nacks_sent` counts each
+    # sequence once.
+    repeated: int = 0
     abandoned: int = 0
     # Gaps the tracker refused to take on because MAX_PENDING was already
     # reached. Counted APART from `abandoned`, which means "the stream moved
@@ -543,6 +645,7 @@ class NackStats:
     def as_dict(self) -> dict[str, int]:
         return {
             "nacks_sent": self.nacks_sent,
+            "repeated": self.repeated,
             "abandoned": self.abandoned,
             "dropped": self.dropped,
             "reordered": self.reordered,
