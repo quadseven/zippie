@@ -447,8 +447,8 @@ jobs:
           #               changed or not (#38).
           # mode=dispatch NEVER applied by a push, and NEVER by the schedule.
           #               Applied only via workflow_dispatch with target=<name>.
-          #               zippie-home uses it (#829), because its restart
-          #               cuts every connection through the bond.
+          #               Both home ends use it (#829), because a restart
+          #               cuts every connection that runs through them.
           #
           # ONE table, read two ways: spec_for() looks a single name up, and
           # the scheduled reconcile enumerates the auto rows FROM THE SAME

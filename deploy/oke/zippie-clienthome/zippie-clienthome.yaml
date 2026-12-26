@@ -42,9 +42,9 @@
 #
 # There is nothing on the other end until the phone client ships (#138).
 #
-# deploy/oke/targets.tsv has it at `auto`: with no committed client list, an
-# apply cannot overwrite live pairing state, so the push deploy and the
-# scheduled reconcile treat it like the other targets.
+# deploy/oke/targets.tsv has it at `dispatch` (#829): a restart cuts the phones'
+# connections, so a merge does not apply it and somebody starts it by hand. An
+# apply cannot overwrite live pairing state, since no client list is committed.
 #
 # amd64 matters: the nodeSelector below pins to an amd64 node, so an arm64
 # image would schedule and never start.
@@ -57,6 +57,10 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: zippie
+  # The same as in zippie-home.yaml. Without it each apply of this file took the
+  # label away, and home then read as behind main for ever (#829).
+  labels:
+    app.kubernetes.io/part-of: zippie
 ---
 # The client list is the Secret `zippie-clienthome-clients` in this namespace.
 # It is created out of band and is NOT committed: it holds real keys. The

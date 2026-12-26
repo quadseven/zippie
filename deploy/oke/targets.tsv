@@ -22,10 +22,10 @@
 #   auto      applied on push to main when its files changed, AND on every
 #             scheduled reconcile whether anything changed or not (#38).
 #   dispatch  NEVER applied by a push, and NEVER by the schedule. Applied
-#             only via workflow_dispatch with target=<name>. zippie-home uses
-#             it (#829): its restart cuts every connection through the bond,
-#             so a person picks the moment. The scheduled run says when it is
-#             behind main.
+#             only via workflow_dispatch with target=<name>. Both home ends
+#             use it (#829): a restart cuts every connection that runs through
+#             them, so a person picks the moment. The scheduled run says when
+#             one is behind main.
 #   none      NOT deployable, and never will be. Registering an entry here is
 #             as deliberate an act as adding a target: it is the difference
 #             between "this is tooling" and "somebody forgot to wire this up",
@@ -34,7 +34,7 @@
 # `flag` and `path` are unused for mode=none and are written as `-`.
 zippie-home                 dispatch  -k  deploy/oke/zippie-home
 zippie-hub                  auto      -k  deploy/oke/zippie-hub
-zippie-clienthome           auto      -f  deploy/oke/zippie-clienthome/zippie-clienthome.yaml
+zippie-clienthome           dispatch  -f  deploy/oke/zippie-clienthome/zippie-clienthome.yaml
 targets.tsv                 none      -   -
 tests                       none      -   -
 unreferenced-configmaps.py  none      -   -
