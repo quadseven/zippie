@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -1770,6 +1771,8 @@ class BondAgent:
         # restarts. The id already held then still names this same answer.
         probe = self._matched_probe(path)
         if probe is not None:
+            if probe != path.rtt_probe_id:
+                path.answered_at_ms = _now_ms()
             path.rtt_probe_id = probe
         # THE ONE PLACE A ROUND TRIP IS PROVEN. rtt is only ever non-None here
         # because a keepalive came BACK, so this is the single honest moment to
@@ -2556,27 +2559,34 @@ class BondAgent:
                 # would never happen.
                 self._join_streak[p.name] = 0.0
 
-        # THE GATE MUST NEVER STARVE THE BOND.
-        #
-        # Every leg held out at once is not caution, it is an outage: the route
-        # is withdrawn, no traffic flows, and a leg can only prove itself
-        # against traffic. Observed live 2026-08-06 - all four legs sat at 5.5/8,
-        # 1/8, 1.5/8 and 1/8 while the bond carried nothing and the router
-        # itself became barely reachable.
-        #
-        # A run of agent restarts is enough to cause it: each one marks every
-        # leg flapped, and they then wait for evidence that the waiting itself
-        # prevents. Same shape as the bootstrap deadlock documented in
-        # policy.packet_mode_legs, arriving through a different door.
-        #
-        # So: if gating would leave NOTHING carrying, release the single best
-        # candidate anyway. One leg carrying is what lets the others prove
-        # themselves; holding the last one back protects nothing.
+        self._never_starve_the_bond()
+
+    def _never_starve_the_bond(self) -> None:
+        """THE GATE MUST NEVER STARVE THE BOND.
+
+        Every leg held out at once is not caution, it is an outage: the route
+        is withdrawn, no traffic flows, and a leg can only prove itself
+        against traffic. Observed live 2026-08-06 - all four legs sat at 5.5/8,
+        1/8, 1.5/8 and 1/8 while the bond carried nothing and the router
+        itself became barely reachable.
+
+        A run of agent restarts is enough to cause it: each one marks every
+        leg flapped, and they then wait for evidence that the waiting itself
+        prevents. Same shape as the bootstrap deadlock documented in
+        policy.packet_mode_legs, arriving through a different door.
+
+        So: if gating would leave NOTHING carrying, release the single best
+        candidate anyway. One leg carrying is what lets the others prove
+        themselves; holding the last one back protects nothing.
+        """
         if any(p.effective_weight > 0 for p in self.paths):
+            self._keep_last_leg([])
             return
         candidates = [p for p in self.paths if p.state is not PathState.DOWN and p.interface]
         if not candidates:
+            self._keep_last_leg([p for p in self.paths if self._still_delivers(p)])
             return
+        self._keep_last_leg([])
         # Lowest tier first, then a leg something has actually ANSWERED, then
         # most evidence, then lowest RTT.
         #
@@ -2611,6 +2621,59 @@ class BondAgent:
             "join gate released %s: all legs were held out and the bond was carrying nothing",
             best.name,
         )
+
+    def _still_delivers(self, p: PathRuntime) -> bool:
+        """Down for loss alone, while the far end still answers some probes (#781).
+
+        A LEG THAT DIES MUST GO DOWN AS FAST AS IT ALWAYS DID. Loss reaches the limit
+        once that share of the record is lost, 6 of 40 probes at the default, so a leg
+        with no answer for that many probes is not kept. Bytes that still arrive are no
+        proof: home's data can come in while nothing gets out.
+        """
+        cfg = self.config.policy
+        if (
+            cfg.datapath is not Datapath.PACKET
+            or not p.interface
+            or p.answered_at_ms is None
+            or not self._withdrawn_for_loss(p)
+            or p.rtt_ms >= cfg.failover_rtt_ms
+        ):
+            return False
+        read = getattr(self._transport, "link_loss_resolution_pct", None)
+        per_probe = read(self._transport_ids.get(p.name)) if read is not None else None
+        if not per_probe:
+            return False
+        misses = math.ceil(cfg.failover_loss_pct / per_probe)
+        silent_ms = _now_ms() - p.answered_at_ms
+        return silent_ms < misses * self._transport_probe_interval_s() * 1000
+
+    def _keep_last_leg(self, delivering: list[PathRuntime]) -> None:
+        """Let one lossy leg carry when nothing else can; an empty list ends that.
+
+        The engine sends only on a healthy link, so without this a lone leg over the
+        loss limit carried nothing at all, though most packets got through. The leg
+        already doing it is kept, so two lossy legs do not take turns.
+        """
+        best = min(
+            delivering,
+            key=lambda p: (not p.last_leg, p.config.tier, p.loss_pct),
+            default=None,
+        )
+        for p in self.paths:
+            if p.last_leg and p is not best:
+                p.last_leg = False
+                log.warning("path %s is no longer kept as the only leg", p.name)
+        if best is None:
+            return
+        best.effective_weight = policy.weight_floor_for(best, self.config.policy)
+        best.last_error = f"kept with {best.loss_pct:.0f}% loss: the only leg that still answers"
+        if not best.last_leg:
+            best.last_leg = True
+            log.warning(
+                "path %s keeps carrying with %.0f%% loss: it is the only leg that still answers",
+                best.name,
+                best.loss_pct,
+            )
 
     def _evict_if_dead(self, p: PathRuntime) -> bool:
         """Evict a leg at sustained total loss; True while it is dead and evicted.
@@ -3038,7 +3101,7 @@ class BondAgent:
             leg_verdict.LegFacts(
                 linked=pid is not None
                 and pid in self._transport_links
-                and not self._withdrawn_for_loss(path),
+                and (path.last_leg or not self._withdrawn_for_loss(path)),
                 shed_for_latency=path.shed_for_latency,
                 weight=path.effective_weight,
                 rx_age_s=self._leg_rx_age_s(pid),
@@ -3787,7 +3850,8 @@ class BondAgent:
         # held out on WEIGHT alone, which is how the join gate holds a flapping
         # leg. Fixed there; the claim is true now.
         self._transport.set_link_weight(pid, path.effective_weight if carrying else 0)
-        self._transport.set_link_health(pid, carrying and path.state is not PathState.DOWN)
+        alive = path.last_leg or path.state is not PathState.DOWN
+        self._transport.set_link_health(pid, carrying and alive)
 
     def _log_leg_exclusions(self, gated: list[PathRuntime], active: set[str]) -> None:
         """Say WHY a leg is not carrying, naming the right gate.
@@ -4034,7 +4098,7 @@ class BondAgent:
         carrying = policy.carrying_legs(gated)
         gated_names = {p.name for p in gated}
         active = {p.name for p in carrying}
-        tier = next((p.config.tier for p in carrying if p.effective_weight > 0), None)
+        tier = self._carrying_tier(carrying)
         self._log_leg_exclusions(gated, active)
         # Resolved ONCE per pass, not once per path: it is the same endpoint for
         # every leg, and the whole point of caching it is to keep name lookups
@@ -4061,7 +4125,7 @@ class BondAgent:
                 path,
                 pid,
                 usable=member or trial or self._keep_loss_probe(path, pid, remote, tier),
-                carrying=path.name in active,
+                carrying=path.name in active or path.last_leg,
                 remote=remote,
             )
 
@@ -4074,6 +4138,17 @@ class BondAgent:
             else:
                 self._standby = ()
             self._sync_relay_waker()
+
+    @staticmethod
+    def _carrying_tier(carrying: list[PathRuntime]) -> int | None:
+        """The tier that carries by right, or None.
+
+        A last leg does not count: it carries for want of a better one, and must not
+        take the probes away from the reserve that could replace it (#781).
+        """
+        return next(
+            (p.config.tier for p in carrying if p.effective_weight > 0 and not p.last_leg), None
+        )
 
     def _sync_standby(self, tier: int) -> None:
         standby = []

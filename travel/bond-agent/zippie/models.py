@@ -844,6 +844,12 @@ class PathRuntime:
     evicted: bool = False
     evicted_since_ms: int | None = None
     dead_since_ms: int | None = None
+    # THE LAST LEG (#781). True on a pass where this leg is DOWN for loss, still
+    # answers probes, and carries because nothing else can. `state` stays DOWN, since
+    # the tier gate must still bring a reserve in; readers see `shown_state`.
+    last_leg: bool = False
+    # When the newest answered probe was first seen, on the agent's clock.
+    answered_at_ms: int | None = None
     # Wall clock and transport totals for this hold only.
     hold_sample: tuple[int, int, int, str] | None = None
     hold_reply: int | None = None
@@ -972,6 +978,11 @@ class PathRuntime:
         """
         return self.auto_cost_class or self.config.cost_class
 
+    @property
+    def shown_state(self) -> PathState:
+        """The state for a reader: a last leg that carries is degraded, not down."""
+        return PathState.DEGRADED if self.last_leg and self.effective_weight else self.state
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -980,7 +991,7 @@ class PathRuntime:
             "wg_iface": self.wg_iface,
             "port": self.port,
             "address": self.config.address_cidr,
-            "state": self.state.value,
+            "state": self.shown_state.value,
             "rtt_ms": self.rtt_ms,
             # The tail and the shed verdict travel WITH the raw RTT, because a
             # leg held out for latency reads as an ordinary healthy row without
