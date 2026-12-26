@@ -194,6 +194,9 @@ def parse_config(
         idle_after_s=float(policy_raw.get("idle_after_s", 60.0)),
         idle_probe_interval_ms=int(policy_raw.get("idle_probe_interval_ms", 2000)),
         idle_persistent_keepalive=int(policy_raw.get("idle_persistent_keepalive", 25)),
+        # Clamped where they are read, in relay_wake.wake_settings.
+        relay_wake_interval_ms=int(policy_raw.get("relay_wake_interval_ms", 50)),
+        relay_wake_idle_after_s=float(policy_raw.get("relay_wake_idle_after_s", 30.0)),
         failover_loss_pct=float(policy_raw.get("failover_loss_pct", 15.0)),
         failover_rtt_ms=float(policy_raw.get("failover_rtt_ms", 400.0)),
         degraded_loss_pct=float(policy_raw.get("degraded_loss_pct", 5.0)),
@@ -221,6 +224,9 @@ def parse_config(
         # here - 0 or below disables it, degrading toward the cross-leg ratio
         # alone, same direction every other knob in this block degrades.
         bufferbloat_spread_ratio=float(policy_raw.get("bufferbloat_spread_ratio", 1.5)),
+        # Clamped where they are read, in policy._slow_probe_window.
+        shed_slow_probes=int(policy_raw.get("shed_slow_probes", 3)),
+        shed_window_passes=int(policy_raw.get("shed_window_passes", 12)),
         sticky_primary_ms=int(policy_raw.get("sticky_primary_ms", 3000)),
         sticky_rtt_slack_ms=float(policy_raw.get("sticky_rtt_slack_ms", 40.0)),
         on_all_paths_down=str(policy_raw.get("on_all_paths_down", "degrade")),
@@ -234,6 +240,10 @@ def parse_config(
         # a car must not stop the agent booting.
         join_streak_miss_penalty=float(policy_raw.get("join_streak_miss_penalty", 1.0)),
         probation_after_ms=int(policy_raw.get("probation_after_ms", 30_000)),
+        # Dead-leg eviction. Unvalidated here like the rest of the block; the
+        # policy helpers clamp toward evicting sooner.
+        evict_after_ms=int(policy_raw.get("evict_after_ms", 120_000)),
+        evict_loss_pct=float(policy_raw.get("evict_loss_pct", 100.0)),
         # Adaptive cake rate (#41). Not validated here, same reasoning as the
         # rest of this block: a bad value degrades toward less shaping or no
         # auto-adjustment at all, never toward a wrong rate silently applied,

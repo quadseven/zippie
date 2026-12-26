@@ -104,6 +104,42 @@ final class CellularRelayListenerHealthTests: XCTestCase {
                      + "once for cellularRetries")
     }
 
+    func testRouterRestartMovesTheLiveListenerToANewPortWithoutErrors() async throws {
+        // Exhaust the budget so the test exercises only the listener, even off cellular.
+        let port = UInt16.random(in: 49_500...50_500)
+        let relay = CellularRelay(config: .init(listenPort: port, homeHost: "127.0.0.1",
+                                                budget: DataBudget(dailyBytes: 1, monthlyBytes: 1)))
+        await relay.testSpend(bytes: 1)
+        await relay.testRestartListener()
+        defer { Task { await relay.stop() } }
+        let deadline = Date().addingTimeInterval(4)
+        var stats = await relay.currentStats()
+        while stats.listenerState == "starting", Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            stats = await relay.currentStats()
+        }
+        XCTAssertEqual(stats.listenerState, "ready")
+        let target = NWEndpoint.Port(rawValue: port)!
+        let first = NWConnection(host: .ipv4(.loopback), port: target, using: .udp)
+        let second = NWConnection(host: .ipv4(.loopback), port: target, using: .udp)
+        defer { first.cancel(); second.cancel() }
+        for (index, sender) in [first, second].enumerated() {
+            sender.start(queue: .global())
+            sender.send(content: Data([1]), completion: .contentProcessed { error in
+                XCTAssertNil(error)
+            })
+            while stats.fromRouter < index + 1, Date() < deadline {
+                try await Task.sleep(nanoseconds: 10_000_000)
+                stats = await relay.currentStats()
+            }
+            XCTAssertEqual(stats.fromRouter, index + 1)
+            XCTAssertEqual(stats.rejectedSources, 0)
+            XCTAssertEqual(stats.errors, 0)
+            XCTAssertNil(stats.lastError)
+        }
+        XCTAssertNotEqual(first.currentPath?.localEndpoint, second.currentPath?.localEndpoint)
+    }
+
     /// THE SINGLE-RELAY INVARIANT. Two relay instances on the same port must
     /// not both bind and split the router's flow between them. With
     /// `allowLocalEndpointReuse` off, the second listener's bind is refused,

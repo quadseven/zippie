@@ -176,6 +176,14 @@ class PolicyConfig:
     # WireGuard's own empty keepalive is also slowed while idle. Real traffic
     # still leaves immediately and restores the active value on the next tick.
     idle_persistent_keepalive: int = 25
+    # KEEP A RELAY PHONE'S WI-FI AWAKE (#699). How long a relay phone on the
+    # local network may go without a packet before the router sends it a small
+    # one of its own, and how long after the last client traffic that stops, so
+    # a phone on battery is not kept awake for a bond nobody uses. Zero in
+    # either turns it off; anything else out of range is clamped. Read these
+    # through relay_wake.wake_settings, never directly.
+    relay_wake_interval_ms: int = 50
+    relay_wake_idle_after_s: float = 30.0
     failover_loss_pct: float = 15.0
     failover_rtt_ms: float = 400.0
     degraded_loss_pct: float = 5.0
@@ -303,6 +311,26 @@ class PolicyConfig:
     # bufferbloated by this measure"), which falls back to the cross-leg ratio
     # alone rather than the reverse.
     bufferbloat_spread_ratio: float = 1.5
+    # HOW MANY SLOW KEEPALIVE ANSWERS, INSIDE HOW MANY CONTROL PASSES, SHED A
+    # LEG (#697). The two ratios above judge the tail, and the tail rises to a
+    # single sample at once, so on their own one slow answer is enough. Measured
+    # 2026-12-22: single answers of 210 to 513 ms among 53 to 85 ms ones shed
+    # two phone legs 22 times in about 150 s on an almost idle bond.
+    #
+    # 3 IN 12 sits between two bounds. A leg slow on one answer in five
+    # (test_bufferbloat_leg_is_shed.py) must still be shed, and three of those
+    # span 11 passes, 5 s at the default probe. The measured sheds came about
+    # one per leg every 27 passes, so three stray answers rarely share a window.
+    #
+    # ANSWERS, NOT PASSES: the transport repeats its last answer until the next
+    # one arrives. See policy._note_slow_probes.
+    #
+    # OUT-OF-RANGE VALUES CLAMP. A count below 1 means 1, the least evidence
+    # there is. A window shorter than the count is widened to fit it, so a typo
+    # cannot make shedding impossible; bufferbloat_shed_ratio = 0 is the off
+    # switch. Neither field has any say in when a shed leg rejoins.
+    shed_slow_probes: int = 3
+    shed_window_passes: int = 12
     # How much better than the threshold a path must get before it is allowed
     # to climb back out of DEGRADED or DOWN. 0.8 = "20% clear of the line".
     # See policy.classify_state; without it a leg whose average sits near a
@@ -375,6 +403,16 @@ class PolicyConfig:
     # forever" would be the exact defect this exists to end. To lengthen the
     # hold, lengthen it - there is no value that removes the bound.
     probation_after_ms: int = 30_000
+    # DEAD-LEG EVICTION. A leg the far end has answered before, whose wire loss
+    # reads at least `evict_loss_pct` for `evict_after_ms` without a break, is
+    # evicted: weight 0, no probation by timer, readmitted only through the
+    # join streak or sustained packet progress. The probation timer above
+    # stays the answer for a leg that is merely lossy. Read these through
+    # policy.evict_after_ms_for / evict_loss_pct_for, never directly: both clamp
+    # out-of-range values toward evicting SOONER, so a typo cannot switch the
+    # guard off.
+    evict_after_ms: int = 120_000
+    evict_loss_pct: float = 100.0
     # ADAPTIVE CAKE RATE (#41). #42 put a shaper on the bond and had to guess
     # its rate, because nothing set it from what the legs actually carry.
     # `True` computes and applies a rate from each carrying leg's own
@@ -721,6 +759,14 @@ class PathRuntime:
     # which is worse than never shedding it - every membership change re-hashes
     # client flows. Same reasoning as classify_state's `previous` argument.
     shed_for_latency: bool = False
+    # Which keepalive answer `rtt_ms` came from. None when the datapath does not
+    # number them, as route mode's ping does not, and then every pass is a
+    # measurement of its own.
+    rtt_probe_id: int | None = None
+    # The evidence for shedding (#697): the last answer judged, and how many
+    # control passes ago each slow one arrived. policy._note_slow_probes writes both.
+    judged_probe_id: int | None = None
+    slow_probe_ages: list[int] = field(default_factory=list)
     # HAS THIS LEG EVER BEEN ANSWERED, ONCE, SINCE THE AGENT STARTED.
     #
     # Sticky on purpose. `rtt_ms` is the CURRENT measurement and goes back to
@@ -791,6 +837,14 @@ class PathRuntime:
     # indistinguishable from the number alone, and they mean opposite things:
     # one is still being judged, the other has been judged.
     on_probation: bool = False
+    # DEAD-LEG EVICTION. `evicted` is True from the moment the leg has read
+    # total loss for the eviction window until it earns readmission on the
+    # proving ladder; the probation timer cannot clear it. `evicted_since_ms`
+    # dates the eviction; `dead_since_ms` is the start of the current unbroken
+    # run of total loss (None while the leg is answering).
+    evicted: bool = False
+    evicted_since_ms: int | None = None
+    dead_since_ms: int | None = None
     # Wall clock and transport totals for this hold only.
     hold_sample: tuple[int, int, int, str] | None = None
     hold_reply: int | None = None
@@ -953,6 +1007,8 @@ class PathRuntime:
             # weight_rises_in_window is: a weight that is deliberately being
             # held reads as a weight with nothing to say.
             "on_probation": self.on_probation,
+            "evicted": self.evicted,
+            "evicted_since_ms": self.evicted_since_ms,
             "config_weight": self.config.weight,
             # auto_label wins over the configured/overridden label -
             # see its own docstring on why it is a separate field - but only
