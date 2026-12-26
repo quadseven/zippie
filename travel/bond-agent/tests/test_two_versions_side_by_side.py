@@ -17,6 +17,7 @@ from go_engine import free_port, go_binary  # noqa: F401
 from test_datapath_contract import wait_for
 
 from zippie import transport
+from zippie.datapath import Frame
 from zippie.go_datapath import _Control
 from zippie.home_transport import HomeTransportConfig, build_home_transport
 
@@ -103,11 +104,20 @@ class _Pair:
         leg = {"device": "", "remote": f"127.0.0.1:{home_port}", "weight": 100, "healthy": True}
         legs = legs or [{**leg, "path_id": i, "name": f"leg{i}"} for i in (1, 2)]
         assert "failed" not in self.control.call("sync_links", links=legs)
+        # Until the filters are on, some microseconds, the kernel may hand over a frame
+        # of the other colour. It is refused, and not counted here.
+        time.sleep(0.05)
+        self._at_start = self._refused()
         self.control.call("keepalives")
 
-    def strangers(self) -> tuple[int, int]:
+    def _refused(self) -> tuple[int, int]:
         stats = self.control.call("stats")["stats"]["transport"]
         return stats["unauthenticated"], self.home.stats.unauthenticated
+
+    def strangers(self) -> tuple[int, int]:
+        """Frames of the other colour the router's engine and the home end were handed."""
+        now = self._refused()
+        return now[0] - self._at_start[0], now[1] - self._at_start[1]
 
     def kill(self) -> None:
         self.engine.kill()
@@ -188,3 +198,23 @@ def test_a_joiner_has_the_colour_it_was_given(monkeypatch):
     monkeypatch.setattr(transport.os, "urandom", lambda n: bytes.fromhex("00000007"))
     # By hand: 7 is 0b111. Even clears the last bit, odd keeps it.
     assert (transport.new_epoch("even"), transport.new_epoch("odd")) == (6, 7)
+
+
+def test_a_home_end_that_joined_never_follows_the_other_colour():
+    """Between its bind and its filter it can be handed a frame of the other version. It
+    believes the first epoch it hears, so that one would make it refuse its own router."""
+    port = free_port()
+    config = HomeTransportConfig(listen_addr=("127.0.0.1", port), local_addr=("127.0.0.1", 0))
+    first = build_home_transport(config)
+    config.join = "odd"
+    joiner = build_home_transport(config)
+    try:
+        taken = [
+            joiner._pass_epoch_gate(Frame(seq=1, path_id=1, payload=b"x", epoch=e))
+            for e in (8, 9, 8, 9)
+        ]
+        assert taken == [False, True, False, True]
+        assert first._pass_epoch_gate(Frame(seq=1, path_id=1, payload=b"x", epoch=9))
+    finally:
+        joiner.close()
+        first.close()

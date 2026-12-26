@@ -56,6 +56,11 @@ func (c Colour) epoch(drawn uint32) uint32 {
 	return drawn&^1 | c.bit()
 }
 
+// foreign says whether a frame belongs to the other version. A joiner can be handed one
+// between its bind and its filter, and an end believes the first epoch it hears: it would
+// follow the wrong far end and refuse every frame of its own.
+func (c Colour) foreign(epoch uint32) bool { return c != Alone && epoch&1 != c.bit() }
+
 // ErrNotJoined is returned for a share asked of an engine that joined nobody.
 var ErrNotJoined = errors.New("this engine joined no other one on WireGuard's side, so it has no share")
 

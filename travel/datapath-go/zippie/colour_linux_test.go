@@ -23,6 +23,8 @@ type bench struct {
 	mu    sync.Mutex
 	from  map[int]map[uint32]time.Time // port of the home engine -> packet -> arrival
 	heard map[uint32]time.Time         // packets of home that reached the router's WireGuard
+
+	atStart map[*Transport]uint64
 }
 
 func listen(t *testing.T) *net.UDPConn {
@@ -42,6 +44,7 @@ func newBench(t *testing.T) *bench {
 	b := &bench{
 		t: t, near: listen(t), far: listen(t),
 		from: map[int]map[uint32]time.Time{}, heard: map[uint32]time.Time{},
+		atStart: map[*Transport]uint64{},
 	}
 	free := func() *net.UDPAddr {
 		c := listen(t)
@@ -103,9 +106,15 @@ func (b *bench) pair(join Colour, legs []LinkSpec) (router, home *Transport) {
 	if err != nil || len(res.Failed) != 0 {
 		b.t.Fatalf("legs: %+v, %v", res, err)
 	}
+	time.Sleep(50 * time.Millisecond) // what the kernel handed over at the start is read by now
+	b.atStart[router], b.atStart[home] = strangers(router), strangers(home)
 	router.SendKeepalives()
 	return router, home
 }
+
+// wrong counts frames of the other colour since the joiner's filters are on. The few
+// microseconds before that are the kernel's, and a frame there is refused.
+func (b *bench) wrong(tr *Transport) uint64 { return strangers(tr) - b.atStart[tr] }
 
 func (b *bench) legs() []LinkSpec {
 	leg := LinkSpec{PathID: 1, Name: "a", Remote: b.homePort.String(), Weight: 100, Healthy: true}
@@ -193,7 +202,7 @@ func TestTwoPairsShareEveryPortAndHearOnlyTheirOwnColour(t *testing.T) {
 	for name, tr := range map[string]*Transport{
 		"router": router, "home": home, "new router": newRouter, "new home": newHome,
 	} {
-		if got := strangers(tr); got != 0 {
+		if got := b.wrong(tr); got != 0 {
 			t.Errorf("%s was handed %d frames of the other colour", name, got)
 		}
 	}
@@ -233,6 +242,25 @@ func TestTheEndOfTheJoinerGivesEverythingBack(t *testing.T) {
 	}
 }
 
+// Between its bind and its filter a joiner can be handed a frame of the other version.
+// It must not follow that one, or it refuses every frame of its own far end.
+func TestAJoinerNeverFollowsTheOtherColour(t *testing.T) {
+	joiner := &Transport{cfg: Config{Join: JoinOdd}, reassembler: NewReassembler(time.Second)}
+	for _, step := range []struct {
+		epoch uint32
+		taken bool
+	}{{epoch: 8}, {epoch: 9, taken: true}, {epoch: 8}, {epoch: 9, taken: true}} {
+		frame := Frame{Epoch: step.epoch, Payload: []byte("x")}
+		if got := joiner.acceptEpochLocked(frame, nil, nil); got != step.taken {
+			t.Fatalf("epoch %d: taken %v", step.epoch, got)
+		}
+	}
+	alone := &Transport{reassembler: NewReassembler(time.Second)}
+	if !alone.acceptEpochLocked(Frame{Epoch: 9, Payload: []byte("x")}, nil, nil) {
+		t.Error("an engine that joined nobody refused a far end by its colour")
+	}
+}
+
 func TestTheNextJoinerTakesTheOtherColourAfterThePromotion(t *testing.T) {
 	b := newBench(t)
 	first, firstHome := b.pair(Alone, b.legs())
@@ -260,7 +288,7 @@ func TestTheNextJoinerTakesTheOtherColourAfterThePromotion(t *testing.T) {
 		t.Errorf("the third delivered %d of 400", got)
 	}
 	for name, tr := range map[string]*Transport{"second": second, "third": third, "its home": thirdHome} {
-		if got := strangers(tr); got != 0 {
+		if got := b.wrong(tr); got != 0 {
 			t.Errorf("%s was handed %d frames of the other colour", name, got)
 		}
 	}

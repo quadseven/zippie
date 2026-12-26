@@ -153,6 +153,7 @@ def build_home_transport(
     }
     if cfg.join:
         kwargs["epoch"] = new_epoch(cfg.join)
+        kwargs["own_colour_only"] = True
         socket_factory = _joining(cfg)
     if socket_factory is not None:
         kwargs["socket_factory"] = socket_factory

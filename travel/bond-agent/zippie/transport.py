@@ -924,6 +924,9 @@ class Transport:
         # longer to handshake), short enough that a genuine restart is not
         # stalled for a human-noticeable time. Injectable for tests only.
         epoch_takeover_idle_s: float = EPOCH_TAKEOVER_IDLE_S,
+        # Set for an end that joined another one on its port (join_port): it hears only
+        # frames whose epoch has the same lowest bit as its own.
+        own_colour_only: bool = False,
     ) -> None:
         self._clock = _clock
         # BOTH INCONSISTENT COMBINATIONS ARE REFUSED, not silently resolved,
@@ -941,6 +944,7 @@ class Transport:
         self._auth = auth_level
         self._identity = identity
         self._epoch_takeover_idle_s = epoch_takeover_idle_s
+        self._own_colour_only = own_colour_only
         # When a frame last PASSED the epoch check. Only a frame that passed
         # updates it, so a flood of rejected frames cannot hold the takeover
         # window open forever and wedge a genuine restart out.
@@ -1788,6 +1792,11 @@ class Transport:
         is outstanding. It still waits for the takeover window, and a
         reply triggers no send, so it is no reflector.
         """
+        if self._own_colour_only and (frame.epoch ^ self._epoch) & 1:
+            # Handed over between the bind and the filter. The first epoch heard is
+            # believed, so this one would have the end follow the wrong far end.
+            self.stats.unauthenticated += 1
+            return False
         known = self._peer_epoch is not None and frame.epoch == self._peer_epoch
         if not known and not self._adopt_epoch(frame, path_id):
             # Wrong epoch on a live tunnel: someone else's packet.
