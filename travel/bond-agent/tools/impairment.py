@@ -293,6 +293,10 @@ class ShedController:
     explicit early return for it, because clamping a zero ratio into the
     comparison would make shedding maximally aggressive instead of switching it
     off.
+
+    ONE SLOW ANSWER STILL SHEDS HERE. This folds no average, and a leg without
+    one is judged by the cross-leg ratio alone, so neither the spread test (#82)
+    nor the lasting-evidence test (#697) applies. PolicyController runs both.
     """
 
     def __init__(self, transport, names, policy: PolicyConfig, base_weight: int = 100) -> None:

@@ -1721,6 +1721,11 @@ class BondAgent:
             return
 
         path.rtt_ms = rtt
+        # The transport forgets the id, but not the round trip, when the peer
+        # restarts. The id already held then still names this same answer.
+        probe = self._matched_probe(path)
+        if probe is not None:
+            path.rtt_probe_id = probe
         # THE ONE PLACE A ROUND TRIP IS PROVEN. rtt is only ever non-None here
         # because a keepalive came BACK, so this is the single honest moment to
         # record that the far end exists. Set once and never cleared: see the

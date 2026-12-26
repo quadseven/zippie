@@ -405,6 +405,16 @@ corrections on the same change:
    getting keepalives and keeps measuring, while its health flag and weight keep
    payload off it.
 
+**Amended 2026-12-22 (#697).** The tail rises to one sample at once, so one slow
+answer was enough to shed a leg. On an almost idle bond, single answers of 210 to
+513 ms among 53 to 85 ms ones shed two phone legs 22 times in about 150 seconds.
+A carrying leg now also needs `shed_slow_probes` slow keepalive answers within
+`shed_window_passes` control passes, 3 in 12 by default. Answers are counted, not
+passes, because the transport repeats its last answer until the next one arrives.
+A leg already shed is still judged on its tail alone, so rejoining is unchanged.
+Traffic is not part of the test: the measured legs were carrying 0.1 to 0.5 Mbps,
+and an uplink whose capacity has collapsed can fill a queue at that rate.
+
 The rule that was walked past on the way is written in the transport's own
 comments: probing only healthy links makes unhealthy absorbing, and a bond that
 cannot recover a recovered link is not a bond.

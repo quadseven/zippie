@@ -311,6 +311,26 @@ class PolicyConfig:
     # bufferbloated by this measure"), which falls back to the cross-leg ratio
     # alone rather than the reverse.
     bufferbloat_spread_ratio: float = 1.5
+    # HOW MANY SLOW KEEPALIVE ANSWERS, INSIDE HOW MANY CONTROL PASSES, SHED A
+    # LEG (#697). The two ratios above judge the tail, and the tail rises to a
+    # single sample at once, so on their own one slow answer is enough. Measured
+    # 2026-12-22: single answers of 210 to 513 ms among 53 to 85 ms ones shed
+    # two phone legs 22 times in about 150 s on an almost idle bond.
+    #
+    # 3 IN 12 sits between two bounds. A leg slow on one answer in five
+    # (test_bufferbloat_leg_is_shed.py) must still be shed, and three of those
+    # span 11 passes, 5 s at the default probe. The measured sheds came about
+    # one per leg every 27 passes, so three stray answers rarely share a window.
+    #
+    # ANSWERS, NOT PASSES: the transport repeats its last answer until the next
+    # one arrives. See policy._note_slow_probes.
+    #
+    # OUT-OF-RANGE VALUES CLAMP. A count below 1 means 1, the least evidence
+    # there is. A window shorter than the count is widened to fit it, so a typo
+    # cannot make shedding impossible; bufferbloat_shed_ratio = 0 is the off
+    # switch. Neither field has any say in when a shed leg rejoins.
+    shed_slow_probes: int = 3
+    shed_window_passes: int = 12
     # How much better than the threshold a path must get before it is allowed
     # to climb back out of DEGRADED or DOWN. 0.8 = "20% clear of the line".
     # See policy.classify_state; without it a leg whose average sits near a
@@ -729,6 +749,14 @@ class PathRuntime:
     # which is worse than never shedding it - every membership change re-hashes
     # client flows. Same reasoning as classify_state's `previous` argument.
     shed_for_latency: bool = False
+    # Which keepalive answer `rtt_ms` came from. None when the datapath does not
+    # number them, as route mode's ping does not, and then every pass is a
+    # measurement of its own.
+    rtt_probe_id: int | None = None
+    # The evidence for shedding (#697): the last answer judged, and how many
+    # control passes ago each slow one arrived. policy._note_slow_probes writes both.
+    judged_probe_id: int | None = None
+    slow_probe_ages: list[int] = field(default_factory=list)
     # HAS THIS LEG EVER BEEN ANSWERED, ONCE, SINCE THE AGENT STARTED.
     #
     # Sticky on purpose. `rtt_ms` is the CURRENT measurement and goes back to
