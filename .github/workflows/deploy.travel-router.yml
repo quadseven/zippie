@@ -10,21 +10,25 @@ name: deploy - travel router
 # it cannot identify later, proves the bytes on the router equal the bytes here,
 # restarts, and proves the RUNNING agent reports the fingerprint just installed.
 # This workflow does not re-derive any of that. It provides the two things the
-# script cannot: a trigger nobody has to remember, and a credential that is not
+# script cannot: one place to start it from, and a credential that is not
 # somebody's laptop.
+#
+# A MERGE NEVER INSTALLS (#824). Every install restarts the bond, which can be the
+# only internet of people in a moving car, so a person starts it and names the
+# commit. Until 2026-12-26 every push to main under travel/ ran this, and only a
+# router that happened not to answer kept it from being cut off without notice.
+# check.device-drift.yml says after each merge, and once a day, what is merged and
+# not installed.
+
+run-name: install ${{ inputs.commit }} on the travel router
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'travel/**'
-      # Docs and tests never ship to the router (deploy-openwrt.sh copies
-      # travel/bond-agent/zippie/*.py and named travel/gl-mt3000 files), and
-      # every deploy restarts the bond.
-      - '!travel/**/*.md'
-      - '!travel/**/tests/**'
-      - 'scripts/deploy-openwrt.sh'
   workflow_dispatch:
+    inputs:
+      commit:
+        description: 'The full 40-character commit of main to install. This restarts the bond.'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -40,11 +44,12 @@ concurrency:
 jobs:
   deploy:
     name: deploy and prove
+    # FROM MAIN ONLY, so that a branch cannot bring its own version of this file.
     # NOT ON A FORK. This holds a credential to a live router; a fork's push
     # must never reach it. `no-hosted-runners` is standing, and the runner also
     # has to be able to reach the tailnet - measured 2026-08-24 from
     # the LAN worker where arc-zippie sits.
-    if: github.repository == 'quadseven/zippie'
+    if: github.repository == 'quadseven/zippie' && github.ref == 'refs/heads/main'
     runs-on: arc-zippie
     # RAISED FROM 15 FOR THE ROLLBACK PRE-TEST. The deploy now fires the
     # rollback deliberately before it changes anything and waits for cron to run
@@ -61,6 +66,25 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      # Before the key is loaded, and through the environment: the input is text
+      # somebody typed, so it never becomes part of a script.
+      - name: Take the named commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::name the full 40-character commit to install, not a branch or a short form"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "::error::$COMMIT is not on main, so it was not reviewed and is not installed"
+            exit 1
+          fi
+          git checkout -q --detach "$COMMIT"
+          echo "::notice::installing $(git log -1 --format='%h %s')"
 
       - name: Load the deploy key
         env:
@@ -91,15 +115,11 @@ jobs:
           ssh-keyscan -T 10 -H "$ROUTER_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
 
       - name: Is the router even there?
-        id: reach
         env:
           ROUTER_HOST: ${{ secrets.ROUTER_DEPLOY_TARGET }}
-        # AN ABSENT ROUTER IS NOT A BROKEN MERGE. This is a travel router; it
-        # will be powered off, in a car, or on somebody else's network. Failing
-        # main for that would train everybody to ignore this workflow, and the
-        # the control-plane drift check reports unreachable separately. So:
-        # unreachable is reported loudly and exits GREEN, and
-        # only a router that answers and then fails its own proof turns this red.
+        # SOMEBODY ASKED FOR THIS INSTALL, so a router that does not answer fails
+        # the run. While merges started it, that case ended green, and a green run
+        # that had installed nothing read as an install (#170).
         run: |
           set -euo pipefail
           # BARE HOST, because deploy-openwrt.sh prepends root@ itself - passing
@@ -108,15 +128,13 @@ jobs:
           HOST="$ROUTER_HOST"
           if timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 \
                -o StrictHostKeyChecking=accept-new "root@$HOST" 'exit 0' 2>/dev/null; then
-            echo "reachable=true" >> "$GITHUB_OUTPUT"
             echo "::notice::the router answered at $HOST"
           else
-            echo "reachable=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::the router did not answer at its configured target, so nothing was deployed. The control-plane drift check will compare its status when it becomes reachable."
+            echo "::error::the router did not answer at its configured target, so nothing was installed"
+            exit 1
           fi
 
       - name: Deploy, and let the script prove it
-        if: steps.reach.outputs.reachable == 'true'
         env:
           ROUTER_HOST: ${{ secrets.ROUTER_DEPLOY_TARGET }}
         # NO --dry-run, NO --prune. Pruning removes modules the repo no longer

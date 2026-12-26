@@ -1,0 +1,225 @@
+"""Only a person's start installs on the travel router, and what waits is visible (#824)."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+import re
+import subprocess
+import textwrap
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+DEPLOY = ROOT / ".github/workflows/deploy.travel-router.yml"
+DRIFT = ROOT / ".github/workflows/check.device-drift.yml"
+CHECKER = ROOT / "scripts/check-device-drift.py"
+
+
+def _block(text: str, head: str) -> str:
+    """The lines under a top-level key, without comments."""
+    lines = text.splitlines()
+    start = lines.index(head) + 1
+    end = next((i for i in range(start, len(lines)) if re.match(r"[a-z]", lines[i])), len(lines))
+    return "\n".join(ln for ln in lines[start:end] if not ln.lstrip().startswith("#"))
+
+
+def _step(text: str, name: str) -> str:
+    """The shell script of one step."""
+    body = text[text.index(f"- name: {name}\n") :]
+    script = body[body.index("run: |\n") + len("run: |\n") :]
+    end = re.search(r"^      (?:- |#)", script, re.MULTILINE)
+    return textwrap.dedent(script[: end.start()] if end else script)
+
+
+def test_the_router_install_has_no_trigger_but_a_start_by_hand():
+    triggers = _block(DEPLOY.read_text(encoding="utf-8"), "on:")
+    assert re.findall(r"^  (\w+):", triggers, re.MULTILINE) == ["workflow_dispatch"]
+    commit = triggers[triggers.index("      commit:") :]
+    assert "required: true" in commit
+    assert "default:" not in commit
+
+
+def test_no_other_workflow_runs_the_router_install():
+    runs = [
+        path.name
+        for path in (ROOT / ".github/workflows").glob("*.yml")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if "scripts/deploy-openwrt.sh" in line
+        and not line.lstrip().startswith(("#", "- 'scripts/deploy-openwrt.sh'"))
+    ]
+    assert runs == ["deploy.travel-router.yml"]
+
+
+def _git(repo: Path, *args: str) -> str:
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    done = subprocess.run(
+        ["git", "-C", str(repo), *who, *args], check=True, capture_output=True, text=True
+    )
+    return done.stdout.strip()
+
+
+@pytest.fixture()
+def history(tmp_path):
+    """A main with three merges, the last one for the engine only, and a side branch."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    commits = {}
+    for name, path in (
+        ("installed", "travel/bond-agent/zippie/a.py"),
+        ("docs", "travel/README.md"),
+        ("engine", "travel/datapath-go/b.go"),
+    ):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(name, encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", f"The {name} change")
+        commits[name] = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-qb", "side")
+    _git(repo, "commit", "-qm", "Not merged", "--allow-empty")
+    commits["side"] = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    return repo, commits
+
+
+def _choose(repo: Path, commit: str) -> subprocess.CompletedProcess:
+    script = _step(DEPLOY.read_text(encoding="utf-8"), "Take the named commit")
+    return subprocess.run(
+        ["bash", "-c", script],
+        cwd=repo,
+        env={**os.environ, "COMMIT": commit},
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_the_install_takes_exactly_the_named_commit(history):
+    repo, commits = history
+    assert _choose(repo, commits["installed"]).returncode == 0
+    assert _git(repo, "rev-parse", "HEAD") == commits["installed"]
+
+
+@pytest.mark.parametrize("case", ["empty", "short", "branch", "command", "side", "unknown"])
+def test_the_install_refuses_anything_but_a_full_commit_of_main(history, case, tmp_path):
+    repo, commits = history
+    ran = tmp_path / "ran"
+    named = {
+        "empty": "",
+        "short": commits["engine"][:12],
+        "branch": "main",
+        "command": f"$(touch {ran})",
+        "side": commits["side"],
+        "unknown": "0" * 40,
+    }[case]
+    done = _choose(repo, named)
+    assert done.returncode != 0
+    assert "::error::" in done.stdout
+    assert _git(repo, "rev-parse", "HEAD") == commits["engine"], "it moved to another commit"
+    assert not ran.exists()
+
+
+def test_a_router_that_does_not_answer_fails_an_install_somebody_asked_for(tmp_path):
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    ssh = programs / "ssh"
+    ssh.write_text("#!/bin/sh\nexit 255\n", encoding="ascii")
+    ssh.chmod(0o755)
+    done = subprocess.run(
+        ["bash", "-c", _step(DEPLOY.read_text(encoding="utf-8"), "Is the router even there?")],
+        env={**os.environ, "PATH": f"{programs}:{os.environ['PATH']}", "ROUTER_HOST": "router"},
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 1
+    assert "nothing was installed" in done.stdout
+
+
+def _check(monkeypatch, tmp_path, repo: Path, commit, *args: str) -> tuple[int, str, str]:
+    """Run the drift check against a router that says it runs `commit`."""
+    spec = importlib.util.spec_from_file_location("device_drift", CHECKER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "REPO", repo)
+    monkeypatch.setattr(module, "expected_values", lambda _repo: ("c0de", "c0f1"))
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    status = {
+        "build": {
+            "fingerprint": "c0de" if "same" in args else "01d",
+            "commit": None if isinstance(commit, OSError) else commit,
+        },
+        "config_repo_sha256": "c0f1",
+    }
+    flags = [arg for arg in args if arg.startswith("--")]
+    out = io.StringIO()
+    answer = commit if isinstance(commit, OSError) else io.BytesIO(json.dumps(status).encode())
+    with patch.object(module, "urlopen", side_effect=[answer]), redirect_stdout(out):
+        code = module.main([*flags, "http://router.example.com/api/status"])
+    return code, out.getvalue(), summary.read_text(encoding="utf-8") if summary.exists() else ""
+
+
+@pytest.mark.parametrize("fingerprint", ["same", "different"])
+def test_a_merge_says_what_waits_even_when_only_the_engine_changed(
+    monkeypatch, tmp_path, history, fingerprint
+):
+    # The fingerprint covers the Python package only, so an engine change reads as a match.
+    repo, commits = history
+    code, out, summary = _check(
+        monkeypatch, tmp_path, repo, commits["installed"][:7], "--waiting", fingerprint
+    )
+    assert code == 0
+    assert "::warning title=Merged, not installed::" in out
+    assert "The engine change" in summary
+    assert "The docs change" not in summary, "a README never reaches the router"
+    assert "The installed change" not in summary
+
+
+def test_the_daily_check_still_fails_on_drift(monkeypatch, tmp_path, history):
+    repo, commits = history
+    code, out, _ = _check(monkeypatch, tmp_path, repo, commits["installed"][:7])
+    assert code == 2
+    assert "::warning title=Merged, not installed::" in out
+
+
+def test_a_router_that_has_everything_gives_no_warning(monkeypatch, tmp_path, history):
+    repo, commits = history
+    code, out, summary = _check(
+        monkeypatch, tmp_path, repo, commits["engine"][:7], "--waiting", "same"
+    )
+    assert (code, summary) == (0, "")
+    assert "::warning" not in out
+
+
+@pytest.mark.parametrize("commit", [None, "unknown", "main", "--all", "abcdef1", 7])
+def test_a_commit_that_main_does_not_hold_is_said_and_never_run(
+    monkeypatch, tmp_path, history, commit
+):
+    code, out, _ = _check(monkeypatch, tmp_path, history[0], commit, "--waiting")
+    assert code == 0
+    assert "::warning title=Merged, not installed::" in out
+    assert "cannot say what waits" in out
+
+
+def test_a_router_that_does_not_answer_is_visible_after_a_merge(monkeypatch, tmp_path, history):
+    code, out, _ = _check(monkeypatch, tmp_path, history[0], OSError("no route"), "--waiting")
+    assert code == 0
+    assert "::warning title=Device not reached::" in out
+
+
+def test_every_merge_that_could_wait_starts_the_check():
+    triggers = _block(DRIFT.read_text(encoding="utf-8"), "on:")
+    paths = re.findall(r"^      - '(.+)'$", triggers, re.MULTILINE)
+    spec = importlib.util.spec_from_file_location("device_drift", CHECKER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # git writes an excluded path as :(exclude), the workflow as !.
+    as_git = [f":(glob,exclude){p[1:]}" if p.startswith("!") else f":(glob){p}" for p in paths]
+    assert as_git == module.ROUTER_PATHS
+    assert "fetch-depth: 0" in DRIFT.read_text(encoding="utf-8")
