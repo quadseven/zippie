@@ -487,6 +487,21 @@ func (t *Transport) RemoveLink(id uint8) {
 	}
 }
 
+// RestSilentLinks takes every link out of the spray that has had no answer for
+// longer than limit. The router's agent makes that call for the router; a phone
+// has no agent. SendKeepalives goes on probing such a link, and its first answer
+// puts it back (creditLink).
+func (t *Transport) RestSilentLinks(limit time.Duration) {
+	now := time.Now()
+	t.linkMu.Lock()
+	defer t.linkMu.Unlock()
+	for id := range t.links {
+		if now.Sub(t.linkRX[id]) > limit {
+			t.setHealthLocked(id, false)
+		}
+	}
+}
+
 func (t *Transport) SetLinkHealth(id uint8, healthy bool) {
 	t.linkMu.Lock()
 	t.setHealthLocked(id, healthy)
