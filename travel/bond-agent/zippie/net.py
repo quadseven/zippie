@@ -1122,6 +1122,62 @@ def _iptables(table: str, *args: str, check: bool = False):
     return run_or_dry(["iptables", "-t", table, *args], check=check)
 
 
+def _refuses_into(rule: str, ifaces: list[str]) -> bool:
+    """Does this `iptables -S` rule drop or reject traffic leaving by one of `ifaces`?"""
+    words = rule.split()
+    out = any(
+        word == "-o" and words[i - 1] != "!" and words[i + 1] in ifaces
+        for i, word in enumerate(words[:-1])
+    )
+    refuses = any(
+        word == "-j" and words[i + 1] in ("DROP", "REJECT") for i, word in enumerate(words[:-1])
+    )
+    return out and refuses
+
+
+def _forward_layout(parent: str, ifaces: list[str]) -> tuple[int, int]:
+    """(last refusal into a tunnel, first jump to our chain), 1-based, 0 for none.
+
+    Only rules above the system firewall's own section count. OpenWrt marks that
+    section with a `!fw3` comment and ends it with a catch-all reject, so a jump
+    placed inside or below it would leave every client without the bond.
+    """
+    proc = _iptables("filter", "-S", parent)
+    if proc.returncode != 0:
+        log.warning("firewall: cannot read %s, its refusals are not looked at", parent)
+        return 0, 0
+    refusal = jump = 0
+    rules = [ln for ln in (proc.stdout or "").splitlines() if ln.startswith("-A ")]
+    for number, rule in enumerate(rules, 1):
+        if "!fw3" in rule:
+            break
+        if _refuses_into(rule, ifaces):
+            refusal = number
+        elif not jump and rule == f"-A {parent} -j {_FW_CHAIN}":
+            jump = number
+    return refusal, jump
+
+
+def _place_jump(table: str, parent: str, ifaces: list[str]) -> None:
+    """Have exactly one jump to our chain, at the top but below any refusal.
+
+    Our filter chain ACCEPTS what leaves by a tunnel, and the first match
+    decides. A rule that refuses some of that traffic therefore works only above
+    our jump, so the jump goes below it on every start.
+    """
+    refusal, jump = _forward_layout(parent, ifaces) if table == "filter" else (0, 0)
+    present = _iptables(table, "-C", parent, "-j", _FW_CHAIN).returncode == 0
+    above_a_refusal = 0 < jump < refusal
+    if present and not above_a_refusal:
+        return
+    _iptables(table, "-I", parent, str(refusal + 1), "-j", _FW_CHAIN)
+    if present:
+        # -D takes the first match, the old one above. Insert first, so that
+        # clients are never without the jump.
+        _iptables(table, "-D", parent, "-j", _FW_CHAIN)
+        log.info("firewall: moved our %s jump below a rule that refuses a tunnel", parent)
+
+
 # The iface set ensure_firewall last applied. On this hardware the declarative
 # rebuild costs ~20 forked iptables execs (~1.8s measured live 2026-07-30), so
 # an unchanged set must be a no-op: the rebuild cost was the dominant term in
@@ -1157,9 +1213,7 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
         # Create the chain if absent, then flush so this call is declarative.
         _iptables(table, "-N", _FW_CHAIN)
         _iptables(table, "-F", _FW_CHAIN)
-        # Insert the jump at the top, once. -C is the existence test.
-        if _iptables(table, "-C", parent, "-j", _FW_CHAIN).returncode != 0:
-            _iptables(table, "-I", parent, "1", "-j", _FW_CHAIN)
+        _place_jump(table, parent, ifaces)
 
     for iface in ifaces:
         # Source-NAT client traffic onto the tunnel address.

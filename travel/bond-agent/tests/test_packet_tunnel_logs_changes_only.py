@@ -192,7 +192,9 @@ def test_going_quiet_then_changing_still_logs(tmp_path, monkeypatch, caplog):
 def _fw(monkeypatch):
     import zippie.net as net_mod
 
-    monkeypatch.setattr(net_mod, "_iptables", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(
+        net_mod, "_iptables", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": ""})()
+    )
     monkeypatch.setattr(net_mod, "_fw_applied", set())
     return net_mod
 
