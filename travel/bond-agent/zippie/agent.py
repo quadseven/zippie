@@ -2559,22 +2559,26 @@ class BondAgent:
                 # would never happen.
                 self._join_streak[p.name] = 0.0
 
-        # THE GATE MUST NEVER STARVE THE BOND.
-        #
-        # Every leg held out at once is not caution, it is an outage: the route
-        # is withdrawn, no traffic flows, and a leg can only prove itself
-        # against traffic. Observed live 2026-08-06 - all four legs sat at 5.5/8,
-        # 1/8, 1.5/8 and 1/8 while the bond carried nothing and the router
-        # itself became barely reachable.
-        #
-        # A run of agent restarts is enough to cause it: each one marks every
-        # leg flapped, and they then wait for evidence that the waiting itself
-        # prevents. Same shape as the bootstrap deadlock documented in
-        # policy.packet_mode_legs, arriving through a different door.
-        #
-        # So: if gating would leave NOTHING carrying, release the single best
-        # candidate anyway. One leg carrying is what lets the others prove
-        # themselves; holding the last one back protects nothing.
+        self._never_starve_the_bond()
+
+    def _never_starve_the_bond(self) -> None:
+        """THE GATE MUST NEVER STARVE THE BOND.
+
+        Every leg held out at once is not caution, it is an outage: the route
+        is withdrawn, no traffic flows, and a leg can only prove itself
+        against traffic. Observed live 2026-08-06 - all four legs sat at 5.5/8,
+        1/8, 1.5/8 and 1/8 while the bond carried nothing and the router
+        itself became barely reachable.
+
+        A run of agent restarts is enough to cause it: each one marks every
+        leg flapped, and they then wait for evidence that the waiting itself
+        prevents. Same shape as the bootstrap deadlock documented in
+        policy.packet_mode_legs, arriving through a different door.
+
+        So: if gating would leave NOTHING carrying, release the single best
+        candidate anyway. One leg carrying is what lets the others prove
+        themselves; holding the last one back protects nothing.
+        """
         if any(p.effective_weight > 0 for p in self.paths):
             self._keep_last_leg([])
             return
@@ -4094,11 +4098,7 @@ class BondAgent:
         carrying = policy.carrying_legs(gated)
         gated_names = {p.name for p in gated}
         active = {p.name for p in carrying}
-        # A last leg does not count: it carries for want of a better one, and must not
-        # take the probes away from the reserve that could replace it (#781).
-        tier = next(
-            (p.config.tier for p in carrying if p.effective_weight > 0 and not p.last_leg), None
-        )
+        tier = self._carrying_tier(carrying)
         self._log_leg_exclusions(gated, active)
         # Resolved ONCE per pass, not once per path: it is the same endpoint for
         # every leg, and the whole point of caching it is to keep name lookups
@@ -4138,6 +4138,17 @@ class BondAgent:
             else:
                 self._standby = ()
             self._sync_relay_waker()
+
+    @staticmethod
+    def _carrying_tier(carrying: list[PathRuntime]) -> int | None:
+        """The tier that carries by right, or None.
+
+        A last leg does not count: it carries for want of a better one, and must not
+        take the probes away from the reserve that could replace it (#781).
+        """
+        return next(
+            (p.config.tier for p in carrying if p.effective_weight > 0 and not p.last_leg), None
+        )
 
     def _sync_standby(self, tier: int) -> None:
         standby = []
