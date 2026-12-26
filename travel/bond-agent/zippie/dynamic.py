@@ -42,6 +42,8 @@ from pathlib import Path
 DEFAULT_LEASE_S = 45.0
 # Cover a delayed renewal of more than twelve minutes, even across promotion.
 MAX_STANDBY_AGE_S = 15 * 60
+# Admission, neighbor identity and echoes must agree on the local interface.
+RELAY_BRIDGE = "br-lan"
 
 log = logging.getLogger(__name__)
 
@@ -109,7 +111,12 @@ def lan_neighbor(host: str) -> str | None:
         return None
     for line in lines:
         fields = line.split()
-        if len(fields) == 6 and fields[0] == host and fields[5] == "br-lan" and fields[2] == "0x2":
+        if (
+            len(fields) == 6
+            and fields[0] == host
+            and fields[5] == RELAY_BRIDGE
+            and fields[2] == "0x2"
+        ):
             return fields[3]
     return None
 

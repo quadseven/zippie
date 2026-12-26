@@ -42,7 +42,14 @@ from zippie.counters import (
 )
 from zippie.console import encode_json_body as encode_json_body
 from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
-from zippie.dynamic import RELAY_FILE, DynamicLeg, DynamicLegs, is_private_v4, relay_bindings
+from zippie.dynamic import (
+    RELAY_BRIDGE,
+    RELAY_FILE,
+    DynamicLeg,
+    DynamicLegs,
+    is_private_v4,
+    relay_bindings,
+)
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
     AgentConfig,
@@ -3420,7 +3427,7 @@ class BondAgent:
                 continue
             try:
                 _, loss = net.ping_rtt_ms(
-                    leg.host, interface="br-lan", count=1, timeout_s=1, size=0
+                    leg.host, interface=RELAY_BRIDGE, count=1, timeout_s=1, size=0
                 )
                 replied = loss == 0 and leg.same_neighbor()
             except (OSError, net.NetError) as exc:
@@ -4021,7 +4028,7 @@ class BondAgent:
         standby = []
         for leg in self.dynamic.live():
             path = self._dynamic_paths.get(leg.name)
-            if not path or path.interface != "br-lan" or not path.config.enabled:
+            if not path or path.interface != RELAY_BRIDGE or not path.config.enabled:
                 continue
             if path.config.relay_endpoint != leg.relay_endpoint:
                 continue
