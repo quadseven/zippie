@@ -39,6 +39,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from zippie.auth import AuthLevel, build_identity, parse_auth_level
 from zippie.classify import ClassifierConfig
@@ -197,34 +198,55 @@ class HomeTransport(Transport):
 STATS_INTERVAL_S = 60.0
 
 
+def waited_for_core_s(thread_id: int) -> float | None:
+    """How long a thread of this process was ready to run and had no core, since
+    it started. None where the kernel does not count it."""
+    counts = Path(f"/proc/self/task/{thread_id}/schedstat")
+    if not counts.exists():
+        return None
+    return int(counts.read_text().split()[1]) / 1e9  # time on a core, time waiting, turns
+
+
 class LoadMeter:
-    """The busiest second since the last report: cores used and bytes waiting.
+    """The busiest second since the last report: cores used, bytes waiting, and
+    how long the packet thread waited for a core.
+
+    Packets and TCP acknowledgements arrive later by such a wait. TCP
+    reads a delay as a full link and stops doubling its speed (#772).
 
     A minute's average hides a download of a few seconds, so it keeps the highest.
     """
 
-    def __init__(self, local, leg, clock=time.monotonic, cpu_clock=time.process_time) -> None:
-        self._local, self._leg = local, leg
+    def __init__(
+        self, local, leg, waited, clock=time.monotonic, cpu_clock=time.process_time
+    ) -> None:
+        self._local, self._leg, self._waited = local, leg, waited
         self._clock, self._cpu_clock = clock, cpu_clock
-        self._at, self._cpu = clock(), cpu_clock()
-        self._cores = 0.0
+        self._at, self._cpu, self._wait = clock(), cpu_clock(), waited()
+        self._cores = self._wait_share = 0.0
         self._local_bytes = self._leg_bytes = 0
 
     def sample(self) -> None:
-        now, cpu = self._clock(), self._cpu_clock()
+        now, cpu, wait = self._clock(), self._cpu_clock(), self._waited()
         if now > self._at:
             self._cores = max(self._cores, (cpu - self._cpu) / (now - self._at))
-        self._at, self._cpu = now, cpu
+            if wait is not None and self._wait is not None:
+                share = (wait - self._wait) / (now - self._at)
+                self._wait_share = max(self._wait_share, share)
+        self._at, self._cpu, self._wait = now, cpu, wait
         self._local_bytes = max(self._local_bytes, self._local())
         self._leg_bytes = max(self._leg_bytes, self._leg())
 
-    def take(self) -> dict[str, float]:
+    def take(self) -> dict[str, float | None]:
         out = {
             "busiest_second_cores": round(self._cores, 2),
+            "most_waited_for_core_ms": (
+                None if self._wait is None else round(1000 * self._wait_share)
+            ),
             "most_waiting_wireguard_bytes": self._local_bytes,
             "most_waiting_leg_bytes": self._leg_bytes,
         }
-        self._cores = 0.0
+        self._cores = self._wait_share = 0.0
         self._local_bytes = self._leg_bytes = 0
         return out
 
@@ -241,7 +263,9 @@ def run(cfg: HomeTransportConfig) -> None:
     t = build_home_transport(cfg)
     stop = threading.Event()
 
+    packet_thread = threading.get_native_id()  # t.run() below runs on this one
     meter = LoadMeter(
+        waited=lambda: waited_for_core_s(packet_thread),
         local=lambda: bytes_waiting(t._local),
         leg=lambda: sum(bytes_waiting(sock) for sock in list(t._socks.values())),
     )

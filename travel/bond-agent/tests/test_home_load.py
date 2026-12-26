@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
-from zippie.home_transport import LoadMeter
+from zippie.home_transport import LoadMeter, waited_for_core_s
 from zippie.transport import bytes_waiting
 
 
@@ -26,38 +30,72 @@ def test_unread_datagrams_are_seen_waiting():
         assert bytes_waiting(reader) == 0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux tells how long a thread waited")
+def test_a_thread_that_shares_its_core_is_seen_waiting():
+    me, cores = threading.get_native_id(), os.sched_getaffinity(0)
+    os.sched_setaffinity(0, {min(cores)})  # the child inherits it, so both want one core
+    rival = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    try:
+        before, end = waited_for_core_s(me), time.monotonic() + 1.0
+        while time.monotonic() < end:
+            pass
+        waited = waited_for_core_s(me) - before
+    finally:
+        rival.kill()
+        rival.wait()
+        os.sched_setaffinity(0, cores)
+    # An even split is half of the second. Other work on the core only adds to it.
+    assert 0.1 < waited <= 1.1
+
+
 def test_the_line_carries_the_busiest_second_and_starts_again():
-    now = {"clock": 0.0, "cpu": 0.0, "local": 0, "leg": 0}
+    now = {"clock": 0.0, "cpu": 0.0, "waited": 0.0, "local": 0, "leg": 0}
     meter = LoadMeter(
         local=lambda: now["local"],
         leg=lambda: now["leg"],
         clock=lambda: now["clock"],
         cpu_clock=lambda: now["cpu"],
+        waited=lambda: now["waited"],
     )
 
-    def second(cores: float, local: int, leg: int) -> None:
+    def second(cores: float, local: int, leg: int, waited: float = 0.0) -> None:
         now.update(clock=now["clock"] + 1.0, cpu=now["cpu"] + cores, local=local, leg=leg)
+        now["waited"] += waited
         meter.sample()
 
     second(0.1, local=0, leg=500)
-    second(0.9, local=4000, leg=0)
-    second(0.2, local=1000, leg=0)
+    second(0.9, local=4000, leg=0, waited=0.25)
+    second(0.2, local=1000, leg=0, waited=0.125)
     assert meter.take() == {
         "busiest_second_cores": 0.9,
+        "most_waited_for_core_ms": 250,
         "most_waiting_wireguard_bytes": 4000,
         "most_waiting_leg_bytes": 500,
     }
     second(0.3, local=0, leg=0)
     assert meter.take() == {
         "busiest_second_cores": 0.3,
+        "most_waited_for_core_ms": 0,
         "most_waiting_wireguard_bytes": 0,
         "most_waiting_leg_bytes": 0,
     }
 
 
 def test_a_late_sample_is_a_rate_and_not_a_sum():
-    now = cpu = 0.0
-    meter = LoadMeter(local=int, leg=int, clock=lambda: now, cpu_clock=lambda: cpu)
-    now, cpu = 4.0, 2.0
+    now = cpu = waited = 0.0
+    meter = LoadMeter(
+        local=int, leg=int, clock=lambda: now, cpu_clock=lambda: cpu, waited=lambda: waited
+    )
+    now, cpu, waited = 4.0, 2.0, 1.0
     meter.sample()
-    assert meter.take()["busiest_second_cores"] == 0.5
+    line = meter.take()
+    assert line["busiest_second_cores"] == 0.5
+    assert line["most_waited_for_core_ms"] == 250
+
+
+def test_a_wait_that_cannot_be_read_is_not_reported_as_zero():
+    now = 0.0
+    meter = LoadMeter(local=int, leg=int, clock=lambda: now, cpu_clock=float, waited=lambda: None)
+    now = 1.0
+    meter.sample()
+    assert meter.take()["most_waited_for_core_ms"] is None
