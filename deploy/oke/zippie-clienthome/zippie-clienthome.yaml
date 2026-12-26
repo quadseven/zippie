@@ -20,8 +20,10 @@
 #   - `clients.json`, a JSON array of records shaped like the example between
 #     the markers below. `public_key` is the public half of the phone's key, an
 #     uncompressed P-256 point in base64. The key shown is the one printed in
-#     RFC 5903, section 8.1. Every field is required, and an unknown one stops
-#     the pod at startup.
+#     RFC 5903, section 8.1. `reach` is what the phone may send to: an IPv4
+#     address and TCP port, or the word "internet". Without it the phone reaches
+#     nothing. Every other field is required, and an unknown one stops the pod
+#     at startup.
 #   - `home-key.pem`, home's own private key. Make it with
 #     `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256`.
 #
@@ -34,7 +36,8 @@
 # clients-example-begin
 # [{"id": 1, "name": "test-1",
 #   "public_key": "BNrQtlOUIhz5sFHh/spXh9CY3+Y3/JC575RdDDdyWBGAUnGgRhzbglLWHxxFb6PlmrH0WzOsz19YOJ4Fd7iZC7M=",
-#   "allowed_ips": ["203.0.113.2/32"]}]
+#   "allowed_ips": ["203.0.113.2/32"],
+#   "reach": ["192.0.2.1:443"]}]
 # clients-example-end
 #
 # There is nothing on the other end until the phone client ships (#138).

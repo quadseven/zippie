@@ -12,11 +12,10 @@
 //	phone --(sealed v3 over N links)--> :port --> verify+decrypt --> TUN --> NAT --> internet
 //	                                                                  <-- replies come back
 //
-// The TUN and the NAT are the host's job, not this program's: it opens the
-// device and writes packets, and the pod's init container owns the routing and
-// masquerade rules, so a routing mistake is fixed with kubectl rather than a
-// rebuild. One rule does live here (egress.go): a phone reaches the internet and
-// nothing private, whatever the host's routes say.
+// The program brings the TUN up and routes each phone's address into it, so
+// answers from this host find their way back. The NAT to the internet is the
+// host's job, and nothing sets it up today. One rule lives here (egress.go): a
+// phone reaches what its own list names, whatever the host's routes say.
 package main
 
 import (
@@ -48,6 +47,8 @@ type clientSpec struct {
 	Name       string   `json:"name"`
 	PublicKey  string   `json:"public_key"`
 	AllowedIPs []string `json:"allowed_ips"`
+	// Reach is what the phone may send to; see parseReach. None means nothing.
+	Reach []string `json:"reach"`
 }
 
 func main() {
@@ -63,7 +64,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("home key: %v", err)
 	}
-	registry, allowed, names, err := loadClients(*clientsPath, homeKey)
+	registry, allowed, lists, names, err := loadClients(*clientsPath, homeKey)
 	if err != nil {
 		log.Fatalf("clients: %v", err)
 	}
@@ -80,6 +81,9 @@ func main() {
 		log.Fatalf("tun %s: %v", *tunName, err)
 	}
 	defer tun.Close()
+	if err := tun.up(allowed); err != nil {
+		log.Fatalf("tun %s: %v", *tunName, err)
+	}
 
 	addr, err := net.ResolveUDPAddr("udp", *listen)
 	if err != nil {
@@ -103,7 +107,7 @@ func main() {
 		// Without them a public address of this host would pass as the internet.
 		log.Fatalf("egress: %v", err)
 	}
-	egress := newEgress(own)
+	egress := newEgress(own, lists)
 
 	home, err := zippie.NewClientHome(registry, *reorderMS, newPacketHandler(owner, egress, tun))
 	if err != nil {
@@ -141,8 +145,9 @@ func readTUN(tun *tunDevice, home *zippie.ClientHome, owner *ownerTable, sock *n
 	for {
 		n, err := tun.Read(buf)
 		if err != nil {
-			log.Printf("tun read: %v", err)
-			return
+			// Without this loop no phone gets an answer, so end the program
+			// and let the pod start again.
+			log.Fatalf("tun read: %v", err)
 		}
 		packet := buf[:n]
 		clientID, ok := owner.lookupReply(packet)
@@ -221,13 +226,13 @@ func send(sock *net.UDPConn, datagrams []zippie.Datagram) {
 	}
 }
 
-// newPacketHandler refuses each decapsulated packet that does not go to the
-// internet, then validates its source IP against the client's configured
+// newPacketHandler refuses each decapsulated packet that goes somewhere its
+// client's list does not name, then validates its source IP against the client's configured
 // allowlist and ownerTable lease/cap rules, before injecting it into the TUN
 // device. A refused packet takes no lease.
 func newPacketHandler(owner *ownerTable, egress *egress, tun io.Writer) zippie.PacketHandler {
 	return zippie.PacketHandlerFunc(func(clientID uint32, packet []byte) {
-		if !egress.allows(packet) || !owner.note(packet, clientID) {
+		if !egress.allows(clientID, packet) || !owner.note(packet, clientID) {
 			return
 		}
 		if _, err := tun.Write(packet); err != nil {
@@ -242,10 +247,10 @@ type assignedPrefix struct {
 	prefix     netip.Prefix
 }
 
-func loadClients(path string, homeKey *ecdh.PrivateKey) (*zippie.ClientRegistry, map[uint32][]netip.Prefix, []string, error) {
+func loadClients(path string, homeKey *ecdh.PrivateKey) (*zippie.ClientRegistry, map[uint32][]netip.Prefix, map[uint32]reach, []string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	var specs []clientSpec
 	// A field this program does not know is refused: a record in the old shape,
@@ -253,54 +258,55 @@ func loadClients(path string, homeKey *ecdh.PrivateKey) (*zippie.ClientRegistry,
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&specs); err != nil {
-		return nil, nil, nil, fmt.Errorf("parse: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("parse: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, nil, nil, errors.New("parse: more than one list in the file")
+		return nil, nil, nil, nil, errors.New("parse: more than one list in the file")
 	}
 	reg := zippie.NewClientRegistry()
 	allowed := make(map[uint32][]netip.Prefix, len(specs))
+	lists := make(map[uint32]reach, len(specs))
 	holders := make(map[string]string, len(specs))
 	var assigned []assignedPrefix
 	var names []string
 	for _, s := range specs {
 		if s.ID == 0 {
-			return nil, nil, nil, fmt.Errorf("client %q has id 0, which home cannot "+
+			return nil, nil, nil, nil, fmt.Errorf("client %q has id 0, which home cannot "+
 				"tell from an unset field", s.Name)
 		}
 		if _, dup := allowed[s.ID]; dup {
-			return nil, nil, nil, fmt.Errorf("client %q duplicates id %d", s.Name, s.ID)
+			return nil, nil, nil, nil, fmt.Errorf("client %q duplicates id %d", s.Name, s.ID)
 		}
 		public, err := base64.StdEncoding.DecodeString(s.PublicKey)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("client %q: public_key is not base64: %w", s.Name, err)
+			return nil, nil, nil, nil, fmt.Errorf("client %q: public_key is not base64: %w", s.Name, err)
 		}
 		if holder, dup := holders[string(public)]; dup {
-			return nil, nil, nil, fmt.Errorf("client %q has the public_key of client %q", s.Name, holder)
+			return nil, nil, nil, nil, fmt.Errorf("client %q has the public_key of client %q", s.Name, holder)
 		}
 		holders[string(public)] = s.Name
 		key, err := zippie.HomePairKey(homeKey, public, s.ID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("client %q: public_key: %w", s.Name, err)
+			return nil, nil, nil, nil, fmt.Errorf("client %q: public_key: %w", s.Name, err)
 		}
 		if len(s.AllowedIPs) == 0 {
-			return nil, nil, nil, fmt.Errorf("client %q: allowed_ips must not be empty", s.Name)
+			return nil, nil, nil, nil, fmt.Errorf("client %q: allowed_ips must not be empty", s.Name)
 		}
 		prefixes := make([]netip.Prefix, 0, len(s.AllowedIPs))
 		for _, rawCIDR := range s.AllowedIPs {
 			parsed, err := netip.ParsePrefix(rawCIDR)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("client %q: bad allowed_ips entry %q: %w",
+				return nil, nil, nil, nil, fmt.Errorf("client %q: bad allowed_ips entry %q: %w",
 					s.Name, rawCIDR, err)
 			}
 			norm, err := normalizePrefix(parsed)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("client %q: bad allowed_ips entry %q: %w",
+				return nil, nil, nil, nil, fmt.Errorf("client %q: bad allowed_ips entry %q: %w",
 					s.Name, rawCIDR, err)
 			}
 			for _, other := range assigned {
 				if other.clientID != s.ID && norm.Overlaps(other.prefix) {
-					return nil, nil, nil, fmt.Errorf("client %q: allowed_ips %s overlaps client %q (%s)",
+					return nil, nil, nil, nil, fmt.Errorf("client %q: allowed_ips %s overlaps client %q (%s)",
 						s.Name, norm, other.clientName, other.prefix)
 				}
 			}
@@ -317,13 +323,16 @@ func loadClients(path string, homeKey *ecdh.PrivateKey) (*zippie.ClientRegistry,
 		// should make possible.
 		id, err := zippie.NewSealedIdentity(s.ID, key)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		reg.Add(id)
 		allowed[s.ID] = prefixes
+		if lists[s.ID], err = parseReach(s.Reach); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("client %q: reach: %w", s.Name, err)
+		}
 		names = append(names, fmt.Sprintf("%s(%d)", s.Name, s.ID))
 	}
-	return reg, allowed, names, nil
+	return reg, allowed, lists, names, nil
 }
 
 // serveAdmin exposes the same shape of status the travel agent serves, so one
@@ -348,7 +357,7 @@ func serveAdmin(addr string, home *zippie.ClientHome, egress *egress) {
 			"refused_unknown": r.Unknown,
 			"refused_bad_mac": r.BadMAC,
 			"refused_short":   r.Short,
-			// Packets a paired phone sent somewhere that is not the internet.
+			// Packets a paired phone sent somewhere its list does not name.
 			"refused_private": egress.refused.Load(),
 			"per_client":      perClientStatus(home),
 		}); err != nil {

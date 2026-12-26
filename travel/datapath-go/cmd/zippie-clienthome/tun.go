@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"syscall"
 	"unsafe"
 )
 
@@ -38,10 +39,15 @@ func openTUN(name string) (*tunDevice, error) {
 			"zippie-clienthome runs in the cluster, not on a workstation",
 			runtime.GOOS)
 	}
-	f, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	// Opened with syscall, not os.OpenFile. That one hands the file to the
+	// runtime's poller before TUNSETIFF gives it a device, and the poller can
+	// then mark it broken: every read says "not pollable", and no answer ever
+	// reaches a phone. Opened this way reads simply block.
+	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open /dev/net/tun (needs NET_ADMIN): %w", err)
 	}
+	f := os.NewFile(uintptr(fd), "/dev/net/tun")
 
 	var req struct {
 		name  [16]byte
