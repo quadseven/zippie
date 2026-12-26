@@ -1,0 +1,45 @@
+# On the trial branch only, never on main: the shared install on one hosted machine.
+name: trial - install
+on:
+  push:
+    branches: ['ic-zippie-bluegreen/trial-**']
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [install]
+    name: ${{ matrix.part }}
+    env:
+      HOME_WATCH_FREE_CORES: '1'
+      OLD: 84a422618f592e23d40f05aedb84fb039c33e53b
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build both engines
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/old && git archive "$OLD" | tar -x -C /tmp/old
+          (cd travel/datapath-go && CGO_ENABLED=0 go build -o /tmp/new-engine ./cmd/zippie-datapath)
+          (cd /tmp/old/travel/datapath-go && CGO_ENABLED=0 go build -o /tmp/old-engine ./cmd/zippie-datapath)
+      - name: Bench
+        run: |
+          set -euo pipefail
+          # Ubuntu confines every program at this path, in containers too. The live node has
+          # no such profile, and this machine is thrown away after the run.
+          for p in /etc/apparmor.d/wg /etc/apparmor.d/wg-quick; do [ -e "$p" ] && sudo apparmor_parser -R "$p" || true; done
+          if [ "${{ matrix.part }}" = kit ]; then
+            kind create cluster --name undo --wait 120s
+            bash bench/bench-home-undo.sh kind-undo 2>&1 | tee -a /tmp/bench.md
+            exit
+          fi
+          sudo -E python3 bench/install_bench.py ${{ matrix.part }} "$PWD" /tmp/old /tmp/new-engine /tmp/old-engine 3
+      - name: Summary
+        if: always()
+        run: cat /tmp/bench.md >> "$GITHUB_STEP_SUMMARY" || true
