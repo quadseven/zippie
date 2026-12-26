@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,10 +125,10 @@ func TestMalformedPacketsAreRefusedNotPanicked(t *testing.T) {
 	for _, p := range [][]byte{
 		nil,
 		{},
-		{0x45},                    // IPv4 claim, no header
-		make([]byte, 19),          // one byte short of an IPv4 header
+		{0x45},           // IPv4 claim, no header
+		make([]byte, 19), // one byte short of an IPv4 header
 		append([]byte{0x60}, make([]byte, 10)...), // IPv6 claim, truncated
-		{0xF0},                    // nonsense version
+		{0xF0}, // nonsense version
 	} {
 		o.note(p, 7)
 		if _, ok := o.lookupReply(p); ok {
@@ -398,15 +399,17 @@ func writeClientsFile(t *testing.T, content string) string {
 }
 
 func TestLoadClientsValidation(t *testing.T) {
-	validKey1 := "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
-	validKey2 := "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+	// Made by `openssl ec -pubout -conv_form uncompressed` from the private
+	// keys 1 and 2.
+	validKey1 := "BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU="
+	validKey2 := "BHzyexiNA09+ilI4AwS1GsPAiWnid/IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E="
 
 	t.Run("valid disjoint prefixes including v6 and 4-in-6", func(t *testing.T) {
 		p := writeClientsFile(t, `[
-			{"id": 1, "name": "phone-a", "key_hex": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32", "2001:db8:1::/64"]},
-			{"id": 2, "name": "phone-b", "key_hex": "`+validKey2+`", "allowed_ips": ["::ffff:198.51.100.2/128"]}
+			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32", "2001:db8:1::/64"]},
+			{"id": 2, "name": "phone-b", "public_key": "`+validKey2+`", "allowed_ips": ["::ffff:198.51.100.2/128"]}
 		]`)
-		reg, allowed, names, err := loadClients(p)
+		reg, allowed, names, err := loadClients(p, testHomeKey(t))
 		if err != nil {
 			t.Fatalf("loadClients valid config: %v", err)
 		}
@@ -425,58 +428,93 @@ func TestLoadClientsValidation(t *testing.T) {
 
 	t.Run("missing allowed_ips fails closed", func(t *testing.T) {
 		p := writeClientsFile(t, `[
-			{"id": 1, "name": "legacy-phone", "key_hex": "`+validKey1+`"}
+			{"id": 1, "name": "legacy-phone", "public_key": "`+validKey1+`"}
 		]`)
-		if _, _, _, err := loadClients(p); err == nil {
+		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for missing allowed_ips, got nil")
 		}
 	})
 
 	t.Run("invalid cidr rejected", func(t *testing.T) {
 		p := writeClientsFile(t, `[
-			{"id": 1, "name": "phone-a", "key_hex": "`+validKey1+`", "allowed_ips": ["not-a-cidr"]}
+			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["not-a-cidr"]}
 		]`)
-		if _, _, _, err := loadClients(p); err == nil {
+		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for invalid CIDR, got nil")
 		}
 	})
 
 	t.Run("invalid 4-in-6 prefix shorter than 96 rejected", func(t *testing.T) {
 		p := writeClientsFile(t, `[
-			{"id": 1, "name": "phone-a", "key_hex": "`+validKey1+`", "allowed_ips": ["::ffff:198.51.100.0/64"]}
+			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["::ffff:198.51.100.0/64"]}
 		]`)
-		if _, _, _, err := loadClients(p); err == nil {
+		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for 4-in-6 prefix shorter than /96, got nil")
 		}
 	})
 
 	t.Run("overlapping prefixes across clients rejected", func(t *testing.T) {
 		p := writeClientsFile(t, `[
-			{"id": 1, "name": "phone-a", "key_hex": "`+validKey1+`", "allowed_ips": ["198.51.100.0/24"]},
-			{"id": 2, "name": "phone-b", "key_hex": "`+validKey2+`", "allowed_ips": ["198.51.100.2/32"]}
+			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["198.51.100.0/24"]},
+			{"id": 2, "name": "phone-b", "public_key": "`+validKey2+`", "allowed_ips": ["198.51.100.2/32"]}
 		]`)
-		if _, _, _, err := loadClients(p); err == nil {
+		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for overlapping allowed_ips across clients, got nil")
 		}
 	})
 
 	t.Run("overlapping 4-in-6 and ipv4 across clients rejected", func(t *testing.T) {
 		p := writeClientsFile(t, `[
-			{"id": 1, "name": "phone-a", "key_hex": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32"]},
-			{"id": 2, "name": "phone-b", "key_hex": "`+validKey2+`", "allowed_ips": ["::ffff:198.51.100.1/128"]}
+			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32"]},
+			{"id": 2, "name": "phone-b", "public_key": "`+validKey2+`", "allowed_ips": ["::ffff:198.51.100.1/128"]}
 		]`)
-		if _, _, _, err := loadClients(p); err == nil {
+		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for overlapping IPv4 and 4-in-6 allowed_ips across clients, got nil")
 		}
 	})
 
 	t.Run("duplicate client id rejected", func(t *testing.T) {
 		p := writeClientsFile(t, `[
-			{"id": 1, "name": "phone-a", "key_hex": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32"]},
-			{"id": 1, "name": "phone-b", "key_hex": "`+validKey2+`", "allowed_ips": ["198.51.100.2/32"]}
+			{"id": 1, "name": "phone-a", "public_key": "`+validKey1+`", "allowed_ips": ["198.51.100.1/32"]},
+			{"id": 1, "name": "phone-b", "public_key": "`+validKey2+`", "allowed_ips": ["198.51.100.2/32"]}
 		]`)
-		if _, _, _, err := loadClients(p); err == nil {
+		if _, _, _, err := loadClients(p, testHomeKey(t)); err == nil {
 			t.Fatal("expected error for duplicate client id, got nil")
+		}
+	})
+
+	// Each of these is a valid record but for the one thing its name says, and
+	// the error has to name that thing.
+	for _, c := range []struct{ name, record, want string }{
+		{"a shared secret instead of a public key",
+			`{"id": 1, "name": "a", "key_hex": "00112233445566778899aabbccddeeff", "allowed_ips": ["198.51.100.1/32"]}`,
+			"key_hex"},
+		{"no public key",
+			`{"id": 1, "name": "a", "allowed_ips": ["198.51.100.1/32"]}`,
+			"not an uncompressed P-256 public key"},
+		{"a public key that is not base64",
+			`{"id": 1, "name": "a", "public_key": "?", "allowed_ips": ["198.51.100.1/32"]}`,
+			"not base64"},
+		// validKey1 with its last byte changed from f5 to f4.
+		{"a point that is not on the curve",
+			`{"id": 1, "name": "a", "public_key": "` + strings.TrimSuffix(validKey1, "UfU=") + `UfQ=", "allowed_ips": ["198.51.100.1/32"]}`,
+			"not an uncompressed P-256 public key"},
+		{"the public key of another client",
+			`{"id": 1, "name": "a", "public_key": "` + validKey1 + `", "allowed_ips": ["198.51.100.1/32"]},
+			 {"id": 2, "name": "b", "public_key": "` + validKey1 + `", "allowed_ips": ["198.51.100.2/32"]}`,
+			`has the public_key of client "a"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, _, _, err := loadClients(writeClientsFile(t, "["+c.record+"]"), testHomeKey(t))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want one that says %q", err, c.want)
+			}
+		})
+	}
+
+	t.Run("a second list in the file", func(t *testing.T) {
+		if _, _, _, err := loadClients(writeClientsFile(t, "[] []"), testHomeKey(t)); err == nil {
+			t.Fatal("a second list was ignored without an error")
 		}
 	})
 }

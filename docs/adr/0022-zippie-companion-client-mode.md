@@ -75,6 +75,11 @@ header identity), and its per-client egress policy. The wire identity is the
 datapath's problem; the ceremony is the trust bootstrap ABOVE it. Revocation =
 deleting the device record, exactly as macchina revokes a companion cert.
 
+State of it (#794): `zippie-clienthome` knows a phone by the public half of a
+P-256 key the phone makes, and agrees the frame key from it
+(`travel/datapath-go/zippie/pairkey.go`). The client list holds no secret. No
+app makes such a key yet, and there is no ceremony: a record is added by hand.
+
 This planned **`client home enrollment`** flow is distinct from the travel
 router's ethernet **`console token pairing`** flow (`zippie/pairing.py`,
 `POST /api/legs/pair`), which is router-side only today (`PairingClient` in

@@ -20,8 +20,11 @@
 package main
 
 import (
-	"encoding/hex"
+	"bytes"
+	"crypto/ecdh"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -38,13 +41,12 @@ import (
 	"github.com/quadseven/zippie-datapath/zippie"
 )
 
-// clientSpec is one paired phone. Provisioned out of band until the pairing
-// ceremony exists - which is a UX gap, not a security one: the key is a real
-// credential either way.
+// clientSpec is one paired phone. PublicKey is the public half of a key the
+// phone made, an uncompressed P-256 point in base64, so the list holds no secret.
 type clientSpec struct {
 	ID         uint32   `json:"id"`
 	Name       string   `json:"name"`
-	Key        string   `json:"key_hex"`
+	PublicKey  string   `json:"public_key"`
 	AllowedIPs []string `json:"allowed_ips"`
 }
 
@@ -52,11 +54,16 @@ func main() {
 	listen := flag.String("listen", ":51920", "UDP address for phone clients")
 	tunName := flag.String("tun", "zippie0", "TUN device to write decapsulated packets to")
 	clientsPath := flag.String("clients", "/etc/zippie/clients.json", "paired clients")
+	homeKeyPath := flag.String("home-key", "/etc/zippie/home-key.pem", "home's own private key, PKCS8 PEM")
 	adminAddr := flag.String("admin", ":8788", "status endpoint")
 	reorderMS := flag.Int("reorder-ms", 250, "reorder deadline")
 	flag.Parse()
 
-	registry, allowed, names, err := loadClients(*clientsPath)
+	homeKey, err := loadHomeKey(*homeKeyPath)
+	if err != nil {
+		log.Fatalf("home key: %v", err)
+	}
+	registry, allowed, names, err := loadClients(*clientsPath, homeKey)
 	if err != nil {
 		log.Fatalf("clients: %v", err)
 	}
@@ -235,17 +242,25 @@ type assignedPrefix struct {
 	prefix     netip.Prefix
 }
 
-func loadClients(path string) (*zippie.ClientRegistry, map[uint32][]netip.Prefix, []string, error) {
+func loadClients(path string, homeKey *ecdh.PrivateKey) (*zippie.ClientRegistry, map[uint32][]netip.Prefix, []string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	var specs []clientSpec
-	if err := json.Unmarshal(raw, &specs); err != nil {
+	// A field this program does not know is refused: a record in the old shape,
+	// with a shared secret, must not load as if the secret counted.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&specs); err != nil {
 		return nil, nil, nil, fmt.Errorf("parse: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, nil, nil, errors.New("parse: more than one list in the file")
 	}
 	reg := zippie.NewClientRegistry()
 	allowed := make(map[uint32][]netip.Prefix, len(specs))
+	holders := make(map[string]string, len(specs))
 	var assigned []assignedPrefix
 	var names []string
 	for _, s := range specs {
@@ -256,13 +271,17 @@ func loadClients(path string) (*zippie.ClientRegistry, map[uint32][]netip.Prefix
 		if _, dup := allowed[s.ID]; dup {
 			return nil, nil, nil, fmt.Errorf("client %q duplicates id %d", s.Name, s.ID)
 		}
-		key, err := hex.DecodeString(s.Key)
+		public, err := base64.StdEncoding.DecodeString(s.PublicKey)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("client %q: bad key_hex: %w", s.Name, err)
+			return nil, nil, nil, fmt.Errorf("client %q: public_key is not base64: %w", s.Name, err)
 		}
-		if len(key) < 16 {
-			return nil, nil, nil, fmt.Errorf("client %q: key is %d bytes, want >= 16",
-				s.Name, len(key))
+		if holder, dup := holders[string(public)]; dup {
+			return nil, nil, nil, fmt.Errorf("client %q has the public_key of client %q", s.Name, holder)
+		}
+		holders[string(public)] = s.Name
+		key, err := zippie.HomePairKey(homeKey, public, s.ID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("client %q: public_key: %w", s.Name, err)
 		}
 		if len(s.AllowedIPs) == 0 {
 			return nil, nil, nil, fmt.Errorf("client %q: allowed_ips must not be empty", s.Name)
