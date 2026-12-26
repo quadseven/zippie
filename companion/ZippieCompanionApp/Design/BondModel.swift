@@ -519,9 +519,9 @@ final class BondModel: ObservableObject {
         // every leg, including the ethernet WAN and the other phone, none of
         // which this device can observe on its own.
         if let b = bond {
-            let localIP = localAddressCache.current(at: now) { LocalAddress.localIPv4() }
+            let localIPs = localAddressCache.current(at: now) { LocalAddress.localIPv4s() }
             legs = BondLegs.rows(from: b,
-                                 localIP: localIP,
+                                 localIPs: localIPs,
                                  listenPort: UInt16(Settings.listenPort))
             // The session total comes from THIS phone's relay, which the
             // router cannot report - so it is shown only while that relay is

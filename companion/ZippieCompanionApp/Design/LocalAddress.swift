@@ -27,8 +27,9 @@ import Darwin
 /// rather than marking the first one that looks about right.
 enum LocalAddress {
 
-    /// This phone's IPv4 on whichever LOCAL-NETWORK interface it is using -
-    /// wifi, or a USB-C ethernet adapter.
+    /// This phone's IPv4 on every LOCAL-NETWORK interface it is using - wifi
+    /// and a USB-C ethernet adapter. Both can be up on different networks, and
+    /// the order here does not say which one is the router's.
     ///
     /// NO LONGER PINNED TO en0. That was right while the only way onto the
     /// router's network was wifi, and wrong the moment a USB-C ethernet adapter
@@ -45,10 +46,11 @@ enum LocalAddress {
     ///     TEST-NET-1 address and match nothing, forever.
     ///   - Anything without a private address. The router's LAN is RFC1918;
     ///     a public address on an en* interface is not it.
-    static func localIPv4() -> String? {
+    static func localIPv4s() -> [String] {
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
         defer { freeifaddrs(head) }
+        var found: [String] = []
 
         for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
             let flags = Int32(ptr.pointee.ifa_flags)
@@ -67,9 +69,9 @@ enum LocalAddress {
             guard rc == 0 else { continue }
             let text = String(cString: host)
             guard !text.isEmpty, isPrivateV4(text) else { continue }
-            return text
+            found.append(text)
         }
-        return nil
+        return found
     }
 
     /// RFC1918 only. The router's LAN is private by definition, and a public

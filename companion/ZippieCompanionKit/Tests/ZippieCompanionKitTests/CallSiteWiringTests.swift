@@ -560,7 +560,11 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(model, "ForegroundPollingGate()",
                     "BondModel is not using the tested foreground polling gate")
         assertCalls(model, "LocalAddressCache(",
-                    "BondModel is not caching LocalAddress.localIPv4() off the 1 Hz tick")
+                    "BondModel is not caching the local addresses off the 1 Hz tick")
+        assertCalls(model, "{ LocalAddress.localIPv4s() }",
+                    "BondModel does not ask for every local address")
+        assertCalls(model, "localIPs: localIPs",
+                    "the rows are not judged with every local address")
     }
 
     func testBondModelReusesWinningStatusURLAndGuardsInFlightPolls() throws {
