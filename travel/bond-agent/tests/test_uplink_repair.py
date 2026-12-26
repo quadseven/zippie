@@ -394,8 +394,7 @@ def test_the_second_uplink_is_judged_after_the_first_repair(tmp_path, monkeypatc
     """A repair can take half a minute, and the second route can be back by then."""
     agent, seen = _agent(tmp_path, monkeypatch)
     agent.paths[1].config.relay_endpoint = None
-    for path, iface in zip(agent.paths, ("wlan0", "eth0")):  # noqa: B905
-        path.interface = iface
+    agent.paths[0].interface, agent.paths[1].interface = "wlan0", "eth0"
     gateways = {}
     monkeypatch.setattr(net, "wan_gateways", lambda: dict(gateways))
 
