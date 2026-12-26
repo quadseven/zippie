@@ -184,6 +184,9 @@ class PolicyConfig:
     # through relay_wake.wake_settings, never directly.
     relay_wake_interval_ms: int = 50
     relay_wake_idle_after_s: float = 30.0
+    # Independent LAN echo for announced reserves, even when idle. Zero
+    # disables standby grace. One to ten seconds between passes.
+    relay_standby_interval_s: float = 3.0
     failover_loss_pct: float = 15.0
     failover_rtt_ms: float = 400.0
     degraded_loss_pct: float = 5.0

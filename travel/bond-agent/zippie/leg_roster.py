@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional, Protocol
 
 from zippie import net, wifi_uci
-from zippie.dynamic import DynamicLeg, DynamicLegs
+from zippie.dynamic import RELAY_BRIDGE, DynamicLeg, DynamicLegs
 from zippie.models import CostClass, PathConfig, PathMatch, PathRuntime, PathState
 from zippie.store import LegStore
 
@@ -629,7 +629,7 @@ class LegRoster:
                 )
                 cfg = PathConfig(
                     name=name,
-                    match=PathMatch(type="interface", interface="br-lan"),
+                    match=PathMatch(type="interface", interface=RELAY_BRIDGE),
                     # BORN WITH THE OPERATOR'S NAME, not born wrong and
                     # corrected. apply_leg_overrides would fix this a few lines
                     # later either way, but between the two a telemetry sample
