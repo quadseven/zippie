@@ -21,29 +21,29 @@ func TestRecoveryWidensOnImpairmentAndRelaxesSlowly(t *testing.T) {
 		now = now.Add(time.Second)
 		return r.adapt(now, e)
 	}
-	if eval(recoveryEvidence{capped: 9}) {
+	if eval(recoveryEvidence{late: 9}) {
 		t.Fatal("the first evaluation only sets the baseline of the counters")
 	}
-	if !eval(recoveryEvidence{capped: 10}) || r.deadline != 300*time.Millisecond {
-		t.Fatalf("deadline = %v after one capped NACK, want 300ms", r.deadline)
+	if !eval(recoveryEvidence{late: 10}) || r.deadline != 300*time.Millisecond {
+		t.Fatalf("deadline = %v after one late packet, want 300ms", r.deadline)
 	}
-	if r.adapt(now.Add(100*time.Millisecond), recoveryEvidence{capped: 11}) {
+	if r.adapt(now.Add(100*time.Millisecond), recoveryEvidence{late: 11}) {
 		t.Fatal("moved twice inside one second")
 	}
 	// 0.8 of 300 ms is 240 ms, so 241 ms of round trip is pressure.
-	if !eval(recoveryEvidence{capped: 10, worstRTT: 241 * time.Millisecond}) || r.deadline != 350*time.Millisecond {
+	if !eval(recoveryEvidence{late: 10, worstRTT: 241 * time.Millisecond}) || r.deadline != 350*time.Millisecond {
 		t.Fatalf("deadline = %v under round trip pressure, want 350ms", r.deadline)
 	}
 	for i := 0; i < 4; i++ {
-		if eval(recoveryEvidence{capped: 10}) {
+		if eval(recoveryEvidence{late: 10}) {
 			t.Fatalf("relaxed after %d healthy evaluations, want 5", i+1)
 		}
 	}
-	if !eval(recoveryEvidence{capped: 10}) || r.deadline != 300*time.Millisecond {
+	if !eval(recoveryEvidence{late: 10}) || r.deadline != 300*time.Millisecond {
 		t.Fatalf("deadline = %v after five healthy evaluations, want 300ms", r.deadline)
 	}
 	for i := uint64(0); i < 40; i++ {
-		eval(recoveryEvidence{capped: 11 + i})
+		eval(recoveryEvidence{late: 11 + i})
 	}
 	if r.deadline != 1000*time.Millisecond {
 		t.Fatalf("deadline = %v at the ceiling, want 1s", r.deadline)
@@ -129,28 +129,72 @@ func TestASkewThatComesAndGoesIsHeld(t *testing.T) {
 	}
 }
 
-// What loss earned stays when the skew lapses, and still falls in slow steps.
+// What late packets earned stays when the skew lapses, and still falls in slow steps.
 func TestLossKeepsItsOwnWideningWhenTheSkewLapses(t *testing.T) {
 	t.Parallel()
 	r, second := recoverySecond(t)
 	second(recoveryEvidence{}) // sets the baseline of the counters
 	second(recoveryEvidence{skew: 200 * time.Millisecond, haveSkew: true})
-	second(recoveryEvidence{skew: 200 * time.Millisecond, haveSkew: true, abandoned: 1})
+	second(recoveryEvidence{skew: 200 * time.Millisecond, haveSkew: true, late: 1})
 	if r.deadline != 417*time.Millisecond {
 		t.Fatalf("deadline = %v, want 367ms of skew and one step of 50ms", r.deadline)
 	}
-	second(recoveryEvidence{abandoned: 2})
+	second(recoveryEvidence{late: 2})
 	for i := 0; i < 4; i++ {
-		second(recoveryEvidence{abandoned: 2})
+		second(recoveryEvidence{late: 2})
 	}
 	if r.deadline != 350*time.Millisecond {
-		t.Fatalf("deadline = %v, want 250ms and the two steps that loss earned", r.deadline)
+		t.Fatalf("deadline = %v, want 250ms and the two steps that late packets earned", r.deadline)
 	}
 	for i := 0; i < 10; i++ {
-		second(recoveryEvidence{abandoned: 2})
+		second(recoveryEvidence{late: 2})
 	}
 	if r.deadline != 250*time.Millisecond {
 		t.Fatalf("deadline = %v after ten more healthy seconds, want 250ms", r.deadline)
+	}
+}
+
+// Waiting longer brings back a packet that is late. It never brings back one
+// that is lost, it only stalls the rest for longer.
+func TestOnlyAPacketThatArrivesTooLateWidensTheDeadline(t *testing.T) {
+	t.Parallel()
+	tr, err := New(Config{
+		LocalBind:        &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+		ReorderDeadline:  250 * time.Millisecond,
+		AdaptiveRecovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	now := time.Unix(1000, 0)
+	tr.reassembler.now = func() time.Time { return now }
+	tr.nacks.now = tr.reassembler.now
+	arrive := func(seq uint64) { tr.reassembler.Push(Frame{Seq: seq, Payload: []byte("x")}, nil) }
+	arrive(0)
+	tr.adapt(now) // sets the baseline of the counters
+	// Each odd sequence is missing until its gap is given up.
+	for seq := uint64(1); seq < 41; seq += 2 {
+		arrive(seq + 1)
+		tr.nacks.NoteGap(tr.reassembler.MissingSince(nil))
+		for i := 0; i < 21; i++ {
+			now = now.Add(50 * time.Millisecond)
+			tr.nacks.Due(nil)
+			tr.reassembler.Tick(nil)
+			tr.adapt(now)
+		}
+	}
+	if got := tr.reassembler.Stats.GapsAbandoned; got != 20 {
+		t.Fatalf("GapsAbandoned = %d, want 20", got)
+	}
+	if tr.recovery.deadline != 250*time.Millisecond {
+		t.Fatalf("deadline = %v after 20 packets that never came, want 250ms", tr.recovery.deadline)
+	}
+	arrive(39)
+	now = now.Add(time.Second)
+	tr.adapt(now)
+	if tr.recovery.deadline != 300*time.Millisecond {
+		t.Fatalf("deadline = %v after a packet that came too late, want 300ms", tr.recovery.deadline)
 	}
 }
 

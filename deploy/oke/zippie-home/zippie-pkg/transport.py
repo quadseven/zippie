@@ -158,8 +158,8 @@ NACK_MAX_DELAY_FRACTION = 0.6
 # router). Starlink can produce latency spikes and loss bursts well past
 # those - the issue's own motivating case - and a deadline too short for the
 # spike means packets expire before a NACK/retransmit cycle can complete:
-# `too_late_dropped` and `gaps_abandoned` climb, and the application sees a
-# stall it should not have had to.
+# `too_late_dropped` climbs, and the application sees a stall it should not
+# have had to.
 #
 # WHY ONE ADAPTIVE QUANTITY, NOT THREE. reorder_deadline_ms, retransmit
 # hold_ms and the NACK ceiling are already a derivation, not three
@@ -171,12 +171,13 @@ NACK_MAX_DELAY_FRACTION = 0.6
 # the reorder deadline - and re-derives the other two from it on every
 # change, the same way construction does.
 #
-# THE SIGNALS ARE WHAT TRANSPORT ALREADY PUBLISHES. `nacks.stats.capped`
-# (a gap hit the ceiling despite no leg proving progress - direct evidence the
-# deadline was too short) and `reassembler.stats.too_late_dropped` +
-# `gaps_abandoned` (frames arriving after the deadline gave up, or gaps force-
-# abandoned) are exactly "the deadline was too short, empirically" - no new
-# instrumentation. `_link_rtt` (the last answered keepalive per leg) adds the
+# THE SIGNALS ARE WHAT TRANSPORT ALREADY PUBLISHES. `too_late_dropped` counts
+# frames, resent ones too, that arrived after the deadline gave up: exactly "the
+# deadline was too short". `gaps_abandoned` and `nacks.stats.capped` are NOT
+# used, because they also climb when a frame is lost for good, and no deadline
+# brings that one back. They once were: a leg that dropped half its packets
+# drove the deadline to its ceiling, so each loss stalled the stream for a
+# second, and requests went out after the far end's hold had ended. `_link_rtt` (the last answered keepalive per leg) adds the
 # RTT/tail evidence the issue's "What" section also asks for, restricted to
 # legs `_heard_recently` still trusts - a leg's last reading before it goes
 # silent must not pin a stale, possibly-bad RTT in the decision forever.
@@ -198,7 +199,7 @@ ADAPT_EVAL_INTERVAL_S = 1.0
 # How long the widest spread between the legs still counts after it was last
 # seen. Home probes every HOME_PROBE_INTERVAL_S (2 s), so it spans two fresh
 # readings. A spread is a measurement, so it ends when the readings stop showing
-# it; only what loss earned falls in the slow steps below. If both fell that
+# it; only what late packets earned falls in the slow steps below. If both fell that
 # way, one reading with 550 ms of spread would take 70 seconds to wear off.
 ADAPT_SKEW_HOLD_S = 5.0
 
@@ -311,13 +312,12 @@ class AdaptiveRecovery:
         self._sustained_healthy_evals = sustained_healthy_evals
         self._rtt_headroom = rtt_headroom
         self._clock = _clock
-        # deadline_ms is this floor plus what loss and round trips have earned.
+        # deadline_ms is this floor plus what late packets and round trips earned.
         self._skew_floor_ms = baseline_deadline_ms
         self._skew_seen = 0.0
         self._next_floor_ms = 0  # the widest floor since _skew_seen
         self._last_eval: float | None = None
-        self._last_capped = 0
-        self._last_abandoned = 0
+        self._last_late = 0
         self._healthy_streak = 0
         self.stats = AdaptiveRecoveryStats(reorder_deadline_ms=baseline_deadline_ms)
 
@@ -327,8 +327,7 @@ class AdaptiveRecovery:
     def maybe_adapt(
         self,
         *,
-        capped_total: int,
-        abandoned_total: int,
+        late_total: int,
         worst_rtt_ms: float | None,
         peer_skew_ms: float | None = None,
         now: float | None = None,
@@ -338,9 +337,8 @@ class AdaptiveRecovery:
         caller's signal to push the new derived values into the reassembler,
         retransmit buffer and nack tracker.
 
-        `capped_total`/`abandoned_total` are CUMULATIVE counters (the stats
-        objects Transport already owns); deltas are tracked here so the
-        caller does not have to.
+        `late_total` is a CUMULATIVE counter (from the stats Transport already
+        owns); the delta is tracked here so the caller does not have to.
         """
         now = self._clock() if now is None else now
         skew_floor_ms = self.baseline_ms
@@ -362,10 +360,8 @@ class AdaptiveRecovery:
             return lapsed
         first_eval = self._last_eval is None
         self._last_eval = now
-        capped_delta = capped_total - self._last_capped
-        abandoned_delta = abandoned_total - self._last_abandoned
-        self._last_capped = capped_total
-        self._last_abandoned = abandoned_total
+        late_delta = late_total - self._last_late
+        self._last_late = late_total
         if first_eval:
             # Nothing to compare the first delta against; wait for the next
             # window rather than reading process-start counters as a burst.
@@ -374,7 +370,7 @@ class AdaptiveRecovery:
         rtt_pressure = (
             worst_rtt_ms is not None and worst_rtt_ms > self.deadline_ms * self._rtt_headroom
         )
-        impaired = capped_delta > 0 or abandoned_delta > 0 or rtt_pressure
+        impaired = late_delta > 0 or rtt_pressure
 
         changed = lapsed
         if impaired:
@@ -2056,10 +2052,7 @@ class Transport:
         peer_skew_ms = max(peer_rtts) - min(peer_rtts) if len(peer_rtts) >= 2 else None
         worst_rtt_ms = self._worst_known_rtt_ms(now) if eval_due else None
         changed = self._adaptive.maybe_adapt(
-            capped_total=self.nacks.stats.capped,
-            abandoned_total=(
-                self.reassembler.stats.too_late_dropped + self.reassembler.stats.gaps_abandoned
-            ),
+            late_total=self.reassembler.stats.too_late_dropped,
             worst_rtt_ms=worst_rtt_ms,
             peer_skew_ms=peer_skew_ms,
             now=now,

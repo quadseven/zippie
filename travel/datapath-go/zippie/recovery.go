@@ -29,26 +29,30 @@ const (
 	duplicateLossInterval = 2 * time.Second
 )
 
-// recoveryEvidence is what one evaluation judges. The counters are cumulative.
+// recoveryEvidence is what one evaluation judges.
 type recoveryEvidence struct {
-	capped, abandoned uint64
-	worstRTT          time.Duration
-	skew              time.Duration
-	haveSkew          bool
+	// late counts the packets, resent ones too, that arrived after their gap was
+	// given up. It is cumulative. Gaps given up and capped NACKs are left out:
+	// they also climb when a packet is lost for good, and no wait brings that
+	// one back.
+	late     uint64
+	worstRTT time.Duration
+	skew     time.Duration
+	haveSkew bool
 }
 
 type adaptiveRecovery struct {
 	baseline, deadline, ceiling time.Duration
 
-	// The deadline is skewFloor plus what loss and round trips have earned on
+	// The deadline is skewFloor plus what late packets and round trips have earned on
 	// top of it. skewFloor is a measurement and ends skewHold after it was last
 	// seen; the rest falls in slow steps. nextFloor is the widest floor since.
 	skewFloor, nextFloor time.Duration
 	skewSeen             time.Time
 
-	evaluated                 time.Time
-	lastCapped, lastAbandoned uint64
-	healthyEvals              int
+	evaluated    time.Time
+	lastLate     uint64
+	healthyEvals int
 
 	increases, decreases uint64
 }
@@ -84,9 +88,9 @@ func (r *adaptiveRecovery) adapt(now time.Time, e recoveryEvidence) bool {
 		return lapsed
 	}
 	first := r.evaluated.IsZero()
-	impaired := e.capped > r.lastCapped || e.abandoned > r.lastAbandoned ||
+	impaired := e.late > r.lastLate ||
 		float64(e.worstRTT) > adaptRTTHeadroom*float64(r.deadline)
-	r.evaluated, r.lastCapped, r.lastAbandoned = now, e.capped, e.abandoned
+	r.evaluated, r.lastLate = now, e.late
 	if first {
 		return lapsed
 	}
@@ -150,10 +154,7 @@ func (t *Transport) adapt(now time.Time) {
 	}
 	t.rxMu.Lock()
 	defer t.rxMu.Unlock()
-	e := recoveryEvidence{
-		capped:    t.nacks.Capped,
-		abandoned: t.reassembler.Stats.TooLateDropped + t.reassembler.Stats.GapsAbandoned,
-	}
+	e := recoveryEvidence{late: t.reassembler.Stats.TooLateDropped}
 	t.linkMu.RLock()
 	for id, rtt := range t.linkRTT {
 		if t.reachedLocked(id, now) {

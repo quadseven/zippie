@@ -48,7 +48,7 @@ def _make(
 
 
 class _Driver:
-    """Tracks cumulative capped/abandoned totals across calls and consumes
+    """Tracks the cumulative count of late packets across calls and consumes
     the special first-eval priming call at construction, so every `healthy`/
     `impaired` call afterwards is a genuine evaluation against a known
     baseline rather than accidentally re-triggering the "nothing to diff
@@ -58,10 +58,9 @@ class _Driver:
     def __init__(self, ar: AdaptiveRecovery, clock: _Clock) -> None:
         self.ar = ar
         self.clock = clock
-        self.capped_total = 0
-        self.abandoned_total = 0
+        self.late_total = 0
         self.clock.advance(1.5)
-        primed = self.ar.maybe_adapt(capped_total=0, abandoned_total=0, worst_rtt_ms=1.0)
+        primed = self.ar.maybe_adapt(late_total=0, worst_rtt_ms=1.0)
         assert not primed, "the priming call itself must never report a change"
 
     def healthy(self, *, n: int = 1) -> bool:
@@ -69,21 +68,18 @@ class _Driver:
         for _ in range(n):
             self.clock.advance(1.5)
             changed = self.ar.maybe_adapt(
-                capped_total=self.capped_total,
-                abandoned_total=self.abandoned_total,
+                late_total=self.late_total,
                 worst_rtt_ms=1.0,
             )
         return changed
 
-    def impaired(self, *, capped: int = 0, abandoned: int = 0, n: int = 1) -> bool:
+    def impaired(self, *, late: int = 1, n: int = 1) -> bool:
         changed = False
         for _ in range(n):
             self.clock.advance(1.5)
-            self.capped_total += capped
-            self.abandoned_total += abandoned
+            self.late_total += late
             changed = self.ar.maybe_adapt(
-                capped_total=self.capped_total,
-                abandoned_total=self.abandoned_total,
+                late_total=self.late_total,
                 worst_rtt_ms=1.0,
             )
         return changed
@@ -118,41 +114,33 @@ class TestHealthyPathIsUntouched:
         constructor exercises for every other test in this file."""
         ar, clock = _make()
         clock.advance(1.5)
-        changed = ar.maybe_adapt(capped_total=9999, abandoned_total=500, worst_rtt_ms=1.0)
+        changed = ar.maybe_adapt(late_total=9999, worst_rtt_ms=1.0)
         assert not changed
         assert ar.deadline_ms == 250
 
 
 class TestWidening:
-    def test_capped_evidence_widens_the_deadline(self):
+    def test_a_packet_that_came_too_late_widens_the_deadline(self):
         d = _driven()
-        changed = d.impaired(capped=1)
+        changed = d.impaired()
         assert changed
         assert d.ar.deadline_ms == 250 + ADAPT_STEP_MS
         assert d.ar.stats.increases == 1
 
-    def test_abandoned_evidence_widens_the_deadline_too(self):
-        d = _driven()
-        changed = d.impaired(abandoned=3)
-        assert changed
-        assert d.ar.deadline_ms == 250 + ADAPT_STEP_MS
-
     def test_rtt_pressure_alone_widens_ahead_of_any_loss(self):
         """The preemptive half of the design: a leg's RTT climbing toward the
-        deadline is itself impairment evidence, even with zero capped/
-        abandoned events - the point is to widen before packets are
+        deadline is itself impairment evidence, even with no late
+        packet - the point is to widen before packets are
         actually abandoned, not only after."""
         d = _driven(baseline_ms=100)
         changed = d.ar.maybe_adapt(
-            capped_total=0,
-            abandoned_total=0,
+            late_total=0,
             worst_rtt_ms=100 * ADAPT_RTT_HEADROOM + 1,
         )
         assert not changed, "rate-limited: this call is inside the first window"
         d.clock.advance(1.5)
         changed = d.ar.maybe_adapt(
-            capped_total=0,
-            abandoned_total=0,
+            late_total=0,
             worst_rtt_ms=100 * ADAPT_RTT_HEADROOM + 1,
         )
         assert changed
@@ -161,7 +149,7 @@ class TestWidening:
     def test_widening_never_exceeds_the_explicit_ceiling(self):
         d = _driven(baseline_ms=250, max_deadline_ms=300)
         for _ in range(20):
-            d.impaired(capped=1)
+            d.impaired()
         assert d.ar.deadline_ms == 300
         assert d.ar.stats.increases == 1, "one step from 250 to the 300 ceiling"
 
@@ -195,7 +183,7 @@ class TestHysteresis:
 
     def test_one_good_window_after_widening_does_not_shrink_it(self):
         d = _driven()
-        d.impaired(capped=1)
+        d.impaired()
         widened = d.ar.deadline_ms
         assert widened > 250
         changed = d.healthy(n=1)
@@ -204,7 +192,7 @@ class TestHysteresis:
 
     def test_shrinks_only_after_the_full_sustained_streak(self):
         d = _driven()
-        d.impaired(capped=1)
+        d.impaired()
         widened = d.ar.deadline_ms
         for i in range(ADAPT_SUSTAINED_HEALTHY_EVALS - 1):
             changed = d.healthy(n=1)
@@ -216,11 +204,11 @@ class TestHysteresis:
 
     def test_an_impaired_window_resets_the_healthy_streak(self):
         d = _driven()
-        d.impaired(capped=1)
+        d.impaired()
         widened = d.ar.deadline_ms
         d.healthy(n=ADAPT_SUSTAINED_HEALTHY_EVALS - 1)
         assert d.ar.deadline_ms == widened, "must not have shrunk yet"
-        d.impaired(capped=1)
+        d.impaired()
         assert d.ar.deadline_ms == widened + ADAPT_STEP_MS
         # The streak reset: one more healthy window is NOT enough on its own.
         changed = d.healthy(n=1)
@@ -228,8 +216,8 @@ class TestHysteresis:
 
     def test_returns_exactly_to_baseline_and_goes_no_lower(self):
         d = _driven()
-        d.impaired(capped=1)
-        d.impaired(capped=1)
+        d.impaired()
+        d.impaired()
         assert d.ar.deadline_ms == 250 + 2 * ADAPT_STEP_MS
         # Enough sustained-healthy cycles to fully unwind both steps.
         steps_needed = 2
@@ -245,14 +233,13 @@ class TestHysteresis:
 class TestRateLimiting:
     def test_calls_within_one_interval_do_not_double_step(self):
         d = _driven()
-        changed = d.impaired(capped=1, n=1)
+        changed = d.impaired()
         assert changed
-        # Same window, more capped events reported without advancing the
+        # Same window, more late packets reported without advancing the
         # clock: must not evaluate again until the next interval, so a burst
         # within one window is one step, not one step per call.
         again = d.ar.maybe_adapt(
-            capped_total=d.capped_total + 5,
-            abandoned_total=d.abandoned_total,
+            late_total=d.late_total + 5,
             worst_rtt_ms=1.0,
         )
         assert not again
@@ -266,13 +253,13 @@ class TestDerivedValues:
     def test_hold_ms_tracks_the_deadline_with_the_configured_margin(self):
         d = _driven(baseline_ms=250, hold_margin_ms=150)
         assert d.ar.hold_ms() == 400
-        d.impaired(capped=1)
+        d.impaired()
         assert d.ar.hold_ms() == 250 + ADAPT_STEP_MS + 150
 
     def test_nack_ceiling_tracks_the_deadline_via_the_same_fraction_construction_uses(self):
         d = _driven(baseline_ms=250, nack_delay_ms=60)
         assert d.ar.nack_max_delay_ms() == int(250 * NACK_MAX_DELAY_FRACTION)
-        d.impaired(capped=1)
+        d.impaired()
         assert d.ar.nack_max_delay_ms() == int(d.ar.deadline_ms * NACK_MAX_DELAY_FRACTION)
 
     def test_nack_ceiling_never_drops_below_nack_delay_ms_floor(self):
@@ -327,7 +314,7 @@ class TestTickGating:
             _clock=counting_clock,
         )
         assert ar.eval_due(1000.0)
-        assert not ar.maybe_adapt(capped_total=0, abandoned_total=0, worst_rtt_ms=1.0, now=1000.0)
+        assert not ar.maybe_adapt(late_total=0, worst_rtt_ms=1.0, now=1000.0)
         assert calls == 0
         assert not ar.eval_due(1000.5)
         assert ar.eval_due(1001.0)
@@ -414,11 +401,9 @@ class TestTheSpreadBetweenLegsLapses:
     """(550 + 20) / 0.6 = 950, (200 + 20) / 0.6 = 367. In steps of 50 ms per 5
     seconds, the way back from 950 to 250 would take 70 seconds."""
 
-    def second(self, ar, clock, skew_ms=None, abandoned=0) -> int:
+    def second(self, ar, clock, skew_ms=None, late=0) -> int:
         clock.advance(1.0)
-        ar.maybe_adapt(
-            capped_total=0, abandoned_total=abandoned, worst_rtt_ms=1.0, peer_skew_ms=skew_ms
-        )
+        ar.maybe_adapt(late_total=late, worst_rtt_ms=1.0, peer_skew_ms=skew_ms)
         return ar.deadline_ms
 
     def test_one_slow_reading_is_forgotten_after_five_seconds(self):
@@ -436,8 +421,60 @@ class TestTheSpreadBetweenLegsLapses:
         ar, clock = _make()
         self.second(ar, clock)
         self.second(ar, clock, 200)
-        assert self.second(ar, clock, 200, abandoned=1) == 367 + ADAPT_STEP_MS
-        self.second(ar, clock, abandoned=2)
-        after = [self.second(ar, clock, abandoned=2) for _ in range(14)]
+        assert self.second(ar, clock, 200, late=1) == 367 + ADAPT_STEP_MS
+        self.second(ar, clock, late=2)
+        after = [self.second(ar, clock, late=2) for _ in range(14)]
         assert after[3] == 250 + 2 * ADAPT_STEP_MS
         assert after[-1] == 250
+
+
+class TestALostPacketIsNotALateOne:
+    """Through the shipped Transport. Waiting longer brings back a packet that is
+    late. It never brings back one that is lost, it only stalls the rest for longer."""
+
+    def bond(self):
+        from zippie.transport import Transport
+
+        clock = _Clock()
+        tr = Transport(
+            local_bind=("127.0.0.1", 0),
+            reorder_deadline_ms=250,
+            socket_factory=lambda _dev, _bind: _NullSocket(),
+            selector_factory=_NullSelector,
+            _clock=clock,
+        )
+        self.arrive(tr, 0)
+        clock.advance(1.0)
+        tr.tick()  # sets the baseline of the counters
+        return tr, clock
+
+    def arrive(self, tr, seq) -> None:
+        from zippie.datapath import Frame
+
+        tr.reassembler.push(Frame(seq=seq, path_id=0, payload=b"x"))
+
+    def lose(self, tr, clock, seq) -> None:
+        """seq is missing and seq + 1 arrives, until the gap is given up."""
+        self.arrive(tr, seq + 1)
+        tr._note_gaps(seq + 1)
+        for _ in range(21):
+            clock.advance(0.05)
+            tr.tick()
+
+    def test_packets_that_never_arrive_leave_the_deadline_alone(self):
+        tr, clock = self.bond()
+        for seq in range(1, 41, 2):
+            self.lose(tr, clock, seq)
+        assert tr.reassembler.stats.gaps_abandoned == 20
+        assert tr._adaptive.deadline_ms == 250
+        tr.close()
+
+    def test_one_that_arrives_after_all_widens_it(self):
+        tr, clock = self.bond()
+        self.lose(tr, clock, 1)
+        self.arrive(tr, 1)
+        assert tr.reassembler.stats.too_late_dropped == 1
+        clock.advance(1.0)
+        tr.tick()
+        assert tr._adaptive.deadline_ms == 250 + ADAPT_STEP_MS
+        tr.close()
