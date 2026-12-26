@@ -103,8 +103,8 @@ class UplinkRepair:
             return uplink is not None and uplink.iface == iface and uplink.lost_at is None
         if uplink is None or uplink.logical is None:
             return True
-        if answering:
-            return uplink.lost_at is None and not uplink.owed_up
+        if answering and not uplink.owed_up:
+            return uplink.lost_at is None
         return uplink.lost_at is not None and now < uplink.next_at
 
     def check(
@@ -132,11 +132,12 @@ class UplinkRepair:
             return
         if uplink is None or uplink.logical is None:
             return
-        if answering:
-            uplink.lost_at, uplink.owed_up = None, False
-        elif uplink.owed_up:
+        if uplink.owed_up:
+            # Whether it answers or not: the last packet can be older than the restart.
             if now >= uplink.next_at:
                 self._pay_up(uplink, uplink.logical, now)
+        elif answering:
+            uplink.lost_at = None
         elif uplink.lost_at is None:
             uplink.lost_at, uplink.next_at, uplink.steps = now, now + RENEW_AFTER_S, 0
         elif now >= uplink.next_at:
@@ -177,7 +178,9 @@ class UplinkRepair:
         uplink.ups += 1
         uplink.next_at = now + min(RESTART_CEILING_S, UP_AGAIN_S * 2 ** min(uplink.ups, 8))
         status = self.host.status(logical)
-        if status is not None and status.get("available", True) and self.host.up(logical):
+        if status is None or not status.get("available", True):
+            return
+        if status.get("up") or self.host.up(logical):
             uplink.owed_up, uplink.next_at = False, now + RESTART_AFTER_S
 
 

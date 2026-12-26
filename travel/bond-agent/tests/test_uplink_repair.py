@@ -150,11 +150,12 @@ def test_an_owed_up_waits_for_the_link_and_the_configuration(state):
     assert [call for _, call in _lose(repair, host, 657.0, 300)][:1] == ["up"]
 
 
-def test_a_leg_that_answers_again_owes_nothing():
+def test_an_interface_that_reads_as_up_owes_nothing():
     repair, host = _known_leg()
     host.up_works = False
     _lose(repair, host, 10.0, 45)
     host.calls.clear()
+    host.state = {**WELL, "up": True}
     assert _lose(repair, host, 56.0, 100, answering=True) == []
 
 
@@ -357,6 +358,21 @@ def test_the_next_agent_brings_up_what_the_last_one_took_down(tmp_path):
     assert _lose(after, host, 100.0, 3) == [(0, "up")]
     assert not owed.exists()
     assert _lose(UplinkRepair(host, owed), host, 200.0, 100) == [], "paid once"
+
+
+def test_an_answer_from_before_the_cut_does_not_pay_the_debt(tmp_path):
+    """A leg counts as answering for six seconds after its last packet."""
+    owed = tmp_path / "owed.json"
+    owed.write_text(json.dumps({"a": ["wlan0", "wwan"]}))
+    host = FakeNetifd()
+    host.state = {"available": True, "autostart": False, "up": False}
+    host.up_works = False
+    repair = UplinkRepair(host, owed)
+    assert _lose(repair, host, 10.0, 6, answering=True) == [(0, "up")]
+    assert owed.exists(), "the up was refused, so the next agent still owes it"
+    host.up_works = True
+    assert [call for _, call in _lose(repair, host, 17.0, 20)] == ["up"]
+    assert not owed.exists()
 
 
 def test_a_restart_that_worked_leaves_no_debt(tmp_path):
