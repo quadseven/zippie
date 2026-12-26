@@ -5,9 +5,11 @@ public struct ClientRouteRecovery {
     private struct Snapshot: Decodable {
         struct Path: Decodable {
             let rxAge: Double?
+            let rtt: Double?
 
             enum CodingKeys: String, CodingKey {
                 case rxAge = "rx_age_s"
+                case rtt = "rtt_ms"
             }
         }
 
@@ -26,6 +28,9 @@ public struct ClientRouteRecovery {
 
     public private(set) var state: State = .capturing
     private var unreachableSince: Date?
+    /// Whether home has answered at all. `rx_age_s` cannot say so: a new leg
+    /// starts with a fresh one. A round trip exists only after an answer.
+    public private(set) var homeHasAnswered = false
 
     public init() {}
 
@@ -34,6 +39,7 @@ public struct ClientRouteRecovery {
     @discardableResult
     public mutating func observe(statsJSON: String, at now: Date = Date()) throws -> State {
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(statsJSON.utf8))
+        if snapshot.paths.values.contains(where: { $0.rtt != nil }) { homeHasAnswered = true }
         if snapshot.paths.values.contains(where: {
             guard let age = $0.rxAge else { return false }
             return age >= 0 && age <= Self.freshReplyAge

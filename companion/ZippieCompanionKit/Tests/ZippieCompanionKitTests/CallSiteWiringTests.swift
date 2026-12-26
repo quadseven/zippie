@@ -314,6 +314,29 @@ final class CallSiteWiringTests: XCTestCase {
                     "a client with no live leg can still start and report itself as a bond")
     }
 
+    /// Private pages: the switch reaches the profile, the tunnel starts them
+    /// after the relay and by themselves, and the key never enters the profile.
+    func testPrivatePagesAreReachableFromTheScreenToTheTunnel() throws {
+        let screen = try source("ZippieCompanionApp/Design/RelayScreen.swift")
+        assertCalls(screen, "PrivatePagesSection(locked: editingLocked)", "nobody can turn private pages on")
+        let section = try source("ZippieCompanionApp/Design/PrivatePagesSection.swift")
+        assertCalls(section, "PhoneKey.loadOrCreate().publicCode", "the phone never makes or shows its key")
+        let app = codeOnly(try source("ZippieCompanionApp/TunnelController.swift"), commentPrefix: "//")
+        assertCalls(app, "config.privateAccess = Settings.privateAccessOn ? Settings.privateAccess : nil",
+                    "the switch does not reach the profile")
+        assertDoesNotContain(app, "PhoneKey", "the app hands the key to the VPN profile")
+
+        let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
+        assertCalls(ext, "PhoneKey.load().frameKey(for: access)", "the tunnel does not agree the key itself")
+        assertCalls(ext, "startPrivateAccess(access, done: completionHandler)", "private pages never run alone")
+        // The relay is up and has said so before anything can go wrong here.
+        let relayUp = try XCTUnwrap(ext.range(of: "Self.log.log(\"relay started\")"))
+        let added = try XCTUnwrap(ext.range(of: "self.addPrivateAccess(access)"))
+        XCTAssertLessThan(relayUp.lowerBound, added.lowerBound)
+        assertCalls(ext, "if relay != nil, !endingItself { RelayOwnerStop.record(to: shared) }",
+                    "a relay with private pages beside it no longer stores its owner's Stop")
+    }
+
     /// The DNS controller and profile model predated their UI. With no screen
     /// constructing the controller, every unit test stayed green while nobody
     /// could enter a profile or enable it (#25).

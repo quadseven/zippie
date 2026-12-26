@@ -308,6 +308,8 @@ public enum InstalledTunnel: Sendable, Equatable {
     case client(ClientConfig)
     /// Lend this phone's cellular to the router's bond.
     case contribute(RelayConfiguration, from: Source)
+    /// Open private pages, and nothing else.
+    case privateOnly(PrivateAccess)
     /// Start nothing, and say why in a sentence that survives into the log.
     case refuse(why: RefusalReason)
 
@@ -348,6 +350,9 @@ public enum InstalledTunnel: Sendable, Equatable {
         case let .contribute(config, source):
             return "contributor relay, home \(config.homeHost):\(config.homePort), "
                  + "listening on \(config.listenPort), configuration from \(source.rawValue)"
+        case let .privateOnly(access):
+            return "private pages only, home \(access.homeHost):\(access.homePort), "
+                 + "\(access.entries.count) entries"
         case .refuse(.clientConfigurationUnusable):
             return "a client pairing was installed and will not parse. Refusing rather than "
                  + "contributing: away from the router that spends metered data on a bond "
@@ -394,6 +399,11 @@ extension TunnelPlan {
         }
         if let fromProfile = RelayConfiguration(providerConfiguration: raw) {
             return .contribute(fromProfile, from: .profile)
+        }
+        // No relay in this profile, so the app group's relay was not asked for.
+        if let code = raw?[PrivateAccess.profileKey] as? String {
+            return PrivateAccess(code: code).map(InstalledTunnel.privateOnly)
+                ?? .refuse(why: .clientConfigurationUnusable)
         }
         if let appGroupRelay, appGroupRelay.isUsable {
             return .contribute(appGroupRelay, from: .appGroup)

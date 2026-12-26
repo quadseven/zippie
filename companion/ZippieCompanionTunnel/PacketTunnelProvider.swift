@@ -93,8 +93,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // and drops the ones that no longer resolve. It logs what it admitted.
         Self.log.log("starting CLIENT mode home=\(config.homeEndpoint, privacy: .public) configured legs=\(config.links.count, privacy: .public)")
 
+        startCapturing(config, routeStateChanged: { state in
+            if let defaults = RelayConfiguration.sharedDefaults {
+                ClientProtectionStore.write(state, to: defaults)
+            }
+        }, started: { error in
+            if error == nil, let defaults = RelayConfiguration.sharedDefaults {
+                ClientProtectionStore.clear(from: defaults)
+            }
+            completionHandler(error)
+        })
+    }
+
+    /// Install the routes of `config` and carry what they capture.
+    private func startCapturing(_ config: ClientConfig,
+                                routeStateChanged: @escaping (ClientRouteRecovery.State) -> Void,
+                                started: @escaping (Error?) -> Void) {
         let tunnel = ClientTunnel(config: config, packetFlow: packetFlow)
         clientTunnel = tunnel
+        tunnel.routeStateChanged = routeStateChanged
         // A refused settings change is logged here and handed to `done`.
         // `ClientTunnel.probeHome` then keeps the previous route state, so it
         // does not claim the routes moved, and the next probe tries again.
@@ -115,20 +132,65 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         setTunnelNetworkSettings(ClientTunnel.networkSettings(config, state: .capturing)) { [weak self] error in
             if let error {
                 Self.log.error("client settings refused: \(error.localizedDescription, privacy: .public)")
-                completionHandler(error)
+                self?.clientTunnel = nil
+                started(error)
+                return
+            }
+            // Stopped while the system applied the settings.
+            guard self?.clientTunnel === tunnel else {
+                started(ClientTunnelError.datapathFailed("stopped before the start"))
                 return
             }
             do {
-                if let defaults = RelayConfiguration.sharedDefaults {
-                    ClientProtectionStore.clear(from: defaults)
-                }
                 try tunnel.start()
                 Self.log.log("client mode carrying")
-                completionHandler(nil)
+                started(nil)
             } catch {
                 Self.log.error("client start failed: \(error.localizedDescription, privacy: .public)")
+                tunnel.stop()
                 self?.clientTunnel = nil
-                completionHandler(error)
+                started(error)
+            }
+        }
+    }
+
+    // MARK: - private pages
+
+    /// Carry the private addresses and nothing else. `done` gets the reason
+    /// when it could not start, and the screen gets it from the shared store.
+    private func startPrivateAccess(_ access: PrivateAccess,
+                                    done: @escaping (Error?) -> Void) {
+        func report(_ status: PrivateAccessStatus) {
+            if let defaults = RelayConfiguration.sharedDefaults {
+                PrivateAccessStatus.write(status, to: defaults)
+            }
+        }
+        let config: ClientConfig
+        do {
+            config = access.clientConfig(frameKey: try PhoneKey.load().frameKey(for: access))
+        } catch {
+            Self.log.error("private pages: no key: \(error.localizedDescription, privacy: .public)")
+            report(.failed(error.localizedDescription))
+            done(error)
+            return
+        }
+        startCapturing(config, routeStateChanged: { state in
+            report(state == .capturing ? .connected : .homeSilent)
+        }, started: { error in
+            if let error { report(.failed(error.localizedDescription)) }
+            done(error)
+        })
+    }
+
+    /// Private pages beside a relay that already runs. The relay comes first:
+    /// when this fails, the tunnel goes back to carrying nothing.
+    private func addPrivateAccess(_ access: PrivateAccess) {
+        startPrivateAccess(access) { [weak self] error in
+            guard error != nil else { return }
+            self?.setTunnelNetworkSettings(Self.inertNetworkSettings()) { error in
+                if let error {
+                    Self.log.error("restoring the relay's settings failed: \(error.localizedDescription, privacy: .public)")
+                }
             }
         }
     }
@@ -146,9 +208,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // `resolveConfiguration`; neither could be reached by any test, and the
         // key the app writes had drifted to not existing at all.
         let installed = resolveInstalledTunnel()
+        if let defaults = RelayConfiguration.sharedDefaults { PrivateAccessStatus.clear(from: defaults) }
         switch installed {
         case let .client(clientConfig):
             startClientMode(clientConfig, completionHandler: completionHandler)
+            return
+        case let .privateOnly(access):
+            startPrivateAccess(access, done: completionHandler)
             return
         case let .refuse(why):
             // Refusing beats guessing. A provider that defaulted its way past a
@@ -272,6 +338,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     Self.log.log("relay started")
                     completionHandler(nil)
+                    if let access = config.privateAccess { self.addPrivateAccess(access) }
                 } catch {
                     // Almost always the UDP listener failing to bind. That means
                     // the router can never reach this phone, so the leg is dead
@@ -407,9 +474,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if reason == .userInitiated, let shared = RelayConfiguration.sharedDefaults {
             RelaySupervisionStore.clear(from: shared)
             // The switch in the system settings is an owner's Stop too, and
-            // this is the only process that hears about it (#691). Client mode
-            // has no relay to repair.
-            if clientTunnel == nil, !endingItself { RelayOwnerStop.record(to: shared) }
+            // this is the only process that hears about it (#691). Without a
+            // relay there is none to repair.
+            if relay != nil, !endingItself { RelayOwnerStop.record(to: shared) }
         }
         presenceWatch?.cancel()
         presenceWatch = nil
@@ -421,6 +488,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         clientTunnel = nil
         if let defaults = RelayConfiguration.sharedDefaults {
             ClientProtectionStore.clear(from: defaults)
+            PrivateAccessStatus.clear(from: defaults)
         }
         // An explicit goodbye, so a phone that stops relaying on purpose does
         // not sit in the router's leg list for the rest of its lease. Only a

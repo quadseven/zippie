@@ -192,6 +192,14 @@ public struct ClientConfig: Sendable, Equatable {
                            subnetMask: "255.255.255.255")
     }
 
+    /// What the system is told about the far end. It takes an address only and
+    /// refuses every setting with a name in its place, so a named home gets the
+    /// documentation address the relay's tunnel uses (RFC 5737). Display only:
+    /// the datapath dials `homeEndpoint`.
+    public var tunnelRemoteAddress: String {
+        isIPv4Literal(homeHost) ? homeHost : "192.0.2.1"
+    }
+
     private func isIPv4Literal(_ s: String) -> Bool {
         let parts = s.split(separator: ".")
         guard parts.count == 4 else { return false }

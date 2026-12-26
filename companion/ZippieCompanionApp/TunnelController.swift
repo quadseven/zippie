@@ -158,6 +158,7 @@ final class TunnelController: ObservableObject {
 
         var config = config
         announceSettings(into: &config)
+        config.privateAccess = Settings.privateAccessOn ? Settings.privateAccess : nil
 
         let plan = TunnelPlan.decide(decision, relay: config, client: client)
         // A held plan installs NOTHING, and says why in the operator's words
