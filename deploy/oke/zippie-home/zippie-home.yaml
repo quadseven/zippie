@@ -135,7 +135,8 @@ spec:
                 --require-real-endpoint \
                 ${ZIPPIE_HOME_WAN:+--wan-iface "$ZIPPIE_HOME_WAN"}
 
-              zippie-home up
+              # The interface may still be up from the last pod (see the trap below).
+              zippie-home up --bounce-if-changed
               zippie-home show
 
               # The home transport (packet datapath, #2112). Runs ONLY when a
@@ -188,9 +189,14 @@ spec:
               fi
 
               # wg-quick has done its work; hold the pod so the interface and
-              # its NAT rules persist. Tear down cleanly on SIGTERM so the
-              # MASQUERADE and FORWARD rules do not leak across restarts.
-              trap 'zippie-home down || true; exit 0' TERM INT
+              # its NAT rules persist.
+              #
+              # LEAVE BOTH UP ON SIGTERM (#802). They live in the node's kernel
+              # and not in this pod, and the next pod finds them, so a restart
+              # does not take the tunnel away. Nothing piles up: `up` adds the
+              # rules only when it creates the interface. To remove the home end
+              # for good, run `zippie-home down` before deleting the Deployment.
+              trap 'exit 0' TERM INT
               while :; do sleep 3600 & wait $!; done
           env:
             - name: PYTHONUNBUFFERED
