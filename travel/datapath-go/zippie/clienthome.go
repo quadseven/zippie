@@ -232,17 +232,17 @@ func (c *ClientHome) answerNack(id *Identity, seq uint64) []Datagram {
 }
 
 func (c *ClientHome) noteReturnPath(f Frame, from *net.UDPAddr) {
-	if from == nil || !c.home.takesReplies(f) {
+	if from == nil {
 		return
 	}
-	c.home.noteSourceAddr(f.ClientID, from)
+	c.home.noteReturn(f, from)
 }
 
 func (c *ClientHome) noteReturnPathAddrPort(f Frame, from netip.AddrPort) {
-	if !from.IsValid() || !c.home.takesReplies(f) {
+	if !from.IsValid() {
 		return
 	}
-	c.home.noteSourceAddrPort(f.ClientID, from)
+	c.home.noteReturnAddrPort(f, from)
 }
 
 // Reply frames a packet destined for a client, returning the bytes to send and

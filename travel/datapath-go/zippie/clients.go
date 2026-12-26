@@ -142,7 +142,7 @@ type clientState struct {
 	// replyAddr is where this client was last heard from. Per client, because
 	// home hears each peer across whichever ISP delivered last and a single
 	// shared target would send every reply to whoever spoke most recently.
-	// Treated as immutable once stored; noteSourceAddr / noteSourceAddrPort
+	// Treated as immutable once stored; noteSourceAddr / noteSourceAddrPortLocked
 	// update replyAddr and replyAddrPort together on first sight or roam.
 	replyAddr     *net.UDPAddr
 	replyAddrPort netip.AddrPort
@@ -512,11 +512,23 @@ func cloneUDPAddr(a *net.UDPAddr) *net.UDPAddr {
 	}
 }
 
-// takesReplies is clientState.takesReplies for the client f came from.
-func (h *MultiClientHome) takesReplies(f Frame) bool {
+// noteReturn and noteReturnAddrPort record addr as where f's client gets its
+// replies, if f's leg may take them (clientState.takesReplies). The question and
+// the note are one step under the lock, so no other leg gets in between.
+func (h *MultiClientHome) noteReturn(f Frame, addr *net.UDPAddr) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.stateLocked(f.ClientID).takesReplies(f, h.now())
+	if h.stateLocked(f.ClientID).takesReplies(f, h.now()) {
+		h.noteSourceAddrLocked(f.ClientID, addr)
+	}
+}
+
+func (h *MultiClientHome) noteReturnAddrPort(f Frame, addr netip.AddrPort) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stateLocked(f.ClientID).takesReplies(f, h.now()) {
+		h.noteSourceAddrPortLocked(f.ClientID, addr)
+	}
 }
 
 // noteSourceAddr records where a client was last heard from, skipping writes
@@ -525,6 +537,11 @@ func (h *MultiClientHome) takesReplies(f Frame) bool {
 func (h *MultiClientHome) noteSourceAddr(clientID uint32, addr *net.UDPAddr) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.noteSourceAddrLocked(clientID, addr)
+}
+
+// Requires h.mu.
+func (h *MultiClientHome) noteSourceAddrLocked(clientID uint32, addr *net.UDPAddr) {
 	cs := h.stateLocked(clientID)
 	if addr == nil {
 		cs.replyAddr = nil
@@ -538,11 +555,10 @@ func (h *MultiClientHome) noteSourceAddr(clientID uint32, addr *net.UDPAddr) {
 	cs.replyAddrPort = udpAddrToAddrPort(cs.replyAddr)
 }
 
-// noteSourceAddrPort records where a client was last heard from using a value
+// noteSourceAddrPortLocked records where a client was last heard from using a value
 // netip.AddrPort, allocating a *net.UDPAddr only on first contact or roam.
-func (h *MultiClientHome) noteSourceAddrPort(clientID uint32, addr netip.AddrPort) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+// Requires h.mu.
+func (h *MultiClientHome) noteSourceAddrPortLocked(clientID uint32, addr netip.AddrPort) {
 	cs := h.stateLocked(clientID)
 	norm := normalizeAddrPort(addr)
 	if !norm.IsValid() {
