@@ -277,11 +277,8 @@ def test_re_arms_once_the_streak_is_met(hz):
     assert "alert_type" in hz.dd and "re-armed" in hz.dd
 
 
-@pytest.mark.parametrize("sole", [False, True], ids=["fallback", "sole-uplink"])
-@pytest.mark.parametrize("retry_works", [False, True], ids=["budget-capped", "recovers"])
-def test_failed_start_retries_after_the_recovery_wait(hz, sole, retry_works):
-    # #837: automatic recovery remains owed until start succeeds, subject to
-    # the existing per-path wait and the existing two-attempt budget.
+def _fail_the_first_start(hz, sole: bool) -> tuple[Path, int]:
+    """Run the first due attempt with service startup refused."""
     hz.set_sole_uplink(sole)
     hz.set_reachable(not sole)
     hz.set_tripped()
@@ -300,22 +297,36 @@ def test_failed_start_retries_after_the_recovery_wait(hz, sole, retry_works):
     assert not hz.running
     assert hz.log.count("INITD start") == 1
     assert hz.budget == (1, hz.NOW)
-    if retry_works:
-        failure.unlink()
+    return failure, wait
 
+
+@pytest.mark.parametrize("sole", [False, True], ids=["fallback", "sole-uplink"])
+def test_failed_start_retries_after_the_recovery_wait(hz, sole):
+    # #837: recovery remains owed until startup succeeds, but can't try early.
+    failure, wait = _fail_the_first_start(hz, sole)
+    failure.unlink()
     for _ in range(wait - 1):
         hz.run()
     assert hz.log.count("INITD start") == 1
     hz.run()
-    assert hz.running is retry_works
-    assert hz.tripped is not retry_works
+    assert hz.running and not hz.tripped
     assert hz.budget == (MAX_REARMS, hz.NOW)
 
     for _ in range(wait):
         hz.run()
     assert hz.log.count("INITD start") == MAX_REARMS
-    if not retry_works:
-        assert "budget exhausted" in hz.log
+
+
+@pytest.mark.parametrize("sole", [False, True], ids=["fallback", "sole-uplink"])
+def test_repeated_failed_starts_are_bounded_by_the_rearm_budget(hz, sole):
+    # #837: leaving the trip pending still must not lift the two-attempt cap.
+    _, wait = _fail_the_first_start(hz, sole)
+    for _ in range(2 * wait):
+        hz.run()
+    assert not hz.running and hz.tripped
+    assert hz.budget == (MAX_REARMS, hz.NOW)
+    assert hz.log.count("INITD start") == MAX_REARMS
+    assert "budget exhausted" in hz.log
 
 
 def test_budget_is_capped_so_a_flapping_device_stays_down(hz):
