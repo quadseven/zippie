@@ -78,6 +78,9 @@ STATUS_STALE_CYCLES = 3
 # A client that has not pushed in this long is reported stale rather than
 # dropped. Disappearing from the list would read as "not a problem".
 CLIENT_STALE_S = 30.0
+# How old a home-end traffic witness may be before the hub treats it as stale
+# and declines to call a blind router either blind or down (#707).
+HOME_WITNESS_STALE_S = 30.0
 # A report name longer than this is refused, and so is a new name once this many
 # distinct clients are retained. Without both, one token holder could grow the
 # registry by name alone (#392). A household's phones number in single digits.
@@ -140,6 +143,7 @@ _KNOWN_ROUTES = frozenset(
         "/api/status",
         "/api/series",
         "/api/report",
+        "/api/home-witness",
         "/api/leg-after-update",
         "/livez",
         "/readyz",
@@ -360,12 +364,49 @@ def log_value(value: str) -> str:
 UNKNOWN_LEGS = "unknown"
 
 
+def bond_verdict(
+    status: dict | None,
+    reachable: bool,
+    config_error: bool = False,
+    home_receiving: bool | None = None,
+) -> str:
+    """What the hub and the home witness together say about the bond (#707).
+
+    Always an explicit word, never omitted:
+      carrying          router answered with at least one carrying leg
+      down              router answered with 0 carrying legs, or router did not
+                        answer (reachable=0) and a fresh home witness received
+                        nothing from it
+      cannot_see_router router did not answer (reachable=0), but a fresh home
+                        witness is receiving packets from it
+      parked            router refused (reachable=1, answering=0): parked with
+                        the agent stopped, told apart from blind and down
+      unknown           hub misconfigured, or router did not answer with no
+                        fresh home witness
+    """
+    if config_error:
+        return "unknown"
+    if status is not None:
+        return "carrying" if carrying_legs(bond_legs(status)) > 0 else "down"
+    if reachable:
+        return "parked"
+    if home_receiving is True:
+        return "cannot_see_router"
+    if home_receiving is False:
+        return "down"
+    return "unknown"
+
+
 def router_health(
-    name: str, status: dict | None, reachable: bool, config_error: bool = False
+    name: str,
+    status: dict | None,
+    reachable: bool,
+    config_error: bool = False,
+    home_receiving: bool | None = None,
 ) -> dict:
     """One poll cycle's path-health reading for one router.
 
-    ALL FOUR VALUES ARE ALWAYS PRESENT. There is no branch here that
+    ALL FIVE VALUES ARE ALWAYS PRESENT. There is no branch here that
     returns fewer and there must never be: the moment a failure produces
     less data than a success, the failure reads as the hub having stopped,
     and the whole point of taking the reading from outside is lost.
@@ -388,6 +429,7 @@ def router_health(
         # this from a box that is genuinely gone; this value is what lets
         # it.
         "config_error": 1 if config_error else 0,
+        "bond": bond_verdict(status, reachable, config_error, home_receiving),
     }
 
 
@@ -396,16 +438,17 @@ def log_router_health(reading: dict) -> None:
 
     key=value in a fixed order, so the line is greppable by a human and
     parseable by anything that reads the hub's log stream, with no
-    dependency on either side beyond the four names above.
+    dependency on either side beyond the names above.
     """
     log.info(
         "router_health router=%s reachable=%d answering=%d "
-        "carrying_legs=%s config_error=%d",
+        "carrying_legs=%s config_error=%d bond=%s",
         reading["router"],
         reading["reachable"],
         reading["answering"],
         reading["carrying_legs"],
         reading["config_error"],
+        reading["bond"],
     )
 
 
@@ -425,10 +468,13 @@ class PathHealthLog:
         status: dict | None,
         reachable: bool,
         config_error: bool = False,
+        home_receiving: bool | None = None,
     ) -> None:
         """Log one poll cycle's reading for one router. ON THE POLL LOOP."""
         try:
-            log_router_health(router_health(name, status, reachable, config_error))
+            log_router_health(
+                router_health(name, status, reachable, config_error, home_receiving)
+            )
         except Exception:  # noqa: BLE001 - a bug here must not stop the poller
             # A logging call does not raise: the logging module routes a
             # handler failure to Handler.handleError, so no inner guard is needed.
@@ -1391,7 +1437,13 @@ class FleetHistory:
             return self.reason
         if node["kind"] == "client":
             return "stopped reporting"
-        return "agent stopped" if node["reachable"] else "not answering"
+        if node["reachable"]:
+            return "agent stopped"
+        if node.get("bond") == "cannot_see_router":
+            return "cannot see the router"
+        if node.get("bond") == "down":
+            return "the bond is down"
+        return "not answering"
 
     def complete(self, node: dict) -> dict:
         """Keep the node's poll age separate from successful observations."""
@@ -1442,6 +1494,7 @@ class Registry:
             ("router", name): FleetHistory(cfg) for name, cfg in self._routers.items()
         }
         self._router_state: dict[str, dict] = {}
+        self._home_witness: dict[str, dict[str, Any]] = {}
         self._clients: dict[str, dict] = {}
         self._live_at = float("-inf")
         self._leg_log = LegLog()
@@ -1567,6 +1620,53 @@ class Registry:
         _log_leg_lines(leg_lines)
         return True
 
+    def note_home_witness(
+        self,
+        router: str,
+        *,
+        received: int,
+        sent: int = 0,
+        now: float | None = None,
+    ) -> bool:
+        """Record a fresh home-end traffic witness for one router (#707).
+
+        Only `received` decides whether home hears the router; `sent` is kept
+        for diagnostics and never counts as proof the bond carries.
+        """
+        if (
+            not isinstance(router, str)
+            or not 1 <= len(router) <= CLIENT_NAME_MAX
+            or not _non_negative_int(received)
+            or not _non_negative_int(sent)
+        ):
+            return False
+        at = time.time() if now is None else now
+        with self._lock:
+            if (
+                router not in self._home_witness
+                and len(self._home_witness) >= CLIENT_MAX
+            ):
+                return False
+            self._home_witness[router] = {
+                "received": received,
+                "sent": sent,
+                "at": at,
+            }
+        return True
+
+    def _home_receiving_unlocked(self, router: str, now: float) -> bool | None:
+        seen = self._home_witness.get(router)
+        if seen is None or now - seen["at"] > HOME_WITNESS_STALE_S:
+            return None
+        return seen["received"] > 0
+
+    def home_receiving(self, router: str, now: float | None = None) -> bool | None:
+        """True when a fresh home witness received packets from `router`,
+        False when a fresh witness received none, None when missing or stale."""
+        current = time.time() if now is None else now
+        with self._lock:
+            return self._home_receiving_unlocked(router, current)
+
     def snapshot(self) -> list[dict]:
         out = []
         with self._lock:
@@ -1578,6 +1678,7 @@ class Registry:
                     "router",
                     self._router_state.get(name),
                     now,
+                    home_receiving=self._home_receiving_unlocked(name, now),
                 )
                 out.append(self._history["router", name].complete(node))
             for name, seen in self._clients.items():
@@ -1588,7 +1689,15 @@ class Registry:
         return out
 
     @staticmethod
-    def _node(name: str, label: str, kind: str, seen: dict | None, now: float) -> dict:
+    def _node(
+        name: str,
+        label: str,
+        kind: str,
+        seen: dict | None,
+        now: float,
+        *,
+        home_receiving: bool | None = None,
+    ) -> dict:
         if not seen or seen.get("status") is None:
             # UNREACHABLE IS A STATE, not an absence. Omitting the node would
             # make a dead router look like a router nobody added.
@@ -1600,7 +1709,7 @@ class Registry:
             # actually run, `seen` carries WHEN, and that is what a reader
             # should see; "never" is now reserved for the case that is
             # literally true - nothing has been asked yet.
-            return {
+            node = {
                 "name": name,
                 "label": label,
                 "kind": kind,
@@ -1618,6 +1727,18 @@ class Registry:
                 "reachable": bool(seen.get("reachable")) if seen else False,
                 "configError": (seen or {}).get("config_error"),
             }
+            if kind == "router":
+                node["bond"] = (
+                    "unknown"
+                    if not seen
+                    else bond_verdict(
+                        None,
+                        bool(seen.get("reachable")),
+                        bool(seen.get("config_error")),
+                        home_receiving,
+                    )
+                )
+            return node
         status = seen["status"]
         # SHARED WITH THE LOGGED READING, not restated here. What the page
         # calls carrying and what the health line calls carrying_legs have to be the same
@@ -1625,7 +1746,7 @@ class Registry:
         # is online and the graph is the one everybody believes.
         legs = bond_legs(status)
         carrying = carrying_legs(legs)
-        return {
+        node = {
             "name": name,
             "label": label,
             "kind": kind,
@@ -1637,6 +1758,9 @@ class Registry:
             "reachable": bool(seen.get("reachable", True)),
             "configError": seen.get("config_error"),
         }
+        if kind == "router":
+            node["bond"] = "carrying" if carrying > 0 else "down"
+        return node
 
 
 # ---------------------------------------------------------------------------
@@ -1803,7 +1927,9 @@ def _poll_one_router(
     # A failed fetch is recorded as unreachable rather than left at its
     # last good value. See the module docstring.
     reg.note_router(name, status, reachable=reachable)
-    health.observe_router(name, status, reachable)
+    health.observe_router(
+        name, status, reachable, home_receiving=reg.home_receiving(name)
+    )
 
 
 def _run_poll_cycle(
@@ -2414,6 +2540,61 @@ def report_authorised(handler: BaseHTTPRequestHandler) -> bool:
     return bool(token) and secrets.compare_digest(offered, token)
 
 
+def _non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _read_json_post(handler: BaseHTTPRequestHandler) -> dict | None:
+    """Read and validate a bounded JSON object POST body; sends 400 on failure."""
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        handler._send(400, b'{"error":"bad length"}', "application/json")
+        return None
+    if length <= 0 or length > REPORT_MAX_BYTES:
+        handler._send(400, b'{"error":"body 1..262144 bytes"}', "application/json")
+        return None
+    try:
+        payload = json.loads(handler.rfile.read(length))
+    except TimeoutError:
+        raise
+    except (ValueError, OSError):
+        handler._send(400, b'{"error":"body must be JSON"}', "application/json")
+        return None
+    if not isinstance(payload, dict):
+        handler._send(
+            400, b'{"error":"body must be a JSON object"}', "application/json"
+        )
+        return None
+    return payload
+
+
+def handle_home_witness(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
+    """POST /api/home-witness - the home end reporting packets received from a router."""
+    if not report_authorised(handler):
+        return handler._send(401, b'{"error":"bad token"}', "application/json")
+    payload = _read_json_post(handler)
+    if payload is None:
+        return None
+    router_name = payload.get("router")
+    received = payload.get("received")
+    sent = payload.get("sent", 0)
+    if (
+        not isinstance(router_name, str)
+        or not 1 <= len(router_name) <= CLIENT_NAME_MAX
+        or not _non_negative_int(received)
+        or not _non_negative_int(sent)
+    ):
+        return handler._send(
+            400,
+            b'{"error":"needs router name and non-negative integer counts"}',
+            "application/json",
+        )
+    if not reg.note_home_witness(router_name, received=received, sent=sent):
+        return handler._send(400, b'{"error":"too many routers"}', "application/json")
+    return handler._send(200, b'{"ok":true}', "application/json")
+
+
 def handle_report(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
     """POST /api/report - a client saying where it is and what it has.
 
@@ -2560,9 +2741,12 @@ def make_handler(reg: Registry, routers: list[dict]):
             return serve_static(self, path)
 
         def _handle_post(self):
-            if self.path.split("?", 1)[0] != "/api/report":
-                return self._send(404, b"not found", "text/plain")
-            return handle_report(self, reg)
+            path = self.path.split("?", 1)[0]
+            if path == "/api/report":
+                return handle_report(self, reg)
+            if path == "/api/home-witness":
+                return handle_home_witness(self, reg)
+            return self._send(404, b"not found", "text/plain")
 
     return Handler
 

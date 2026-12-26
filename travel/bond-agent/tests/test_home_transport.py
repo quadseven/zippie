@@ -856,3 +856,130 @@ def test_home_roam_path1_matching_initial_path0_placeholder_remote():
         _assert_immediate_downstream_delivery(home, sockets[1].sent, placeholder_addr)
     finally:
         home.close()
+
+
+def test_home_witness_reporter_sends_authenticated_received_deltas_and_handles_failure(tmp_path):
+    """#707: home transport pushes per-interval accepted received deltas (excluding
+    unauthenticated wrong-epoch sprays) to the hub with its bearer token, and
+    returns False without raising when the hub is unreachable or refuses."""
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import pytest
+
+    from zippie.home_transport import HomeWitnessReporter
+
+    received_requests: list[tuple[str | None, dict]] = []
+    status_code = [200]
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length))
+            received_requests.append((self.headers.get("Authorization"), body))
+            self.send_response(status_code[0])
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/api/home-witness"
+
+    token_file = tmp_path / "token"
+    token_file.write_text("secret-hub-token\n", encoding="utf-8")
+    token_file.chmod(0o400)
+
+    try:
+        # Invalid URL scheme is refused up front.
+        with pytest.raises(ValueError):
+            HomeWitnessReporter("file:///etc/passwd", str(token_file), "travel-router")
+
+        reporter = HomeWitnessReporter(url, str(token_file), "travel-router", timeout_s=2.0)
+
+        # First interval: 4882 accepted packets received (5 unauthenticated excluded), 2499 sent.
+        assert (
+            reporter.send({"transport": {"received": 4887, "unauthenticated": 5, "sent": 2499}})
+            is True
+        )
+        # Second interval: 35935 more accepted packets received, 29162 more sent.
+        assert (
+            reporter.send(
+                {
+                    "transport": {
+                        "received": 4887 + 35935,
+                        "unauthenticated": 5,
+                        "sent": 2499 + 29162,
+                    }
+                }
+            )
+            is True
+        )
+        # Third interval: only unauthenticated spray arrived (100 frames), 0 accepted -> reports received=0.
+        assert (
+            reporter.send(
+                {
+                    "transport": {
+                        "received": 4887 + 35935 + 100,
+                        "unauthenticated": 105,
+                        "sent": 2499 + 29162 + 500,
+                    }
+                }
+            )
+            is True
+        )
+
+        assert received_requests == [
+            (
+                "Bearer secret-hub-token",
+                {"router": "travel-router", "received": 4882, "sent": 2499},
+            ),
+            (
+                "Bearer secret-hub-token",
+                {"router": "travel-router", "received": 35935, "sent": 29162},
+            ),
+            ("Bearer secret-hub-token", {"router": "travel-router", "received": 0, "sent": 500}),
+        ]
+
+        # Non-2xx response returns False without raising.
+        status_code[0] = 401
+        assert (
+            reporter.send(
+                {
+                    "transport": {
+                        "received": 4887 + 35935 + 100,
+                        "unauthenticated": 105,
+                        "sent": 2499 + 29162 + 500,
+                    }
+                }
+            )
+            is False
+        )
+
+        # Missing token file returns False without raising.
+        missing = HomeWitnessReporter(
+            url, str(tmp_path / "missing"), "travel-router", timeout_s=2.0
+        )
+        assert (
+            missing.send({"transport": {"received": 10, "unauthenticated": 0, "sent": 10}}) is False
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Closed server -> returns False without raising.
+    assert (
+        reporter.send(
+            {
+                "transport": {
+                    "received": 4887 + 35935 + 100,
+                    "unauthenticated": 105,
+                    "sent": 2499 + 29162 + 500,
+                }
+            }
+        )
+        is False
+    )

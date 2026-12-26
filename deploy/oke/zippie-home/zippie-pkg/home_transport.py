@@ -35,11 +35,14 @@ how the travel router roams underneath.
 
 from __future__ import annotations
 
+import http.client
+import json
 import logging
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from zippie.auth import AuthLevel, build_identity, parse_auth_level
 from zippie.classify import ClassifierConfig
@@ -100,6 +103,11 @@ class HomeTransportConfig:
     # leg. Home learns one remote per path id on first frame; this map lets
     # the egress check attribute each flow to a named client.
     path_identities: dict[int, str] = field(default_factory=dict)
+    # Optional hub witness target (#707). Empty leaves witness reporting off.
+    hub_url: str = ""
+    hub_token_file: str = ""
+    hub_router: str = "travel-router"
+    witness_interval_s: float = 10.0
 
 
 def build_home_transport(
@@ -203,6 +211,110 @@ class HomeTransport(Transport):
 # debugging session cannot pass between reports, while a healthy idle pod logs
 # only a line a minute.
 STATS_INTERVAL_S = 60.0
+# How often the home end pushes its received-packet delta to the hub (#707),
+# and the per-request HTTP timeout so a slow hub never stalls reporting.
+WITNESS_INTERVAL_S = 10.0
+WITNESS_POST_TIMEOUT_S = 2.0
+
+
+def _accepted_received(stats: dict[str, object]) -> int:
+    """Frames received from the router that passed the epoch gate (#707)."""
+    transport = stats.get("transport")
+    if not isinstance(transport, dict):
+        return 0
+    received = int(transport.get("received", 0))
+    unauthenticated = int(transport.get("unauthenticated", 0))
+    return max(0, received - unauthenticated)
+
+
+def _sent_packets(stats: dict[str, object]) -> int:
+    transport = stats.get("transport")
+    if not isinstance(transport, dict):
+        return 0
+    return max(0, int(transport.get("sent", 0)))
+
+
+class HomeWitnessReporter:
+    """Pushes per-interval received-packet deltas to the hub (#707).
+
+    Runs on the reporting thread, never the packet loop. Validates the hub URL
+    scheme up front, reads the bearer token from a file (never an env var), and
+    returns False after logging on failure so a hub outage never disturbs the
+    bond.
+    """
+
+    def __init__(
+        self,
+        hub_url: str,
+        token_file: str,
+        router: str = "travel-router",
+        *,
+        timeout_s: float = WITNESS_POST_TIMEOUT_S,
+    ) -> None:
+        parsed = urlsplit(hub_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"unsupported hub witness URL: {hub_url!r}")
+        self._scheme = scheme
+        self._host = parsed.hostname
+        self._port = parsed.port
+        self._target = parsed.path or "/"
+        if parsed.query:
+            self._target = f"{self._target}?{parsed.query}"
+        self._token_file = Path(token_file)
+        self._router = router
+        self._timeout_s = timeout_s
+        self._prev_rx = 0
+        self._prev_tx = 0
+
+    def _read_token(self) -> str | None:
+        try:
+            token = self._token_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            log.warning("home witness token unreadable at %s", self._token_file, exc_info=True)
+            return None
+        return token or None
+
+    def send(self, stats: dict[str, object]) -> bool:
+        """Compute the interval delta from `stats` and POST it to the hub."""
+        rx = _accepted_received(stats)
+        tx = _sent_packets(stats)
+        delta_rx = max(0, rx - self._prev_rx)
+        delta_tx = max(0, tx - self._prev_tx)
+        self._prev_rx = rx
+        self._prev_tx = tx
+
+        token = self._read_token()
+        if token is None:
+            return False
+        body = json.dumps({"router": self._router, "received": delta_rx, "sent": delta_tx}).encode(
+            "utf-8"
+        )
+        conn_cls = (
+            http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
+        )
+        conn = conn_cls(self._host, port=self._port, timeout=self._timeout_s)
+        try:
+            conn.request(
+                "POST",
+                self._target,
+                body=body,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            if not 200 <= resp.status < 300:
+                log.warning("home witness push rejected: HTTP %d", resp.status)
+                return False
+            return True
+        except (http.client.HTTPException, OSError):
+            log.warning("home witness push failed", exc_info=True)
+            return False
+        finally:
+            conn.close()
 
 
 def waited_for_core_s(thread_id: int) -> float | None:
@@ -277,12 +389,23 @@ def run(cfg: HomeTransportConfig) -> None:
         leg=lambda: sum(bytes_waiting(sock) for sock in list(t._socks.values())),
     )
 
+    witness = (
+        HomeWitnessReporter(cfg.hub_url, cfg.hub_token_file, cfg.hub_router)
+        if cfg.hub_url and cfg.hub_token_file
+        else None
+    )
+    witness_every = max(1, round(cfg.witness_interval_s))
+
     def _report() -> None:
+        tick = 0
         while True:
             for _ in range(round(STATS_INTERVAL_S)):
                 if stop.wait(1.0):
                     return
                 meter.sample()
+                tick += 1
+                if witness is not None and tick % witness_every == 0:
+                    witness.send(t.stats_dict())
             log.info("stats %s", t.stats_dict())
             log.info("load %s", meter.take())
 
@@ -369,6 +492,21 @@ def main(argv: list[str] | None = None) -> int:
         default=1,
         help="bond id on the wire; must match the travel router",
     )
+    ap.add_argument(
+        "--hub-url",
+        default="",
+        help="hub /api/home-witness URL to report received-packet deltas to (#707)",
+    )
+    ap.add_argument(
+        "--hub-token-file",
+        default="",
+        help="file holding the hub bearer token, mode 0400/0600",
+    )
+    ap.add_argument(
+        "--hub-router",
+        default="travel-router",
+        help="router name reported to the hub witness endpoint",
+    )
     ap.add_argument("--log-level", default="INFO")
     args = ap.parse_args(argv)
 
@@ -391,6 +529,9 @@ def main(argv: list[str] | None = None) -> int:
         auth_level=parse_auth_level(args.auth_level),
         auth_key_file=args.auth_key_file,
         auth_peer_id=args.auth_peer_id,
+        hub_url=args.hub_url,
+        hub_token_file=args.hub_token_file,
+        hub_router=args.hub_router,
     )
     log.info(
         "home transport starting: bind %s (redirect target), wg server %s",

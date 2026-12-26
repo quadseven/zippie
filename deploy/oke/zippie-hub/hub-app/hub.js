@@ -127,6 +127,12 @@ function lastSeen(value) {
 }
 
 function stateWord(node) {
+  // #707: the home end's traffic separates a blind hub from a dead bond.
+  // Checked before node.state === 'down' so a blind hub does not print DOWN.
+  if (node.unreachable && !node.configError && !node.reachable) {
+    if (node.bond === 'cannot_see_router') return 'cannot see the router';
+    if (node.bond === 'down') return 'the bond is down';
+  }
   if (node.state === 'down') return 'DOWN · ' + (node.reason || 'not answering');
   const missing = (node.legs || []).filter((leg) => leg.missing).length;
   if (missing) return (node.carrying ? 'carrying' : 'carrying nothing') + ' · ' + missing + ' DOWN';
