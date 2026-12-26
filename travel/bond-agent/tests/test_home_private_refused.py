@@ -389,7 +389,8 @@ class _Lab:
         """Packets with ECT(1) that arrived in this namespace since the first call."""
         rule = "INPUT -p udp -m tos --tos 0x01/0x03".split()
         tool = ("iptables", "-t", "mangle")
-        listed = self.ns(name, *tool, "-nvxL", "INPUT").splitlines()[2:]
+        rows = self.ns(name, *tool, "-nvxL", "INPUT").splitlines()
+        listed = [row for row in rows if "0x01/0x03" in row]
         if not listed:
             self.ns(name, *tool, "-A", *rule)
             return 0
@@ -457,7 +458,8 @@ def test_the_deployed_image_refuses_every_way_in_and_keeps_the_internet(kernel):
 def test_a_real_kernel_marks_the_answers_of_a_marked_connection(kernel):
     """See test_first_in_line.py for what the mark is for."""
     kernel.count_marked(kernel.far)
-    ask = (sys.executable, "-c", _ASK_TOS, INTERNET, json.dumps([0x01, 0x00, 0x02]))
+    # The host that answers from the address it was asked on; see `wire`.
+    ask = (sys.executable, "-c", _ASK_TOS, LAN_HOST, json.dumps([0x01, 0x00, 0x02]))
     assert json.loads(kernel.ns(kernel.travel, *ask)) == [0, 0, 0]
     assert kernel.count_marked(kernel.far) == 1, "without the rules the mark leaves the bond"
     code = re.sub(r"mod\._refuse_private.*", "mod._mark_first()", _IN_NS)

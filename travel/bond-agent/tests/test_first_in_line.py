@@ -146,34 +146,30 @@ def test_the_list_is_a_setting_and_a_typo_is_refused(tmp_path):
             _config(tmp_path, first_devices=wrong)
 
 
+def _fits(given: dict[str, str], option: str, have: int) -> bool:
+    value, mask = (int(part, 16) for part in given.get(option, "0/0").split("/"))
+    return have & mask == value
+
+
+def _set(given: dict[str, str], option: str, have: int) -> int:
+    value, mask = (int(part, 16) for part in given.get(option, "0/0").split("/"))
+    return have & ~mask | value
+
+
+_KNOWN = {"-i", "-o", "-m", "-j", "--tos", "--mark", "--mac-source", "--set-tos", "--set-xmark"}
+
+
 def _tos_after(rules, *, way: str, tos: int, mac: str = "", mark: int = 0) -> tuple[int, int]:
     """Walk mangle rules for one packet: the TOS byte and connection mark it ends with."""
     for rule in rules:
-        words = iter(rule)
-        for word in words:
-            if word in ("-i", "-o"):
-                next(words)
-                if word != way:
-                    break
-            elif word == "--tos":
-                value, mask = (int(part, 16) for part in next(words).split("/"))
-                if tos & mask != value:
-                    break
-            elif word == "--mac-source":
-                if next(words) != mac:
-                    break
-            elif word == "--mark":
-                value, mask = (int(part, 16) for part in next(words).split("/"))
-                if mark & mask != value:
-                    break
-            elif word == "--set-tos":
-                value, mask = (int(part, 16) for part in next(words).split("/"))
-                tos = tos & ~mask | value
-            elif word == "--set-xmark":
-                value, mask = (int(part, 16) for part in next(words).split("/"))
-                mark = mark & ~mask | value
-            elif word not in ("-m", "-j", "tos", "mac", "connmark", "TOS", "CONNMARK"):
-                raise AssertionError(rule)
+        given = {rule[at]: rule[at + 1] for at in range(0, len(rule), 2)}
+        assert set(given) <= _KNOWN, rule
+        if {"-i", "-o"} & set(given) and way not in given:
+            continue
+        if given.get("--mac-source", mac) != mac:
+            continue
+        if _fits(given, "--tos", tos) and _fits(given, "--mark", mark):
+            tos, mark = _set(given, "--set-tos", tos), _set(given, "--set-xmark", mark)
     return tos, mark
 
 
