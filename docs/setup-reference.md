@@ -132,6 +132,13 @@ enough samples, and returns to the configured `duplicate_fanout` after
 sustained recovery. Unknown or stale loss keeps fan-out bounded. Widening
 sends extra copies and can increase bandwidth and CPU use.
 
+`[policy] first_devices` lists the MAC addresses of devices whose packets go first
+inside the bond in packet mode, in both directions, for example a voice device:
+`first_devices = ["its MAC address"]`. A phone that changes its
+address on every network cannot be listed. `first_max_kbps` (2000) bounds what they
+send together, and home has the same bound for the answers. A device over it is
+treated like any other. Both ends have to run a version that knows the setting.
+
 ## What you bring
 
 What you bring (none of it ships with the repo):

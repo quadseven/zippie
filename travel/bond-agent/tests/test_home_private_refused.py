@@ -96,7 +96,9 @@ def up(tmp_path, monkeypatch):
 
 
 def _chain(calls) -> list[list[str]]:
-    texts = [text for args, text in calls if args[0] == "iptables-restore"]
+    texts = [
+        text for args, text in calls if args[0] == "iptables-restore" and "ZIPPIE-PRIVATE" in text
+    ]
     assert len(texts) == 1, "`up` must load the IPv4 chain exactly once"
     return [ln.split()[2:] for ln in texts[0].splitlines() if ln.startswith("-A ")]
 
@@ -257,6 +259,30 @@ print(json.dumps(out))
 """
 
 
+_ASK_TOS = """
+import json, socket, sys
+out = []
+for tos in json.loads(sys.argv[2]):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, tos)
+    s.setsockopt(socket.IPPROTO_IP, 13, 1)  # IP_RECVTOS
+    s.connect((sys.argv[1], 443)); s.send(b"x")
+    out.append(s.recvmsg(64, 64)[1][0][2][0])
+print(json.dumps(out))
+"""
+# Both ends are made in home's namespace, so their packets cross its loopback, as they
+# do between WireGuard and the transport. Moving one away leaves its socket here.
+_WIREGUARD = """
+set -e; umask 077; cd /tmp
+for n in a b; do wg genkey > $n; ip link add wg$n type wireguard; done
+wg set wga listen-port 51821 private-key a peer $(wg pubkey < b) \\
+  allowed-ips 0.0.0.0/0 endpoint 127.0.0.1:51822
+wg set wgb listen-port 51822 private-key b peer $(wg pubkey < a) \\
+  allowed-ips 0.0.0.0/0 endpoint 127.0.0.1:51821
+ip addr add 192.0.2.1/24 dev wgb; ip link set wgb up
+"""
+
+
 def _deployed(pattern: str) -> str:
     """A value read out of the manifest, so the test cannot drift from it."""
     found = re.findall(pattern, MANIFEST.read_text(encoding="utf-8"), re.MULTILINE)
@@ -359,6 +385,16 @@ class _Lab:
     def ask(self, *tries: tuple[str, int]) -> list[bool]:
         return json.loads(self.ns(self.travel, sys.executable, "-c", _UDP_ASK, json.dumps(tries)))
 
+    def count_marked(self, name: str) -> int:
+        """Packets with ECT(1) that arrived in this namespace since the first call."""
+        rule = "INPUT -p udp -m tos --tos 0x01/0x03".split()
+        tool = ("iptables", "-t", "mangle")
+        listed = self.ns(name, *tool, "-nvxL", "INPUT").splitlines()[2:]
+        if not listed:
+            self.ns(name, *tool, "-A", *rule)
+            return 0
+        return int(listed[0].split()[0])
+
     def close(self) -> None:
         def quiet(*args: str) -> str:
             return subprocess.run(["sudo", "-n", *args], capture_output=True, text=True).stdout
@@ -416,3 +452,29 @@ def test_the_deployed_image_refuses_every_way_in_and_keeps_the_internet(kernel):
     assert kernel.dial((ROUTER, INTERNET, 443)) == [True]
     assert kernel.ask(*udp) == [False, False, True, True]
     kernel.ns(kernel.travel, "ping", "-c1", "-W2", SERVER)
+
+
+def test_a_real_kernel_marks_the_answers_of_a_marked_connection(kernel):
+    """See test_first_in_line.py for what the mark is for."""
+    kernel.count_marked(kernel.far)
+    ask = (sys.executable, "-c", _ASK_TOS, INTERNET, json.dumps([0x01, 0x00, 0x02]))
+    assert json.loads(kernel.ns(kernel.travel, *ask)) == [0, 0, 0]
+    assert kernel.count_marked(kernel.far) == 1, "without the rules the mark leaves the bond"
+    code = re.sub(r"mod\._refuse_private.*", "mod._mark_first()", _IN_NS)
+    for _ in range(2):  # a second `up` changes nothing
+        said = kernel.sudo("docker", "exec", kernel.home, "python3", "-c", code, "/zippie_home.py")
+        assert "iptables failed" not in said
+    assert json.loads(kernel.ns(kernel.travel, *ask)) == [0x01, 0, 0]
+    assert kernel.count_marked(kernel.far) == 1, "the mark left the bond"
+
+
+def test_wireguard_shows_the_mark_outside(kernel):
+    kernel.sudo("docker", "exec", kernel.home, "sh", "-c", _WIREGUARD)
+    kernel.ip(kernel.home, f"link set wga netns {kernel.travel}")
+    kernel.ip(kernel.travel, "addr add 192.0.2.2/24 dev wga", "link set wga up")
+    kernel.ns(kernel.travel, "ping", "-c2", "-W2", "192.0.2.1")
+    assert kernel.count_marked(kernel.home) == 0
+    # EF must not show, or the engine could read the DSCP instead.
+    for tos, marked in (("0xb8", 0), ("0xb9", 6)):
+        kernel.ns(kernel.travel, "ping", "-c3", "-i0.2", "-W2", "-Q", tos, "192.0.2.1")
+        assert kernel.count_marked(kernel.home) == marked, tos

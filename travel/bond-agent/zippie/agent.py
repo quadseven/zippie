@@ -2468,7 +2468,11 @@ class BondAgent:
                     self._fw_pass += 1
                     # Periodic force: self-heal if GL's firewall machinery
                     # flushed our chains; the memo alone would never notice.
-                    net.ensure_firewall(usable, force=self._fw_pass % 30 == 1)
+                    net.ensure_firewall(
+                        usable,
+                        force=self._fw_pass % 30 == 1,
+                        first=self.config.policy.first_devices,
+                    )
                     # ONLY replace the route when the nexthop set actually
                     # changed. This used to run unconditionally on every pass:
                     # at probe_interval_ms=500 that is a multipath route
@@ -3531,6 +3535,9 @@ class BondAgent:
             reorder_deadline_ms=self.config.policy.reorder_deadline_ms,
             max_reorder_deadline_ms=self.config.policy.max_reorder_deadline_ms,
             overtake_max_bytes=self.config.policy.overtake_max_bytes,
+            first_max_kbps=(
+                self.config.policy.first_max_kbps if self.config.policy.first_devices else 0
+            ),
             roam=self.config.policy.transport_roam,
             classifier=ClassifierConfig(
                 duplicate_enabled=self.config.policy.duplicate_enabled,
