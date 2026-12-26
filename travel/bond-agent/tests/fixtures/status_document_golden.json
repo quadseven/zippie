@@ -5,6 +5,8 @@
     "commit",
     "config_matches_deploy",
     "deployed_at",
+    "engine_matches_deploy",
+    "engine_sha256",
     "fingerprint",
     "matches_deploy",
     "modules"

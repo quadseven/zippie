@@ -118,6 +118,10 @@ match = { type = "ssid", ssid = "PHONE-VZ" }
 mode: `python`, the default, or `go`, which runs `zippie-datapath` as a child
 of the agent. If the Go engine keeps failing, Python takes over until the agent
 restarts. `datapath_engine` in `/api/status` says which one runs now.
+`scripts/deploy-openwrt.sh` builds the engine from the commit it deploys and
+installs it in the package at `zippie/bin/zippie-datapath`, whichever engine is
+named. `build.engine_matches_deploy` in the status says whether it is still that
+file.
 
 In packet mode, `[policy] adaptive_duplicate_loss_pct` sets
 the per-leg loss percentage above which duplicate fan-out can widen. The
