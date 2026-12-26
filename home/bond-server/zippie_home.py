@@ -935,8 +935,9 @@ def _private_rules(server_address: str) -> dict[str, str]:
         "-m conntrack --ctstate ESTABLISHED --ctdir REPLY -j RETURN",
         # The travel router proves each path by pinging the server's bond address.
         f"-d {server}/32 -p icmp --icmp-type echo-request -j RETURN",
-        # The tailnet client's direct path: encrypted, and it admits only its own
-        # peers. Without it those devices fall back to a slower relay.
+        # The tailnet client's direct path, open by port alone to any address.
+        # Who may talk is up to the tailnet client that listens there. Without
+        # it those devices fall back to a slower relay.
         f"-p udp --dport {_TAILNET_DIRECT_PORT} -j RETURN",
         "-m addrtype --dst-type LOCAL -j DROP",
         *(f"-d {net} -j DROP" for net in _NOT_INTERNET),
