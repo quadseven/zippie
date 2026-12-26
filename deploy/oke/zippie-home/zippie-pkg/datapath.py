@@ -342,6 +342,10 @@ class Scheduler:
         return len(self._healthy_cache)
 
     @property
+    def carrying_path_count(self) -> int:
+        return len(self._carrying_cache)
+
+    @property
     def healthy_paths(self) -> list[PathState]:
         return list(self._healthy_cache)
 

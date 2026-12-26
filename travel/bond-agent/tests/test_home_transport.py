@@ -268,6 +268,36 @@ def test_home_splits_downstream_packets_across_learned_legs():
         targets = [addr for _data, addr in sockets[1].sent]
         assert targets.count(("192.0.2.1", 40003)) >= 80
         assert targets.count(("192.0.2.1", 40007)) >= 15
+
+        fast, slow = ("192.0.2.1", 40003), ("192.0.2.1", 40007)
+        sent = sockets[1].sent
+        shed = Frame(seq=8, path_id=7, payload=b"\x00", flags=FLAG_KEEPALIVE, epoch=10)
+        home._on_link_data(shed.pack(), path_id=0, addr=slow)
+        assert Frame.unpack(sent[-1][0]).is_keepalive_reply
+        assert sent[-1][1] == slow
+        # A delayed copy of the last 250 ms report must not undo the shed.
+        home._on_link_data(frame.pack(), path_id=0, addr=slow)
+        assert home.scheduler._paths[7].weight == 0
+        assert 7 not in home._peer_rtt
+        sent.clear()
+        home.send_keepalives()
+        probe = _keepalive_probes(sent, slow)[-1]
+        reply = Frame(probe.seq, 7, b"", FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY, epoch=10)
+        home._on_link_data(reply.pack(), path_id=0, addr=slow)
+        assert home.link_rtt_ms(7) is not None
+        sent.clear()
+        for _ in range(120):
+            assert home.send_payload(b"reply") == 1
+        assert [addr for _, addr in sent] == [fast] * 120
+
+        home.set_link_health(3, False)
+        _assert_downstream_targets(home, sent, {slow})
+        home.set_link_health(3, True)
+        _assert_downstream_targets(home, sent, {fast})
+        for seq, hint in ((9, b""), (10, struct.pack("!H", 250))):
+            request = Frame(seq, 7, hint, FLAG_KEEPALIVE, epoch=10)
+            home._on_link_data(request.pack(), path_id=0, addr=slow)
+            _assert_downstream_targets(home, sent, {fast, slow})
     finally:
         home.close()
 

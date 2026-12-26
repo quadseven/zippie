@@ -363,7 +363,11 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "economy": economy_status(snap.economy, snap.legs),
         "metered_while_free": sorted(snap.metered_while_free),
         "primary": snap.primary,
-        "active_paths": [leg.base["name"] for leg in snap.legs if leg.effective_weight > 0],
+        "active_paths": [
+            leg.base["name"]
+            for leg in snap.legs
+            if leg.effective_weight > 0 and (snap.datapath != "packet" or leg.activity["in_bond"])
+        ],
         "paths": path_dicts,
         # THE DISCREPANCY, MADE LEGIBLE, NOT IMPLIED (#26's third
         # acceptance criterion). A reader was left to notice by hand

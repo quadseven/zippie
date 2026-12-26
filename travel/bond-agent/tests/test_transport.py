@@ -1090,6 +1090,28 @@ def _deliver_keepalive_reply(transport, path_id):
     transport.run_once()
 
 
+@pytest.mark.parametrize("home", [False, True])
+def test_recovery_ignores_fresh_rtt_on_noncarrying_legs(home):
+    clock = _Clock()
+    t, _ = _transport(_clock=clock, home_downstream=home, reorder_deadline_ms=250)
+    for pid, rtt in enumerate((30, 410, 500)):
+        t.add_link(LinkEndpoint(pid, str(pid), None, ("192.0.2.1", 40000 + pid)))
+        t._link_rtt[pid] = rtt
+        t._peer_rtt[pid] = (rtt, clock())
+    t.set_link_weight(1, 0)
+    t.set_link_health(2, False)
+    assert t._worst_known_rtt_ms() == 30
+    t._maybe_adapt_recovery()
+    clock.advance(1.1)
+    t._maybe_adapt_recovery()
+    assert t._adaptive.deadline_ms == 250
+    t.set_link_weight(1, 20)
+    clock.advance(1.1)
+    t._maybe_adapt_recovery()
+    assert t._adaptive.deadline_ms == 667
+    t.close()
+
+
 def test_keepalive_reply_does_not_reenable_shed_leg_for_nack_traffic():
     clock = _Clock()
     transport, _ = _transport(_clock=clock)
@@ -1098,12 +1120,16 @@ def test_keepalive_reply_does_not_reenable_shed_leg_for_nack_traffic():
     transport.set_link_health(0, False)
 
     transport.send_keepalives()
+    assert Frame.unpack(transport._socks[0].sent[-1][0]).payload == b"\x00"
+    assert Frame.unpack(transport._socks[1].sent[-1][0]).payload == b""
     clock.advance(0.02)
     _deliver_keepalive_reply(transport, 0)
 
     assert not transport.scheduler._paths[0].healthy
     assert transport.link_rtt_ms(0) == pytest.approx(20.0, abs=0.5)
     assert transport._healthy_path_ids() == [1]
+    transport.send_keepalives()
+    assert Frame.unpack(transport._socks[0].sent[-1][0]).payload == b"\x00"
 
     transport._socks[0].sent.clear()
     transport._socks[1].sent.clear()

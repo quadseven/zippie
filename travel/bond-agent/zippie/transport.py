@@ -91,6 +91,10 @@ FLAG_RETRANSMIT = 0x40
 # Recognize the legacy Python hint on receive during rolling upgrades.
 _LEGACY_PYTHON_RETRANSMIT = 0x20
 
+# Travel keepalive requests use zero bytes before an RTT is known, two
+# for an RTT, and exactly this one byte for a leg outside the carrying set.
+_PROBE_ONLY = b"\x00"
+
 _RECV_MAX = 65535
 
 # HOW LONG A STREAM MUST BE SILENT before a frame bearing a different epoch may
@@ -927,6 +931,7 @@ class Transport:
         self._link_rtt: dict[int, float] = {}
         self._link_reply_id: dict[int, int] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
+        self._peer_probe_seq: dict[int, int] = {}
         self._peer_rtt_dirty = False
         # path_id -> {probe_id: sent_at}. Per PROBE, not per leg: a reply has
         # to be matched to the probe that caused it, or a DROPPED probe is
@@ -1019,6 +1024,8 @@ class Transport:
         self._buckets.pop(path_id, None)
         self._link_rx.pop(path_id, None)
         self._link_rtt.pop(path_id, None)
+        self._peer_rtt.pop(path_id, None)
+        self._peer_probe_seq.pop(path_id, None)
         with self._adaptive_lock:
             self._ka_sent.pop(path_id, None)
             self._link_reply_id.pop(path_id, None)
@@ -1120,6 +1127,7 @@ class Transport:
         a bond that cannot recover a recovered link is not a bond.
         """
         paths = self._links if self._home_downstream else self._socks
+        carrying = None if self._home_downstream else set(self._carrying_path_ids())
         for path_id in list(paths):
             # Home's path 0 starts with the listen address as a placeholder.
             # Probe only paths that have recently sent a frame upstream.
@@ -1135,15 +1143,16 @@ class Transport:
             # the wire and an old peer on either end still interoperates. A
             # keepalive returns before the reassembler, so a non-zero seq here
             # never touches the data stream.
+            payload = b""
+            if carrying is not None and path_id not in carrying:
+                payload = _PROBE_ONLY
+            elif (rtt := self._link_rtt.get(path_id)) is not None:
+                payload = struct.pack("!H", min(65535, max(0, round(rtt))))
             wire = self._pack(
                 Frame(
                     seq=probe,
                     path_id=path_id,
-                    payload=(
-                        struct.pack("!H", min(65535, max(0, round(self._link_rtt[path_id]))))
-                        if path_id in self._link_rtt
-                        else b""
-                    ),
+                    payload=payload,
                     flags=FLAG_KEEPALIVE,
                     epoch=self._epoch,
                 )
@@ -1353,7 +1362,7 @@ class Transport:
             self._last_client_payload_at = self._clock()
         with self._adaptive_lock:
             mode = self.classifier.mode_for(
-                len(payload), paths_available=self.scheduler.healthy_path_count, overhead=overhead
+                len(payload), paths_available=self.scheduler.carrying_path_count, overhead=overhead
             )
             targets = self.scheduler.select(mode)
             if not targets:
@@ -1646,6 +1655,7 @@ class Transport:
             self.reassembler.reset_stream()
             self._reset_gap_tracking()
             self._peer_rtt.clear()
+            self._peer_probe_seq.clear()
             self._peer_rtt_dirty = False
             keep_probe = (path_id, frame.seq) if answered and path_id is not None else None
             self._reset_probe_state_for_epoch(keep_probe)
@@ -1709,7 +1719,7 @@ class Transport:
         # nothing.
         with self._adaptive_lock:
             path = self.scheduler._paths.get(path_id)
-            if path is None or path.healthy or path.weight <= 0:
+            if path is None or path.healthy or (path.weight <= 0 and not self._home_downstream):
                 return
         if not self._home_downstream or not self._home_probe_overdue(path_id):
             self.set_link_health(path_id, True)
@@ -1737,6 +1747,25 @@ class Transport:
                 and self._clock() - next(iter(outstanding.values())) >= HOME_STANDDOWN_S
             )
 
+    def _note_peer_probe(self, frame: Frame, path_id: int) -> None:
+        # Still answer reordered probes, but never let an older report undo
+        # a newer shed or re-admission. Legacy peers can repeat sequence zero.
+        if frame.seq < self._peer_probe_seq.get(path_id, 0):
+            return
+        self._peer_probe_seq[path_id] = frame.seq
+        if len(frame.payload) == 2:
+            rtt_ms = struct.unpack("!H", frame.payload)[0]
+            self._peer_rtt[path_id] = (rtt_ms, self._clock())
+            self._peer_rtt_dirty = True
+            if self._home_downstream:
+                self.set_link_weight(path_id, max(1, 5000 // max(50, rtt_ms)))
+        elif self._home_downstream and frame.payload == _PROBE_ONLY:
+            # Stay healthy for probing and the scheduler's last-path fallback.
+            self._peer_rtt.pop(path_id, None)
+            self.set_link_weight(path_id, 0)
+        elif self._home_downstream and not frame.payload and path_id in self._links:
+            self.set_link_weight(path_id, self._links[path_id].weight)
+
     def _answer_control(self, frame: Frame, path_id: int | None) -> bool:
         """CONTROL-FRAME REPLIES: NACK answers and keepalives. Owns the
         decision "is this a control frame, and what does it get back".
@@ -1759,15 +1788,7 @@ class Transport:
             if path_id is not None:
                 self._note_keepalive_reply(frame.seq, path_id)
         elif path_id is not None:
-            if len(frame.payload) == 2:
-                rtt_ms = struct.unpack("!H", frame.payload)[0]
-                self._peer_rtt[frame.path_id] = (rtt_ms, self._clock())
-                self._peer_rtt_dirty = True
-                if self._home_downstream:
-                    # Travel measured this path's round trip. Give slow paths
-                    # a smaller share while retaining a positive recovery
-                    # share for every path still sending frames upstream.
-                    self.set_link_weight(path_id, max(1, 5000 // max(50, rtt_ms)))
+            self._note_peer_probe(frame, path_id)
             # Answer on the SAME leg it arrived on. Replying over whichever
             # link the scheduler happens to like would measure that link
             # instead, and the answer would prove nothing about the leg
@@ -1975,7 +1996,6 @@ class Transport:
             ):
                 self.remove_link(path_id)
                 self.forget_link(path_id)
-                self._peer_rtt.pop(path_id, None)
                 continue
             if not self._heard_recently(path_id) or self._home_probe_overdue(path_id):
                 self.set_link_health(path_id, False)
@@ -2021,7 +2041,7 @@ class Transport:
             return 100.0 * sum(recent) / len(recent)
 
     def _worst_known_rtt_ms(self, now: float | None = None) -> float | None:
-        """Max RTT among legs `_heard_recently` still trusts (#62).
+        """Max recent RTT among the paths carrying traffic.
 
         Reuses the SAME recency rule #4's healthy flag does rather than a new
         constant: a leg that has gone silent freezes `_link_rtt` at whatever
@@ -2034,9 +2054,10 @@ class Transport:
         now = self._clock() if now is None else now
         worst = None
         link_rx = self._link_rx
-        for path_id, rtt in self._link_rtt.items():
+        for path_id in self._carrying_path_ids():
+            rtt = self._link_rtt.get(path_id)
             last = link_rx.get(path_id)
-            if last is None or (now - last) >= PEER_SILENT_S:
+            if rtt is None or last is None or (now - last) >= PEER_SILENT_S:
                 continue
             if worst is None or rtt > worst:
                 worst = rtt
@@ -2048,7 +2069,12 @@ class Transport:
         if not self._peer_rtt_dirty and not eval_due:
             return
         self._peer_rtt_dirty = False
-        peer_rtts = [rtt for rtt, seen in self._peer_rtt.values() if now - seen < PEER_SILENT_S]
+        carrying = set(self._carrying_path_ids())
+        peer_rtts = [
+            rtt
+            for pid, (rtt, seen) in self._peer_rtt.items()
+            if pid in carrying and now - seen < PEER_SILENT_S
+        ]
         peer_skew_ms = max(peer_rtts) - min(peer_rtts) if len(peer_rtts) >= 2 else None
         worst_rtt_ms = self._worst_known_rtt_ms(now) if eval_due else None
         changed = self._adaptive.maybe_adapt(
