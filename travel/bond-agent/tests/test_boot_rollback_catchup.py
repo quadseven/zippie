@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_rollback_rehearsal_does_not_restart import Router
+from test_rollback_rehearsal_does_not_restart import Router, _arm
 
 INIT = Path(__file__).resolve().parents[2] / "gl-mt3000" / "zippie.init"
 OTHER_JOB = "0 * * * * other-job\n"
@@ -136,6 +136,21 @@ class RealRollback(Router):
     def _hook(self, name: str) -> None:
         source = f'start() {{ :; }}\n. "{self.init}"\n{name}\n'
         subprocess.run(["sh", "-c", source], env=self.env, check=False, timeout=25)
+
+
+def test_the_line_the_deploy_arms_is_caught_after_a_boot(tmp_path):
+    # #845: the boot hook must know the line as the deploy itself writes it.
+    router = RealRollback(tmp_path)
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    armed = _arm(deploy, "10")
+    assert armed.returncode == 0, armed.stderr
+    router.crontab.write_text(OTHER_JOB + armed.stdout.replace("/etc/", f"{router.etc}/"))
+
+    router.reboot()
+
+    assert router.cron_minute() == ["agent stop", "agent start"]
+    assert router.crontab.read_text() == OTHER_JOB
 
 
 def test_a_restore_killed_after_a_boot_is_tried_again_after_the_next(tmp_path):
