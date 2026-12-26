@@ -6,13 +6,20 @@ import pytest
 
 from tests.test_home_transport import _assert_downstream_targets, _fake_home
 from tests.test_packet_mode_datapath import _agent
-from zippie.datapath import FLAG_KEEPALIVE, Frame
+from zippie.datapath import FLAG_KEEPALIVE, FLAG_KEEPALIVE_REPLY, Frame
 from zippie.go_datapath import GoDatapath, GoEngine
 from zippie.models import PathState
+from zippie.transport import FLAG_NACK
 from zippie.transport import LinkEndpoint
 
 FIRST, RESERVE = ("192.0.2.1", 40003), ("192.0.2.1", 40007)
 SOURCES = {3: FIRST, 7: RESERVE}
+
+
+def rest(next_seq: int) -> bytes:
+    """What the router's probe says on a leg it does not use: zero, then the number
+    of its next packet. TestARestNoticeNamesTheNextPacket holds the other side."""
+    return b"\0" + next_seq.to_bytes(8, "big")
 
 
 @pytest.fixture
@@ -43,7 +50,7 @@ def test_home_follows_a_takeover_at_once_and_goes_back(home):
 
     arrive(3)
     _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
-    arrive(7, payload=b"\x00")
+    arrive(7, seq=1, payload=rest(2))
     _assert_downstream_targets(transport, sent, {FIRST})
 
 
@@ -51,8 +58,8 @@ def test_home_leaves_a_resting_leg_alone_and_takes_it_again(home):
     transport, sent, arrive, wait = home
     arrive(3)
     arrive(7)
-    for _ in range(3):
-        arrive(7, payload=b"\x00")
+    for probe in range(3):
+        arrive(7, seq=probe, payload=rest(1))
     for _ in range(10):
         wait(2)
         arrive(3)
@@ -63,6 +70,48 @@ def test_home_leaves_a_resting_leg_alone_and_takes_it_again(home):
     wait(0.6)
     arrive(7, seq=1, payload=b"data", flags=0)
     _assert_downstream_targets(transport, sent, {RESERVE})
+
+
+def test_a_late_frame_does_not_bring_a_resting_leg_back(home):
+    """The reserve may have a data limit, and the router has no notice left to send."""
+    transport, sent, arrive, wait = home
+    arrive(3)
+    arrive(7, seq=40, payload=b"data", flags=0)
+    for probe in (11, 12, 13):
+        arrive(7, seq=probe, payload=rest(42))
+    arrive(7, seq=41, payload=b"late", flags=0)
+    arrive(7, seq=10)  # a late probe
+    arrive(7, seq=5, flags=FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY)  # a late answer
+    arrive(7, seq=41, flags=FLAG_NACK)
+    _assert_downstream_targets(transport, sent, {FIRST})
+    arrive(7, seq=42, payload=b"new", flags=0)
+    _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+
+def test_home_leaves_a_silent_leg_alone_until_the_router_uses_it_again(home):
+    """Its probes may arrive while its answers do not. The router says on them that it
+    does not use the leg, and home still answers, which is how the leg gets back."""
+    transport, sent, arrive, wait = home
+    arrive(3)
+    wait(0.6)
+    arrive(7, seq=9, payload=b"data", flags=0)
+    sent.clear()
+    arrive(3, seq=20, payload=rest(10))
+    assert [addr for _data, addr in sent] == [FIRST], "no answer to the router's question"
+    _assert_downstream_targets(transport, sent, {RESERVE})
+    arrive(3, seq=21)  # an ordinary probe, also without any packet to send
+    _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+
+def test_a_restarted_router_starts_its_numbers_over(home):
+    transport, sent, arrive, wait = home
+    arrive(3)
+    arrive(7, seq=9000, payload=rest(9000))
+    wait(30)
+    for path_id in (3, 7):
+        raw = Frame(seq=0, path_id=path_id, payload=b"data", flags=0, epoch=11).pack()
+        transport._on_link_data(raw, path_id=0, addr=SOURCES[path_id])
+    _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
 
 
 def test_a_leg_that_joins_replaces_nobody_who_is_heard(home):

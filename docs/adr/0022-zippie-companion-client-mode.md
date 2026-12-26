@@ -75,6 +75,11 @@ header identity), and its per-client egress policy. The wire identity is the
 datapath's problem; the ceremony is the trust bootstrap ABOVE it. Revocation =
 deleting the device record, exactly as macchina revokes a companion cert.
 
+State of it (#794): `zippie-clienthome` knows a phone by the public half of a
+P-256 key the phone makes, and agrees the frame key from it
+(`travel/datapath-go/zippie/pairkey.go`). The client list holds no secret. No
+app makes such a key yet, and there is no ceremony: a record is added by hand.
+
 This planned **`client home enrollment`** flow is distinct from the travel
 router's ethernet **`console token pairing`** flow (`zippie/pairing.py`,
 `POST /api/legs/pair`), which is router-side only today (`PairingClient` in
@@ -96,10 +101,11 @@ heavy and duplicative). Instead HOME IS THE POLICY ENFORCEMENT POINT:
   per-client policy can only NARROW what home itself may reach, never
   widen it. Co-operator's phone gets Co-operator's destination list; an unpaired client
   gets nothing.
-- State of it (#765): no per-client list exists yet, so `zippie-clienthome`
-  refuses every destination that is not the internet, for every phone
-  (`travel/datapath-go/cmd/zippie-clienthome/egress.go`). A list opens from
-  there, one phone and one destination at a time.
+- State of it: `zippie-clienthome` keeps such a list for each phone, the `reach`
+  field of its client record: single IPv4 addresses with a TCP port, and the
+  word `internet`. A phone without a list reaches nothing
+  (`travel/datapath-go/cmd/zippie-clienthome/egress.go`). Nothing NATs a phone's
+  traffic yet, so only an address of the host itself can answer one.
 - Attribution moves to zippie: on the tailnet everything looks like home's
   node, so zippie-home must log flows per client identity or the audit
   trail is lost. Accepted cost, recorded here so it is built, not

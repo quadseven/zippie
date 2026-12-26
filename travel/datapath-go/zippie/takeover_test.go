@@ -1,6 +1,7 @@
 package zippie
 
 import (
+	"encoding/binary"
 	"net"
 	"slices"
 	"testing"
@@ -48,7 +49,7 @@ func newFar(t *testing.T, epoch uint32) *far {
 				f.data <- time.Now()
 				continue
 			}
-			if len(frame.Payload) == 1 {
+			if len(frame.Payload) == 9 {
 				f.rested <- struct{}{}
 			}
 			conn.WriteToUDP(Frame{Seq: frame.Seq, PathID: frame.PathID, Epoch: epoch,
@@ -78,7 +79,7 @@ func takeoverBond(t *testing.T, after time.Duration) (tr *Transport, first, rese
 		}
 	}
 	sync()
-	go tr.Run()
+	tr.Start()
 	stop := make(chan struct{})
 	t.Cleanup(func() { close(stop); tr.Close() })
 	wg, err := net.DialUDP("udp4", nil, tr.LocalAddr())
@@ -246,5 +247,115 @@ func TestAReserveCarriesAtOnceWhenNoLegCanAndPacketsGo(t *testing.T) {
 	tr.takeoverStep(now)
 	if n := tr.Stats.Takeovers.Load(); n != 1 {
 		t.Fatal("packets go nowhere while a reserve could carry them")
+	}
+}
+
+// stepped is a bond without its watch: the test moves the clock.
+func stepped(t *testing.T, legs int) (tr *Transport, fars []*far) {
+	t.Helper()
+	tr, err := New(Config{LocalBind: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, TakeoverAfter: 500 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tr.Close)
+	specs := []LinkSpec{}
+	for id := 1; id <= legs+1; id++ {
+		f := newFar(t, 7)
+		fars = append(fars, f)
+		f.mute <- true // nothing arrives but what the test says
+		if id <= legs {
+			specs = append(specs, f.spec(id, false, 100))
+		} else {
+			specs = append(specs, f.spec(id, true, 0))
+		}
+	}
+	if _, err := tr.SyncLinks(specs); err != nil {
+		t.Fatal(err)
+	}
+	return tr, fars
+}
+
+func TestALegThatAnsweredOnceAndDiedStaysOutAtTheReturn(t *testing.T) {
+	tr, _ := stepped(t, 2)
+	start := time.Now().Add(time.Second)
+	step := func(after time.Duration, heard ...uint8) {
+		at := start.Add(after)
+		tr.linkMu.Lock()
+		for _, id := range heard {
+			tr.linkRX[id] = at
+		}
+		tr.linkMu.Unlock()
+		tr.lastPayloadNano.Store(at.UnixNano())
+		tr.takeoverStep(at)
+	}
+	step(0)
+	step(600 * time.Millisecond)
+	if tr.Stats.Takeovers.Load() != 1 {
+		t.Fatal("no takeover")
+	}
+	step(700*time.Millisecond, 2, 3) // leg 2 answers once, the reserve works
+	for at := 800 * time.Millisecond; at <= 2100*time.Millisecond; at += 100 * time.Millisecond {
+		step(at, 1, 3)
+	}
+	tr.linkMu.Lock()
+	got := tr.scheduler.carryingPaths(nil)
+	tr.linkMu.Unlock()
+	if !slices.Equal(got, []uint8{1}) {
+		t.Fatalf("legs %v carry after the return, want the one that answers", got)
+	}
+}
+
+// Home cannot tell a late packet of the reserve from a new use without the number.
+func TestARestNoticeNamesTheNextPacket(t *testing.T) {
+	tr, first, reserve, _ := takeoverBond(t, 300*time.Millisecond)
+	first.mute <- true
+	select {
+	case <-reserve.data:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the reserve never carried")
+	}
+	first.mute <- false
+	select {
+	case <-reserve.rested:
+	case <-time.After(4 * time.Second):
+		t.Fatal("the reserve was never told to rest")
+	}
+	time.Sleep(200 * time.Millisecond)
+	tr.Close()
+	last, notices := uint64(0), 0
+	for len(reserve.any) > 0 {
+		f, err := Unpack(<-reserve.any)
+		if err != nil || f.IsKeepaliveReply() {
+			continue
+		}
+		if !f.IsKeepalive() {
+			last = f.Seq
+		} else if len(f.Payload) == 9 {
+			notices++
+			if next := binary.BigEndian.Uint64(f.Payload[1:]); f.Payload[0] != 0 || next <= last {
+				t.Fatalf("payload %x after packet %d", f.Payload, last)
+			}
+		}
+	}
+	if notices != restNotices {
+		t.Fatalf("%d notices, want %d", notices, restNotices)
+	}
+	// The silent leg is told the same with every question, and at the end that it
+	// is in use again, also in a call where nobody speaks.
+	var asked, rested int
+	ordinary := false
+	for len(first.any) > 0 {
+		f, err := Unpack(<-first.any)
+		if err != nil || !f.IsKeepalive() || f.IsKeepaliveReply() {
+			continue
+		}
+		asked++
+		ordinary = len(f.Payload) != 9
+		if !ordinary {
+			rested++
+		}
+	}
+	if rested == 0 || !ordinary {
+		t.Fatalf("%d of %d questions said that the leg rests, the last one said so: %v", rested, asked, !ordinary)
 	}
 }

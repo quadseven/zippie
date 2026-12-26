@@ -1,15 +1,15 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
 	"sync/atomic"
 )
 
-// A phone reaches the internet from home, and nothing else. ADR 0022 makes home
-// the place that decides what each phone may reach beyond that; until such a
-// list exists, no phone has an entry on it.
+// What a phone may reach is a list home keeps for it (ADR 0022). A phone without
+// a list reaches nothing.
 //
 // Checked here and not by the host's packet filter: what is never written to
 // the TUN cannot be forwarded, whatever routes and rules the host carries.
@@ -30,28 +30,74 @@ var notInternet = []netip.Prefix{
 	netip.MustParsePrefix("224.0.0.0/3"),
 }
 
+// reach is what one phone may send to.
+type reach struct {
+	internet bool
+	tcp      map[netip.AddrPort]bool
+}
+
+// parseReach reads the `reach` list of a client record: the word "internet", or
+// one IPv4 address and TCP port, as in "192.0.2.1:443".
+func parseReach(entries []string) (reach, error) {
+	r := reach{tcp: make(map[netip.AddrPort]bool, len(entries))}
+	for _, e := range entries {
+		if e == "internet" {
+			r.internet = true
+			continue
+		}
+		to, err := netip.ParseAddrPort(e)
+		if err != nil || !to.Addr().Is4() || to.Port() == 0 || to.Addr().IsUnspecified() {
+			return reach{}, fmt.Errorf("%q is neither internet nor an IPv4 address and port", e)
+		}
+		r.tcp[to] = true
+	}
+	return r, nil
+}
+
 // egress decides which packets from phones may leave through the TUN.
 type egress struct {
 	own     map[netip.Addr]bool
+	reach   map[uint32]reach
 	refused atomic.Uint64
 }
 
-// newEgress takes the host's own addresses: a public one is still this host.
-func newEgress(own []netip.Addr) *egress {
-	e := &egress{own: make(map[netip.Addr]bool, len(own))}
+// newEgress takes the host's own addresses, because a public one is still this
+// host, and the list of each client.
+func newEgress(own []netip.Addr, lists map[uint32]reach) *egress {
+	e := &egress{own: make(map[netip.Addr]bool, len(own)), reach: lists}
 	for _, a := range own {
 		e.own[a] = true
 	}
 	return e
 }
 
-// allows reports whether packet goes to the internet, and counts it if not.
-func (e *egress) allows(packet []byte) bool {
-	if e.isInternet(packet) {
+// allows reports whether clientID may send packet, and counts it if not.
+func (e *egress) allows(clientID uint32, packet []byte) bool {
+	r := e.reach[clientID]
+	if to, ok := tcpDest(packet); ok && r.tcp[to] {
+		return true
+	}
+	if r.internet && e.isInternet(packet) {
 		return true
 	}
 	e.refused.Add(1)
 	return false
+}
+
+// tcpDest reads the address and port a TCP packet goes to. It gives no answer
+// for a fragment, whose ports may be missing or overwritten by a later one, or
+// for a header with options, which can carry a route of the sender's choice.
+func tcpDest(p []byte) (netip.AddrPort, bool) {
+	const headerLen, tcp = 20, 6
+	if len(p) < headerLen+4 || p[0] != 0x45 || p[9] != tcp {
+		return netip.AddrPort{}, false
+	}
+	const moreFragmentsOrOffset = 0x3fff
+	if binary.BigEndian.Uint16(p[6:8])&moreFragmentsOrOffset != 0 {
+		return netip.AddrPort{}, false
+	}
+	dst, ok := destAddr(p)
+	return netip.AddrPortFrom(dst, binary.BigEndian.Uint16(p[headerLen+2:headerLen+4])), ok
 }
 
 func (e *egress) isInternet(packet []byte) bool {

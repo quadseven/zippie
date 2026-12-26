@@ -202,6 +202,9 @@ func milliseconds(d time.Duration) float64 { return float64(d.Microseconds()) / 
 // probePayload is the round trip this end last measured on the leg, in whole
 // milliseconds. A Python home shares its downstream by it. Requires linkMu.
 func (t *Transport) probePayloadLocked(id uint8) []byte {
+	if _, stalled := t.takeover.stalled[id]; stalled {
+		return t.restPayloadLocked()
+	}
 	rtt, ok := t.linkRTT[id]
 	if !ok {
 		return nil

@@ -110,12 +110,13 @@ func NewClientHome(registry *ClientRegistry, reorderMS int, handler PacketHandle
 }
 
 // Accept processes one datagram read from the client-facing socket, and
-// returns what home has to send back because of it: the answer to a NACK, or
-// nothing.
+// returns what home has to send back because of it: the answer to a NACK or to a
+// keepalive, or nothing.
 //
 // The datagram is verified ONCE, and nothing about it is believed until it
 // has been - not even which client it claims to be. A control frame from
-// another of the client's runs is then dropped (see acceptControl). Otherwise
+// another of the client's runs then changes nothing (see acceptControl), and
+// only a probe among them gets an answer. Otherwise
 // `from` is recorded as that client's return path: a phone changes carrier IP
 // constantly (cellular handoff, wifi to LTE), and replies must follow it
 // without waiting for a control message that may never come.
@@ -132,10 +133,10 @@ func (c *ClientHome) Accept(raw []byte, from *net.UDPAddr) []Datagram {
 	out, current := c.home.receiveOwned(f, nil, &owned)
 	if !current {
 		releasePayloads(owned)
-		return nil
+		return c.answerKeepalive(id, f, from)
 	}
 	c.noteReturnPath(f.ClientID, from)
-	return c.finishAccept(f, id, out, owned)
+	return append(c.finishAccept(f, id, out, owned), c.answerKeepalive(id, f, from)...)
 }
 
 // AcceptAddrPort is the allocation-free counterpart to Accept for callers
@@ -149,12 +150,16 @@ func (c *ClientHome) AcceptAddrPort(raw []byte, from netip.AddrPort) []Datagram 
 	}
 	var owned []*[]byte
 	out, current := c.home.receiveOwned(f, nil, &owned)
+	var to *net.UDPAddr
+	if f.IsKeepalive() && from.IsValid() { // Data needs no answer, so allocates none.
+		to = net.UDPAddrFromAddrPort(from)
+	}
 	if !current {
 		releasePayloads(owned)
-		return nil
+		return c.answerKeepalive(id, f, to)
 	}
 	c.noteReturnPathAddrPort(f.ClientID, from)
-	return c.finishAccept(f, id, out, owned)
+	return append(c.finishAccept(f, id, out, owned), c.answerKeepalive(id, f, to)...)
 }
 
 func (c *ClientHome) finishAccept(f Frame, id *Identity, out [][]byte, owned []*[]byte) []Datagram {
@@ -169,6 +174,28 @@ func (c *ClientHome) finishAccept(f Frame, id *Identity, out [][]byte, owned []*
 		return c.answerNack(id, f.Seq)
 	}
 	return nil
+}
+
+// answerKeepalive replies to a probe, on the leg it came in on, and to nothing
+// else. The phone judges each leg, and whether home is there at all, by these
+// answers alone while no page is open. The answer goes to the sender of this very
+// frame: another leg may be the client's return path by now.
+//
+// A probe of a run home does not know is answered too, and changes nothing else
+// (acceptControl). Only data starts a run, and a phone whose probes go unanswered
+// takes its routes down, so without this it could never send the data that would
+// make home listen: after its own start, and after every restart of home. A
+// replayed probe draws one frame no larger than itself.
+func (c *ClientHome) answerKeepalive(id *Identity, probe Frame, to *net.UDPAddr) []Datagram {
+	if !probe.IsKeepalive() || probe.IsKeepaliveReply() {
+		return nil
+	}
+	d, err := c.frame(id, Frame{Seq: probe.Seq, PathID: probe.PathID,
+		Flags: FlagKeepalive | FlagKeepaliveReply}, to)
+	if err != nil {
+		return nil // Counted by frame.
+	}
+	return []Datagram{d}
 }
 
 // deliver hands a client's in-order payloads to the handler.

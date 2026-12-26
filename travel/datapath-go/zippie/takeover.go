@@ -1,6 +1,7 @@
 package zippie
 
 import (
+	"encoding/binary"
 	"log"
 	"time"
 )
@@ -32,9 +33,13 @@ const (
 	restNotices    = 3
 )
 
-// restPayload on a probe tells home to send nothing more down this leg. An older
-// home answers it like any other probe.
-var restPayload = []byte{0}
+// restPayloadLocked on a probe tells home that this leg is not used, so nothing may
+// go down it. It names the number of the next packet: one with a lower number that
+// arrives later was only late, and does not put the leg back in use. An older home
+// answers such a probe like any other. Requires linkMu.
+func (t *Transport) restPayloadLocked() []byte {
+	return binary.BigEndian.AppendUint64([]byte{0}, t.scheduler.seq)
+}
 
 // wakeByte makes a sleeping phone bring its radio up before it is needed. It is no
 // frame, so home drops it unread and does not learn the leg from it.
@@ -51,7 +56,9 @@ type takeover struct {
 	heard      time.Time
 	probed     time.Time
 	woken      bool
-	resting    map[uint8]int // reserve -> rest notices still to send
+	// notices is how often each leg's new part, in use or at rest, is still told
+	// to home. One notice can be lost.
+	notices map[uint8]int
 }
 
 // mayCarryLocked says whether the takeover lets a leg carry. Requires linkMu.
@@ -66,9 +73,9 @@ func (t *Transport) mayCarryLocked(id uint8) bool {
 // restUsedLocked has home told that a leg it knows is a reserve now. One that was
 // never used stays unknown to it. Requires linkMu.
 func (t *Transport) restUsedLocked(l *link) {
-	delete(t.takeover.resting, l.ep.PathID)
+	delete(t.takeover.notices, l.ep.PathID)
 	if l.reserve.Load() && !t.takeover.active && t.recordLocked(l.ep.PathID).tx.Load() > 0 {
-		t.takeover.resting[l.ep.PathID] = restNotices
+		t.takeover.notices[l.ep.PathID] = restNotices
 	}
 }
 
@@ -118,21 +125,29 @@ func (t *Transport) takeoverStep(now time.Time) {
 		}
 	}
 	w := &t.takeover
+	restPayload := t.restPayloadLocked()
 	var probe, wake, rest []*link
 	if w.active {
-		probe, rest = t.watchReturnLocked(now, reserves)
+		rest = t.watchReturnLocked(now, reserves)
 	} else {
-		for id, left := range w.resting {
-			if l, ok := t.links[id]; ok && left > 0 {
-				w.resting[id]--
+		var used []*link
+		for id, left := range w.notices {
+			l, ok := t.links[id]
+			if !ok || left == 0 {
+				delete(w.notices, id)
+				continue
+			}
+			w.notices[id]--
+			if l.reserve.Load() {
 				rest = append(rest, l)
 			} else {
-				delete(w.resting, id)
+				used = append(used, l)
 			}
 		}
 		if len(reserves) > 0 {
 			probe, wake = t.watchSilenceLocked(now, reserves)
 		}
+		probe = append(probe, used...)
 	}
 	t.linkMu.Unlock()
 
@@ -195,7 +210,7 @@ func (t *Transport) watchSilenceLocked(now time.Time, reserves []*link) (probe, 
 		}
 	}
 	for _, l := range reserves {
-		delete(w.resting, l.ep.PathID)
+		delete(w.notices, l.ep.PathID)
 		t.setHealthLocked(l.ep.PathID, true)
 	}
 	w.unanswered, w.woken = time.Time{}, false
@@ -205,12 +220,19 @@ func (t *Transport) watchSilenceLocked(now time.Time, reserves []*link) (probe, 
 	return nil, nil
 }
 
-// watchReturnLocked asks the silent legs and ends the takeover when one is back.
-func (t *Transport) watchReturnLocked(now time.Time, reserves []*link) (probe, rest []*link) {
+// watchReturnLocked ends the takeover when a silent leg is back. Until then it
+// returns the legs to ask, with word that they are not in use: home may hear them
+// while they do not hear home.
+func (t *Transport) watchReturnLocked(now time.Time, reserves []*link) (probe []*link) {
 	w := &t.takeover
 	reserveAnswers := false
 	for _, l := range reserves {
 		reserveAnswers = reserveAnswers || t.linkRX[l.ep.PathID].After(w.since)
+	}
+	// Waiting is only safe on a reserve that is known to work.
+	ready := func(id uint8) bool {
+		steady := w.stalled[id]
+		return !steady.IsZero() && (!reserveAnswers || now.Sub(steady) >= takeoverSteady)
 	}
 	back := false
 	for id, steady := range w.stalled {
@@ -224,14 +246,11 @@ func (t *Transport) watchReturnLocked(now time.Time, reserves []*link) (probe, r
 		switch {
 		case !heard.After(w.since) || now.Sub(heard) > takeoverPause:
 			w.stalled[id] = time.Time{}
-			continue
 		case steady.IsZero():
-			steady = now
 			w.stalled[id] = now
 		}
-		// Waiting is only safe on a reserve that is known to work.
 		if ps, _ := t.scheduler.Path(id); ps.Weight > 0 {
-			back = back || !reserveAnswers || now.Sub(steady) >= takeoverSteady
+			back = back || ready(id)
 		}
 	}
 	// The agent has judged for itself: a leg that is neither silent nor a reserve
@@ -245,24 +264,30 @@ func (t *Transport) watchReturnLocked(now time.Time, reserves []*link) (probe, r
 	}
 	if !back && !agent {
 		if now.Sub(w.probed) < stalledProbeEvery {
-			return nil, nil
+			return nil
 		}
 		w.probed = now
-		return probe, nil
+		return probe
 	}
 
-	stalled := w.stalled
+	healthy := make(map[uint8]bool, len(w.stalled))
+	for id := range w.stalled {
+		healthy[id] = ready(id)
+	}
 	w.active, w.stalled = false, nil
-	for id := range stalled {
-		// One that is still silent stays out until it is heard or the agent says so.
-		t.setHealthLocked(id, t.linkRX[id].After(w.since))
+	for id, ok := range healthy {
+		// The others stay out until they are heard again or the agent says so.
+		t.setHealthLocked(id, ok)
+		if ok {
+			w.notices[id] = restNotices
+		}
 	}
 	for _, l := range reserves {
 		t.setHealthLocked(l.ep.PathID, false)
-		w.resting[l.ep.PathID] = restNotices
+		w.notices[l.ep.PathID] = restNotices
 	}
 	log.Printf("takeover: over after %d ms", now.Sub(w.since).Milliseconds())
-	return nil, nil
+	return nil
 }
 
 // sendUncounted probes a leg without putting the probe on its record. Several a

@@ -368,7 +368,7 @@ func New(cfg Config) (*Transport, error) {
 		t.nacks.quickDelay = QuickNackDelay
 	}
 	t.lastClientNano.Store(t.started.UnixNano())
-	t.takeover.resting = make(map[uint8]int)
+	t.takeover.notices = make(map[uint8]int)
 	t.scheduler.SetDuplicateFanout(cfg.DuplicateFanout)
 	t.reassembler.overtakeMaxBytes = cfg.OvertakeMaxBytes
 	if cfg.WGPeer != nil {
@@ -502,20 +502,36 @@ func (t *Transport) RemoveLink(id uint8) {
 	}
 }
 
+// RestSilentLinks takes every link out of the spray that has had no answer for
+// longer than limit. The router's agent makes that call for the router; a phone
+// has no agent. SendKeepalives goes on probing such a link, and its first answer
+// puts it back (creditLink).
+func (t *Transport) RestSilentLinks(limit time.Duration) {
+	now := time.Now()
+	t.linkMu.Lock()
+	defer t.linkMu.Unlock()
+	for id := range t.links {
+		if now.Sub(t.linkRX[id]) > limit {
+			t.setHealthLocked(id, false)
+		}
+	}
+}
+
 func (t *Transport) SetLinkHealth(id uint8, healthy bool) {
 	t.linkMu.Lock()
 	t.setHealthLocked(id, healthy)
 	t.linkMu.Unlock()
 }
 
-// Run starts the local reader and the periodic tick. Blocks until Close.
 // LocalAddr is the loopback socket callers send plaintext to. Needed because
 // a port of 0 means "pick one", and the caller cannot otherwise learn which.
 func (t *Transport) LocalAddr() *net.UDPAddr {
 	return t.local.LocalAddr().(*net.UDPAddr)
 }
 
-func (t *Transport) Run() {
+// Start starts the local reader and the periodic tick, and returns. Close ends
+// them. Call it once, or Run instead.
+func (t *Transport) Start() {
 	t.wg.Add(2)
 	go t.readLocal()
 	go t.ticker()
@@ -523,6 +539,11 @@ func (t *Transport) Run() {
 		t.wg.Add(1)
 		go t.watchTakeover()
 	}
+}
+
+// Run is Start for a caller that has nothing else to do. Blocks until Close.
+func (t *Transport) Run() {
+	t.Start()
 	t.wg.Wait()
 }
 

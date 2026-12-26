@@ -483,7 +483,7 @@ HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
 # The router's quick takeover (takeover.go). A probe with this payload says that the
 # leg rests. A leg that comes into use while others have been silent for this long
 # replaces them, until they are heard again.
-REST_PAYLOAD = b"\x00"
+_REST = struct.Struct("!BQ")  # zero, then the number of the router's next packet
 REPLACED_SILENT_S = 0.4
 
 # WireGuard's public wire format leaves its message type and total length
@@ -941,7 +941,8 @@ class Transport:
         self._link_rtt: dict[int, float] = {}
         self._smooth_rtt: dict[int, float] = {}
         self._quickest_judged_at = self._clock()
-        self._resting: set[int] = set()
+        # path_id -> (the router's next packet, its probe) at the last rest notice
+        self._resting: dict[int, tuple[int, int]] = {}
         self._link_reply_id: dict[int, int] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
         self._peer_rtt_dirty = False
@@ -1035,7 +1036,7 @@ class Transport:
         # old cap if the same path id came back with a different config.
         self._buckets.pop(path_id, None)
         self._link_rx.pop(path_id, None)
-        self._resting.discard(path_id)
+        self._resting.pop(path_id, None)
         self._link_rtt.pop(path_id, None)
         self._smooth_rtt.pop(path_id, None)
         with self._adaptive_lock:
@@ -1499,8 +1500,7 @@ class Transport:
         if self._roam and addr is not None and path_id is not None:
             self._roam_link(path_id, addr)
         if path_id is not None:
-            resting = self._home_downstream and frame.is_keepalive and frame.payload == REST_PAYLOAD
-            self._credit_leg(path_id, len(raw), resting=resting)
+            self._credit_leg(path_id, len(raw), resting=self._note_rest(path_id, frame))
         if self._answer_control(frame, path_id):
             return []
 
@@ -1670,6 +1670,7 @@ class Transport:
             )
             self.reassembler.reset_stream()
             self._reset_gap_tracking()
+            self._resting.clear()  # its numbers start over
             self._peer_rtt.clear()
             self._peer_rtt_dirty = False
             keep_probe = (path_id, frame.seq) if answered and path_id is not None else None
@@ -1721,7 +1722,6 @@ class Transport:
         if resting:
             self._rest_leg(path_id)
             return
-        self._resting.discard(path_id)
         # RECEIVING IS PROOF, so it must be able to UNDO a demotion.
         #
         # `_send_on` marks a link unhealthy on any send error, and nothing
@@ -1747,13 +1747,34 @@ class Transport:
             self.set_link_health(path_id, True)
             self._replace_silent_legs(path_id)
 
+    def _note_rest(self, path_id: int, frame: Frame) -> bool:
+        """Does the router leave this leg out, as far as this frame can say?
+
+        A frame that left before the last notice may arrive after it. Taken for a new
+        use, it would keep home sending on a reserve with a data limit, and the router
+        has no notice left to send. Answers and requests say nothing about use.
+        """
+        if not self._home_downstream:
+            return False
+        if frame.is_keepalive and len(frame.payload) == _REST.size and frame.payload[0] == 0:
+            self._resting[path_id] = (_REST.unpack(frame.payload)[1], frame.seq)
+            return True
+        if path_id not in self._resting:
+            return False
+        next_seq, probe = self._resting[path_id]
+        if frame.is_keepalive_reply or frame.flags & FLAG_NACK:
+            return True
+        if frame.seq <= probe if frame.is_keepalive else frame.seq < next_seq:
+            return True
+        del self._resting[path_id]
+        return False
+
     def _rest_leg(self, path_id: int) -> None:
         """The router keeps this leg in reserve: send nothing on it, not even a probe.
 
         A probe would stay unanswered, and that would hold the leg down at the
         moment it is needed again.
         """
-        self._resting.add(path_id)
         self.set_link_health(path_id, False)
         with self._adaptive_lock:
             self._ka_sent.pop(path_id, None)
