@@ -1846,9 +1846,11 @@ class Transport:
         if path_id not in self._resting:
             return False
         next_seq, probe = self._resting[path_id]
-        if frame.is_keepalive_reply or frame.flags & FLAG_NACK:
-            return True
-        if frame.seq <= probe if frame.is_keepalive else frame.seq < next_seq:
+        if frame.is_keepalive:
+            late = frame.is_keepalive_reply or frame.seq <= probe
+        else:
+            late = bool(frame.flags & FLAG_NACK) or frame.seq < next_seq
+        if late:
             return True
         del self._resting[path_id]
         return False

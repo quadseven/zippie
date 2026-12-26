@@ -103,11 +103,11 @@ type TransportStats struct {
 
 	// Packets lost inside this machine, which every counter above reads as loss
 	// on the link (#750). SendBufferFull is also in SendErrors.
-	SendBufferFull  atomic.Uint64
+	SendBufferFull atomic.Uint64
 	// Takeovers counts how often a reserve stepped in (takeover.go).
 	Takeovers atomic.Uint64
 	// SentFirst counts packets of the named devices that went first (first.go).
-	SentFirst atomic.Uint64
+	SentFirst       atomic.Uint64
 	LocalSendErrors atomic.Uint64
 }
 
@@ -807,6 +807,7 @@ func (t *Transport) creditLink(l *link, addr netip.AddrPort, kaReplySeq uint64, 
 	// again, so one transient send error would otherwise be permanent.
 	t.linkRX[l.ep.PathID] = now
 	l.lastRXNano.Store(nowNano)
+	t.heardLocked(l.ep.PathID)
 	// Not for a leg the agent holds at zero: that one is out on purpose.
 	if ps, ok := t.scheduler.Path(l.ep.PathID); ok && (ps.Weight > 0 || l.reserve.Load()) {
 		t.setHealthLocked(l.ep.PathID, true)

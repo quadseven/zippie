@@ -47,7 +47,7 @@ skipped:
 | target | mode | shape | applied by |
 |---|---|---|---|
 | `zippie-home` | `auto` | kustomization dir | push to main when it changed, plus every scheduled reconcile (`kubectl apply -k --server-side --force-conflicts`) |
-| `zippie-hub` | `auto` | bare `zippie-hub.yaml` | push to main when it changed, plus every scheduled reconcile (`kubectl apply -f`, client-side, matching how the live object is managed) |
+| `zippie-hub` | `auto` | kustomization dir | push to main when it changed, plus every scheduled reconcile (`kubectl apply -k`) |
 | `zippie-clienthome` | `auto` | bare `zippie-clienthome.yaml` | push to main when it changed, plus every scheduled reconcile (`kubectl apply -f`) |
 
 `zippie-clienthome` runs beside `zippie-home` (#361). Its client list is the
@@ -155,18 +155,18 @@ would stop this reconcile, and point 3 is exactly the state that cannot see it.
 - **Retention policy for generator ConfigMaps.** The `configMapGenerator` in each
   kustomization mints a new hash-suffixed ConfigMap on every content change, and
   `kubectl apply` cannot prune old ones. The safe retention policy is:
-  
+
   1. **Bound the rollback window declaratively** - `revisionHistoryLimit` on the
      Deployment. Kubernetes garbage-collects excess ReplicaSets automatically.
   2. **Their ConfigMaps become genuinely unreferenced** after the limit is
      reached.
   3. **Prune only ConfigMaps not referenced by any live ReplicaSet** (or running
      pod). This preserves rollback targets while removing orphans.
-  
+
   The `deploy/oke/unreferenced-configmaps.py` tool implements this: it reports
   which ConfigMaps nothing references, and with `--prune` actually deletes them.
   A prune step runs after each apply in the deploy workflow to remove orphans.
-  
+
   See `deploy/oke/unreferenced-configmaps.py --help` for usage and
   `deploy/oke/tests/test_unreferenced_configmaps.py` for the tests that prove it
   never removes a ConfigMap still referenced by a ReplicaSet or running pod.

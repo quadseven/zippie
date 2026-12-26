@@ -6,7 +6,7 @@ import pytest
 
 from tests.test_home_transport import _assert_downstream_targets, _fake_home
 from tests.test_packet_mode_datapath import _agent
-from zippie.datapath import FLAG_KEEPALIVE, FLAG_KEEPALIVE_REPLY, Frame
+from zippie.datapath import FLAG_FIRST, FLAG_KEEPALIVE, FLAG_KEEPALIVE_REPLY, Frame
 from zippie.go_datapath import GoDatapath, GoEngine
 from zippie.models import PathState
 from zippie.transport import FLAG_NACK
@@ -85,6 +85,15 @@ def test_a_late_frame_does_not_bring_a_resting_leg_back(home):
     arrive(7, seq=41, flags=FLAG_NACK)
     _assert_downstream_targets(transport, sent, {FIRST})
     arrive(7, seq=42, payload=b"new", flags=0)
+    _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+
+def test_a_data_frame_with_the_bit_of_an_answer_is_a_new_use(home):
+    """The bit means an answer on a probe alone. On data it says that the packet goes first."""
+    transport, sent, arrive, wait = home
+    arrive(3)
+    arrive(7, seq=11, payload=rest(42))
+    arrive(7, seq=42, payload=b"new", flags=FLAG_FIRST)
     _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
 
 

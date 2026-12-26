@@ -51,6 +51,9 @@ type takeover struct {
 	active  bool
 	stalled map[uint8]time.Time // silent leg -> answering again since, or zero
 	since   time.Time
+	// benched legs were still silent at the return. The agent may call one healthy
+	// for seconds more, so each stays out until it is heard.
+	benched map[uint8]*link
 
 	unanswered time.Time // packets have gone out without an answer since
 	heard      time.Time
@@ -66,8 +69,23 @@ func (t *Transport) mayCarryLocked(id uint8) bool {
 	if l, ok := t.links[id]; ok && l.reserve.Load() {
 		return t.takeover.active
 	}
+	return !t.toldToRestLocked(id)
+}
+
+// toldToRestLocked says whether every probe of this leg has to tell home that it is
+// not in use. Requires linkMu.
+func (t *Transport) toldToRestLocked(id uint8) bool {
 	_, stalled := t.takeover.stalled[id]
-	return !stalled
+	l, benched := t.takeover.benched[id]
+	return stalled || benched && l == t.links[id]
+}
+
+// heardLocked lets a benched leg back in and has home told so. Requires linkMu.
+func (t *Transport) heardLocked(id uint8) {
+	if _, ok := t.takeover.benched[id]; ok {
+		delete(t.takeover.benched, id)
+		t.takeover.notices[id] = restNotices
+	}
 }
 
 // restUsedLocked has home told that a leg it knows is a reserve now. One that was
@@ -202,7 +220,7 @@ func (t *Transport) watchSilenceLocked(now time.Time, reserves []*link) (probe, 
 		return probe, wake
 	}
 
-	w.active, w.since, w.stalled = true, now, make(map[uint8]time.Time)
+	w.active, w.since, w.stalled, w.benched = true, now, make(map[uint8]time.Time), nil
 	for id, l := range t.links {
 		if !l.reserve.Load() {
 			w.stalled[id] = time.Time{}
@@ -274,13 +292,14 @@ func (t *Transport) watchReturnLocked(now time.Time, reserves []*link) (probe []
 	for id := range w.stalled {
 		healthy[id] = ready(id)
 	}
-	w.active, w.stalled = false, nil
+	w.active, w.stalled, w.benched = false, nil, make(map[uint8]*link)
 	for id, ok := range healthy {
-		// The others stay out until they are heard again or the agent says so.
-		t.setHealthLocked(id, ok)
 		if ok {
 			w.notices[id] = restNotices
+		} else {
+			w.benched[id] = t.links[id]
 		}
+		t.setHealthLocked(id, ok)
 	}
 	for _, l := range reserves {
 		t.setHealthLocked(l.ep.PathID, false)
