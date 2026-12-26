@@ -403,6 +403,16 @@ class PolicyConfig:
     # forever" would be the exact defect this exists to end. To lengthen the
     # hold, lengthen it - there is no value that removes the bound.
     probation_after_ms: int = 30_000
+    # DEAD-LEG EVICTION. A leg the far end has answered before, whose wire loss
+    # reads at least `evict_loss_pct` for `evict_after_ms` without a break, is
+    # evicted: weight 0, no probation by timer, readmitted only through the
+    # join streak or sustained packet progress. The probation timer above
+    # stays the answer for a leg that is merely lossy. Read these through
+    # policy.evict_after_ms_for / evict_loss_pct_for, never directly: both clamp
+    # out-of-range values toward evicting SOONER, so a typo cannot switch the
+    # guard off.
+    evict_after_ms: int = 120_000
+    evict_loss_pct: float = 100.0
     # ADAPTIVE CAKE RATE (#41). #42 put a shaper on the bond and had to guess
     # its rate, because nothing set it from what the legs actually carry.
     # `True` computes and applies a rate from each carrying leg's own
@@ -827,6 +837,14 @@ class PathRuntime:
     # indistinguishable from the number alone, and they mean opposite things:
     # one is still being judged, the other has been judged.
     on_probation: bool = False
+    # DEAD-LEG EVICTION. `evicted` is True from the moment the leg has read
+    # total loss for the eviction window until it earns readmission on the
+    # proving ladder; the probation timer cannot clear it. `evicted_since_ms`
+    # dates the eviction; `dead_since_ms` is the start of the current unbroken
+    # run of total loss (None while the leg is answering).
+    evicted: bool = False
+    evicted_since_ms: int | None = None
+    dead_since_ms: int | None = None
     # Wall clock and transport totals for this hold only.
     hold_sample: tuple[int, int, int, str] | None = None
     hold_reply: int | None = None
@@ -989,6 +1007,8 @@ class PathRuntime:
             # weight_rises_in_window is: a weight that is deliberately being
             # held reads as a weight with nothing to say.
             "on_probation": self.on_probation,
+            "evicted": self.evicted,
+            "evicted_since_ms": self.evicted_since_ms,
             "config_weight": self.config.weight,
             # auto_label wins over the configured/overridden label -
             # see its own docstring on why it is a separate field - but only

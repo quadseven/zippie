@@ -621,9 +621,34 @@ def effective_weight(
     return new
 
 
-def _sort_key(path: PathRuntime) -> tuple:
+# Out-of-range eviction settings degrade toward evicting SOONER, never toward
+# never: a typo must not switch the guard off. The window is capped (a huge
+# window is "never" in practice) and the loss threshold is held to [1, 100]
+# (0 would count a healthy leg as dead; above 100 nothing could ever reach it).
+EVICT_AFTER_MS_MAX = 900_000
+
+
+def evict_after_ms_for(policy: PolicyConfig) -> int:
+    """The eviction window in ms, clamped to [0, EVICT_AFTER_MS_MAX]."""
+    return max(0, min(int(policy.evict_after_ms), EVICT_AFTER_MS_MAX))
+
+
+def evict_loss_pct_for(policy: PolicyConfig | None) -> float:
+    """The loss reading that counts as dead, clamped to [1, 100]."""
+    if policy is None:
+        return 100.0
+    return max(1.0, min(float(policy.evict_loss_pct), 100.0))
+
+
+def _is_clean(path: PathRuntime, policy: PolicyConfig | None) -> bool:
+    """A leg a new flow may start on: not evicted, not on probation, below the dead-loss line."""
+    return not (path.evicted or path.on_probation or path.loss_pct >= evict_loss_pct_for(policy))
+
+
+def _sort_key(path: PathRuntime, policy: PolicyConfig | None = None) -> tuple:
     """Lower tuple = better choice for prefer/failover primary."""
     return (
+        0 if _is_clean(path, policy) else 1,
         _STATE_RANK.get(path.state, 9),
         1 if path.over_soft_limit else 0,
         cost_rank(path),
@@ -641,16 +666,21 @@ def select_primary(
     current: str | None = None,
     policy: PolicyConfig | None = None,
 ) -> str | None:
-    usable = [p for p in paths if p.effective_weight > 0]
+    # An evicted leg is never a primary or a new-flow choice, whatever its
+    # weight says: the join gate zeroes it, but selection must not depend on
+    # the order the gate and the recompute ran in.
+    usable = [p for p in paths if p.effective_weight > 0 and not p.evicted]
     if not usable:
         return None
 
     if mode in _SINGLE_PATH_MODES:
-        usable.sort(key=_sort_key)
+        usable.sort(key=lambda p: _sort_key(p, policy))
         best = usable[0]
         if current and policy and policy.sticky_primary_ms > 0:
             cur = next((p for p in usable if p.name == current), None)
-            if cur is not None:
+            # Stickiness never holds traffic on a leg that is worse by the
+            # clean/unclean measure than the best choice.
+            if cur is not None and _is_clean(cur, policy) == _is_clean(best, policy):
                 # Sticky: keep current if same health/cost tier and RTT not much worse
                 same_tier = (
                     _STATE_RANK.get(cur.state, 9) == _STATE_RANK.get(best.state, 9)
@@ -666,7 +696,14 @@ def select_primary(
         return best.name
 
     # aggregate / redundant: prefer best effective weight then priority
-    usable.sort(key=lambda p: (-p.effective_weight, p.config.priority, p.rtt_ms or 9999))
+    usable.sort(
+        key=lambda p: (
+            0 if _is_clean(p, policy) else 1,
+            -p.effective_weight,
+            p.config.priority,
+            p.rtt_ms or 9999,
+        )
+    )
     return usable[0].name
 
 
