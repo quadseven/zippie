@@ -45,6 +45,7 @@ from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
 from zippie.dynamic import (
     RELAY_BRIDGE,
     RELAY_FILE,
+    STANDBY_TIMEOUT_S,
     DynamicLeg,
     DynamicLegs,
     is_private_v4,
@@ -3428,9 +3429,9 @@ class BondAgent:
                 continue
             try:
                 _, loss = net.ping_rtt_ms(
-                    leg.host, interface=RELAY_BRIDGE, count=1, timeout_s=1, size=0
+                    leg.host, interface=RELAY_BRIDGE, count=1, timeout_s=STANDBY_TIMEOUT_S, size=0
                 )
-                replied = loss == 0 and leg.same_neighbor()
+                replied = loss == 0
             except (OSError, net.NetError) as exc:
                 log.debug("standby echo failed for %s: %s", leg.name, exc)
                 replied = False
@@ -4042,8 +4043,8 @@ class BondAgent:
                 age = self._transport.link_rx_age_s(pid)
                 if self._link_remotes.get(pid) != (leg.host, leg.port):
                     continue
-                if age is not None and age < PACKET_LINK_STALE_S:
-                    self.dynamic.confirm_standby(leg, leg.same_neighbor(), self._standby_interval)
+                fresh = age is not None and age < PACKET_LINK_STALE_S
+                self.dynamic.confirm_standby(leg, fresh, self._standby_interval, promoted=True)
         self._standby = tuple(standby)
 
     def _sync_relay_waker(self) -> None:

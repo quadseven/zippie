@@ -42,6 +42,10 @@ from pathlib import Path
 DEFAULT_LEASE_S = 45.0
 # Cover a delayed renewal of more than twelve minutes, even across promotion.
 MAX_STANDBY_AGE_S = 15 * 60
+# Five default passes tolerate short radio sleeps and bound silence to about
+# 20 seconds for one reserve (three seconds between passes plus one per timeout).
+STANDBY_MISS_LIMIT = 5
+STANDBY_TIMEOUT_S = 1
 # Admission, neighbor identity and echoes must agree on the local interface.
 RELAY_BRIDGE = "br-lan"
 
@@ -143,6 +147,7 @@ class DynamicLeg:
     announced_at: float = 0.0
     neighbor: str | None = data_field(default=None, repr=False)
     lease_until: float = 0.0
+    standby_misses: int = 0
 
     def same_neighbor(self) -> bool:
         return self.neighbor is not None and lan_neighbor(self.host) == self.neighbor
@@ -310,21 +315,33 @@ class DynamicLegs:
             self._legs[name] = leg
         return leg
 
-    def confirm_standby(self, leg: DynamicLeg, replied: bool, interval: float) -> None:
-        """Bridge delayed announcements for at most fifteen minutes from the last one.
-
-        Never let a late reply resurrect a goodbye or follow a move. Keep the
-        original deadline on failure and allow two probe periods on success.
-        """
+    def confirm_standby(
+        self, leg: DynamicLeg, replied: bool, interval: float, *, promoted: bool = False
+    ) -> None:
+        """Only a reply earns grace. Misses spend the existing time budget."""
         with self._lock:
             now = self._clock()
             if self._legs.get(leg.name) is not leg or now >= leg.expires_at:
                 return
-            deadline = leg.lease_until
-            if replied and leg.neighbor:
-                limit = leg.announced_at + MAX_STANDBY_AGE_S
-                deadline = max(deadline, min(now + 2 * interval, limit))
-            leg.expires_at = deadline
+            if not leg.same_neighbor():
+                leg.expires_at = leg.lease_until
+                return
+            if promoted:
+                # A silent handoff may shorten grace, never slide it forward.
+                deadline = now + 2 * interval
+                if not replied:
+                    leg.expires_at = min(leg.expires_at, max(leg.lease_until, deadline))
+                    return
+            elif replied:
+                leg.standby_misses = 0
+                deadline = now + STANDBY_MISS_LIMIT * (interval + STANDBY_TIMEOUT_S)
+            else:
+                leg.standby_misses += 1
+                if leg.standby_misses >= STANDBY_MISS_LIMIT:
+                    leg.expires_at = leg.lease_until
+                return
+            limit = leg.announced_at + MAX_STANDBY_AGE_S
+            leg.expires_at = max(leg.lease_until, min(deadline, limit))
 
     def require_rejoin(self, answered: set[str], *, paused: bool) -> list[str]:
         """Expire only a managed leg renewed through a full unanswered lease.

@@ -723,6 +723,70 @@ def test_standby_probe(tmp_path, monkeypatch):
         bond.stop_transport()
 
 
+def test_standby_intermittent_loss(tmp_path, monkeypatch):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch, interval=3)
+    start = clock.t
+    try:
+        # Field sample: 23 replies and one timeout. Replay across the 15 minute cap.
+        losses = iter(([0] * 23 + [100]) * 13)
+        monkeypatch.setattr("zippie.net.ping_rtt_ms", lambda *a, **kw: (None, next(losses)))
+        for elapsed in range(3, 900, 3):
+            clock.t = start + elapsed
+            bond._probe_standby()
+            assert bond.dynamic.live() == [leg]
+        clock.t = start + 900
+        assert bond.dynamic.live() == []
+    finally:
+        bond.stop_transport()
+
+
+def test_standby_departure(tmp_path, monkeypatch):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch, interval=3)
+
+    def timeout(*args, **kwargs):
+        clock.t += kwargs["timeout_s"]
+        return None, 100
+
+    try:
+        clock.t += 44
+        bond.dynamic.confirm_standby(leg, True, 3)
+        monkeypatch.setattr("zippie.net.ping_rtt_ms", timeout)
+        # The loop waits three seconds between passes plus one second per timeout.
+        for _ in range(4):
+            clock.t += 3
+            bond._probe_standby()
+            assert bond.dynamic.live() == [leg]
+        clock.t += 3
+        bond._probe_standby()
+        assert bond.dynamic.live() == []
+    finally:
+        bond.stop_transport()
+
+
+def test_silent_promotion(tmp_path, monkeypatch):
+    bond, clock, leg = _reserve(tmp_path, monkeypatch, interval=3)
+    try:
+        clock.t += 44
+        bond.dynamic.confirm_standby(leg, True, 3)
+        clock.t += 3
+        bond.dynamic.confirm_standby(leg, False, 3)
+        assert bond.dynamic.live() == [leg]
+        bond.paths[0].state = PathState.DOWN
+        monkeypatch.setattr(bond._transport, "link_rx_age_s", lambda pid: None, raising=False)
+        monkeypatch.setattr(bond._transport, "link_rtt_ms", lambda pid: None, raising=False)
+        bond.sync_transport()
+        assert bond._transport_ids[leg.name] in bond._transport.links
+        path = bond._dynamic_paths[leg.name]
+        bond._probe_packet_leg(path)
+        assert path.state is PathState.DOWN
+        assert path.effective_weight == 0
+        # A silent promotion gets at most the old two-period handoff window.
+        clock.t += 6
+        assert bond.dynamic.live() == []
+    finally:
+        bond.stop_transport()
+
+
 def test_standby_renewals_do_not_trigger_managed_rejoin(tmp_path, monkeypatch):
     bond, clock, leg = _reserve(tmp_path, monkeypatch)
     try:
