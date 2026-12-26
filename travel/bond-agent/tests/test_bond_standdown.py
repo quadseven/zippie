@@ -143,7 +143,7 @@ def spy(monkeypatch, mock_unreadable_default_routes):
         "ip_route_replace_multipath",
         lambda hops: recorder.routes.append(list(hops)),
     )
-    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, force=False: None)
+    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, **_: None)
 
     def fake_run_or_dry(args, **kwargs):
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -1139,7 +1139,7 @@ def test_the_112_harness_reproduces_the_incident_through_the_real_control_pass(
         "ip_route_replace_multipath",
         lambda hops: installed.append(list(hops)),
     )
-    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, force=False: None)
+    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, **_: None)
     monkeypatch.setattr(
         net,
         "run_or_dry",

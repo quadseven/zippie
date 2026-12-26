@@ -59,6 +59,7 @@ from zippie.datapath import (
     DEFAULT_DUPLICATE_FANOUT,
     FLAG_DUPLICATE,
     FLAG_KEEPALIVE,
+    FLAG_FIRST,
     FLAG_KEEPALIVE_REPLY,
     MAX_FORWARD_JUMP,
     DatapathError,
@@ -124,6 +125,13 @@ EPOCH_TAKEOVER_IDLE_S = 5.0
 # and at the ~1000 packets/s this datapath sustains on the router it is ~30 ms
 # of work between ticks against a 250 ms reorder deadline.
 RECV_BATCH = 32
+
+# How many ordinary packets _fetch_local takes ahead of the loop. The most ever seen
+# waiting at home was 350 kB, about 250 packets. Beyond this the rest stays in the
+# socket, whose own size still bounds it.
+WAITING_MAX = 1024
+
+_IP_RECVTOS = 13  # linux/in.h; the socket module names it from Python 3.10 on
 
 # The most missing sequences one received datagram may enumerate. Tied to the
 # NACK tracker's own ceiling, because scanning further than it will accept is
@@ -599,6 +607,36 @@ class LinkEndpoint:
     listen: tuple[str, int] | None = None
 
 
+class _FirstLane:
+    """Bounds what may go first, in step with first.go.
+
+    A device that sends more than the rate is treated like any other until it is
+    clearly under the rate again. Letting part of one stream go first would only put
+    that stream out of order.
+    """
+
+    __slots__ = ("_per_s", "_burst", "_level", "_open", "_last", "_clock")
+
+    def __init__(self, kbps: int, clock=time.monotonic) -> None:
+        self._per_s = kbps * 1000 / 8
+        self._burst = self._level = self._per_s / 2
+        self._open = True
+        self._clock = clock
+        self._last = clock()
+
+    def admit(self, n: int) -> bool:
+        now = self._clock()
+        self._level = min(self._burst, self._level + (now - self._last) * self._per_s)
+        self._last = now
+        # Below zero too, so that the rate counts while the lane is shut.
+        self._level = max(-self._burst, self._level - n)
+        if self._level < 0:
+            self._open = False
+        elif self._level >= self._burst / 2:
+            self._open = True
+        return self._open
+
+
 @dataclass
 class TransportStats:
     sent: int = 0
@@ -636,6 +674,8 @@ class TransportStats:
     # on the link (#750). `send_buffer_full` is also in `send_errors`.
     send_buffer_full: int = 0
     local_send_errors: int = 0
+    # Packets of the named devices that went first (_fetch_local).
+    sent_first: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -658,6 +698,7 @@ class TransportStats:
             "unauthenticated": self.unauthenticated,
             "send_buffer_full": self.send_buffer_full,
             "local_send_errors": self.local_send_errors,
+            "sent_first": self.sent_first,
         }
 
 
@@ -779,6 +820,9 @@ class Transport:
         # reorder_deadline_ms itself - see ADAPT_MAX_DEADLINE_MULTIPLIER.
         max_reorder_deadline_ms: int | None = None,
         overtake_max_bytes: int = 0,
+        # How much of what WireGuard marks ECT(1) may go first (_fetch_local).
+        # Zero ignores the mark.
+        first_max_kbps: int = 0,
         roam: bool = False,
         home_downstream: bool = False,
         wg_peer: tuple[str, int] | None = None,
@@ -973,6 +1017,13 @@ class Transport:
 
         # The port WireGuard is pointed at. Its datagrams arrive here.
         self._local = socket_factory(None, local_bind)
+        self._first: _FirstLane | None = None
+        # Ordinary packets taken off that socket and not sent yet.
+        self._waiting: deque[bytes] = deque()
+        self.waiting_bytes = 0
+        if first_max_kbps > 0 and sys.platform == "linux":
+            self._local.setsockopt(socket.IPPROTO_IP, _IP_RECVTOS, 1)
+            self._first = _FirstLane(first_max_kbps, self._clock)
         self._sel.register(self._local, selectors.EVENT_READ, ("local", None))
         # Travel side LEARNS this from the wg client's first datagram (it dials
         # an ephemeral loopback port and talks first). The home side must have
@@ -1354,7 +1405,9 @@ class Transport:
             log.debug("send failed on %s: %s", link.name, exc)
             return False
 
-    def _send_backup(self, seq: int, payload: bytes, attempted: set[int]) -> int | None:
+    def _send_backup(
+        self, seq: int, payload: bytes, attempted: set[int], flags: int = 0
+    ) -> int | None:
         for backup_id in self._carrying_path_ids():
             if backup_id in attempted:
                 continue
@@ -1363,7 +1416,7 @@ class Transport:
                     seq=seq,
                     path_id=backup_id,
                     payload=payload,
-                    flags=0,
+                    flags=flags,
                     epoch=self._epoch,
                 )
             )
@@ -1371,7 +1424,35 @@ class Transport:
                 return backup_id
         return None
 
-    def send_payload(self, payload: bytes) -> int:
+    def _fetch_local(self) -> None:
+        """Empty WireGuard's socket: marked packets leave now, the others wait here.
+
+        A download fills this socket with hundreds of packets in front of the loop,
+        and the kernel hands them out in order only.
+        """
+        while len(self._waiting) < WAITING_MAX:
+            try:
+                raw, notes, _flags, addr = self._local.recvmsg(_RECV_MAX, 64)
+            except OSError:
+                return
+            self._wg_peer = addr
+            marked = any(
+                level == socket.IPPROTO_IP and kind == socket.IP_TOS and data[0] & 0x03 == 0x01
+                for level, kind, data in notes
+            )
+            if marked and self._first.admit(len(raw)):
+                self.send_payload(raw, first=True)
+            else:
+                self._waiting.append(raw)
+                self.waiting_bytes += len(raw)
+
+    def _send_waiting(self) -> None:
+        for _ in range(min(RECV_BATCH, len(self._waiting))):
+            raw = self._waiting.popleft()
+            self.waiting_bytes -= len(raw)
+            self.send_payload(raw)
+
+    def send_payload(self, payload: bytes, *, first: bool = False) -> int:
         """Frame a WireGuard datagram and put it on the wire. Returns copies sent."""
         client_bytes = _wireguard_client_bytes_estimate(payload)
         overhead = client_bytes is None and not self._home_downstream
@@ -1379,7 +1460,8 @@ class Transport:
             self._last_client_payload_at = self._clock()
         with self._adaptive_lock:
             mode = self.classifier.mode_for(
-                len(payload),
+                # Whatever its size, like the smallest: on the quickest leg.
+                0 if first else len(payload),
                 paths_available=self.scheduler.healthy_path_count,
                 overhead=overhead,
                 quickest_known=self.scheduler.quickest is not None,
@@ -1390,7 +1472,10 @@ class Transport:
                 return 0
             seq = self.scheduler.next_seq()
 
-        flags = FLAG_DUPLICATE if len(targets) > 1 else 0
+        flags = FLAG_FIRST if first else 0
+        self.stats.sent_first += first
+        if len(targets) > 1:
+            flags |= FLAG_DUPLICATE
         sent = 0
         first_sent_path: int | None = None
         for path_id in targets:
@@ -1408,7 +1493,7 @@ class Transport:
                 if first_sent_path is None:
                     first_sent_path = path_id
         if sent == 0:
-            first_sent_path = self._send_backup(seq, payload, set(targets))
+            first_sent_path = self._send_backup(seq, payload, set(targets), flags & FLAG_FIRST)
             if first_sent_path is not None:
                 sent = 1
         if sent and client_bytes is not None:
@@ -2179,7 +2264,7 @@ class Transport:
         )
 
     def run_once(self, timeout: float = 0.05) -> None:
-        events = self._sel.select(timeout)
+        events = self._sel.select(0 if self._waiting else timeout)
         # Start the clock AFTER select. Including the wait would mean an idle
         # transport reported ~50000us of "loop time" and a busy one reported
         # less, which is backwards and exactly the reading that briefly fooled
@@ -2187,6 +2272,9 @@ class Transport:
         _t0 = self._clock()
         for key, _mask in events:
             kind, path_id = key.data
+            if kind == "local" and self._first is not None:
+                self._fetch_local()
+                continue
             recvfrom = key.fileobj.recvfrom
             for _ in range(RECV_BATCH):
                 try:
@@ -2211,6 +2299,7 @@ class Transport:
                     # frame has passed the epoch gate (and, above the off rung,
                     # its MAC).
                     self._deliver_to_wireguard(self._on_link_data(raw, path_id, addr))
+        self._send_waiting()
         self.tick()
         # Rolling mean, cheap and good enough to spot a datapath regression.
         # Weighted so a single slow iteration does not dominate but a sustained

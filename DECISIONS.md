@@ -1788,6 +1788,30 @@ after it may only be late, and home would go on using the reserve. Home stops se
 fell silent before the reserve came in. An older home answers that probe like any
 other, and finds the new leg by itself, only more slowly.
 
+### D46. Packets of named devices go first, marked with ECT(1)
+
+**What:** `first_devices` lists MAC addresses. The router's firewall sets ECT(1) on
+what they send into the bond and clears it on everything else. The engine reads the
+mark, sends the packet on the quickest leg with DSCP EF, and flags the frame, so that
+the receiver hands it up without waiting for older ones. Home keeps the mark on the
+connection and sets it on the answers. Its loop empties the WireGuard socket in one
+go and sends marked packets first. `first_max_kbps` (2000) bounds it on each side.
+
+**Why:** WireGuard hides who sent a packet and clears its DSCP, but it copies the ECN
+bits to the outside. They are the only thing the engine can read without a second
+tunnel. The price is that ECT(1) cannot be used for its own purpose inside the bond.
+ECT(0) and CE pass unchanged for every other device.
+
+A second socket at home for marked packets would need the kernel to choose by packet.
+NAT chooses by connection, and all of them share one. Emptying the socket needs no
+such rule, and the loop is the slow part, not the reading.
+
+A device over the rate loses the first place until it is clearly under the rate
+again. Judged packet by packet, half of one stream would pass the other half.
+
+The flag shares its bit with the answer to a probe, which older ends read only on a
+probe. So an older end treats the packet like any other.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.
