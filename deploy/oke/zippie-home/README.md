@@ -3,12 +3,12 @@
 The home exit for Zippie (#1986): terminates one WireGuard tunnel per travel
 WAN and NATs the bonded traffic out the house.
 
-**How a change here reaches the cluster:** push to `main` runs
-`.github/workflows/deploy.oke-manifests.yml`, which diffs and then applies this
-directory, and finishes by byte-comparing the ConfigMaps the running pod mounts
-against the checkout. Read [`../README.md`](../README.md) before editing the
-workflow or adding a manifest - it has the prerequisites and the reason this
-directory was applied by nothing for a fortnight after the repo split
+**How a change here reaches the cluster:** a merge applies nothing (#829). Somebody
+starts `.github/workflows/deploy.oke-manifests.yml` with `target=zippie-home`, which
+diffs, applies this directory, and finishes by byte-comparing the ConfigMaps the
+running pod mounts against the checkout. Read [`../README.md`](../README.md) before
+editing the workflow or adding a manifest: it has the prerequisites, and the reason
+this directory was applied by nothing for a fortnight after the repo split
 (infra#2266).
 
 Runs as a **hostNetwork pod pinned to the node labelled `zippie.dev/home-exit`**,
