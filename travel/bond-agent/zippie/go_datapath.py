@@ -39,6 +39,8 @@ log = logging.getLogger("zippie.go_datapath")
 DEFAULT_BINARY = Path(__file__).resolve().parent / "bin" / "zippie-datapath"
 
 _MIB = 1024 * 1024
+# What the agent reads of every leg without a default.
+_LEG_FIELDS = {"linked", "tx_bytes", "rx_bytes"}
 
 
 @dataclass(frozen=True)
@@ -310,7 +312,18 @@ class GoDatapath:
         reply = self._try("stats")
         if reply is None:
             return False
-        reply["stats"].pop("paths", None)  # not in the Python document
+        stats, legs = reply.get("stats"), reply.setdefault("legs", {})
+        if not (
+            isinstance(stats, dict)
+            and isinstance(legs, dict)
+            and all(isinstance(leg, dict) and _LEG_FIELDS <= leg.keys() for leg in legs.values())
+        ):
+            # Not the program this package was built with. The supervisor counts
+            # it as an engine that does not answer.
+            log.warning("go datapath: the stats reply lacks what the agent needs")
+            self._up = False
+            return False
+        stats.pop("paths", None)  # not in the Python document
         self._reply, self._reply_at = reply, time.monotonic()
         return True
 
