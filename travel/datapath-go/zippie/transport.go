@@ -493,17 +493,23 @@ func (t *Transport) SetLinkHealth(id uint8, healthy bool) {
 	t.linkMu.Unlock()
 }
 
-// Run starts the local reader and the periodic tick. Blocks until Close.
 // LocalAddr is the loopback socket callers send plaintext to. Needed because
 // a port of 0 means "pick one", and the caller cannot otherwise learn which.
 func (t *Transport) LocalAddr() *net.UDPAddr {
 	return t.local.LocalAddr().(*net.UDPAddr)
 }
 
-func (t *Transport) Run() {
+// Start starts the local reader and the periodic tick, and returns. Close ends
+// them. Call it once, or Run instead.
+func (t *Transport) Start() {
 	t.wg.Add(2)
 	go t.readLocal()
 	go t.ticker()
+}
+
+// Run is Start for a caller that has nothing else to do. Blocks until Close.
+func (t *Transport) Run() {
+	t.Start()
 	t.wg.Wait()
 }
 
