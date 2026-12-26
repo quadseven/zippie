@@ -147,6 +147,16 @@ PACKET_PROVE_MIN_BYTES = 4096
 # bulk-sized frame without ever fragmenting.
 PACKET_PROVE_INTERVAL_S = 5.0
 PACKET_PROVE_BULK_PAYLOAD = 1184
+# While the route is still to be earned and a leg can carry, the rounds follow each
+# other this quickly. The proof takes four rounds, so at the interval above a start
+# spent 15 to 20 seconds without a route over a good leg (#785). Bounded in rounds,
+# because a tunnel that never answers must not cost a metered leg ten times the data.
+PACKET_PROVE_HURRY_S = 0.5
+PACKET_PROVE_HURRY_ROUNDS = 20
+# WireGuard sends its first handshake when the tunnel is created and tries again only
+# after 5 seconds. Created before any leg can send, that first one is always lost. So
+# after a start the tunnel waits for a carrying leg, but never longer than this.
+PACKET_TUNNEL_HOLD_S = 10.0
 # The most one prover round can add to the transport's client byte count: a
 # small and a bulk ping, each out and back. Each is its payload (56 by default)
 # plus 28 bytes of IP and ICMP header, padded by WireGuard to a multiple of 16:
@@ -586,6 +596,9 @@ class BondAgent:
         # (monotonic, delivered, delivered_bytes) samples for the route gate's
         # rolling window. Appended once per gate evaluation (~1s).
         self._deliver_samples: deque[tuple[float, int, int]] = deque()
+        # The gate's last answer, for the prover's pace.
+        self._route_earned = False
+        self._hold_tunnel_until = 0.0
         # What each transport link is currently dialling and bound to, so a
         # changed home address or interface swap can be detected and the link
         # rebuilt.
@@ -893,10 +906,18 @@ class BondAgent:
         _, count0, bytes0 = self._deliver_samples[0]
 
         fresh = self._delivered_at > 0 and (now - self._delivered_at) < PACKET_DELIVER_STALE_S
-        return (
+        self._route_earned = (
             fresh
             and (delivered - count0) >= PACKET_PROVE_MIN_PAYLOADS
             and (delivered_bytes - bytes0) >= PACKET_PROVE_MIN_BYTES
+        )
+        return self._route_earned
+
+    def _a_leg_carries(self) -> bool:
+        """Can the datapath send a client's packet right now?"""
+        return any(
+            p.last_leg or (p.state is not PathState.DOWN and p.effective_weight > 0)
+            for p in self.paths
         )
 
     def _nexthops(self) -> list[tuple[str, int]]:
@@ -1077,6 +1098,9 @@ class BondAgent:
                 fwmark=None,
             )
             self._packet_wg_params = wg_params
+        if time.monotonic() < self._hold_tunnel_until and not self._a_leg_carries():
+            return
+        self._hold_tunnel_until = 0.0
         try:
             started = tunnel.bring_up_if_needed(conf, PACKET_IFACE, address=addr, mtu=mtu)
         except net.NetError as exc:
@@ -3504,6 +3528,7 @@ class BondAgent:
             target=self._transport.run, name="zippie-transport", daemon=True
         )
         self._transport_thread.start()
+        self._hold_tunnel_until = time.monotonic() + PACKET_TUNNEL_HOLD_S
         log.info(
             "per-packet datapath ACTIVE on 127.0.0.1:%s - point WireGuard here",
             self.config.policy.transport_port,
@@ -3553,7 +3578,8 @@ class BondAgent:
 
         Without the route, no client traffic crosses the tunnel, so a gate
         that waits for bulk delivery would wait forever - unless someone asks
-        the tunnel a bulk-sized question. Every interval this pings the home
+        the tunnel a bulk-sized question. Every interval, and quicker while the
+        route is still to be earned over a carrying leg, this pings the home
         tunnel address through the packet interface twice: once small, once at
         PACKET_PROVE_BULK_PAYLOAD. The replies come back as ordinary tunnel
         payloads, the reassembler counts them, and the gate reads the counts;
@@ -3566,7 +3592,20 @@ class BondAgent:
         the prover working, reporting a tunnel that cannot carry bulk by
         simply not feeding the gate.
         """
-        while not self._stop.wait(PACKET_PROVE_INTERVAL_S):
+        hurried = 0
+        due = 0.0
+        while not self._stop.wait(
+            PACKET_PROVE_INTERVAL_S if self._route_earned else PACKET_PROVE_HURRY_S
+        ):
+            if self._route_earned:
+                hurried = 0
+            hurry = (
+                not self._route_earned
+                and hurried < PACKET_PROVE_HURRY_ROUNDS
+                and self._a_leg_carries()
+            )
+            if not hurry and time.monotonic() < due:
+                continue
             if self.config.policy.datapath is not Datapath.PACKET:
                 continue
             if getattr(self, "_transport", None) is None:
@@ -3576,6 +3615,8 @@ class BondAgent:
             # Counted BEFORE the pings leave, so their bytes are never on the
             # transport's total without the round that explains them (#699).
             self._prover_rounds += 1
+            hurried += hurry
+            due = time.monotonic() + PACKET_PROVE_INTERVAL_S
             for size in (None, PACKET_PROVE_BULK_PAYLOAD):
                 try:
                     net.ping_rtt_ms(
