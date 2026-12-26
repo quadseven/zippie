@@ -13,11 +13,13 @@ The numbers asserted are the ones the design states: NACK recovery hides loss
 from __future__ import annotations
 
 import collections
+import contextlib
 import heapq
 import random
 import selectors
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -167,6 +169,8 @@ def bond(request, go_binary, socket_path, tmp_path):  # noqa: F811
             listen_addr=("127.0.0.1", home_port),
             local_addr=("127.0.0.1", free_port()),
             wg_server=server.getsockname(),
+            overtake_max_bytes=250,
+            first_max_kbps=2000,
             auth_level=level,
             auth_key_file=key_file,
         )
@@ -178,6 +182,8 @@ def bond(request, go_binary, socket_path, tmp_path):  # noqa: F811
         ("127.0.0.1", local),
         # Under what the skew needs, so that the deadline has to move.
         reorder_deadline_ms=100,
+        overtake_max_bytes=250,
+        first_max_kbps=2000,
         auth_level=level,
         identity=build_identity(level, key_file, 1),
         go_engine=GoEngine(
@@ -356,3 +362,37 @@ def test_a_reserve_carries_a_call_within_a_second_and_is_silent_otherwise(bond):
     road.used.clear()
     _call(bond, 2)
     assert set(road.used[1]) <= {1}, "the reserve still carries after the leg came back"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the TOS byte as Linux gives it")
+@pytest.mark.parametrize("bond", ["off", "require"], indirect=True)
+def test_a_marked_packet_passes_a_download_in_both_directions(bond):
+    """150 large packets go in at once, which is what home's socket surely holds on a
+    test machine, then five marked ones of the same size, so that loss cannot take all."""
+    travel, home = bond.travel, bond.home
+    assert travel.engine == "go"
+    _call(bond, 1)  # both ends have settled where the stream starts
+
+    def overtaken(sender, to, receiver) -> int:
+        """How many packets of the burst arrive before the first marked one."""
+        for _ in range(150):
+            sender.sendto(b"\4" + b"o" * 1199, to)
+        sender.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x01)
+        for _ in range(5):
+            sender.sendto(b"\4" + b"m" * 1199, to)
+        sender.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0)
+        before = 0
+        while receiver.recv(65535)[1:2] != b"m":
+            before += 1
+        time.sleep(1)
+        with contextlib.suppress(socket.timeout):
+            while True:
+                receiver.recv(65535)
+        return before
+
+    overtaken(bond.client, bond.client.getpeername(), bond.server)
+    assert travel.stats_dict()["transport"]["sent_first"] == 5
+    before = overtaken(bond.server, home._local.getsockname(), bond.client)
+    assert home.stats.as_dict()["sent_first"] == 5, "home's stats line is made of this"
+    # Home's loop is the slow part, so the marked ones pass most of the download there.
+    assert before < 75, f"{before} of 150 packets of a download came first"

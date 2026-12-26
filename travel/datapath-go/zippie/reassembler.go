@@ -355,7 +355,7 @@ func (r *Reassembler) pushWithOwned(f Frame, out [][]byte, owned *[]*[]byte) [][
 	}
 
 	arrived := r.now()
-	if r.overtakeMaxBytes > 0 && len(f.Payload) <= r.overtakeMaxBytes {
+	if r.overtakeMaxBytes > 0 && (len(f.Payload) <= r.overtakeMaxBytes || f.Flags&FlagFirst != 0) {
 		// The place stays filled, so the gap in front is still asked for and
 		// still given up at the deadline.
 		r.buf[f.Seq] = buffered{early: true, arrived: arrived}

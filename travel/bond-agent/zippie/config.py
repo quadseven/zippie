@@ -142,6 +142,16 @@ def validate_dashboard_tls(
     return all(parts)
 
 
+def _mac_addresses(raw: Any, key: str) -> list[str]:
+    """A name or a typo would mark nobody, and nothing would say so."""
+    if not isinstance(raw, list) or not all(
+        isinstance(mac, str) and re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac)
+        for mac in raw
+    ):
+        raise ValueError(f"policy.{key} must be a list of MAC addresses, got {raw!r}")
+    return [mac.lower() for mac in raw]
+
+
 def _positive_int(raw: Any, key: str) -> int:
     """A config value that must be a positive integer once present at all -
     used where a present-but-<=0 value would otherwise reach a caller as a
@@ -290,6 +300,8 @@ def parse_config(
         ),
         overtake_max_bytes=int(policy_raw.get("overtake_max_bytes", 250)),
         takeover_after_ms=max(0, int(policy_raw.get("takeover_after_ms", 500))),
+        first_devices=_mac_addresses(policy_raw.get("first_devices", []), "first_devices"),
+        first_max_kbps=max(0, int(policy_raw.get("first_max_kbps", 2000))),
         transport_roam=bool(policy_raw.get("transport_roam", False)),
         # Refused at load when no adapter has that name, so a typo stops the
         # agent instead of quietly running the Python datapath under a config
