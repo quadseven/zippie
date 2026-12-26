@@ -696,6 +696,7 @@ class TransportStats:
             "unauthenticated": self.unauthenticated,
             "send_buffer_full": self.send_buffer_full,
             "local_send_errors": self.local_send_errors,
+            "sent_first": self.sent_first,
         }
 
 

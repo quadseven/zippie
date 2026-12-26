@@ -393,6 +393,6 @@ def test_a_marked_packet_passes_a_download_in_both_directions(bond):
     overtaken(bond.client, bond.client.getpeername(), bond.server)
     assert travel.stats_dict()["transport"]["sent_first"] == 5
     before = overtaken(bond.server, home._local.getsockname(), bond.client)
-    assert home.stats.sent_first == 5
+    assert home.stats.as_dict()["sent_first"] == 5, "home's stats line is made of this"
     # Home's loop is the slow part, so the marked ones pass most of the download there.
     assert before < 75, f"{before} of 150 packets of a download came first"
