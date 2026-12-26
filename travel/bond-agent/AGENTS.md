@@ -1,6 +1,6 @@
 # travel/bond-agent/: the router's agent
 
-Read the root `AGENTS.md` and `../AGENTS.md` first: a merge here restarts the bond on a live router, and eight of these modules also run at the home end.
+Read the root `AGENTS.md` and `../AGENTS.md` first: eight of these modules also run at the home end. A merge installs nothing on the router; the install, which somebody starts by hand, restarts the bond.
 
 - The code must run on Python 3.9: one thread, one poll loop, no `match`, no asyncio. The router now has a newer interpreter, but CI holds 3.9.
 - The suite passes on macOS too, but part of the datapath is Linux only, and CI on Linux is the judge.

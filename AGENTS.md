@@ -268,7 +268,7 @@ Kustomize cannot read outside its folder, so the cluster runs copies. Change the
 | `home/bond-server/zippie_home.py` | `deploy/oke/zippie-home/zippie_home.py` | `cp`; the make target leaves it out |
 | `hub/hub.py`, `hub/static/*` | `deploy/oke/zippie-hub/hub-app/` | `cp`; the make target leaves them out |
 
-- One merge of a change to those eight modules restarts the router's agent and the home end, at different moments, and the router may stay on the old version. Each end must work with the other's old version.
+- A merge of a change to those eight modules restarts the home end at once, while the router keeps the old version until somebody installs the new one (#824). Each end must work with the other's old version.
 - A new module that `home_transport` imports goes into `PKG_MODULES` in `travel/bond-agent/tests/test_manifest_copy_in_sync.py` and into `deploy/oke/zippie-home/kustomization.yaml`.
 
 ## Commands
