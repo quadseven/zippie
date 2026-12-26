@@ -55,6 +55,7 @@ class Road:
         self.dropped = 0
         self.legs = []
         self.muted = set()  # legs that carry nothing, by number
+        self.loss = LOSS
         self.used = collections.defaultdict(list)  # sizes offered to each leg
         self._socks = []
         for number, delay in enumerate(delays_s):
@@ -93,7 +94,7 @@ class Road:
                 self.used[number].append(len(raw))
                 if number in self.muted:
                     continue
-                if self._rng.random() < LOSS:
+                if self._rng.random() < self.loss:
                     self.dropped += 1
                     continue
                 self._count += 1
@@ -362,6 +363,29 @@ def test_a_reserve_carries_a_call_within_a_second_and_is_silent_otherwise(bond):
     road.used.clear()
     _call(bond, 2)
     assert set(road.used[1]) <= {1}, "the reserve still carries after the leg came back"
+
+
+@pytest.mark.parametrize("bond", ["off"], indirect=True)
+def test_a_call_goes_on_when_the_quicker_of_two_legs_falls_silent(bond):
+    """Home sends a small packet once, on the quicker leg. The bound is a second, the
+    same as for a reserve that takes over."""
+    # One lost probe among the first few would send home to the slow leg by itself.
+    bond.road.loss = 0
+    for _ in range(3):
+        bond.travel.send_keepalives()
+        time.sleep(0.2)
+    quickest = []
+
+    def gap(elapsed):
+        if elapsed >= 5 and not bond.road.muted:
+            quickest.append(bond.home.scheduler.quickest)
+            bond.road.muted = {0}
+
+    _start, _sent, answered = _call(bond, 9, gap)
+    assert quickest == [0], "the leg that falls silent has to be the one in use"
+    arrived = sorted(answered.values())
+    pause = max(b - a for a, b in zip(arrived, arrived[1:]))  # noqa: B905
+    assert pause < 1, f"nothing came back for {pause:.2f} s"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads the TOS byte as Linux gives it")
