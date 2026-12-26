@@ -14,6 +14,44 @@ final class RelaySourceGuardTests: XCTestCase {
         .hostPort(host: .ipv4(IPv4Address(ip)!), port: NWEndpoint.Port(rawValue: port)!)
     }
 
+    func testOnlyTheSameLocalAddressCanChangePortsBeforeFiveSeconds() {
+        let live = endpoint("127.0.0.1", 40000)
+        let restarted = endpoint("127.0.0.1", 40001)
+        let other = endpoint("127.0.0.2", 40001)
+        XCTAssertTrue(CellularRelay.canAdoptRouter(restarted, current: live, idle: 0))
+        XCTAssertFalse(CellularRelay.canAdoptRouter(other, current: live, idle: 4.999))
+        XCTAssertTrue(CellularRelay.canAdoptRouter(other, current: live, idle: 5))
+        XCTAssertFalse(CellularRelay.canAdoptRouter(endpoint("203.0.113.1"), current: live, idle: 6))
+    }
+
+    func testOnlyRecoveredRouterErrorsClearOnInboundTraffic() {
+        var stats = CellularRelay.Stats()
+        for message in ["router receive: cancelled", "refused a non-local source"] {
+            stats.lastError = message
+            stats.receivedRouterDatagram(at: Date())
+            XCTAssertNil(stats.lastError)
+        }
+        stats.lastError = "cellular: offline"
+        stats.receivedRouterDatagram(at: Date())
+        XCTAssertEqual(stats.lastError, "cellular: offline")
+    }
+
+    func testSuccessfulSendsClearOnlyTheirOwnDirection() {
+        var stats = CellularRelay.Stats()
+        stats.lastError = "down: unavailable"
+        stats.sentDatagram(upstream: true)
+        XCTAssertEqual(stats.lastError, "down: unavailable")
+        stats.sentDatagram(upstream: false)
+        XCTAssertNil(stats.lastError)
+        for message in ["up: unavailable", "dropped upstream: cellular not ready"] {
+            stats.lastError = message
+            stats.sentDatagram(upstream: false)
+            XCTAssertEqual(stats.lastError, message)
+            stats.sentDatagram(upstream: true)
+            XCTAssertNil(stats.lastError)
+        }
+    }
+
     /// OPEN RELAY. On any wifi the phone joins, a stranger could send a
     /// datagram and have it forwarded over the user's CELLULAR to the home
     /// endpoint - their bytes, your data plan, your home transport.

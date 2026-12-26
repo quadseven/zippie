@@ -122,9 +122,20 @@ public actor CellularRelay {
         var refusedSource: String?
 
         mutating func receivedRouterDatagram(at now: Date) {
+            if lastError == "refused a non-local source" || lastError?.hasPrefix("router receive:") == true {
+                lastError = nil
+            }
             fromRouter += 1
             if firstDatagramAt == nil { firstDatagramAt = now }
             lastDatagramAt = now
+        }
+
+        mutating func sentDatagram(upstream: Bool) {
+            guard let error = lastError else { return }
+            let recovered = upstream
+                ? error.hasPrefix("up:") || error == "dropped upstream: cellular not ready"
+                : error.hasPrefix("down:")
+            if recovered { lastError = nil }
         }
 
         mutating func refusedRouter(_ endpoint: NWEndpoint) {
@@ -301,10 +312,6 @@ private final class RelayCore: @unchecked Sendable {
     /// giving up on Network.framework's own automatic recovery and forcing a
     /// fresh `NWConnection`.
     private static let cellularWaitingTimeout: TimeInterval = 45
-
-    /// How long the current router must be silent before a different source is
-    /// allowed to take its place. Mirrors the datapath's `epochTakeoverIdle`.
-    private static let routerTakeoverIdle: TimeInterval = 5
 
     /// Minimum interval between repeated `publish()` notifications for the
     /// same packet-loop error message (matches Android's `RENOTE_MS`).
@@ -496,17 +503,12 @@ private final class RelayCore: @unchecked Sendable {
     }
 
     private func adoptRouter(_ conn: NWConnection) {
-        guard CellularRelay.isLocalEndpoint(conn.endpoint) else {
+        guard CellularRelay.canAdoptRouter(conn.endpoint, current: routerPeer?.endpoint,
+                                           idle: Date().timeIntervalSince(lastRouterActivity)) else {
             stats.refusedRouter(conn.endpoint)
-            stats.lastError = "refused a non-local source"
-            conn.cancel()
-            publish()
-            return
-        }
-        if routerPeer != nil,
-           Date().timeIntervalSince(lastRouterActivity) < Self.routerTakeoverIdle {
-            // A router is live. Do NOT let a second source displace it.
-            stats.refusedRouter(conn.endpoint)
+            if !CellularRelay.isLocalEndpoint(conn.endpoint) {
+                stats.lastError = "refused a non-local source"
+            }
             conn.cancel()
             publish()
             return
@@ -529,10 +531,13 @@ private final class RelayCore: @unchecked Sendable {
 
     private func receiveFromRouter(_ conn: NWConnection) {
         conn.receiveMessage { [weak self] data, _, _, error in
-            guard let self else { return }
+            // Cancellation can still deliver queued data or an error from the old port.
+            guard let self, self.routerPeer === conn else { return }
             if let data, !data.isEmpty {
                 self.noteRouterActivity()
+                let hadError = self.stats.lastError != nil
                 self.stats.receivedRouterDatagram(at: self.lastRouterActivity)
+                if hadError && self.stats.lastError == nil { self.publish() }
                 self.forwardToHome(data)
             }
             if let error {
@@ -596,8 +601,10 @@ private final class RelayCore: @unchecked Sendable {
         routerPeer.send(content: data, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             if let error {
+                guard self.routerPeer === routerPeer else { return }
                 self.noteRateLimited(error: "down: \(error.localizedDescription)")
             } else {
+                // Successful sends still consume budget across a port change.
                 self.count(down: data.count)
             }
         })
@@ -606,6 +613,10 @@ private final class RelayCore: @unchecked Sendable {
     private func count(up: Int? = nil, down: Int? = nil) {
         if let up { stats.upDatagrams += 1; stats.upBytes += up }
         if let down { stats.downDatagrams += 1; stats.downBytes += down }
+        if stats.lastError != nil {
+            stats.sentDatagram(upstream: up != nil)
+            if stats.lastError == nil { publish() }
+        }
         // BOTH directions count against the cap. The carrier bills for the
         // download too, and on a phone that is the larger half - metering only
         // what we sent would undercount a bonded session by most of its volume.
@@ -661,6 +672,15 @@ extension CellularRelay {
         @unknown default:
             return error.localizedDescription
         }
+    }
+
+    /// The router can reopen its socket immediately. Only a different address
+    /// must wait for five seconds of silence from the current router.
+    static func canAdoptRouter(_ candidate: NWEndpoint, current: NWEndpoint?, idle: TimeInterval) -> Bool {
+        guard isLocalEndpoint(candidate), case let .hostPort(host, _) = candidate else { return false }
+        guard let current else { return true }
+        guard case let .hostPort(previous, _) = current else { return false }
+        return host == previous || idle >= 5
     }
 
     /// True for link-local and RFC1918 sources - the only places the router can
