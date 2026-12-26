@@ -84,7 +84,12 @@ class Classifier:
         self.overhead = 0
 
     def mode_for(
-        self, payload_len: int, *, paths_available: int, overhead: bool = False
+        self,
+        payload_len: int,
+        *,
+        paths_available: int,
+        overhead: bool = False,
+        quickest_known: bool = False,
     ) -> SendMode:
         """Choose how to send a payload of this size.
 
@@ -92,22 +97,24 @@ class Classifier:
         with extra bookkeeping, and reporting it as DUPLICATE would make the
         stats claim a redundancy that does not exist.
         """
-        mode = SendMode.SINGLE if overhead else self._choose(payload_len, paths_available)
+        mode = (
+            SendMode.SINGLE
+            if overhead
+            else self._choose(payload_len, paths_available, quickest_known)
+        )
         if overhead:
             self.overhead += 1
         self.counts[mode.value] += 1
         return mode
 
-    def _choose(self, payload_len: int, paths_available: int) -> SendMode:
+    def _choose(self, payload_len: int, paths_available: int, quickest_known: bool) -> SendMode:
         if paths_available <= 1:
             return SendMode.SINGLE
-        if not self.config.duplicate_enabled:
-            return SendMode.SPRAY
-        if self.config.duplicate_all:
+        small = payload_len <= self.config.duplicate_max_bytes
+        if self.config.duplicate_enabled and (small or self.config.duplicate_all):
             return SendMode.DUPLICATE
-        if payload_len <= self.config.duplicate_max_bytes:
-            return SendMode.DUPLICATE
-        return SendMode.SPRAY
+        # Sent once, so it goes where it arrives first, when that is known.
+        return SendMode.SINGLE if small and quickest_known else SendMode.SPRAY
 
     def stats(self) -> dict[str, int]:
         total = sum(self.counts.values()) or 1

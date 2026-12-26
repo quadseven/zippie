@@ -243,6 +243,43 @@ class PathState:
     healthy: bool = True
 
 
+# How far behind the leg heard last a leg may be and still count as answering.
+# Relative, because an idle bond probes less often.
+QUICKEST_SILENT_S = 2.5
+# Above this probe loss a leg is not quick, whatever its answers took: a lost
+# small packet waits for its repair.
+QUICKEST_LOSS_PCT = 10.0
+# How much of the current leg's round trip another may take and still not replace
+# it, so that two similar legs do not trade places.
+QUICKEST_GAIN = 0.8
+
+
+@dataclass(frozen=True)
+class LegReading:
+    """What the choice of the quickest leg looks at."""
+
+    path_id: int
+    rtt_ms: float
+    heard_at: float
+    loss_pct: float | None
+
+
+def quickest_leg(current: int | None, legs: list[LegReading]) -> int | None:
+    """The leg small packets go on, or None when no leg qualifies."""
+    newest = max((leg.heard_at for leg in legs), default=0.0)
+    answering = {
+        leg.path_id: leg.rtt_ms
+        for leg in legs
+        if newest - leg.heard_at <= QUICKEST_SILENT_S and (leg.loss_pct or 0.0) <= QUICKEST_LOSS_PCT
+    }
+    if not answering:
+        return None
+    best = min(answering, key=answering.__getitem__)
+    if current in answering and answering[best] > QUICKEST_GAIN * answering[current]:
+        return current
+    return best
+
+
 class Scheduler:
     """Chooses which path(s) each packet goes on.
 
@@ -271,6 +308,7 @@ class Scheduler:
         self._healthy_cache: tuple[PathState, ...] = ()
         self._carrying_cache: tuple[PathState, ...] = ()
         self._single_target: int | None = None
+        self.quickest: int | None = None
         self._duplicate_targets_cache: tuple[int, ...] = ()
         self._spray_shares: tuple[tuple[int, float], ...] = ()
         self._rebuild_cache()
@@ -286,7 +324,7 @@ class Scheduler:
             self._duplicate_targets_cache = ()
             self._spray_shares = ()
             return
-        self._single_target = max(carrying, key=lambda p: p.weight).path_id
+        self._single_target = self._best(carrying, 1)[0]
         self._duplicate_targets_cache = tuple(self._duplicate_targets(carrying))
         total = sum(p.weight for p in carrying)
         if total > 0:
@@ -307,6 +345,17 @@ class Scheduler:
         self._paths.pop(path_id, None)
         self._credit.pop(path_id, None)
         self._rebuild_cache()
+
+    def set_quickest(self, path_id: int | None) -> None:
+        """Name the leg small packets go on. It counts only while it carries."""
+        if path_id != self.quickest:
+            self.quickest = path_id
+            self._rebuild_cache()
+
+    def _best(self, carrying: tuple[PathState, ...], count: int) -> list[int]:
+        """The quickest leg, then the heaviest of the rest; `count` in all."""
+        ranked = sorted(carrying, key=lambda p: (p.path_id != self.quickest, -p.weight))
+        return [p.path_id for p in ranked[:count]]
 
     def set_healthy(self, path_id: int, healthy: bool) -> None:
         if path_id in self._paths:
@@ -452,8 +501,8 @@ class Scheduler:
         self._rebuild_cache()
 
     def _duplicate_targets(self, carrying: tuple[PathState, ...]) -> list[int]:
-        """The best `duplicate_fanout` legs, so a copy costs the same at 8 legs
-        as at 2. See DEFAULT_DUPLICATE_FANOUT for why the bound exists at all.
+        """The quickest leg and the heaviest of the rest, `duplicate_fanout` in
+        all, so a copy costs the same at 8 legs as at 2. See DEFAULT_DUPLICATE_FANOUT for why the bound exists at all.
 
         WHY WEIGHT AND NOT INDEPENDENCE. Two legs on the same carrier fail
         together, so in principle the second copy is worth most on a leg that
@@ -487,8 +536,7 @@ class Scheduler:
             return [p.path_id for p in carrying]
         if len(carrying) <= self.duplicate_fanout:
             return [p.path_id for p in carrying]
-        ranked = sorted(carrying, key=lambda p: -p.weight)
-        return [p.path_id for p in ranked[: self.duplicate_fanout]]
+        return self._best(carrying, self.duplicate_fanout)
 
     def build(
         self, payload: bytes, mode: SendMode, epoch: int = 0, pack=None

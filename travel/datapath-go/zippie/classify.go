@@ -72,7 +72,8 @@ func (c *Classifier) Stats() map[string]uint64 {
 
 // ModeFor chooses how to send a payload of this size given how many paths are
 // currently usable. overhead marks the tunnel's own traffic, which is sent once.
-func (c *Classifier) ModeFor(size, pathsAvailable int, overhead bool) SendMode {
+// quickestKnown says whether the scheduler can name the quickest path.
+func (c *Classifier) ModeFor(size, pathsAvailable int, overhead, quickestKnown bool) SendMode {
 	if overhead {
 		c.Overhead.Add(1)
 		c.Single.Add(1)
@@ -85,6 +86,11 @@ func (c *Classifier) ModeFor(size, pathsAvailable int, overhead bool) SendMode {
 	if c.cfg.DuplicateEnabled && (c.cfg.DuplicateAll || size <= c.cfg.DuplicateMaxBytes) {
 		c.Duplicated.Add(1)
 		return ModeDuplicate
+	}
+	if quickestKnown && size <= c.cfg.DuplicateMaxBytes {
+		// Sent once, so it goes where it arrives first rather than in turn.
+		c.Single.Add(1)
+		return ModeSingle
 	}
 	c.Sprayed.Add(1)
 	return ModeSpray

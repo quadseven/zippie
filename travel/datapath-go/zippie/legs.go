@@ -261,7 +261,12 @@ func (t *Transport) settleReplyLocked(id uint8, probe uint64, now time.Time) {
 	}
 	delete(outstanding, probe)
 	r := t.recordLocked(id)
-	t.linkRTT[id] = now.Sub(at)
+	rtt := now.Sub(at)
+	t.linkRTT[id] = rtt
+	if smooth, ok := t.smoothRTT[id]; ok {
+		rtt = smooth + (rtt-smooth)/4
+	}
+	t.smoothRTT[id] = rtt
 	r.replyID, r.hasReply = probe, true
 	r.noteOutcome(probe, false, now)
 	for older := range outstanding {

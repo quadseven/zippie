@@ -255,6 +255,7 @@ type Transport struct {
 	scheduler      *Scheduler
 	linkRX         map[uint8]time.Time
 	linkRTT        map[uint8]time.Duration
+	smoothRTT      map[uint8]time.Duration // for chooseQuickest
 	// path -> probe id -> when it went out. Per PROBE, not per leg: a reply
 	// has to be matched to the probe that caused it, or a DROPPED probe is
 	// indistinguishable from a SLOW one and the leg reports one whole probe
@@ -340,6 +341,7 @@ func New(cfg Config) (*Transport, error) {
 		classifier:  NewClassifier(cfg.Classifier),
 		linkRX:      make(map[uint8]time.Time),
 		linkRTT:     make(map[uint8]time.Duration),
+		smoothRTT:   make(map[uint8]time.Duration),
 		kaSent:      make(map[uint8]map[uint64]time.Time),
 		local:       local,
 		legs:        make(map[uint8]*legRecord),
@@ -472,6 +474,7 @@ func (t *Transport) RemoveLink(id uint8) {
 		t.scheduler.RemovePath(id)
 		delete(t.linkRX, id)
 		delete(t.linkRTT, id)
+		delete(t.smoothRTT, id)
 		delete(t.kaSent, id)
 		// Loss and bytes stay, see legRecord.
 		rec := t.recordLocked(id)
@@ -556,7 +559,7 @@ func (t *Transport) readLocal() {
 		}
 
 		t.linkMu.Lock()
-		mode := t.classifier.ModeFor(n, t.scheduler.HealthyCount(), !isClient && !t.cfg.Roam)
+		mode := t.classifier.ModeFor(n, t.scheduler.HealthyCount(), !isClient && !t.cfg.Roam, t.scheduler.hasQuickest)
 		var seq uint64
 		var flags uint8
 		ids, seq, flags = t.scheduler.Plan(mode, ids[:0])

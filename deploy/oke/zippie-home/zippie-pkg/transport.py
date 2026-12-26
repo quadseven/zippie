@@ -63,9 +63,11 @@ from zippie.datapath import (
     MAX_FORWARD_JUMP,
     DatapathError,
     Frame,
+    LegReading,
     PathState,
     Reassembler,
     Scheduler,
+    quickest_leg,
 )
 from zippie.retransmit import NackTracker, RetransmitBuffer, RetransmitConfig
 
@@ -474,6 +476,8 @@ PEER_SILENT_S = 30.0
 # Home tests the return direction independently. Three unanswered probes over
 # six seconds stand a path down even if it still sends frames upstream.
 HOME_PROBE_INTERVAL_S = 2.0
+# How often the leg for small packets is judged again: the agent's probe interval.
+QUICKEST_JUDGE_S = 0.5
 HOME_STANDDOWN_S = 6.0
 HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
 
@@ -930,6 +934,8 @@ class Transport:
         # waiting rather than nothing at all.
         self._started_at = self._clock()
         self._link_rtt: dict[int, float] = {}
+        self._smooth_rtt: dict[int, float] = {}
+        self._quickest_judged_at = self._clock()
         self._link_reply_id: dict[int, int] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
         self._peer_rtt_dirty = False
@@ -1024,6 +1030,7 @@ class Transport:
         self._buckets.pop(path_id, None)
         self._link_rx.pop(path_id, None)
         self._link_rtt.pop(path_id, None)
+        self._smooth_rtt.pop(path_id, None)
         with self._adaptive_lock:
             self._ka_sent.pop(path_id, None)
             self._link_reply_id.pop(path_id, None)
@@ -1358,7 +1365,10 @@ class Transport:
             self._last_client_payload_at = self._clock()
         with self._adaptive_lock:
             mode = self.classifier.mode_for(
-                len(payload), paths_available=self.scheduler.healthy_path_count, overhead=overhead
+                len(payload),
+                paths_available=self.scheduler.healthy_path_count,
+                overhead=overhead,
+                quickest_known=self.scheduler.quickest is not None,
             )
             targets = self.scheduler.select(mode)
             if not targets:
@@ -1802,7 +1812,9 @@ class Transport:
             sent = outstanding.pop(probe, None) if outstanding else None
             if sent is None:
                 return
-            self._link_rtt[path_id] = (self._clock() - sent) * 1000.0
+            rtt = self._link_rtt[path_id] = (self._clock() - sent) * 1000.0
+            smooth = self._smooth_rtt.get(path_id, rtt)
+            self._smooth_rtt[path_id] = smooth + (rtt - smooth) / 4
             self._link_reply_id[path_id] = probe
             self._note_ka_outcome(path_id, lost=False, probe=probe)
             if self._home_downstream:
@@ -1990,6 +2002,9 @@ class Transport:
         if self._home_downstream:
             self._tick_home_downstream()
         now = self._clock()
+        if now - self._quickest_judged_at >= QUICKEST_JUDGE_S:
+            self._quickest_judged_at = now
+            self._choose_quickest()
         if now - self._last_duplicate_loss_sample >= 2.0:
             self._last_duplicate_loss_sample = now
             with self._adaptive_lock:
@@ -2005,6 +2020,17 @@ class Transport:
             for seq in due:
                 self._send_nack(seq, healthy_paths)
         self._maybe_adapt_recovery(now)
+
+    def _choose_quickest(self) -> None:
+        """Judge the carrying legs again and tell the scheduler."""
+        with self._adaptive_lock:
+            legs = [
+                LegReading(p.path_id, rtt, self._link_rx[p.path_id], self.link_loss_pct(p.path_id))
+                for p in self.scheduler.carrying_paths
+                if (rtt := self._smooth_rtt.get(p.path_id)) is not None
+                and p.path_id in self._link_rx
+            ]
+            self.scheduler.set_quickest(quickest_leg(self.scheduler.quickest, legs))
 
     def _adaptive_loss_pct(self, path_id: int, now: float) -> float | None:
         """Use enough recent probe outcomes from the current link episode.

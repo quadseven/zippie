@@ -1743,6 +1743,25 @@ the rule to what it receives, so both ends need it for the whole gain.
 before the full ones in front of it. TCP may then send one packet again that was
 only late. The order among small packets on different legs is not kept either.
 
+### D44. Small packets take the quickest leg, bulk goes by weight
+
+A leg's weight says how much it should carry, not how soon it answers. On a
+recorded drive the satellite link answered in 30 ms with weight 40, beside two
+phones at 80 and 140 ms with weights 80 and 64, so the two copies of a small
+packet both took the slow legs. The home end sends one copy, and dealt small
+packets out by share like bulk.
+
+Each end now smooths the round trip of its own probes and names the quickest
+carrying leg. One copy of a duplicate goes there and the others on the heaviest
+of the rest, so the fan-out of D4 does not change. The home end sends its one
+copy there. Bulk is still shared by weight.
+
+Another leg takes over only when its round trip is under 0.8 of the current one,
+so two similar legs do not trade places. A leg is passed over while it is more
+than 2.5 s behind the leg heard last, or loses over 10% of its probes. The
+silence is relative because an idle bond probes less often. With no round trip
+known, everything is chosen as before.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.
