@@ -135,7 +135,7 @@ func (c *ClientHome) Accept(raw []byte, from *net.UDPAddr) []Datagram {
 		releasePayloads(owned)
 		return c.answerKeepalive(id, f, from)
 	}
-	c.noteReturnPath(f.ClientID, from)
+	c.noteReturnPath(f, from)
 	return append(c.finishAccept(f, id, out, owned), c.answerKeepalive(id, f, from)...)
 }
 
@@ -158,7 +158,7 @@ func (c *ClientHome) AcceptAddrPort(raw []byte, from netip.AddrPort) []Datagram 
 		releasePayloads(owned)
 		return c.answerKeepalive(id, f, to)
 	}
-	c.noteReturnPathAddrPort(f.ClientID, from)
+	c.noteReturnPathAddrPort(f, from)
 	return append(c.finishAccept(f, id, out, owned), c.answerKeepalive(id, f, to)...)
 }
 
@@ -231,18 +231,18 @@ func (c *ClientHome) answerNack(id *Identity, seq uint64) []Datagram {
 	return []Datagram{d}
 }
 
-func (c *ClientHome) noteReturnPath(clientID uint32, from *net.UDPAddr) {
-	if from == nil {
+func (c *ClientHome) noteReturnPath(f Frame, from *net.UDPAddr) {
+	if from == nil || !c.home.takesReplies(f) {
 		return
 	}
-	c.home.noteSourceAddr(clientID, from)
+	c.home.noteSourceAddr(f.ClientID, from)
 }
 
-func (c *ClientHome) noteReturnPathAddrPort(clientID uint32, from netip.AddrPort) {
-	if !from.IsValid() {
+func (c *ClientHome) noteReturnPathAddrPort(f Frame, from netip.AddrPort) {
+	if !from.IsValid() || !c.home.takesReplies(f) {
 		return
 	}
-	c.home.noteSourceAddrPort(clientID, from)
+	c.home.noteSourceAddrPort(f.ClientID, from)
 }
 
 // Reply frames a packet destined for a client, returning the bytes to send and

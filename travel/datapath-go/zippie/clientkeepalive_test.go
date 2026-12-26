@@ -83,18 +83,6 @@ func TestAnIdlePhoneIsAnsweredFromItsStartAndAfterARestartOfHome(t *testing.T) {
 	serveClientHome(t, newHome(), sock)
 	phone := startPhone(t, id, at)
 
-	waitFor := func(what string, healthy bool) {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for legHealthy(t, phone, "1") != healthy {
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: healthy is still %v", what, !healthy)
-			}
-			phone.SendKeepalives()
-			time.Sleep(50 * time.Millisecond)
-			phone.RestSilentLinks(300 * time.Millisecond)
-		}
-	}
 	for end := time.Now().Add(time.Second); time.Now().Before(end); {
 		phone.SendKeepalives()
 		time.Sleep(50 * time.Millisecond)
@@ -105,14 +93,29 @@ func TestAnIdlePhoneIsAnsweredFromItsStartAndAfterARestartOfHome(t *testing.T) {
 	}
 
 	sock.Close()
-	waitFor("home is gone", false)
+	for i := 0; i < 20; i++ { // A second without home, longer than the limit.
+		phone.SendKeepalives()
+		time.Sleep(50 * time.Millisecond)
+		phone.RestSilentLinks(300 * time.Millisecond)
+	}
 	again, err := net.ListenUDP("udp4", at)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer again.Close()
 	serveClientHome(t, newHome(), again)
-	waitFor("home is back", true)
+	answered := func() bool {
+		paths := phone.StatsSnapshot()["paths"].(map[string]map[string]any)
+		age, ok := paths["1"]["rx_age_s"].(float64)
+		return ok && age < 0.2
+	}
+	for deadline := time.Now().Add(10 * time.Second); !answered(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the new home does not answer an idle phone")
+		}
+		phone.SendKeepalives()
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // Behind a router that cannot reach home, the Wi-Fi leg is up and dead. Packets
@@ -187,6 +190,187 @@ func TestAPhoneStopsUsingALegThatNeverAnswers(t *testing.T) {
 		}
 		if n >= 1200 {
 			t.Fatal("a packet went out on the dead leg")
+		}
+	}
+}
+
+// A leg can carry packets to home and lose every answer. Home hears it as well
+// as any other, and must not send the replies there.
+func TestALegThatLosesEveryAnswerDoesNotGetTheReplies(t *testing.T) {
+	t.Parallel()
+	id, err := NewSealedIdentity(7, bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := NewClientHome(regWith(t, id), 100, PacketHandlerFunc(func(uint32, []byte) {}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := freeUDP(t)
+	defer sock.Close()
+	home := sock.LocalAddr().(*net.UDPAddr)
+	serveClientHome(t, ch, sock)
+	phone := startPhone(t, id, home)
+
+	// The bad leg: forwards to home, and drops what comes back.
+	oneWay := freeUDP(t)
+	defer oneWay.Close()
+	out, err := net.DialUDP("udp4", nil, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	heard := make(chan struct{}, 1024)
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, _, err := oneWay.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			out.Write(buf[:n])
+			select {
+			case heard <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	if err := phone.AddLink(LinkEndpoint{PathID: 2, Remote: oneWay.LocalAddr().(*net.UDPAddr), Weight: 100}); err != nil {
+		t.Fatal(err)
+	}
+
+	app := freeUDP(t)
+	defer app.Close()
+	if _, err := app.WriteToUDP([]byte("starts the run"), phone.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	probe := func(rounds int) {
+		for i := 0; i < rounds; i++ {
+			phone.SendKeepalives()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	probe(10) // Enough for the good leg to be measured and to say so.
+	for len(heard) > 0 {
+		<-heard
+	}
+
+	bad := out.LocalAddr().String()
+	for i := 0; i < 50; i++ {
+		probe(1)
+		_, to, err := ch.Reply(7, []byte("a reply"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if to.String() == bad {
+			t.Fatalf("reply %d went to the leg that loses every answer", i)
+		}
+	}
+	if len(heard) == 0 {
+		t.Fatal("home heard nothing on the bad leg, so this proved nothing")
+	}
+}
+
+func TestTheReturnPathFollowsTheLegsThePhoneConfirms(t *testing.T) {
+	t.Parallel()
+	id, err := NewSealedIdentity(7, bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := NewClientHome(regWith(t, id), 100, PacketHandlerFunc(func(uint32, []byte) {}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	ch.home.now = func() time.Time { return now }
+	addr := func(port int) *net.UDPAddr { return &net.UDPAddr{IP: net.IPv4(198, 51, 100, 9), Port: port} }
+	var seq uint64
+	data := func(path uint8, epoch uint32, port int) {
+		ch.Accept(Frame{PathID: path, Seq: seq, Epoch: epoch, Payload: []byte("x")}.PackAs(id), addr(port))
+		seq++
+	}
+	// A probe carries the round trip the phone measured on that leg, which it
+	// has only after an answer (probePayloadLocked).
+	probe := func(path uint8, epoch uint32, port int, answered bool) {
+		f := Frame{Flags: FlagKeepalive, PathID: path, Epoch: epoch}
+		if answered {
+			f.Payload = []byte{0, 30}
+		}
+		ch.Accept(f.PackAs(id), addr(port))
+	}
+	want := func(what string, port int) {
+		t.Helper()
+		_, to, err := ch.Reply(7, []byte("r"))
+		if err != nil || to.Port != port {
+			t.Fatalf("%s: reply to %v (%v), want port %d", what, to, err, port)
+		}
+	}
+
+	data(1, 5, 1001)
+	want("the first leg heard, before anything is confirmed", 1001)
+	data(2, 5, 1002)
+	want("no leg confirmed: the last one heard, as an older phone needs", 1002)
+	probe(1, 5, 1001, true)
+	want("the first confirmed leg", 1001)
+	data(2, 5, 1002)
+	probe(2, 5, 1002, false)
+	want("an unconfirmed leg beside a confirmed one", 1001)
+	data(1, 5, 1011)
+	want("the same leg from a new address", 1011)
+	probe(2, 5, 1002, true)
+	want("a second confirmed leg", 1002)
+	data(1, 5, 1011)
+	want("back to the first, still confirmed", 1011)
+
+	now = now.Add(confirmedFor + time.Second)
+	data(2, 5, 1002)
+	want("the confirmed leg went quiet: any leg is better than none", 1002)
+
+	probe(1, 5, 1011, true)
+	data(2, 6, 1003)
+	want("a new run of the phone starts without old confirmations", 1003)
+}
+
+// An older home answers no probe. The phone then knows nothing about any leg,
+// and must go on using them all.
+func TestAPhoneKeepsItsLegsWhenHomeAnswersNoProbe(t *testing.T) {
+	t.Parallel()
+	id, err := NewSealedIdentity(7, bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent := freeUDP(t)
+	defer silent.Close()
+	phone := startPhone(t, id, silent.LocalAddr().(*net.UDPAddr))
+	if err := phone.AddLink(LinkEndpoint{PathID: 2, Remote: silent.LocalAddr().(*net.UDPAddr), Weight: 100}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		phone.SendKeepalives()
+		time.Sleep(20 * time.Millisecond)
+		phone.RestSilentLinks(10 * time.Millisecond)
+	}
+	for _, leg := range []string{"1", "2"} {
+		if legHealthy(t, phone, leg) != true {
+			t.Fatalf("leg %s was taken out though no leg does better", leg)
+		}
+	}
+	app := freeUDP(t)
+	defer app.Close()
+	if _, err := app.WriteToUDP(make([]byte, 1200), phone.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2048)
+	if err := silent.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		n, _, err := silent.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("the first packet after the silence never left: %v", err)
+		}
+		if n >= 1200 {
+			return
 		}
 	}
 }
