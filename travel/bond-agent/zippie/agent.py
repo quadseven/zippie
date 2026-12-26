@@ -2497,6 +2497,7 @@ class BondAgent:
                     # and a reserve whose chains only get built at promotion
                     # time pays it at the worst possible moment.
                     usable = self._masquerade_ifaces()
+                    packet = self.config.policy.datapath is Datapath.PACKET
                     self._fw_pass += 1
                     # Periodic force: self-heal if GL's firewall machinery
                     # flushed our chains; the memo alone would never notice.
@@ -2504,6 +2505,7 @@ class BondAgent:
                         usable,
                         force=self._fw_pass % 30 == 1,
                         first=self.config.policy.first_devices,
+                        split_over=self._packet_mtu() if packet else None,
                     )
                     # ONLY replace the route when the nexthop set actually
                     # changed. This used to run unconditionally on every pass:
