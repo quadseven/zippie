@@ -60,6 +60,44 @@ def test_the_choice_is_steady_and_heard(legs, want):
     assert quickest_leg(2, readings) == want
 
 
+@pytest.mark.parametrize(
+    ("usual_gap_s", "ago", "want"),
+    [
+        pytest.param(0.02, 0.3, 2, id="busy leg, a short pause"),
+        pytest.param(0.02, 0.5, 1, id="busy leg, silent"),
+        pytest.param(0.5, 1.2, 2, id="heard by probes, one of them lost"),
+        pytest.param(0.5, 1.3, 1, id="heard by probes, two of them lost"),
+        pytest.param(2.0, 2.4, 2, id="idle bond"),
+        pytest.param(2.0, 2.6, 1, id="idle bond, silent"),
+        pytest.param(None, 2.4, 2, id="not known yet"),
+    ],
+)
+def test_a_leg_that_is_heard_often_counts_as_silent_sooner(usual_gap_s, ago, want):
+    legs = [LegReading(1, 200, 1000.0, 0), LegReading(2, 20, 1000.0 - ago, 0, usual_gap_s)]
+    assert quickest_leg(2, legs) == want
+
+
+def test_a_burst_does_not_hide_how_rarely_a_leg_is_heard():
+    now = [1000.0]
+    t = Transport(("127.0.0.1", 0), epoch=1, _clock=lambda: now[0])
+    try:
+        t._credit_leg(1, 100)
+        assert t._usual_gap_s(1) is None
+        for _ in range(12):
+            now[0] += 0.5
+            t._credit_leg(1, 100)
+        for _ in range(100):
+            now[0] += 0.001
+            t._credit_leg(1, 100)
+        assert t._usual_gap_s(1) == pytest.approx(0.5)
+        for _ in range(1100):
+            now[0] += 0.01
+            t._credit_leg(1, 100)
+        assert t._usual_gap_s(1) == pytest.approx(0.01), "the old pause is forgotten"
+    finally:
+        t.close()
+
+
 def test_the_transport_names_the_quickest_leg():
     now = [1000.0]
     t = Transport(("127.0.0.1", 0), epoch=1, _clock=lambda: now[0])

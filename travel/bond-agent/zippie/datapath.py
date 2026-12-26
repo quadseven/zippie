@@ -248,8 +248,12 @@ class PathState:
 
 
 # How far behind the leg heard last a leg may be and still count as answering.
-# Relative, because an idle bond probes less often.
+# Relative, because an idle bond probes less often. A leg that is usually heard more
+# often counts as silent sooner: after QUICKEST_GAPS of its longest usual gaps, but
+# never before QUICKEST_SILENT_MIN_S.
 QUICKEST_SILENT_S = 2.5
+QUICKEST_SILENT_MIN_S = 0.4
+QUICKEST_GAPS = 2.5
 # Above this probe loss a leg is not quick, whatever its answers took: a lost
 # small packet waits for its repair.
 QUICKEST_LOSS_PCT = 10.0
@@ -266,6 +270,14 @@ class LegReading:
     rtt_ms: float
     heard_at: float
     loss_pct: float | None
+    # The longest pause between two frames of late, or None when not known yet.
+    usual_gap_s: float | None = None
+
+    def silent_after_s(self) -> float:
+        if self.usual_gap_s is None:
+            return QUICKEST_SILENT_S
+        wanted = max(QUICKEST_SILENT_MIN_S, QUICKEST_GAPS * self.usual_gap_s)
+        return min(QUICKEST_SILENT_S, wanted)
 
 
 def quickest_leg(current: int | None, legs: list[LegReading]) -> int | None:
@@ -274,7 +286,8 @@ def quickest_leg(current: int | None, legs: list[LegReading]) -> int | None:
     answering = {
         leg.path_id: leg.rtt_ms
         for leg in legs
-        if newest - leg.heard_at <= QUICKEST_SILENT_S and (leg.loss_pct or 0.0) <= QUICKEST_LOSS_PCT
+        if newest - leg.heard_at <= leg.silent_after_s()
+        and (leg.loss_pct or 0.0) <= QUICKEST_LOSS_PCT
     }
     if not answering:
         return None
