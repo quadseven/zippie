@@ -1594,6 +1594,13 @@ run once on the router before the restart. It stays out of `build.fingerprint`,
 because the drift checks compute that from a source tree with no built program;
 the deploy stamp's `engine_sha256` covers it instead.
 
+**Go delivers in the reassembler's order (#733).** It has one reader per leg, and
+two of them could write to WireGuard in the wrong order, which TCP inside the
+tunnel reads as loss. `deliverMu` now holds the order until the packets are
+written. travel/bond-agent/tests/test_go_travel_python_home.py runs a Go travel
+end against the Python home end with loss and skew at every auth rung, and
+tools/engine_comparison.py measures both engines on one machine.
+
 Retransmit is flagged 0x40 by both; the older 0x20 is only still read, by
 Python, from a peer that predates the change.
 

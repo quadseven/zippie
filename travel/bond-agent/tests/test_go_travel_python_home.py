@@ -1,0 +1,265 @@
+"""A Go travel end against the Python home end that runs in production (#733).
+
+The whole path, with the real program on one side and the real home transport on
+the other: WireGuard's socket, the engine, two bad legs, home, and back. The
+legs lose 3% of datagrams each way, jitter by up to 5 ms, and one is 60 ms slower
+than the other, so frames arrive far out of order.
+
+The numbers asserted are the ones the design states: NACK recovery hides loss
+(D5), and the reorder deadline covers the skew (#62), as
+(skew + 20 ms) / 0.6 in transport.py.
+"""
+
+from __future__ import annotations
+
+import heapq
+import random
+import selectors
+import socket
+import struct
+import threading
+import time
+
+import pytest
+from go_engine import free_port, go_binary, socket_path  # noqa: F401
+from test_datapath_contract import wait_for
+
+from zippie.auth import AuthLevel, build_identity, parse_auth_level
+from zippie.datapath_port import LinkEndpoint, make_datapath
+from zippie.go_datapath import GoEngine
+from zippie.home_transport import HomeTransportConfig, build_home_transport
+
+LOSS = 0.03
+JITTER_S = 0.005
+SKEW_S = 0.060
+PACKETS = 1200
+SEED = 733
+
+
+class Road:
+    """Two legs between travel and home that lose, delay and reorder.
+
+    One thread and one clock. Each leg has its own socket towards home, so home
+    sees two sources, as it does for two uplinks.
+    """
+
+    def __init__(self, home, delays_s):
+        self._rng = random.Random(SEED)
+        self._sel = selectors.DefaultSelector()
+        self._due = []
+        self._count = 0
+        self._open = True
+        self.dropped = 0
+        self.legs = []
+        self._socks = []
+        for delay in delays_s:
+            front, back = self._udp(), self._udp()
+            travel = [None]
+            self._sel.register(front, selectors.EVENT_READ, (front, back, travel, home, delay))
+            self._sel.register(back, selectors.EVENT_READ, (back, front, None, travel, delay))
+            self.legs.append(front.getsockname())
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _udp(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.setblocking(False)
+        self._socks.append(sock)
+        return sock
+
+    def _run(self):
+        while self._open:
+            now = time.monotonic()
+            while self._due and self._due[0][0] <= now:
+                _, _, out, raw, to = heapq.heappop(self._due)
+                out.sendto(raw, to)
+            wait = self._due[0][0] - now if self._due else 0.05
+            for key, _ in self._sel.select(max(0.0, min(wait, 0.05))):
+                source, out, learn, to, delay = key.data
+                raw, peer = source.recvfrom(65535)
+                if learn is not None:
+                    learn[0] = peer
+                target = to[0] if isinstance(to, list) else to
+                if self._rng.random() < LOSS:
+                    self.dropped += 1
+                    continue
+                self._count += 1
+                due = time.monotonic() + delay + self._rng.random() * JITTER_S
+                heapq.heappush(self._due, (due, self._count, out, raw, target))
+
+    def close(self):
+        self._open = False
+        self._thread.join()
+        self._sel.close()
+        for sock in self._socks:
+            sock.close()
+
+
+class Bond:
+    def __init__(self, travel, home, road, client, server):
+        self.travel, self.home, self.road = travel, home, road
+        self.client, self.server = client, server
+
+    def exchange(self, sender, receiver, to=None):
+        """Send PACKETS numbered packets, 2 ms apart; return the numbers that
+        arrive, in the order they do.
+
+        One gap holds everything behind it for up to the reorder deadline, about
+        0.25 s, and then releases it at once. At 2 ms that is some 125 packets,
+        which the receiver's socket can hold. At 1 ms it could not, and the test
+        blamed the engine for what its own socket dropped.
+        """
+        got = []
+        done = threading.Event()
+
+        def receive():
+            while not done.is_set() and len(got) < PACKETS:
+                try:
+                    raw = receiver.recv(65535)
+                except socket.timeout:
+                    continue
+                kind, number = struct.unpack("<II", raw[:8])
+                if kind == 4 and len(raw) == 1000:
+                    got.append(number)
+
+        thread = threading.Thread(target=receive, daemon=True)
+        thread.start()
+        for number in range(PACKETS):
+            packet = struct.pack("<II", 4, number) + b"\0" * 992
+            if to is None:
+                sender.send(packet)
+            else:
+                sender.sendto(packet, to)
+            time.sleep(0.002)
+        thread.join(timeout=5)
+        done.set()
+        thread.join()
+        return got
+
+
+@pytest.fixture(params=["off", "observe", "sign", "require"])
+def bond(request, go_binary, socket_path, tmp_path):  # noqa: F811
+    level = parse_auth_level(request.param)
+    key_file = ""
+    if level is not AuthLevel.OFF:
+        path = tmp_path / "bond.key"
+        path.write_text("k" * 44, encoding="ascii")
+        path.chmod(0o600)
+        key_file = str(path)
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(0.2)
+    home_port = free_port()
+    home = build_home_transport(
+        HomeTransportConfig(
+            listen_addr=("127.0.0.1", home_port),
+            local_addr=("127.0.0.1", free_port()),
+            wg_server=server.getsockname(),
+            auth_level=level,
+            auth_key_file=key_file,
+        )
+    )
+    road = Road(("127.0.0.1", home_port), [0.0, SKEW_S])
+    local = free_port()
+    travel = make_datapath(
+        "go",
+        ("127.0.0.1", local),
+        # Under what the skew needs, so that the deadline has to move.
+        reorder_deadline_ms=100,
+        auth_level=level,
+        identity=build_identity(level, key_file, 1),
+        go_engine=GoEngine(socket_path=socket_path, binary=go_binary, auth_key_file=key_file),
+    )
+    threads = [threading.Thread(target=end.run, daemon=True) for end in (home, travel)]
+    for thread in threads:
+        thread.start()
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.connect(("127.0.0.1", local))
+    client.settimeout(0.2)
+    for sink in (client, server):
+        sink.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
+    for path_id, remote in enumerate(road.legs):
+        link = LinkEndpoint(path_id, f"leg{path_id}", None, remote)
+        wait_for("the leg to attach", lambda link=link: travel.add_link(link))
+
+    yield Bond(travel, home, road, client, server)
+
+    assert travel.engine == "go"
+    travel.close()
+    home.stop()
+    for thread in threads:
+        thread.join(timeout=5)
+    home.close()
+    road.close()
+    client.close()
+    server.close()
+
+
+def test_loss_and_skew_are_hidden_in_both_directions(bond, request):
+    level = parse_auth_level(request.node.callspec.params["bond"])
+    travel = bond.travel
+
+    # The agent's part: probe until home has reported the skew and the deadline
+    # has followed it. (110 + 20) / 0.6 = 216.7 for the smallest skew accepted
+    # below. The round trip alone, about 125 ms, stops widening at 200.
+    def probed():
+        travel.send_keepalives()
+        time.sleep(0.05)
+        return travel.stats_dict()["recovery"]["reorder_deadline_ms"] >= 217
+
+    wait_for("the reorder deadline to follow the skew", probed, timeout=20)
+    fast, slow = travel.link_rtt_ms(0), travel.link_rtt_ms(1)
+    # 60 ms each way, less the jitter one probe may see on the fast leg.
+    assert slow - fast >= 2 * SKEW_S * 1000 - 2 * JITTER_S * 1000
+
+    up = bond.exchange(bond.client, bond.server)
+    down = bond.exchange(bond.server, bond.client, to=bond.home._local.getsockname())
+
+    assert bond.road.dropped > 0.01 * 2 * PACKETS, "the road lost too little to test anything"
+    for name, got in (("up", up), ("down", down)):
+        assert len(got) == len(set(got)), f"{name}: a packet was delivered twice"
+        late = [(i, got[i - 1], n) for i, n in enumerate(got) if i and n < got[i - 1]]
+        assert not late, f"{name}: out of order at (index, before, packet) {late}"
+        # Both legs lose 3%. A resend can be lost too, and the first packets of a
+        # stream have nothing before them to show a gap, so a few stay lost.
+        assert len(got) >= 0.99 * PACKETS, f"{name}: {PACKETS - len(got)} packets lost"
+
+    stats = travel.stats_dict()
+    home = bond.home.stats_dict()
+    # Up: home asked and Go answered. Down: Go asked and home answered.
+    assert home["nacks"]["nacks_sent"] > 0
+    assert stats["retransmit"]["resent"] > 0
+    assert stats["nacks"]["nacks_sent"] > 0
+    assert home["retransmit"]["resent"] > 0
+    assert stats["nacks"]["recovery_count"] > 0
+    assert home["nacks"]["recovery_count"] > 0
+    assert stats["transport"]["malformed"] == home["transport"]["malformed"] == 0
+
+    if level is AuthLevel.OFF:
+        assert "auth" not in stats
+        return
+    signed = level in (AuthLevel.SIGN, AuthLevel.REQUIRE)
+    assert stats["auth"]["key"] == home["auth"]["key"]
+    for end in (stats, home):
+        assert end["auth"]["level"] == str(level)
+        assert (end["auth"]["verified"] > PACKETS) is signed
+        assert (end["auth"]["legacy"] > PACKETS) is not signed
+        assert end["auth"]["rejected"] == 0
+
+
+@pytest.mark.parametrize("bond", ["off"], indirect=True)
+def test_home_shares_the_download_by_the_round_trip_go_reports(bond):
+    """Home weighs a path by 5000 / the round trip its probes carry, with a floor
+    of 50 ms (transport.py `_answer_control`): 100 for the fast leg and at most
+    45 for one that takes 110 ms or more."""
+    travel = bond.travel
+    weights = bond.home.scheduler._paths
+
+    def weighed():
+        travel.send_keepalives()
+        time.sleep(0.05)
+        return len(weights) == 2 and (weights[0].weight == 100 and weights[1].weight <= 45)
+
+    wait_for("home to prefer the fast leg", weighed)
