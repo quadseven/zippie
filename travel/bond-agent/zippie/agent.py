@@ -42,7 +42,7 @@ from zippie.counters import (
 )
 from zippie.console import encode_json_body as encode_json_body
 from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
-from zippie.dynamic import RELAY_FILE, DynamicLegs, is_private_v4, relay_bindings
+from zippie.dynamic import RELAY_FILE, DynamicLeg, DynamicLegs, is_private_v4, relay_bindings
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
     AgentConfig,
@@ -474,6 +474,11 @@ class BondAgent:
         # Keeps relay phones' Wi-Fi awake (#699). None in route mode and when
         # the policy switches it off.
         self._relay_waker: RelayWaker | None = None
+        self._standby: tuple[DynamicLeg, ...] = ()
+        # Zero disables standby echoes and grace. Bound the wake rate and
+        # the time an unanswered phone can remain in grace.
+        interval = self.config.policy.relay_standby_interval_s
+        self._standby_interval = min(10.0, max(1.0, interval)) if interval > 0 else 0.0
         self._prover_rounds = 0
         # The tunnel is created with this active value. Recording it here
         # avoids one `wg set` on every startup; transitions update it below.
@@ -1996,6 +2001,8 @@ class BondAgent:
     def _repair_managed_legs(self) -> None:
         answered = {p.name for p in self.paths if p.rtt_ms is not None and p.rtt_ms > 0}
         paused = self._standdown.standing_down or self.config.policy.datapath is not Datapath.PACKET
+        # The tier gate gives a reserve no link on which to answer.
+        answered.update(leg.name for leg in self._standby)
         retry = self.dynamic.require_rejoin(answered, paused=paused)
         if retry and not net.dry_run():
             # The existing policy job does network I/O outside the control loop.
@@ -3401,6 +3408,27 @@ class BondAgent:
         threading.Thread(target=self._packet_prover, name="zippie-prover", daemon=True).start()
         self._start_relay_waker()
 
+    def _standby_loop(self) -> None:
+        # A sleeping radio can take a second to reply. Never block the control
+        # loop or the much faster active waker on it.
+        while not self._stop.wait(self._standby_interval):
+            self._probe_standby()
+
+    def _probe_standby(self) -> None:
+        for leg in self._standby:
+            if self._stop.is_set() or not self.dynamic.active_at(leg.name, leg.relay_endpoint):
+                continue
+            try:
+                _, loss = net.ping_rtt_ms(
+                    leg.host, interface="br-lan", count=1, timeout_s=1, size=0
+                )
+                replied = loss == 0 and leg.same_neighbor()
+            except (OSError, net.NetError) as exc:
+                log.debug("standby echo failed for %s: %s", leg.name, exc)
+                replied = False
+            if any(current is leg for current in self._standby):
+                self.dynamic.confirm_standby(leg, replied, self._standby_interval)
+
     def _start_relay_waker(self) -> None:
         settings = wake_settings(self.config.policy)
         if settings is None:
@@ -3458,6 +3486,7 @@ class BondAgent:
                     log.debug("prover ping failed: %s", exc)
 
     def stop_transport(self) -> None:
+        self._standby = ()
         self._packet_wg_params = None
         self._packet_tunnel_route = None
         self._pinned_packet_endpoint = None
@@ -3982,7 +4011,32 @@ class BondAgent:
         # this pass instead of waiting a full tick to start proving itself.
         if self.config.policy.datapath is Datapath.PACKET:
             self._sync_idle_cadence()
+            if self._standby_interval and gated:
+                self._sync_standby(gated[0].config.tier)
+            else:
+                self._standby = ()
             self._sync_relay_waker()
+
+    def _sync_standby(self, tier: int) -> None:
+        standby = []
+        for leg in self.dynamic.live():
+            path = self._dynamic_paths.get(leg.name)
+            if not path or path.interface != "br-lan" or not path.config.enabled:
+                continue
+            if path.config.relay_endpoint != leg.relay_endpoint:
+                continue
+            pid = self._transport_ids.get(leg.name)
+            if pid not in self._transport_links and path.config.tier > tier:
+                standby.append(leg)
+            elif leg.expires_at > leg.lease_until and pid in self._transport_links:
+                # After promotion, only actual returns on this link may carry
+                # existing grace forward. Never start grace on a primary.
+                age = self._transport.link_rx_age_s(pid)
+                if self._link_remotes.get(pid) != (leg.host, leg.port):
+                    continue
+                if age is not None and age < PACKET_LINK_STALE_S:
+                    self.dynamic.confirm_standby(leg, leg.same_neighbor(), self._standby_interval)
+        self._standby = tuple(standby)
 
     def _sync_relay_waker(self) -> None:
         """Tell the waker which transport links are phones on the local network.
@@ -3990,7 +4044,7 @@ class BondAgent:
         EVERY RELAY LINK, INCLUDING ONE SHED FOR LATENCY. A sleeping phone is
         slow because it sleeps, so waking only the legs that carry would hold a
         shed phone at the very latency that keeps it out. A leg the tier gate
-        excludes, a standby, is not a transport link and is left to sleep.
+        excludes gets slower local echoes from the standby loop instead.
 
         Only a leg that really dials its relay: a malformed relay_endpoint falls
         back to home (see _leg_remote), and home is not a phone.
@@ -4237,6 +4291,8 @@ class BondAgent:
         net.ensure_sysctl()
         self.start_dashboard()
         self.start_transport()
+        if self._standby_interval and self.config.policy.datapath is Datapath.PACKET:
+            threading.Thread(target=self._standby_loop, name="relay-standby", daemon=True).start()
         self.addr_monitor.start()
         log.info(
             "zippie agent starting mode=%s paths=%s home=%s",
