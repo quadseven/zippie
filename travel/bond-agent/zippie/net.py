@@ -1203,7 +1203,7 @@ delete table ip {_SPLIT_TABLE}
 table ip {_SPLIT_TABLE} {{
   chain pre {{
     type filter hook prerouting priority -150; policy accept;
-    ip protocol udp ip length > {limit} udp dport != 443 ip frag-off 0x4000 ip frag-off set 0
+    ip protocol udp ip length > {limit} udp dport != 443 ip frag-off & 0x4000 != 0 ip frag-off set 0
   }}
 }}
 """
