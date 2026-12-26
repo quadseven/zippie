@@ -31,6 +31,7 @@ class Forward:
         self.rules = list(rules)
         self.readable = True
         self.without_jump = 0
+        self.writes = 0
 
     def run(self, args, **_kwargs):
         table, verb, rest = args[2], args[3], args[4:]
@@ -46,8 +47,10 @@ class Forward:
         elif verb == "-C":
             done.returncode = int(" ".join(rest) not in self.rules)
         elif verb == "-I":
+            self.writes += 1
             self.rules.insert(int(rest[0]) - 1, " ".join(rest[1:]))
         elif verb == "-D":
+            self.writes += 1
             rule = " ".join(rest)
             if rule not in self.rules:
                 done.returncode = 1
@@ -89,6 +92,18 @@ def test_a_jump_already_above_a_refusal_moves_down_and_is_never_missing(forward)
     net.ensure_firewall(["pbz0"], force=True)
     assert chain.rules == [*VENDOR, GUEST, JUMP, *SYSTEM]
     assert chain.without_jump == 0
+
+
+@pytest.mark.parametrize("above", [[], [GUEST], [*VENDOR, GUEST, IOT]])
+def test_a_rebuild_leaves_a_jump_in_its_place_alone(forward, caplog, above):
+    # Right below the last refusal, or first without one, is the place it belongs.
+    chain = forward(*above, JUMP, *SYSTEM)
+    with caplog.at_level("INFO"):
+        for _ in range(2):
+            net.ensure_firewall(["pbz0"], force=True)
+    assert chain.rules == [*above, JUMP, *SYSTEM]
+    assert chain.writes == 0
+    assert "moved our" not in caplog.text
 
 
 def test_without_a_refusal_the_jump_stays_first(forward):

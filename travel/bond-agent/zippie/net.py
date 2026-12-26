@@ -1167,7 +1167,8 @@ def _place_jump(table: str, parent: str, ifaces: list[str]) -> None:
     """
     refusal, jump = _forward_layout(parent, ifaces) if table == "filter" else (0, 0)
     present = _iptables(table, "-C", parent, "-j", _FW_CHAIN).returncode == 0
-    if present and not 0 < jump < refusal:
+    above_a_refusal = 0 < jump < refusal
+    if present and not above_a_refusal:
         return
     _iptables(table, "-I", parent, str(refusal + 1), "-j", _FW_CHAIN)
     if present:
