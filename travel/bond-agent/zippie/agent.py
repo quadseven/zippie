@@ -42,7 +42,7 @@ from zippie.counters import (
 )
 from zippie.console import encode_json_body as encode_json_body
 from zippie.device_keys import DeviceKeys, DeviceKeyStoreError
-from zippie.dynamic import RELAY_FILE, DynamicLegs, relay_bindings
+from zippie.dynamic import RELAY_FILE, DynamicLegs, is_private_v4, relay_bindings
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import (
     AgentConfig,
@@ -53,6 +53,7 @@ from zippie.models import (
     PolicyConfig,
 )
 from zippie.pairing import PairingRequests
+from zippie.relay_wake import RelayWaker, WakeLeg, wake_settings
 from zippie.route_tunnels import RouteTunnels
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, UsageStore
@@ -133,6 +134,11 @@ PACKET_PROVE_MIN_BYTES = 4096
 # bulk-sized frame without ever fragmenting.
 PACKET_PROVE_INTERVAL_S = 5.0
 PACKET_PROVE_BULK_PAYLOAD = 1184
+# The most one prover round can add to the transport's client byte count: a
+# small and a bulk ping, each out and back. Each is its payload (56 by default)
+# plus 28 bytes of IP and ICMP header, padded by WireGuard to a multiple of 16:
+# 84 to 96 and 1212 to 1216.
+PACKET_PROVE_ROUND_BYTES = 2 * (96 + 1216)
 # How long a resolved home address is trusted. The endpoint is dynamic DNS, so
 # it can move; five minutes bounds how long the bond dials a dead address while
 # keeping resolution far away from the per-packet path.
@@ -465,6 +471,10 @@ class BondAgent:
         self._transport = None
         self._transport_thread = None
         self._last_transport_probe_at = float("-inf")
+        # Keeps relay phones' Wi-Fi awake (#699). None in route mode and when
+        # the policy switches it off.
+        self._relay_waker: RelayWaker | None = None
+        self._prover_rounds = 0
         # The tunnel is created with this active value. Recording it here
         # avoids one `wg set` on every startup; transitions update it below.
         self._packet_keepalive_s = self.config.home.persistent_keepalive
@@ -1711,6 +1721,11 @@ class BondAgent:
             return
 
         path.rtt_ms = rtt
+        # The transport forgets the id, but not the round trip, when the peer
+        # restarts. The id already held then still names this same answer.
+        probe = self._matched_probe(path)
+        if probe is not None:
+            path.rtt_probe_id = probe
         # THE ONE PLACE A ROUND TRIP IS PROVEN. rtt is only ever non-None here
         # because a keepalive came BACK, so this is the single honest moment to
         # record that the far end exists. Set once and never cleared: see the
@@ -2327,6 +2342,14 @@ class BondAgent:
             # so no query can change it as a side effect of being asked.
             policy.update_shed_state(self.paths, self.config.policy)
             self._gate_flapped_paths()
+            # The gate may have zeroed the leg recompute picked; pick again so
+            # the primary is never an evicted or just-held-out leg.
+            self.primary = policy.select_primary(
+                self.paths,
+                self.config.policy.mode,
+                current=self.primary,
+                policy=self.config.policy,
+            )
             hops = self._nexthops()
             try:
                 if hops:
@@ -2414,6 +2437,8 @@ class BondAgent:
         # value in this mechanism degrades toward holding a leg out less.
         penalty = max(0.0, self.config.policy.join_streak_miss_penalty)
         for p in self.paths:
+            if self._evict_if_dead(p):
+                continue
             if p.state is PathState.DOWN or p.effective_weight <= 0:
                 self._note_failed_pass(p, penalty)
                 continue
@@ -2427,6 +2452,7 @@ class BondAgent:
                 p.no_reply_probes = 0
                 p.no_reply_since_ms = None
                 self._end_hold(p)
+                self._readmit_evicted(p, "join streak")
                 # SPENT, NOT BANKED. The streak is evidence gathered toward
                 # THIS admission, and it has now bought it; carrying it
                 # forward would let a leg accumulate credit while it is
@@ -2472,6 +2498,10 @@ class BondAgent:
                 # future hold from a hold that ended (#61).
                 p.held_out_message_active = False
                 self._end_hold(p)
+                # THE ALL-LEGS FALLBACK ENDS HERE TOO. It releases an evicted
+                # leg by taking it out of _flapped, so neither branch above
+                # would ever clear the flag.
+                self._readmit_evicted(p, "all-legs fallback")
                 # A LEG THAT IS NOT BEING JUDGED HOLDS NO EVIDENCE, for the
                 # same reason the re-admission branch spends it: a healthy leg
                 # that quietly banks a point a pass would arrive at its next
@@ -2514,6 +2544,7 @@ class BondAgent:
             candidates,
             key=lambda p: (
                 p.config.tier,
+                1 if p.evicted else 0,
                 0 if p.has_ever_answered else 1,
                 -self._join_streak.get(p.name, 0.0),
                 p.rtt_ms if p.rtt_ms is not None else 9e9,
@@ -2533,6 +2564,70 @@ class BondAgent:
             "join gate released %s: all legs were held out and the bond was carrying nothing",
             best.name,
         )
+
+    def _evict_if_dead(self, p: PathRuntime) -> bool:
+        """Evict a leg at sustained total loss; True while it is dead and evicted.
+
+        DEAD means a leg the far end has answered before whose wire loss reads
+        at least `evict_loss_pct` this pass, on a leg that still has an
+        interface (a vanished interface is the address-loss path, which already
+        withdraws at once). A leg that has never answered keeps the existing
+        never-answered behaviour. An unbroken run of dead passes lasting
+        `evict_after_ms` evicts it: weight 0, probation cleared, ladder reset.
+
+        Returns True only for a leg that is evicted AND dead this pass, so the
+        caller skips the rest of the gate for it. An evicted leg that is
+        answering again falls through to the normal gate, where the probation
+        timer is switched off for it and only the join streak or sustained
+        progress readmits it (see `_hold_out`). Called with self._lock held.
+        """
+        policy_cfg = self.config.policy
+        dead = (
+            p.has_ever_answered
+            and bool(p.interface)
+            and p.loss_pct >= policy.evict_loss_pct_for(policy_cfg)
+        )
+        if not dead:
+            p.dead_since_ms = None
+            return False
+        now = _now_ms()
+        if p.dead_since_ms is None:
+            p.dead_since_ms = now
+        dead_ms = now - p.dead_since_ms
+        if not p.evicted:
+            if dead_ms < policy.evict_after_ms_for(policy_cfg):
+                return False
+            p.evicted = True
+            p.evicted_since_ms = now
+            self._flapped.add(p.name)
+            self._end_hold(p)
+            log.warning(
+                "path %s evicted from the bond: %.0f%% loss for %.0fs; it re-enters "
+                "only by proving itself on the join ladder",
+                p.name,
+                p.loss_pct,
+                dead_ms / 1000.0,
+            )
+            self.telemetry.emit_count("leg_evicted", 1, [f"path:{p.name}"])
+        p.effective_weight = 0
+        p.on_probation = False
+        self._join_streak[p.name] = 0.0
+        p.hold_sample = None
+        p.hold_progress = 0
+        p.hold_reply = None
+        p.last_error = f"evicted: {p.loss_pct:.0f}% loss for {dead_ms / 1000:.0f} s"
+        p.held_out_message_active = True
+        return True
+
+    def _readmit_evicted(self, p: PathRuntime, how: str) -> None:
+        """An evicted leg has earned its way back: say so once and clear the flag."""
+        if not p.evicted:
+            return
+        p.evicted = False
+        p.evicted_since_ms = None
+        p.dead_since_ms = None
+        log.warning("path %s readmitted after eviction through %s", p.name, how)
+        self.telemetry.emit_count("leg_readmitted", 1, [f"path:{p.name}", f"via:{how}"])
 
     def _note_failed_pass(self, p: PathRuntime, penalty: float) -> None:
         """This leg is DOWN or carrying nothing this pass. Record it (#61).
@@ -2557,7 +2652,10 @@ class BondAgent:
         if p.name in self._join_streak or p.state is PathState.DOWN:
             self._flapped.add(p.name)
         streak = self._join_streak.get(p.name, 0.0)
-        self._join_streak[p.name] = max(0.0, streak - penalty) if p.has_ever_answered else 0.0
+        # An evicted leg has no credit to be tolerant of: one lucky answer then
+        # a miss puts it back at the bottom of the ladder.
+        keeps_credit = p.has_ever_answered and not p.evicted
+        self._join_streak[p.name] = max(0.0, streak - penalty) if keeps_credit else 0.0
         # This pass writes no hold message - the caller falls straight through
         # to the next leg - so a flag claiming last_error is still this gate's
         # from an EARLIER pass is now stale. The DOWN/zero-weight verdict
@@ -2680,7 +2778,11 @@ class BondAgent:
         # anyway.
         ever_answered = p.has_ever_answered
         progress = self._sustained_progress(p, now)
-        if ever_answered and (progress or held_ms >= self.config.policy.probation_after_ms):
+        # THE TIMER DOES NOT READMIT AN EVICTED LEG: only evidence does.
+        timer_due = held_ms >= self.config.policy.probation_after_ms and not p.evicted
+        if ever_answered and (progress or timer_due):
+            if p.evicted:
+                self._readmit_evicted(p, "sustained packet progress")
             # A REAL BUT MINIMAL SHARE, the same slice the all-legs valve
             # hands out, for the same reason: it is carrying because something
             # must, not because it has been judged fit. Full weight still
@@ -2718,7 +2820,12 @@ class BondAgent:
             return
         p.effective_weight = 0
         p.on_probation = False
-        p.last_error = self._held_out_message(p, streak, threshold, ever_answered)
+        if p.evicted:
+            p.last_error = (
+                f"evicted, answering again - climbing the proving ladder ({streak:g}/{threshold:g})"
+            )
+        else:
+            p.last_error = self._held_out_message(p, streak, threshold, ever_answered)
         p.held_out_message_active = True
 
     @staticmethod
@@ -2888,6 +2995,7 @@ class BondAgent:
                 shed_for_latency=path.shed_for_latency,
                 weight=path.effective_weight,
                 rx_age_s=self._leg_rx_age_s(pid),
+                evicted=path.evicted,
             )
         )
         return {
@@ -3291,6 +3399,23 @@ class BondAgent:
             self.config.policy.transport_port,
         )
         threading.Thread(target=self._packet_prover, name="zippie-prover", daemon=True).start()
+        self._start_relay_waker()
+
+    def _start_relay_waker(self) -> None:
+        settings = wake_settings(self.config.policy)
+        if settings is None:
+            return
+        interval_s, idle_after_s = settings
+        self._relay_waker = RelayWaker(
+            self._transport,
+            interval_s=interval_s,
+            idle_after_s=idle_after_s,
+            check_rounds=lambda: self._prover_rounds,
+            check_round_bytes=PACKET_PROVE_ROUND_BYTES,
+        )
+        threading.Thread(
+            target=self._relay_waker.run, name="zippie-relay-wake", daemon=True
+        ).start()
 
     def _packet_prover(self) -> None:
         """Generate the bulk-delivery evidence the route gate demands.
@@ -3317,6 +3442,9 @@ class BondAgent:
                 continue
             if not Path(f"/sys/class/net/{PACKET_IFACE}").exists():
                 continue
+            # Counted BEFORE the pings leave, so their bytes are never on the
+            # transport's total without the round that explains them (#699).
+            self._prover_rounds += 1
             for size in (None, PACKET_PROVE_BULK_PAYLOAD):
                 try:
                     net.ping_rtt_ms(
@@ -3333,6 +3461,10 @@ class BondAgent:
         self._packet_wg_params = None
         self._packet_tunnel_route = None
         self._pinned_packet_endpoint = None
+        waker = getattr(self, "_relay_waker", None)
+        if waker is not None:
+            waker.stop()
+            self._relay_waker = None
         if getattr(self, "_transport", None) is None:
             return
         self._transport.close()
@@ -3770,7 +3902,9 @@ class BondAgent:
         sees a new link awaiting transport and awards recovery credit even
         while the loss window is still over the failover threshold.
         """
-        if not self._withdrawn_for_loss(path) or path.config.tier != tier:
+        # An EVICTED leg stays a link so keepalives keep reaching it and it can
+        # earn its way back; it is never carrying (weight 0, out of the bond).
+        if not path.evicted and (not self._withdrawn_for_loss(path) or path.config.tier != tier):
             return False
         if (
             not path.config.enabled
@@ -3848,6 +3982,32 @@ class BondAgent:
         # this pass instead of waiting a full tick to start proving itself.
         if self.config.policy.datapath is Datapath.PACKET:
             self._sync_idle_cadence()
+            self._sync_relay_waker()
+
+    def _sync_relay_waker(self) -> None:
+        """Tell the waker which transport links are phones on the local network.
+
+        EVERY RELAY LINK, INCLUDING ONE SHED FOR LATENCY. A sleeping phone is
+        slow because it sleeps, so waking only the legs that carry would hold a
+        shed phone at the very latency that keeps it out. A leg the tier gate
+        excludes, a standby, is not a transport link and is left to sleep.
+
+        Only a leg that really dials its relay: a malformed relay_endpoint falls
+        back to home (see _leg_remote), and home is not a phone.
+        """
+        waker = getattr(self, "_relay_waker", None)
+        if waker is None:
+            return
+        legs = []
+        for path in self.paths:
+            relay_host = (path.config.relay_endpoint or "").strip().rpartition(":")[0]
+            pid = self._transport_ids.get(path.name)
+            if not is_private_v4(relay_host) or pid not in self._transport_links:
+                continue
+            device = self._link_devices.get(pid)
+            if device and self._link_remotes[pid][0] == relay_host:
+                legs.append(WakeLeg(pid, path.name, relay_host, device))
+        waker.set_legs(legs)
 
     def console_token(self) -> str:
         """Shared secret for WRITES to the console.

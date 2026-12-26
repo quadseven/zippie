@@ -89,10 +89,11 @@ def bond(request, socket_path):  # noqa: F811
     thread = threading.Thread(target=datapath.run, daemon=True)
     thread.start()
     yield datapath
-    assert datapath.engine == request.param, "the engine changed under the test"
+    ended_on = datapath.engine
     datapath.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
+    assert ended_on == request.param, "the engine changed under the test"
 
 
 @pytest.fixture()
