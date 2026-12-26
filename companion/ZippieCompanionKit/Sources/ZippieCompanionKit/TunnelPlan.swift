@@ -20,6 +20,9 @@ public enum TunnelPlan: Sendable, Equatable {
     case contribute(RelayConfiguration, why: ContributeReason)
     /// Capture this phone's traffic and bond its own links home.
     case client(ClientConfig)
+    /// Open private pages and nothing else. Away from the router, where there
+    /// is no bond to lend cellular to.
+    case privateOnly(PrivateAccess)
     /// Start nothing. A tunnel that comes up carrying nothing is worse than
     /// one that refuses, because only the second one can be diagnosed.
     case hold(why: HoldReason)
@@ -85,6 +88,7 @@ public enum TunnelPlan: Sendable, Equatable {
                 guard client.isUsable else { return .hold(why: .clientConfigurationUnusable) }
                 return .client(client)
             }
+            if let access = relay?.privateAccess { return .privateOnly(access) }
             guard let usableRelay else { return .hold(why: .nothingConfigured) }
             return .contribute(usableRelay, why: .clientModeNotConfigured)
         }
@@ -109,6 +113,8 @@ public enum TunnelPlan: Sendable, Equatable {
             return config.providerConfiguration
         case let .client(config):
             return [Self.clientKey: config.providerConfiguration]
+        case let .privateOnly(access):
+            return [PrivateAccess.profileKey: access.code]
         case .hold:
             return nil
         }
@@ -123,6 +129,7 @@ public enum TunnelPlan: Sendable, Equatable {
         switch self {
         case let .contribute(config, _): return config.homeHost
         case let .client(config): return config.homeHost
+        case let .privateOnly(access): return access.homeHost
         case .hold: return nil
         }
     }
@@ -130,7 +137,7 @@ public enum TunnelPlan: Sendable, Equatable {
     public var mode: BondMode? {
         switch self {
         case .contribute: return .contribute
-        case .client: return .client
+        case .client, .privateOnly: return .client
         case .hold: return nil
         }
     }
@@ -162,6 +169,8 @@ public enum TunnelPlan: Sendable, Equatable {
                  + "relay until the router has been looked for."
         case .client:
             return "Bonding this phone's own wifi and cellular back home."
+        case .privateOnly:
+            return "Opening private pages through home. Everything else uses this phone's own network."
         case .hold(.nothingConfigured):
             return "Check the home host and ports before starting."
         case .hold(.clientConfigurationUnusable):

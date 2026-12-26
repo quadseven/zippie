@@ -71,6 +71,17 @@ enum Settings {
 
     /// The three relay values as one object, which is the form both the tunnel
     /// configuration and the extension want.
+    /// Private pages: the setup code, kept while the switch is off, and the
+    /// switch. The phone's key is not here (`PhoneKey`).
+    static var privateAccess: PrivateAccess? {
+        get { store.string(forKey: "privateAccessCode").flatMap(PrivateAccess.init(code:)) }
+        set { store.set(newValue?.code, forKey: "privateAccessCode") }
+    }
+    static var privateAccessOn: Bool {
+        get { store.bool(forKey: "privateAccessOn") }
+        set { store.set(newValue, forKey: "privateAccessOn") }
+    }
+
     static var relayConfiguration: RelayConfiguration { RelayConfiguration.read(from: store) }
 
     // Per-person NextDNS (#2245). Stored in the app-group suite alongside the

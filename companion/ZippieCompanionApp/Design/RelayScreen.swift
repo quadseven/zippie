@@ -88,6 +88,7 @@ struct RelayScreen: View {
                 routerConsole
                 if editingLocked { routerNetworks }
             }
+            PrivatePagesSection(locked: editingLocked)
             advanced
         }
         .sheet(isPresented: $scanning) {
@@ -199,8 +200,9 @@ struct RelayScreen: View {
 
             Note(text: "Runs in a Network Extension, so the leg survives the screen "
                + "locking. iOS shows a VPN badge while it runs; the tunnel carries "
-               + "none of this phone's own traffic. Keep the phone charging - "
-               + "relaying over cellular runs the radio hot.")
+               + "none of this phone's own traffic, except to private pages when they "
+               + "are on. Keep the phone charging - relaying over cellular runs the "
+               + "radio hot.")
 
             if let e = startError ?? tunnel.lastError {
                 Note(text: e, tone: .warning)
