@@ -162,6 +162,9 @@ ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTR
 # The Go packet engine: engine_arch, build_engine, check_engine_space, ship_engine.
 . "${REPO_ROOT}/scripts/lib/ship-engine.sh"
 
+# The bond's shaper script: ship_bond_qos, start_and_check_bond_shaper.
+. "${REPO_ROOT}/scripts/lib/ship-bond-qos.sh"
+
 # --------------------------------------------------------------- identify it
 # A deploy you cannot name later is how the drift started. The commit is
 # recorded in the stamp on the router, so `matches_deploy` can be traced back to
@@ -1373,6 +1376,7 @@ done
 # laptop that has no idea where the router is. Absent means "leave it alone",
 # the same rule legs.json follows.
 say "queue management on the bond"
+ship_bond_qos "${REPO_ROOT}/travel/gl-mt3000/zippie_bond.qos"
 if ssh_run "uci -q get sqm.pbz0 >/dev/null"; then
   sqm_rate="$(ssh_run "uci -q get sqm.pbz0.download" || echo "?")"
   echo "  sqm.pbz0 already configured (download ${sqm_rate} kbit) - not touched"
@@ -1380,30 +1384,17 @@ else
   ssh_run "uci set sqm.pbz0=queue
            uci set sqm.pbz0.interface=pbz0
            uci set sqm.pbz0.qdisc=cake
-           uci set sqm.pbz0.script=piece_of_cake.qos
+           uci set sqm.pbz0.script=${BOND_QOS}
            uci set sqm.pbz0.linklayer=none
            uci set sqm.pbz0.download=5000
            uci set sqm.pbz0.upload=1200
            uci set sqm.pbz0.enabled=1
            uci commit sqm
-           /etc/init.d/sqm enable >/dev/null 2>&1
-           /etc/init.d/sqm restart >/dev/null 2>&1" \
+           /etc/init.d/sqm enable >/dev/null 2>&1" \
     || die "could not configure sqm on pbz0"
   echo "  sqm.pbz0 created at 5000/1200 kbit - RETUNE IT for wherever this router is"
 fi
-# Read back the QDISC, not the config. `uci get` proves a file was written;
-# only the qdisc proves the shaper is on the interface. sqm silently does
-# nothing when the interface is missing at start - which on this box is every
-# boot where the bond comes up after the init script.
-sqm_qdisc="$(ssh_run "tc qdisc show dev pbz0 2>/dev/null | head -1" || true)"
-case "${sqm_qdisc}" in
-  *cake*) echo "  pbz0 qdisc: cake" ;;
-  *) echo "
-   WARNING: pbz0 has no cake qdisc (got '${sqm_qdisc:-nothing}'). SQM is
-   configured and is not running, which looks identical to working until a
-   download makes everything else crawl. On the router:
-     /etc/init.d/sqm restart; tc qdisc show dev pbz0" ;;
-esac
+start_and_check_bond_shaper
 
 # Cron. Written as a whole table rather than appended, so re-running cannot
 # accumulate duplicates - and read back, because busybox crontab accepts a file

@@ -116,6 +116,10 @@ SQM_UCI_ENABLED = f"sqm.{PACKET_IFACE}.enabled"
 # left up and unshaped, which is the state it was in before this ran.
 SQM_RESTART_TIMEOUT_S = 15.0
 SHAPER_CHECK_INTERVAL_S = 30.0
+# A failed start is tried again (#763), with a pause that doubles up to this.
+# A restart that hung costs the loop SQM_RESTART_TIMEOUT_S each time, so it goes
+# straight to the longest pause.
+SHAPER_RETRY_MAX_S = 600.0
 # sqm-scripts' OWN naming convention for the ingress redirect - confirmed live
 # on the travel router (2026-09-12, `ip -o link show`), not assumed: `tc`
 # cannot shape ingress on a real interface directly, so sqm mirrors PACKET_
@@ -551,6 +555,9 @@ class BondAgent:
             decay_s=self.config.policy.shaper_capacity_decay_s,
         )
         self._next_shaper_check: float | None = None
+        self._shaper_pause_s = SHAPER_CHECK_INTERVAL_S
+        # What kept the shaper off at the last try, so it is said once.
+        self._shaper_fault: str | None = None
         # Last rate this agent actually applied via `tc`, published in status
         # so "what did the shaper pick" is answerable without SSHing in and
         # running `tc qdisc show` by hand - the same reason path.weight and
@@ -1124,8 +1131,9 @@ class BondAgent:
         created by a long-running process, not at a point in the boot
         sequence, and it is re-created every time a wrecked tunnel is
         rebuilt. A qdisc is attached to the link, so every re-creation loses
-        it. Check at creation and periodically while adapting the rate, since
-        an external flush also removes the qdisc without rebuilding the link.
+        it. Check at creation and periodically, since an external flush also
+        removes the qdisc without rebuilding the link, and since a start can
+        fail: until #763 a first try that failed was the only one.
 
         THREE RULES, all from #41:
 
@@ -1149,50 +1157,68 @@ class BondAgent:
         to a working one until somebody starts a download.
         """
         try:
-            if self._bond_qdisc_is_cake():
-                return
-            proc = net.run_or_dry(["uci", "-q", "get", SQM_UCI_ENABLED], check=False)
-            if proc.returncode != 0 or (proc.stdout or "").strip() != "1":
-                if not self._bond_unshaped_announced:
-                    self._bond_unshaped_announced = True
-                    log.info(
-                        "%s is unshaped: %s is not enabled in uci, so no "
-                        "queue management is applied to the bond",
-                        PACKET_IFACE,
-                        SQM_UCI_ENABLED,
-                    )
-                return
-            proc = net.run_or_dry(
-                [SQM_INIT_SCRIPT, "restart"], check=False, timeout=SQM_RESTART_TIMEOUT_S
-            )
-            if proc.returncode != 0:
-                log.warning(
-                    "%s restart exited %s; %s is up and unshaped: %s",
-                    SQM_INIT_SCRIPT,
-                    proc.returncode,
-                    PACKET_IFACE,
-                    _command_output(proc),
-                )
-                return
-            # Read the qdisc back. A restart that exits 0 and applies nothing
-            # is exactly the failure that was found on the router.
-            if self._bond_qdisc_is_cake():
-                # SQM restored its configured rates, even if traffic is unchanged.
-                self._shaper.force_reapply()
-                log.info("%s shaped: cake re-applied by %s restart", PACKET_IFACE, SQM_INIT_SCRIPT)
-            else:
-                log.warning(
-                    "%s restart exited 0 but %s still has no cake qdisc; "
-                    "the bond is up and unshaped: %s",
-                    SQM_INIT_SCRIPT,
-                    PACKET_IFACE,
-                    _command_output(proc),
-                )
+            self._start_bond_shaper()
         except net.NetError as exc:
-            # Every call above is check=False, so the only way here is a
+            # Every call in there is check=False, so the only way here is a
             # timeout (net.run turns TimeoutExpired into NetError, 2026-08-02).
             # The bond stays up and the shaper stays off, which is where it was.
-            log.warning("could not apply queue management to %s: %s", PACKET_IFACE, exc)
+            self._shaper_pause_s = SHAPER_RETRY_MAX_S
+            self._bond_shaper_failed("timeout", str(exc))
+        self._next_shaper_check = time.monotonic() + self._shaper_pause_s
+
+    def _start_bond_shaper(self) -> None:
+        if self._bond_qdisc_is_cake():
+            self._bond_shaper_settled()
+            return
+        proc = net.run_or_dry(["uci", "-q", "get", SQM_UCI_ENABLED], check=False)
+        if proc.returncode != 0 or (proc.stdout or "").strip() != "1":
+            self._bond_shaper_settled()
+            if not self._bond_unshaped_announced:
+                self._bond_unshaped_announced = True
+                log.info(
+                    "%s is unshaped: %s is not enabled in uci, so no "
+                    "queue management is applied to the bond",
+                    PACKET_IFACE,
+                    SQM_UCI_ENABLED,
+                )
+            return
+        proc = net.run_or_dry(
+            [SQM_INIT_SCRIPT, "restart"], check=False, timeout=SQM_RESTART_TIMEOUT_S
+        )
+        if proc.returncode != 0:
+            self._bond_shaper_failed(
+                f"exit {proc.returncode}",
+                f"{SQM_INIT_SCRIPT} restart exited {proc.returncode}: {_command_output(proc)}",
+            )
+            return
+        # Read the qdisc back. A restart that exits 0 and applies nothing
+        # is exactly the failure that was found on the router.
+        if not self._bond_qdisc_is_cake():
+            self._bond_shaper_failed(
+                "no cake",
+                f"{SQM_INIT_SCRIPT} restart exited 0 but {PACKET_IFACE} still has no "
+                f"cake qdisc: {_command_output(proc)}",
+            )
+            return
+        self._bond_shaper_settled()
+        # SQM restored its configured rates, even if traffic is unchanged.
+        self._shaper.force_reapply()
+        log.info("%s shaped: cake re-applied by %s restart", PACKET_IFACE, SQM_INIT_SCRIPT)
+
+    def _bond_shaper_settled(self) -> None:
+        self._shaper_fault = None
+        self._shaper_pause_s = SHAPER_CHECK_INTERVAL_S
+
+    def _bond_shaper_failed(self, fault: str, reason: str) -> None:
+        """Say why the bond is unshaped, once per reason, and wait longer each time."""
+        if fault != self._shaper_fault:
+            self._shaper_fault = fault
+            log.warning(
+                "%s is up and unshaped, trying queue management again later: %s",
+                PACKET_IFACE,
+                reason,
+            )
+        self._shaper_pause_s = min(self._shaper_pause_s * 2, SHAPER_RETRY_MAX_S)
 
     @staticmethod
     def _bond_qdisc_is_cake() -> bool:
@@ -1249,9 +1275,9 @@ class BondAgent:
         scope" note: route mode has no single interface both the flows and
         the whole bond are visible on for cake to shape.
 
-        Only change rates on an existing root CAKE qdisc. Once shaping
-        starts, periodically let `_ensure_bond_shaped` check for a flush
-        and restore CAKE if SQM is enabled. Rate changes themselves use
+        Only change rates on an existing root CAKE qdisc. Periodically let
+        `_ensure_bond_shaped` check for a flush or a start that failed, and
+        restore CAKE if SQM is enabled. Rate changes themselves use
         `tc qdisc change` in place and never write the operator's uci rates.
 
         BEST-EFFORT, LIKE `_ensure_bond_shaped`. A failed `tc` call leaves
@@ -1260,9 +1286,19 @@ class BondAgent:
         raises: a queue that is shaped at the wrong rate is a worse commute,
         a bond that will not come up is a stranded router.
         """
-        if not self.config.policy.shaper_auto_rate:
-            return
         if self.config.policy.datapath is not Datapath.PACKET:
+            return
+
+        # Before the rate, and also with a fixed rate: a shaper that is missing
+        # must come back either way. On a slow cadence, so ordinary steady ticks
+        # still spawn no tc process.
+        now = time.monotonic()
+        if self._next_shaper_check is None:
+            self._next_shaper_check = now + SHAPER_CHECK_INTERVAL_S
+        elif now >= self._next_shaper_check:
+            self._ensure_bond_shaped()
+
+        if not self.config.policy.shaper_auto_rate:
             return
 
         carrying: dict[str, tuple[float | None, float | None]] = {}
@@ -1272,13 +1308,6 @@ class BondAgent:
             if self._leg_activity_facts(path, pid)["contributing"]:
                 carrying[path.name] = (path.rx_bps, path.tx_bps)
                 rtts[path.name] = path.rtt_ms
-
-        # Rate hysteresis can suppress updates indefinitely. Check independently
-        # on a slow cadence so ordinary steady ticks still spawn no tc process.
-        now = time.monotonic()
-        if self._next_shaper_check is not None and now >= self._next_shaper_check:
-            self._next_shaper_check = now + SHAPER_CHECK_INTERVAL_S
-            self._ensure_bond_shaped()
 
         result = self._shaper.update(carrying, now=now, rtts=rtts)
         if result is None:
