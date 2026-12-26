@@ -1782,8 +1782,9 @@ answer, and it waits four round trips on a slow leg, up to one second.
 
 A reserve stays fully silent because home shares its downstream with every leg it
 hears, and the reserve is the leg with the data limit. So one byte that is no frame
-wakes the phone's radio shortly before a takeover, and a probe with a one-byte
-payload tells home afterwards that the leg rests. Home stops sending into legs that
+wakes the phone's radio shortly before a takeover, and a probe tells home afterwards
+that the leg rests. It names the router's next packet, because a packet that arrives
+after it may only be late, and home would go on using the reserve. Home stops sending into legs that
 fell silent before the reserve came in. An older home answers that probe like any
 other, and finds the new leg by itself, only more slowly.
 
