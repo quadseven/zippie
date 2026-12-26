@@ -29,16 +29,30 @@ from tests.test_usage_period import FakeClock, FrozenToday
 from zippie.store import DATE_TRUST_HOLD_S, DATE_TRUST_MIN_CHECKS, UsageStore
 
 
-def _trusted(s: UsageStore, today: FrozenToday, clock: FakeClock, usage: dict) -> None:
+def _trusted(s: UsageStore, today: FrozenToday, clock: FakeClock, usage: dict) -> dict:
     """Hold the current date the way the real router does before trusting it.
 
     The date must be seen on DATE_TRUST_MIN_CHECKS checks spanning at least
-    DATE_TRUST_HOLD_S of running time, so the helper advances the fake
-    monotonic clock past the window and gives the store enough sightings.
+    DATE_TRUST_HOLD_S of running time, so the helper takes one sighting, then
+    gives the store more of them, spaced past the hold window. Each roll's
+    return is fed back as the caller's counter, exactly as the ledger does on
+    the tick after a boundary.
     """
+    current = dict(usage)
+    current = s.roll(current)
     clock.t += DATE_TRUST_HOLD_S + 1.0
     for _ in range(DATE_TRUST_MIN_CHECKS):
-        s.roll(dict(usage))
+        current = s.roll(current)
+    return current
+
+
+def _spaced(s: UsageStore, clock: FakeClock, usage: dict, checks: int) -> dict:
+    """Sightings of a JUST-CHANGED date, spaced so the hold can complete."""
+    current = dict(usage)
+    for _ in range(checks):
+        clock.t += DATE_TRUST_HOLD_S / DATE_TRUST_MIN_CHECKS + 0.1
+        current = s.roll(current)
+    return current
 
 
 def test_a_date_ahead_for_one_check_does_not_begin_a_new_period(tmp_path):
@@ -76,10 +90,7 @@ def test_a_real_change_of_month_still_begins_a_period_without_a_time_server(tmp_
     assert s.periods["hotspot"].period_start == "2026-07-01"
 
     today.day = date(2026, 8, 1)
-    clock.t += DATE_TRUST_HOLD_S + 1.0
-    for _ in range(DATE_TRUST_MIN_CHECKS):
-        s.roll({"hotspot": 4.355})
-    assert s.roll({"hotspot": 4.355}) == {"hotspot": 0.0}, (
+    assert _spaced(s, clock, {"hotspot": 4.355}, DATE_TRUST_MIN_CHECKS + 1) == {"hotspot": 0.0}, (
         "a real month change without a time server never rolled"
     )
     assert s.periods["hotspot"].period_start == "2026-08-01"
@@ -111,7 +122,7 @@ def test_a_stored_period_in_the_future_is_mended_with_no_loss_of_count(tmp_path)
     # The mend is a boundary decision, so it waits for a trusted date like
     # every other one; loading the file alone keeps the count as it lies.
     assert s.load() == {"hotspot": 0.0}
-    _trusted(s, today, clock, {"hotspot": 0.0})
+    assert _trusted(s, today, clock, {"hotspot": 0.0}) == {"hotspot": 4.355}
     rec = s.periods["hotspot"]
     assert rec.usage_gb == pytest.approx(4.355), "the month's count was not restored"
     assert rec.period_start == "2026-08-01"

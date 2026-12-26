@@ -127,15 +127,40 @@ DEFAULT_BILLING_DAY = 1
 #: bringing up. A boot that reads 1970 (or a firmware build date) would compute
 #: "the current period" as something decades before the stored one.
 #:
-#: Two guards, and this is the second one. `roll` only ever moves FORWARD, so a
-#: backwards clock cannot roll anything on its own. This floor covers the case
-#: the forward-only rule cannot: a counter file with no period recorded yet,
-#: where a 1970 reading would be ADOPTED as the period start and would then
-#: roll - discarding a real month - the moment the clock corrected itself.
+#: Two guards, and this is the second one. `roll` moves a boundary only on a
+#: date it trusts (#842: the same date seen over several checks for some
+#: minutes of running time), and it takes a future-recorded period back only
+#: on a trusted date too, so a clock that is merely wrong moves nothing on its
+#: own. This floor covers what the trust gate cannot: a 1970 reading HOLDS -
+#: it can sit there through the whole hold window - so a counter file with no
+#: period recorded yet would still see the broken date ADOPTED as the period
+#: start and would then roll - discarding a real month - the moment the clock
+#: corrected itself.
 #:
 #: Dated to before this code shipped, so it can only ever reject a clock that
 #: is obviously wrong rather than a date that is merely older than expected.
 CLOCK_SANITY_FLOOR = date(2025, 1, 1)
+
+#: How long the wall date must have held, over how many checks, before a NEW
+#: period may begin on its word alone (#842).
+#:
+#: The floor above only rejects dates that are obviously wrong. A date that is
+#: merely AHEAD - a glitch that puts tomorrow's date on the wall for one tick -
+#: passes the floor and, before this gate, rolled the counter into a period
+#: that had not begun; when the clock came back, the forward-only rule never
+#: rolled back, and the true count of the month stayed hidden until that date
+#: arrived. So a boundary decision now needs a trusted date.
+#:
+#: The agent has no way to ask whether a time server has set the clock (no NTP
+#: client state is readable from here), so trust is earned the only way left:
+#: the SAME date seen on DATE_TRUST_MIN_CHECKS checks spanning at least
+#: DATE_TRUST_HOLD_S of monotonic time. `held_since` is anchored at the first
+#: sighting of the date within this process, which is always at or after the
+#: process start, so a window that spans the hold also spans that much running
+#: time. A real month change pays this window once, in delayed accounting;
+#: a one-tick glitch pays it never.
+DATE_TRUST_HOLD_S = 180.0
+DATE_TRUST_MIN_CHECKS = 3
 
 
 def _today() -> date:
@@ -260,6 +285,13 @@ class UsageStore:
         #: Period bookkeeping per leg, kept beside the counter the caller owns.
         self.periods: dict[str, LegUsage] = {}
         self._clock_warned = False
+        # The date-trust gate (#842): which date has been seen, since when
+        # (monotonic), and over how many checks. None means "no date seen yet
+        # in this process"; a date that was never seen cannot have held.
+        self._held_date: date | None = None
+        self._held_since: float | None = None
+        self._held_checks = 0
+        self._untrusted_logged = False
 
     def load(self, billing_days: dict[str, Any] | None = None) -> dict[str, float]:
         """Usage by leg name, FOR THE CURRENT PERIOD. Missing means zero.
@@ -337,9 +369,24 @@ class UsageStore:
         can hand back that the caller did not already hold is a zero at a real
         boundary.
 
-        FORWARD ONLY. A clock that reads earlier than the recorded period start
-        is a wrong clock, not a new period, and rolling on it would discard a
-        real month.
+        THE DATE MUST BE TRUSTED (#842). The floor above rejects dates that
+        are obviously wrong; a date that is merely AHEAD passes it, and a roll
+        on such a date starts a period that has not begun - one the
+        forward-only rule can never leave again. So a boundary now fires only
+        once the date is trusted: the same date seen over several checks for
+        some minutes of running time (DATE_TRUST_HOLD_S, DATE_TRUST_MIN_CHECKS).
+        Until then this returns the caller's counters untouched, and says once
+        in the log that it is doing so.
+
+        AND WHEN A TRUSTED DATE FINDS A PERIOD RECORDED IN ITS FUTURE - the
+        damage a one-tick-ahead clock (or an older build) left on disk - the
+        roll is TAKEN BACK: the previous period's count is folded into the
+        present one and the anchor moves to the period the trusted date
+        actually names, so the month the glitch hid comes back. The bytes that
+        flowed while the false anchor stood are unknowable in period terms;
+        folding them in loses no count, which is the property the ticket asks
+        for. The kept previous total is dropped by the same stroke: it was the
+        lie's record, not a month anyone measured.
         """
         today = self._today()
         if today < CLOCK_SANITY_FLOOR:
@@ -355,6 +402,42 @@ class UsageStore:
         self._clock_warned = False
 
         days = billing_days or {}
+        now = self._clock()
+        if today != self._held_date:
+            # A date that just appeared (including the very first one this
+            # process has seen) has held for nothing yet.
+            self._held_date = today
+            self._held_since = now
+            self._held_checks = 1
+            self._untrusted_logged = False
+        else:
+            self._held_checks += 1
+        trusted = (
+            self._held_checks >= DATE_TRUST_MIN_CHECKS
+            and (now - self._held_since) >= DATE_TRUST_HOLD_S  # type: ignore[operator]
+        )
+        if not trusted:
+            if not self._untrusted_logged:
+                deferred = any(
+                    (stored := _parse_date(rec.period_start)) is not None
+                    and period_start(today, days.get(name, DEFAULT_BILLING_DAY)) > stored
+                    for name, rec in self.periods.items()
+                )
+                if deferred:
+                    # Once per episode. A held-back boundary that logs nothing
+                    # looks, from the outside, exactly like a hang.
+                    log.warning(
+                        "wall date %s is not trusted yet (no time server known, the date "
+                        "has not held for %d seconds over %d checks) - a stored period "
+                        "would roll, so counting holds until the date proves itself",
+                        today.isoformat(),
+                        int(DATE_TRUST_HOLD_S),
+                        DATE_TRUST_MIN_CHECKS,
+                    )
+                    self._untrusted_logged = True
+            return dict(usage)
+        self._untrusted_logged = False
+
         out = dict(usage)
         for name, gb in usage.items():
             rec = self.periods.get(name)
@@ -389,6 +472,30 @@ class UsageStore:
                         stamp,
                     )
                 rec.period_start = stamp
+                continue
+            if stored > start:
+                # TAKE-BACK (#842). The trusted date names a period earlier
+                # than the one recorded, which only a clock that ran ahead can
+                # have written: fold the moved-out count back in and re-anchor
+                # where the date actually is. Loud - this is the mending of
+                # damage, and the next human to read the file should know why
+                # the number changed under it.
+                recorded = rec.period_start
+                rec.usage_gb += rec.previous_usage_gb
+                rec.previous_usage_gb = 0.0
+                rec.previous_period_start = ""
+                rec.period_start = stamp
+                out[name] = rec.usage_gb
+                log.warning(
+                    "leg %s: recorded period %s lies in the future of the trusted date "
+                    "%s - taking the roll back and restoring %.3f GB into the period "
+                    "starting %s",
+                    name,
+                    recorded,
+                    today.isoformat(),
+                    rec.usage_gb,
+                    stamp,
+                )
                 continue
             if start <= stored:
                 continue

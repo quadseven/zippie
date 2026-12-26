@@ -22,7 +22,7 @@ from datetime import date
 import pytest
 
 from zippie.models import PathRuntime
-from zippie.store import LegStore, UsageStore
+from zippie.store import DATE_TRUST_HOLD_S, DATE_TRUST_MIN_CHECKS, LegStore, UsageStore
 
 # ------------------------------------------------------------------ helpers --
 
@@ -108,6 +108,36 @@ class _Clock:
         return self.t
 
 
+class _Day:
+    """A wall calendar the test moves by hand (#842)."""
+
+    def __init__(self, day: date) -> None:
+        self.day = day
+
+    def __call__(self) -> date:
+        return self.day
+
+
+def _freeze(agent, day: date):
+    """Give the agent's usage store a calendar and a clock the test controls.
+
+    A boundary now needs a date that has held, so a test that expects a roll
+    cannot leave the agent on the real clocks: the hold would take minutes."""
+    from zippie.store import UsageStore as _UsageStore
+
+    day_state = _Day(day)
+    agent.usage_ledger.store = _UsageStore(agent.config.state_dir, clock=_Clock(), today=day_state)
+    return day_state
+
+
+def _trusted_agent(a) -> None:
+    """Hold the agent's current date across the trust window (#842)."""
+    a.roll_usage_period()
+    a.usage_ledger.store._clock.t += DATE_TRUST_HOLD_S + 1.0
+    for _ in range(DATE_TRUST_MIN_CHECKS):
+        a.roll_usage_period()
+
+
 # ------------------------------------------- characterization: the agent --
 
 
@@ -159,12 +189,16 @@ def test_agent_tolerates_no_transport_and_a_failing_one(tmp_path):
 
 def test_agent_load_restores_usage_and_applies_overrides(tmp_path):
     a = _agent(tmp_path)
+    _freeze(a, date(2026, 8, 3))
     a.paths[0].usage_gb = 3.25
     a.paths[1].usage_gb = 1.5
+    _trusted_agent(a)
     a.save_usage_state(force=True)
     LegStore(tmp_path).update("att", {"monthly_cap_gb": 15.0})
 
     b = _agent(tmp_path)
+    _freeze(b, date(2026, 8, 20))
+    _trusted_agent(b)
     b.load_usage_state()
     assert [p.usage_gb for p in b.paths] == [3.25, 1.5]
     assert b.paths[0].config.monthly_cap_gb == 15.0, "load no longer applies overrides"
@@ -181,6 +215,8 @@ def test_agent_load_rolls_a_period_that_ended_while_powered_off(tmp_path):
         )
     )
     a = _agent(tmp_path)
+    _freeze(a, date(2026, 8, 3))
+    _trusted_agent(a)
     a.load_usage_state()
     assert a.paths[0].usage_gb == 0.0
     assert a.paths[0].previous_usage_gb == pytest.approx(4.0)
@@ -281,17 +317,24 @@ def test_ledger_roll_reports_only_legs_that_changed(tmp_path):
     (tmp_path / "usage.json").write_text(
         json.dumps({"version": 2, "legs": {"att": {"usage_gb": 4.0, "period_start": "2026-07-01"}}})
     )
-    day = [date(2026, 7, 20)]
+    day = _Day(date(2026, 7, 20))
+    clock = _Clock()
     from zippie.usage_ledger import UsageLedger
 
-    ledger = UsageLedger(UsageStore(tmp_path, clock=_Clock(), today=lambda: day[0]))
+    ledger = UsageLedger(UsageStore(tmp_path, clock=clock, today=day))
     paths = [_leg("att"), _leg("tmo")]
     ledger.load(paths, billing_days={})
     assert paths[0].usage_gb == pytest.approx(4.0)
     assert ledger.roll(paths, billing_days={}) == ()
 
-    day[0] = date(2026, 8, 2)
-    assert ledger.roll(paths, billing_days={}) == ("att",)
+    # August arrives and holds, the date and the running time moving together
+    # (#842); the boundary fires once the ledger trusts the calendar.
+    day.day = date(2026, 8, 2)
+    rolled = ()
+    for _ in range(DATE_TRUST_MIN_CHECKS + 1):
+        clock.t += DATE_TRUST_HOLD_S / DATE_TRUST_MIN_CHECKS + 0.1
+        rolled = ledger.roll(paths, billing_days={})
+    assert rolled == ("att",)
     assert paths[0].usage_gb == 0.0
     assert paths[0].previous_usage_gb == pytest.approx(4.0)
     assert paths[0].usage_period_start == "2026-08-01"
