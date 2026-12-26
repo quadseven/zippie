@@ -25,6 +25,9 @@ RESTART_AFTER_S = 30.0
 # From the first restart to the second; doubled from there up to the ceiling.
 RESTART_AGAIN_S = 75.0
 RESTART_CEILING_S = 300.0
+# From a restart whose `up` failed to the next `up`; doubled up to the same ceiling.
+# Short at first, because the repair itself took that interface down.
+UP_AGAIN_S = 5.0
 
 
 class UplinkHost(Protocol):
@@ -54,12 +57,28 @@ class _Uplink:
     steps: int = 0
     left_alone: str | None = None
     owed_up: bool = False
+    ups: int = 0
 
 
 class UplinkRepair:
+    """Used by one thread at a time. Its commands can take long."""
+
     def __init__(self, host: UplinkHost | None = None) -> None:
         self.host: UplinkHost = NetifdHost() if host is None else host
         self._uplinks: dict[str, _Uplink] = {}
+
+    def settled(
+        self, name: str, iface: str | None, *, has_route: bool, answering: bool, now: float
+    ) -> bool:
+        """True when `check` would do nothing: all is well, or it is not time yet."""
+        uplink = self._uplinks.get(name)
+        if iface is not None and has_route:
+            return uplink is not None and uplink.iface == iface and uplink.lost_at is None
+        if uplink is None or uplink.logical is None:
+            return True
+        if answering:
+            return uplink.lost_at is None and not uplink.owed_up
+        return uplink.lost_at is not None and now < uplink.next_at
 
     def check(
         self, name: str, iface: str | None, *, has_route: bool, answering: bool, now: float
@@ -80,11 +99,11 @@ class UplinkRepair:
             return
         if uplink is None or uplink.logical is None:
             return
-        if uplink.owed_up:
-            uplink.owed_up = not self.host.up(uplink.logical)
-            return
         if answering:
-            uplink.lost_at = None
+            uplink.lost_at, uplink.owed_up = None, False
+        elif uplink.owed_up:
+            if now >= uplink.next_at:
+                self._pay_up(uplink, uplink.logical, now)
         elif uplink.lost_at is None:
             uplink.lost_at, uplink.next_at, uplink.steps = now, now + RENEW_AFTER_S, 0
         elif now >= uplink.next_at:
@@ -111,8 +130,21 @@ class UplinkRepair:
             self.host.renew(logical)
         else:
             # Owed before it is tried: a restart cut short leaves it down.
-            uplink.owed_up = True
-            uplink.owed_up = not self.host.restart(logical)
+            uplink.owed_up, uplink.ups, uplink.next_at = True, 0, now + UP_AGAIN_S
+            if self.host.restart(logical):
+                uplink.owed_up, uplink.next_at = False, now + wait
+
+    def _pay_up(self, uplink: _Uplink, logical: str, now: float) -> None:
+        """Bring up what a restart left down.
+
+        `down` cleared autostart, so that alone is nobody's choice here. Without a link
+        or a configuration there is nothing to bring up yet.
+        """
+        uplink.ups += 1
+        uplink.next_at = now + min(RESTART_CEILING_S, UP_AGAIN_S * 2 ** min(uplink.ups, 8))
+        status = self.host.status(logical)
+        if status is not None and status.get("available", True) and self.host.up(logical):
+            uplink.owed_up, uplink.next_at = False, now + RESTART_AFTER_S
 
 
 def _hands_off(status: dict[str, Any] | None) -> str | None:

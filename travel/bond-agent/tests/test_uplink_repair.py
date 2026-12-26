@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -56,7 +59,10 @@ def _lose(repair, host, start, seconds, **facts):
     for second in range(seconds + 1):
         before = len(host.calls)
         facts = {"has_route": False, "answering": False, **facts}
+        settled = repair.settled("a", None, now=start + second, **facts)
+        state = copy.deepcopy(repair._uplinks)
         repair.check("a", None, now=start + second, **facts)
+        assert not settled or (repair._uplinks == state and len(host.calls) == before)
         steps += [(second, call) for call in host.calls[before:]]
     return steps
 
@@ -118,11 +124,35 @@ def test_an_interface_the_repair_took_down_is_brought_up_again():
     assert host.calls == ["renew", "restart"]
     host.state = {"available": True, "autostart": False}
     host.calls.clear()
-    repair.check("a", None, has_route=False, answering=False, now=56.0)
+    assert _lose(repair, host, 56.0, 200) == [
+        (4, "up"),
+        (14, "up"),
+        (34, "up"),
+        (74, "up"),
+        (154, "up"),
+    ], "five seconds after the restart, then at twice the distance each time"
     host.up_works = True
-    repair.check("a", None, has_route=False, answering=False, now=57.0)
-    repair.check("a", None, has_route=False, answering=False, now=58.0)
-    assert host.calls == ["up", "up"], "until it worked, and then no more"
+    assert [call for _, call in _lose(repair, host, 370.0, 60)] == ["up"], "and then no more"
+
+
+@pytest.mark.parametrize("state", [{"available": False, "autostart": False}, None])
+def test_an_owed_up_waits_for_the_link_and_the_configuration(state):
+    repair, host = _known_leg()
+    host.up_works = False
+    _lose(repair, host, 10.0, 45)
+    host.calls.clear()
+    host.state = state
+    assert _lose(repair, host, 56.0, 600) == []
+    host.state = {"available": True, "autostart": False}
+    assert [call for _, call in _lose(repair, host, 657.0, 300)][:1] == ["up"]
+
+
+def test_a_leg_that_answers_again_owes_nothing():
+    repair, host = _known_leg()
+    host.up_works = False
+    _lose(repair, host, 10.0, 45)
+    host.calls.clear()
+    assert _lose(repair, host, 56.0, 100, answering=True) == []
 
 
 DUMP = {
@@ -166,6 +196,7 @@ def _agent(tmp_path, monkeypatch, **policy):
         )
     )
     seen = []
+    monkeypatch.setattr(agent._uplink_repair, "settled", lambda *_, **__: False)
     monkeypatch.setattr(
         agent._uplink_repair,
         "check",
@@ -179,8 +210,10 @@ def test_the_agent_offers_only_its_own_enabled_uplinks(tmp_path, monkeypatch):
     monkeypatch.setattr(net, "wan_gateways", lambda: {"wlan0": "192.0.2.1"})
     agent.paths[0].interface = "wlan0"
     agent.repair_uplinks()
+    agent.finish_uplink_repair(5)
     agent.paths[0].interface = None
     agent.repair_uplinks()
+    agent.finish_uplink_repair(5)
     assert [(name, iface, facts["has_route"]) for name, iface, facts in seen] == [
         ("sky", "wlan0", True),
         ("sky", None, False),
@@ -200,7 +233,7 @@ def test_only_packet_mode_runs_it_on_every_pass(tmp_path, monkeypatch, mode, ord
     assert ran == order
 
 
-def test_one_failed_repair_does_not_end_the_pass(tmp_path, monkeypatch):
+def test_one_failed_repair_does_not_end_the_pass(tmp_path, monkeypatch, caplog):
     agent, _ = _agent(tmp_path, monkeypatch)
     monkeypatch.setattr(net, "wan_gateways", dict)
 
@@ -208,7 +241,56 @@ def test_one_failed_repair_does_not_end_the_pass(tmp_path, monkeypatch):
         raise net.NetError("no answer in time")
 
     monkeypatch.setattr(agent._uplink_repair, "check", fail)
+    for _ in range(2):
+        agent.repair_uplinks()
+        agent.finish_uplink_repair(5)
+    assert caplog.text.count("no answer in time") == 2, "the next pass tries again"
+
+
+def test_a_stuck_repair_does_not_hold_the_pass_and_is_not_started_twice(tmp_path, monkeypatch):
+    """The pass is what hands a dying link over, so it may not wait for a command."""
+    agent, _ = _agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(net, "wan_gateways", dict)
+    stuck, started = threading.Event(), []
+
+    def hang(name, *_, **__):
+        started.append(name)
+        stuck.wait(10)
+
+    monkeypatch.setattr(agent._uplink_repair, "check", hang)
+    begun = time.monotonic()
+    for _ in range(3):
+        agent.repair_uplinks()
+    assert time.monotonic() - begun < 1
+    assert not agent.finish_uplink_repair(0.05)
+    assert started == ["sky"]
+    stuck.set()
+    assert agent.finish_uplink_repair(5)
+
+
+def test_a_well_uplink_costs_no_thread(tmp_path, monkeypatch):
+    agent, _ = _agent(tmp_path, monkeypatch)
+    agent._uplink_repair = UplinkRepair(FakeNetifd())
+    monkeypatch.setattr(net, "wan_gateways", lambda: {"wlan0": "192.0.2.1"})
+    agent.paths[0].interface = "wlan0"
     agent.repair_uplinks()
+    assert agent.finish_uplink_repair(5)
+    first = agent._repair_thread
+    agent.repair_uplinks()
+    assert agent._repair_thread is first
+
+
+def test_a_stopping_agent_lets_a_restart_finish(tmp_path, monkeypatch):
+    """Ended between down and up, the interface would stay down, and the next agent
+    never saw it with a route."""
+    agent, _ = _agent(tmp_path, monkeypatch)
+    waited = []
+    monkeypatch.setattr(agent, "finish_uplink_repair", waited.append)
+    for quiet in ("prepare_dirs", "start_dashboard", "start_transport", "loop_once"):
+        monkeypatch.setattr(agent, quiet, lambda: None)
+    monkeypatch.setattr(net, "ensure_sysctl", lambda: None)
+    agent.run(once=True)
+    assert len(waited) == 1
 
 
 def test_a_restart_cut_short_still_owes_the_up(monkeypatch):
@@ -221,5 +303,4 @@ def test_a_restart_cut_short_still_owes_the_up(monkeypatch):
     with pytest.raises(net.NetError):
         _lose(repair, host, 10.0, 45)
     host.calls.clear()
-    repair.check("a", None, has_route=False, answering=False, now=56.0)
-    assert host.calls == ["up"]
+    assert _lose(repair, host, 56.0, 5) == [(4, "up")]
