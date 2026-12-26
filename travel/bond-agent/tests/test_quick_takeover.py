@@ -83,6 +83,19 @@ def test_a_leg_heard_after_the_reserve_came_in_is_kept(home):
     _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
 
 
+def test_a_leg_that_is_put_back_replaces_nobody(home):
+    """Two quiet legs would otherwise drop each other in turn."""
+    transport, sent, arrive, wait = home
+    arrive(3)
+    wait(0.6)
+    arrive(7, seq=1, payload=b"data", flags=0)
+    _assert_downstream_targets(transport, sent, {RESERVE})
+    for path_id in (3, 7, 3, 7, 3):
+        wait(0.45)
+        arrive(path_id)
+        _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+
 def test_home_leaves_a_resting_leg_alone_and_takes_it_again(home):
     transport, sent, arrive, wait = home
     arrive(3)
