@@ -3190,6 +3190,7 @@ class BondAgent:
                 "mode": self.config.policy.mode.value,
                 "datapath": self.config.policy.datapath.value,
                 "transport_stats": stats,
+                "datapath_engine": getattr(transport, "engine", None),
                 "economy": self._economy_facts(stats),
                 "metered_while_free": tuple(self._metered_while_free_last),
                 "primary": self.primary,
@@ -3336,6 +3337,7 @@ class BondAgent:
         from zippie.auth import build_identity, parse_auth_level
         from zippie.classify import ClassifierConfig
         from zippie.datapath_port import make_datapath
+        from zippie.go_datapath import GoEngine
 
         # THE HEADER-MAC RUNG, read from zippie.toml and actually passed. A
         # knob that stops at PolicyConfig is a knob nobody can turn (#50), and
@@ -3360,8 +3362,9 @@ class BondAgent:
         #
         # THROUGH THE SEAM (#376). The agent holds a DatapathPort, never the
         # Python Transport itself, and policy.datapath_impl picks the adapter.
-        # "python" is the default and the only one built, and its adapter is
-        # pure delegation, so every argument below reaches Transport unchanged.
+        # "python" is the default, and its adapter is pure delegation, so every
+        # argument below reaches Transport unchanged. "go" runs the Go engine as
+        # a child process, and builds the same Transport if that keeps failing.
         self._transport = make_datapath(
             self.config.policy.datapath_impl,
             ("127.0.0.1", self.config.policy.transport_port),
@@ -3382,6 +3385,10 @@ class BondAgent:
             adaptive_duplicate_loss_pct=self.config.policy.adaptive_duplicate_loss_pct,
             auth_level=auth_level,
             identity=identity,
+            go_engine=GoEngine(
+                socket_path=self._state_paths()[1] / "datapath.sock",
+                auth_key_file=self.config.policy.auth_key_file,
+            ),
         )
         self._transport_thread = threading.Thread(
             target=self._transport.run, name="zippie-transport", daemon=True
@@ -4265,6 +4272,9 @@ class BondAgent:
             probe = getattr(self, "_bootstrap_probe", None)
             if probe is not None:
                 probe.disarm()
+            # The Go engine is a process of its own: without this it would only
+            # stop once this one is gone.
+            self.stop_transport()
             self.stop_dashboard()
 
     def request_stop(self) -> None:

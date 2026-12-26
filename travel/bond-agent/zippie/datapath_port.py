@@ -1,7 +1,7 @@
 """The datapath seam: what the agent needs from a per-packet forwarder (#376).
 
 There are two forwarders, this package's `transport.Transport` and the Go
-`zippie-datapath`, and until this module there was no seam between them: the
+`zippie-datapath`, and before this module there was no seam between them: the
 agent imported Transport directly and called it wherever it liked, so "the
 datapath" meant whatever Transport happened to expose. Parity between the two
 languages was held by hand, and #108 is what that cost (a Python fix that never
@@ -16,15 +16,16 @@ three groups, which is the shape a second adapter has to provide:
                 link_loss_resolution_pct
     stats       stats_dict, client_idle_for_s, reassembler
 
-plus the lifecycle, run and close. The Go control socket already speaks the
-first group as one `sync_links` call (travel/datapath-go/zippie/control.go);
-collapsing the Python calls to match is a follow-up, and DECISIONS.md D38 says
-why the order is seam first, Go adapter second.
+plus the lifecycle, run and close, and `engine`, the name of what is moving the
+packets now. That can differ from the configured name: `GoDatapath`
+(go_datapath.py) runs the Go process and hands the bond to Python when it keeps
+failing.
 
 `PythonDatapath` is a pass-through. Every call lands on the same Transport
 method it reached before this module existed, so the Python path is
 byte-identical; tests/test_datapath_vectors.py and the existing transport suite
-are what hold that.
+are what hold that. tests/test_datapath_contract.py runs the same cases against
+both adapters.
 
 The wire itself is pinned by tests/fixtures/datapath_wire_vectors.json, which
 both language suites read.
@@ -37,7 +38,7 @@ from typing import Any, Protocol, runtime_checkable
 # LinkEndpoint and LINK_BYTES_DEFINITION are re-exported so the agent can name
 # a link and read the byte-counter definition without importing transport.py.
 # The definition belongs to whichever datapath counted the bytes; while Python
-# is the only adapter, Python's is the answer.
+# is the default, Python's is the answer, and Go counts the same bytes.
 from zippie.transport import LINK_BYTES_DEFINITION, LinkEndpoint
 
 __all__ = [
@@ -50,10 +51,9 @@ __all__ = [
     "parse_datapath_impl",
 ]
 
-# The adapters that exist. "go" joins this tuple when the control-socket
-# adapter does, and not before: accepting a name with nothing behind it would
-# let a config claim a cutover the router never made.
-DATAPATH_IMPLS = ("python",)
+# The adapters that exist. "python" is the default; "go" is an engine an
+# operator can choose (DECISIONS.md D38).
+DATAPATH_IMPLS = ("python", "go")
 
 
 def parse_datapath_impl(value: str) -> str:
@@ -66,7 +66,6 @@ def parse_datapath_impl(value: str) -> str:
     if impl not in DATAPATH_IMPLS:
         raise ValueError(
             f"datapath_impl {value!r} has no adapter; want one of {', '.join(DATAPATH_IMPLS)}"
-            " (the Go adapter is not built, see DECISIONS.md D38)"
         )
     return impl
 
@@ -99,12 +98,16 @@ class DatapathPort(Protocol):
     def reassembler(self) -> Any: ...
 
     # lifecycle
+    @property
+    def engine(self) -> str: ...
     def run(self) -> None: ...
     def close(self) -> None: ...
 
 
 class PythonDatapath:
     """DatapathPort over the in-process Python Transport. Pure delegation."""
+
+    engine = "python"
 
     def __init__(self, transport: Any) -> None:
         self.transport = transport
@@ -162,16 +165,29 @@ class PythonDatapath:
         self.transport.close()
 
 
-def make_datapath(impl: str, local_bind: tuple[str, int], **kwargs: Any) -> PythonDatapath:
+def make_datapath(
+    impl: str, local_bind: tuple[str, int], *, go_engine: Any = None, **kwargs: Any
+) -> DatapathPort:
     """Build the datapath `policy.datapath_impl` names.
 
     `kwargs` go to the adapter's constructor unchanged. Transport is looked up
     at call time, not import time, so a test that doubles
     `zippie.transport.Transport` still sees exactly what the agent passed.
+
+    `go_engine` is the `GoEngine` that says how to run the Go process. It is
+    needed for "go" and ignored for "python".
     """
     impl = parse_datapath_impl(impl)
-    if impl == "python":
+
+    def python() -> PythonDatapath:
         from zippie import transport
 
         return PythonDatapath(transport.Transport(local_bind, **kwargs))
-    raise AssertionError(f"unreachable: {impl}")  # pragma: no cover
+
+    if impl == "python":
+        return python()
+    if go_engine is None:
+        raise ValueError("the go datapath needs a GoEngine")
+    from zippie.go_datapath import GoDatapath
+
+    return GoDatapath(local_bind, go_engine, python, **kwargs)
