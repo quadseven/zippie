@@ -56,6 +56,8 @@ STAMP=/etc/zippie/build.json
 # and zippie#5, where a rollback that worked perfectly was diagnosed as broken
 # because the only evidence it left was a file in /tmp.
 FIRED_MARKER=/etc/zippie/state/deploy-rollback.fired
+# What the rehearsal of the rollback found. The same script writes it.
+REHEARSED=/etc/zippie/state/deploy-rollback.rehearsed
 CONFIG_SRC="${REPO_ROOT}/travel/gl-mt3000/zippie.toml"
 REMOTE_CONFIG=/etc/zippie/zippie.toml
 STATUS_URL=http://127.0.0.1:8787/api/status
@@ -764,21 +766,24 @@ rollback_firings() {
 # `date -d "+N minutes"`; it fails, and a crontab line built from the empty
 # result comes out malformed - the real example was `2: * * * /tmp/rollback.sh`,
 # which cron accepts silently and never fires.
+#
+# A second argument `rehearse` arms a firing that leaves the agent alone. The read-back
+# compares the whole command, so the real rollback can never be armed as a rehearsal.
 arm_rollback() {
-  local minutes="$1" when armed
+  local minutes="$1" when armed command="/etc/zippie/deploy-rollback.sh${2:+ $2}"
   when="$(ssh_run "python3 -c 'import time; t=time.localtime(time.time()+${minutes}*60); print(\"%d %d\" % (t.tm_min, t.tm_hour))'" || true)"
   case "${when}" in
     [0-9]*\ [0-9]*) : ;;
     *) die "could not compute a rollback time on the router (got '${when}'). NOTHING has been changed." ;;
   esac
   ssh_run "crontab -l 2>/dev/null | grep -v deploy-rollback > /tmp/ct.\$\$; \
-           echo '${when} * * * /etc/zippie/deploy-rollback.sh' >> /tmp/ct.\$\$; \
+           echo '${when} * * * ${command}' >> /tmp/ct.\$\$; \
            crontab /tmp/ct.\$\$; rm -f /tmp/ct.\$\$; /etc/init.d/cron reload"
 
   # READ IT BACK. A failsafe you have not read back is not a failsafe.
   armed="$(ssh_run "crontab -l 2>/dev/null | grep deploy-rollback" || true)"
   case "${armed}" in
-    [0-9]*\ [0-9]*\ \*\ \*\ \*\ /etc/zippie/deploy-rollback.sh) : ;;
+    [0-9]*\ [0-9]*\ \*\ \*\ \*\ "${command}") : ;;
     *) die "the rollback line did not read back as a valid crontab entry (got '${armed}').
      NOTHING has been changed. Fix the arming before deploying." ;;
   esac
@@ -844,18 +849,21 @@ COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.
 #
 # So it is fired DELIBERATELY, NOW, while nothing is broken.
 #
-# IT IS SAFE BY CONSTRUCTION, which is why it can run before every deploy. The
-# snapshot it restores was taken seconds ago from the RUNNING package and config,
-# so the restore copies a directory onto itself and restarts the agent. The cost
-# is one restart of the bond - the same restart this deploy is about to perform
-# anyway, a couple of minutes earlier - and the worst state it can leave behind
-# is the state the router was already in.
+# IT DOES NOT TOUCH THE RUNNING AGENT, which is why it can run before every deploy.
+# It used to be a full rollback, so every deploy restarted the agent twice within a
+# minute and every restart takes the bond down (#783). The rehearsal restores into a
+# folder beside the live one and checks the copy there.
 #
 # WHAT IT PROVES, none of which is provable by reading the crontab:
 #   * cron on this box really does fire a one-shot at a Python-computed minute,
 #   * the line that read back as well-formed is a line cron will run,
-#   * the restore commands work against the real filesystem,
-#   * the agent comes back afterwards and the router still answers.
+#   * the snapshot can be copied back on the real filesystem, imports, and reads the
+#     saved config,
+#   * the agent was not disturbed.
+#
+# WHAT IT DOES NOT PROVE is that `stop` and `start` bring an agent back from cron. The
+# restart below runs exactly those two commands, with the real rollback armed. The old
+# rehearsal proved it through the previous boot service, which this deploy replaces.
 #
 # Measured 2026-08-29 06:20:00 and 06:22:00 EDT on the travel router with a throwaway copy of
 # this mechanism, on a path that could not touch the bond: fired on the minute
@@ -864,7 +872,8 @@ COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.
 if [[ "${PRETEST}" -eq 1 ]]; then
   say "pre-testing the rollback - firing it deliberately, with nothing broken"
   fired_before="$(rollback_firings)"; fired_before="${fired_before:-0}"
-  arm_rollback "${PRETEST_MIN}"
+  ssh_run "rm -f ${REHEARSED}"
+  arm_rollback "${PRETEST_MIN}" rehearse
   echo "  armed for the pre-test: ${ARMED_LINE}"
   echo "  waiting for cron to fire it (marker is at ${FIRED_MARKER}, currently ${fired_before} firings)"
 
@@ -880,8 +889,7 @@ if [[ "${PRETEST}" -eq 1 ]]; then
 
   if [[ "${pretest_fired}" -ne 1 ]]; then
     # DISARM BEFORE DYING. A one-shot left armed by a failed pre-test fires
-    # later, at a minute nobody is expecting, and restarts the agent under
-    # whoever is driving behind this router.
+    # later, at a minute nobody is expecting, in the middle of something else.
     disarm_rollback || true
     die "the rollback did NOT fire within $((PRETEST_MIN + 2)) minutes, so this deploy
   has no working fallback and will not proceed. NOTHING has been changed - the
@@ -910,17 +918,24 @@ if [[ "${PRETEST}" -eq 1 ]]; then
   been changed."
   echo "  self-disarmed"
 
-  # AND THE ROUTER IS STILL THERE. This is the claim the whole pre-test exists
-  # to support: not "the script exited", but "the agent came back and the box is
-  # still on the network". It is asked over the same ssh path the deploy uses,
-  # so a router that answers this answers the deploy too.
-  # A FIRST INSTALL HAS NO AGENT TO COME BACK. A freshly flashed router has no
-  # package and no init script, so the restore has nothing to restart and
-  # "the agent answered" can never be true. Found by running this script
-  # against stock OpenWrt (zippie rebuild proof): everything above - cron
-  # firing, the marker, logread, the self-disarm - passed, and this one check
-  # then refused a deploy that had nothing wrong with it. Skipped only when
-  # there was demonstrably no agent to restore, and said out loud.
+  # THE REHEARSAL'S OWN ANSWER. "The marker grew" only says that it started. Importing
+  # the package takes a few seconds on this processor, so the answer comes later.
+  rehearsed=""
+  for _poll in $(seq 1 20); do
+    rehearsed="$(ssh_run "cat ${REHEARSED} 2>/dev/null" || true)"
+    [[ -n "${rehearsed}" ]] && break
+    sleep 3
+  done
+  case "${rehearsed}" in
+    ok\ *) echo "  ${rehearsed}" ;;
+    *) die "the rollback rehearsal did not pass (${rehearsed:-no answer within 60s}). The
+  fallback this deploy depends on is the thing that is broken, so NOTHING has been
+  changed and the agent was not restarted. See /tmp/zippie-deploy-rollback.log and
+  logread on the router." ;;
+  esac
+
+  # AND THE AGENT WAS LEFT ALONE. Asked over the same ssh path the deploy uses, so a
+  # router that answers this answers the deploy too. A first install has no agent.
   if ssh_run "[ -x /etc/init.d/zippie ] && [ -d ${REMOTE_PKG} ]"; then
     back=""
     for _attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -929,21 +944,18 @@ if [[ "${PRETEST}" -eq 1 ]]; then
       sleep 3
     done
     [[ -n "${back}" ]] \
-      || die "the rollback fired and the agent did not come back within 30s. The
-  fallback this deploy depends on is the thing that is broken, so NOTHING has
-  been changed. Recover the agent by hand before deploying:
+      || die "the agent does not answer after the rehearsal, which does not restart it.
+  NOTHING has been changed. Look at the agent before deploying:
       ssh root@${HOST} '/etc/init.d/zippie status; logread | tail -40'"
-    echo "  agent answered after the restore - the rollback path works on this router"
+    echo "  the agent still answers - it was not restarted"
   else
-    echo "  first install: there is no agent on this router to restore, so the"
-    echo "  restart half of the pre-test is skipped (cron, marker, logread and"
-    echo "  self-disarm above were still proven)"
+    echo "  first install: there is no agent on this router to restore"
   fi
 
   # ------------------------------------------------------------------ RE-ARM
-  # The firing disarmed the cron line and the restore is done, so from here the
-  # router has no fallback again. Re-snapshot first: the pre-test restarted the
-  # agent, and the snapshot must describe what is running NOW.
+  # The firing disarmed the cron line, so from here the router has no fallback again.
+  # Re-snapshot first: minutes have passed, and the snapshot must describe what is
+  # installed NOW.
   say "re-arming the rollback for the real change"
   snapshot_for_rollback
   arm_rollback "${ROLLBACK_MIN}"

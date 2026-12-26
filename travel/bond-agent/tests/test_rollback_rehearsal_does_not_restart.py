@@ -1,0 +1,167 @@
+"""The rollback is rehearsed before every deploy without restarting the agent (#783).
+
+The rehearsal used to be a full rollback, so each deploy interrupted the bond twice
+within a minute: once to prove the rescue, once for the new code. These tests run the
+real rollback script and the real arming function, with the router's paths moved into a
+temporary folder.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[3]
+DEPLOY = REPO / "scripts" / "deploy-openwrt.sh"
+ROLLBACK = REPO / "travel" / "gl-mt3000" / "deploy-rollback.sh"
+PACKAGE = REPO / "travel" / "bond-agent" / "zippie"
+CONFIG = REPO / "travel" / "gl-mt3000" / "zippie.toml"
+
+
+class Router:
+    def __init__(self, base: Path):
+        self.root = base / "opt"
+        self.etc = base / "etc"
+        self.calls = base / "calls"
+        self.crontab = base / "crontab"
+        self.live = self.root / "zippie"
+        self.snapshot = self.root / "zippie.deploy-rollback"
+        self.saved_config = self.etc / "zippie" / "zippie.toml.deploy-rollback"
+        self.verdict = self.etc / "zippie" / "state" / "deploy-rollback.rehearsed"
+        self.marker = self.etc / "zippie" / "state" / "deploy-rollback.fired"
+
+        shutil.copytree(PACKAGE, self.live, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(self.live, self.snapshot)
+        (self.etc / "zippie").mkdir(parents=True)
+        shutil.copy(CONFIG, self.saved_config)
+        self.crontab.write_text("5 4 * * * /etc/other\n9 9 * * * deploy-rollback.sh rehearse\n")
+
+        stubs = base / "stubs"
+        stubs.mkdir()
+        self._program(stubs / "logger", f'echo "log $*" >> {self.calls}')
+        self._program(stubs / "ip", "exit 0")
+        self._program(stubs / "sleep", "exit 0")
+        self._program(
+            stubs / "crontab",
+            f'if [ "$1" = -l ]; then cat {self.crontab}; '
+            f"else cat > {self.crontab}.new; mv {self.crontab}.new {self.crontab}; fi",
+        )
+        (self.etc / "init.d").mkdir()
+        self._program(self.etc / "init.d" / "zippie", f'echo "agent $1" >> {self.calls}')
+        self._program(self.etc / "init.d" / "cron", "exit 0")
+        # Not a symlink: that would lose the virtual environment and its TOML reader.
+        self._program(stubs / "python3", f'exec {sys.executable} "$@"')
+        self.env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}
+
+        text = ROLLBACK.read_text(encoding="utf-8")
+        text = text.replace("/opt/zippie-agent", str(self.root)).replace("/etc/", f"{self.etc}/")
+        text, moved = re.subn(r"(?m)^LOG_FILE=.*$", f"LOG_FILE={base}/rollback.log", text)
+        assert moved == 1
+        self.script = base / "deploy-rollback.sh"
+        self.script.write_text(text, encoding="utf-8")
+
+    @staticmethod
+    def _program(path: Path, body: str) -> None:
+        path.write_text(f"#!/bin/sh\n{body}\n", encoding="ascii")
+        path.chmod(0o755)
+
+    def fire(self, *args: str) -> str:
+        subprocess.run(["sh", str(self.script), *args], env=self.env, check=False)
+        return self.calls.read_text(encoding="utf-8")
+
+
+@pytest.fixture()
+def router(tmp_path):
+    return Router(tmp_path)
+
+
+def test_a_rehearsal_restores_and_checks_but_does_not_touch_the_agent(router):
+    (router.live / "running.txt").write_text("the live package")
+    calls = router.fire("rehearse")
+
+    assert router.verdict.read_text().startswith("ok ")
+    assert not [c for c in calls.splitlines() if c.startswith("agent")]
+    assert (router.live / "running.txt").exists(), "the live package was replaced"
+    assert sorted(p.name for p in router.root.iterdir()) == ["zippie", "zippie.deploy-rollback"]
+
+
+def test_a_rehearsal_leaves_the_same_evidence_and_disarms_itself(router):
+    calls = router.fire("rehearse")
+    assert "fired reason=rehearsal" in router.marker.read_text()
+    assert "log -t zippie-rollback" in calls
+    assert router.crontab.read_text() == "5 4 * * * /etc/other\n"
+
+
+def test_a_real_rollback_still_restores_and_restarts(router):
+    (router.live / "agent.py").write_text("raise SystemExit('a bad deploy')\n")
+    calls = router.fire()
+
+    assert [c for c in calls.splitlines() if c.startswith("agent")] == ["agent stop", "agent start"]
+    assert (router.live / "agent.py").read_text() == (PACKAGE / "agent.py").read_text()
+    assert "fired reason=deploy" in router.marker.read_text()
+    assert not router.verdict.exists()
+
+
+def test_a_snapshot_that_cannot_run_fails_the_rehearsal(router):
+    (router.snapshot / "agent.py").write_text("def broken(:\n")
+    router.fire("rehearse")
+    assert router.verdict.read_text().startswith("failed")
+
+
+def test_a_config_the_agent_cannot_read_fails_the_rehearsal(router):
+    router.saved_config.write_text("[[paths]\n")
+    router.fire("rehearse")
+    assert router.verdict.read_text().startswith("failed")
+
+
+def test_a_first_install_has_nothing_to_restore_and_passes(router):
+    shutil.rmtree(router.snapshot)
+    router.saved_config.unlink()
+    router.fire("rehearse")
+    assert router.verdict.read_text().startswith("ok ")
+
+
+def _arm(tmp_path: Path, *args: str) -> subprocess.CompletedProcess:
+    """The deploy's own arming function against a crontab in a file."""
+    function = re.search(
+        r"^arm_rollback\(\) \{\n.*?^\}\n", DEPLOY.read_text(encoding="utf-8"), re.S | re.M
+    )
+    assert function, "arm_rollback is gone from the deploy"
+    tab, stubs = tmp_path / "tab", tmp_path / "stubs"
+    tab.touch()
+    stubs.mkdir(exist_ok=True)
+    Router._program(stubs / "crontab", f'if [ "$1" = -l ]; then cat {tab}; else cp "$1" {tab}; fi')
+    text = function.group(0).replace("/etc/init.d/cron reload", "true")
+    program = (
+        'set -eu\ndie() { echo "$*" >&2; exit 1; }\nssh_run() { sh -c "$1"; }\n'
+        f"{text}\narm_rollback {' '.join(args)}\ncat {tab}\n"
+    )
+    env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}
+    return subprocess.run(["bash", "-c", program], env=env, capture_output=True, text=True)
+
+
+def test_only_the_rehearsal_is_armed_with_the_word(tmp_path):
+    rehearsal = _arm(tmp_path, "2", "rehearse")
+    assert rehearsal.returncode == 0, rehearsal.stderr
+    assert re.fullmatch(r"\d+ \d+ \* \* \* \S+/deploy-rollback\.sh rehearse\n", rehearsal.stdout)
+    real = _arm(tmp_path, "10")
+    assert real.returncode == 0, real.stderr
+    assert re.fullmatch(r"\d+ \d+ \* \* \* \S+/deploy-rollback\.sh\n", real.stdout)
+
+
+def test_the_deploy_rehearses_first_and_arms_the_real_one_for_the_change():
+    code = "\n".join(
+        line
+        for line in DEPLOY.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    before, after = code.split('say "re-arming', 1)
+    assert 'arm_rollback "${PRETEST_MIN}" rehearse' in before
+    assert 'arm_rollback "${ROLLBACK_MIN}"\n' in after.split('say "copying package"', 1)[0]
+    assert "rehearse" not in after.split('say "copying package"', 1)[0]
