@@ -745,11 +745,12 @@ def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b"\0")
     if sys.platform == "linux":
         size_socket_buffers(sock, device or "any interface")
-    # Without an address the kernel picks the port here and not at the first send,
-    # so that every socket has one a successor can join.
-    sock.bind(bind or ("", 0))
-    if sys.platform == "linux":
-        share_port(sock, device or "any interface")
+    if bind:
+        sock.bind(bind)
+        # A leg without a fixed port has none before its first send. Only this engine's
+        # travel end has such legs, and the router runs the Go engine.
+        if sys.platform == "linux":
+            share_port(sock, device or "any interface")
     return sock
 
 

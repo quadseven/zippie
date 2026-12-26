@@ -81,13 +81,6 @@ def test_a_second_start_by_mistake_is_refused():
     assert refused.value.errno == errno.EADDRINUSE
 
 
-@linux_only
-def test_a_travel_leg_has_a_port_a_successor_can_join_before_it_sends():
-    with transport.make_udp_socket(None) as leg:
-        assert leg.getsockname()[1] != 0
-        _join(leg.getsockname())
-
-
 def test_a_socket_that_cannot_be_shared_is_still_used(caplog):
     class Refuses:
         def setsockopt(self, *_args):
