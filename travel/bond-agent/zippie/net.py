@@ -1803,9 +1803,13 @@ def netifd_up(logical: str) -> bool:
 
 
 def netifd_restart(logical: str) -> bool:
-    """Down and up. False when the up was refused, which leaves it down."""
-    run_or_dry(["ubus", "call", f"network.interface.{logical}", "down"], check=False)
-    return netifd_up(logical)
+    """Down and up. False when the up was refused, which leaves it down.
+
+    One command, so that the up still comes when this process is killed in between.
+    """
+    script = 'ubus call "$1" down >/dev/null 2>&1; exec ubus call "$1" up >/dev/null 2>&1'
+    proc = run_or_dry(["sh", "-c", script, "restart", f"network.interface.{logical}"], check=False)
+    return proc.returncode == 0
 
 
 def netifd_logical_for(ifname: str) -> str | None:
