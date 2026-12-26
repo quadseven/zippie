@@ -197,6 +197,32 @@ def bond(request, go_binary, socket_path, tmp_path):  # noqa: F811
     server.close()
 
 
+def assert_hidden(name, got):
+    """What the bond promises of one direction: whole, once and in order."""
+    assert len(got) == len(set(got)), f"{name}: a packet was delivered twice"
+    late = [(i, got[i - 1], n) for i, n in enumerate(got) if i and n < got[i - 1]]
+    assert not late, f"{name}: out of order at (index, before, packet) {late}"
+    # Both legs lose 3%. A resend can be lost too, and the first packets of a
+    # stream have nothing before them to show a gap, so a few stay lost.
+    assert len(got) >= 0.99 * PACKETS, f"{name}: {PACKETS - len(got)} packets lost"
+
+
+def assert_recovered(end):
+    """This end asked for what it missed, got some of it, and answered the other."""
+    assert end["nacks"]["nacks_sent"] > 0
+    assert end["nacks"]["recovery_count"] > 0
+    assert end["retransmit"]["resent"] > 0
+    assert end["transport"]["malformed"] == 0
+
+
+def assert_authenticated(end, level):
+    signed = level in (AuthLevel.SIGN, AuthLevel.REQUIRE)
+    assert end["auth"]["level"] == str(level)
+    assert (end["auth"]["verified"] > PACKETS) is signed
+    assert (end["auth"]["legacy"] > PACKETS) is not signed
+    assert end["auth"]["rejected"] == 0
+
+
 def test_loss_and_skew_are_hidden_in_both_directions(bond, request):
     level = parse_auth_level(request.node.callspec.params["bond"])
     travel = bond.travel
@@ -218,35 +244,18 @@ def test_loss_and_skew_are_hidden_in_both_directions(bond, request):
     down = bond.exchange(bond.server, bond.client, to=bond.home._local.getsockname())
 
     assert bond.road.dropped > 0.01 * 2 * PACKETS, "the road lost too little to test anything"
-    for name, got in (("up", up), ("down", down)):
-        assert len(got) == len(set(got)), f"{name}: a packet was delivered twice"
-        late = [(i, got[i - 1], n) for i, n in enumerate(got) if i and n < got[i - 1]]
-        assert not late, f"{name}: out of order at (index, before, packet) {late}"
-        # Both legs lose 3%. A resend can be lost too, and the first packets of a
-        # stream have nothing before them to show a gap, so a few stay lost.
-        assert len(got) >= 0.99 * PACKETS, f"{name}: {PACKETS - len(got)} packets lost"
+    assert_hidden("up", up)
+    assert_hidden("down", down)
 
-    stats = travel.stats_dict()
-    home = bond.home.stats_dict()
-    # Up: home asked and Go answered. Down: Go asked and home answered.
-    assert home["nacks"]["nacks_sent"] > 0
-    assert stats["retransmit"]["resent"] > 0
-    assert stats["nacks"]["nacks_sent"] > 0
-    assert home["retransmit"]["resent"] > 0
-    assert stats["nacks"]["recovery_count"] > 0
-    assert home["nacks"]["recovery_count"] > 0
-    assert stats["transport"]["malformed"] == home["transport"]["malformed"] == 0
-
+    ends = travel.stats_dict(), bond.home.stats_dict()
+    for end in ends:
+        assert_recovered(end)
     if level is AuthLevel.OFF:
-        assert "auth" not in stats
+        assert "auth" not in ends[0]
         return
-    signed = level in (AuthLevel.SIGN, AuthLevel.REQUIRE)
-    assert stats["auth"]["key"] == home["auth"]["key"]
-    for end in (stats, home):
-        assert end["auth"]["level"] == str(level)
-        assert (end["auth"]["verified"] > PACKETS) is signed
-        assert (end["auth"]["legacy"] > PACKETS) is not signed
-        assert end["auth"]["rejected"] == 0
+    assert ends[0]["auth"]["key"] == ends[1]["auth"]["key"]
+    for end in ends:
+        assert_authenticated(end, level)
 
 
 @pytest.mark.parametrize("bond", ["off"], indirect=True)
