@@ -3,36 +3,48 @@
 # Deployed and running since 2026-12-01 (#361). The program is
 # `travel/datapath-go/cmd/zippie-clienthome`; `build.clienthome-image.yml`
 # builds and publishes it on every PR that touches the datapath, and the image
-# below is pinned by the digest that build produces. The binary's flags
-# (-listen -tun -clients -admin) match the args below exactly.
+# below is pinned by the digest that build produces. The args below are flags
+# of the binary.
 #
 # Two things it needs are created out of band and are NOT committed, because
 # both hold credentials:
 #
 #   - `zippie-clienthome-clients`, the client list (one hand-minted test
-#     client today; per-device keys need the pairing ceremony, #142).
+#     client today).
 #   - `ghcr`, the image pull secret. The GHCR package is private, because
 #     this repo is.
 #
-# The client list Secret has one key, `clients.json`: a JSON array of records
-# shaped like the example between the markers below (the key is a dummy).
-# Every field is required. A record without `allowed_ips` stops the pod at
-# startup since #543, so a new image that changes this shape needs the live
-# Secret updated BEFORE its digest is pinned (#592). `main_test.go` in the
-# program's directory loads this example through the real loader, so a shape
-# change that forgets this comment fails `go test`.
+# The program in this repo reads two files (#794). Each phone makes its own key,
+# so the client list holds no secret:
+#
+#   - `clients.json`, a JSON array of records shaped like the example between
+#     the markers below. `public_key` is the public half of the phone's key, an
+#     uncompressed P-256 point in base64. The key shown is the one printed in
+#     RFC 5903, section 8.1. `reach` is what the phone may send to: an IPv4
+#     address and TCP port, or the word "internet". Without it the phone reaches
+#     nothing. Every other field is required, and an unknown one stops the pod
+#     at startup.
+#   - `home-key.pem`, home's own private key. Make it with
+#     `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256`.
+#
+# THE IMAGE PINNED BELOW IS OLDER. It reads records with a shared secret in
+# `key_hex` and no `allowed_ips`, and it reads no home key. Both files have to be
+# in place BEFORE a newer digest is pinned, or the pod does not start (#592).
+# `main_test.go` in the program's directory loads this example through the real
+# loader, so a shape change that forgets this comment fails `go test`.
 #
 # clients-example-begin
 # [{"id": 1, "name": "test-1",
-#   "key_hex": "00112233445566778899aabbccddeeff",
-#   "allowed_ips": ["203.0.113.2/32"]}]
+#   "public_key": "BNrQtlOUIhz5sFHh/spXh9CY3+Y3/JC575RdDDdyWBGAUnGgRhzbglLWHxxFb6PlmrH0WzOsz19YOJ4Fd7iZC7M=",
+#   "allowed_ips": ["203.0.113.2/32"],
+#   "reach": ["192.0.2.1:443"]}]
 # clients-example-end
 #
 # There is nothing on the other end until the phone client ships (#138).
 #
-# deploy/oke/targets.tsv has it at `auto`: with no committed client list, an
-# apply cannot overwrite live pairing state, so the push deploy and the
-# scheduled reconcile treat it like the other targets.
+# deploy/oke/targets.tsv has it at `dispatch` (#829): a restart cuts the phones'
+# connections, so a merge does not apply it and somebody starts it by hand. An
+# apply cannot overwrite live pairing state, since no client list is committed.
 #
 # amd64 matters: the nodeSelector below pins to an amd64 node, so an arm64
 # image would schedule and never start.
@@ -45,6 +57,10 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: zippie
+  # The same as in zippie-home.yaml. Without it each apply of this file took the
+  # label away, and home then read as behind main for ever (#829).
+  labels:
+    app.kubernetes.io/part-of: zippie
 ---
 # The client list is the Secret `zippie-clienthome-clients` in this namespace.
 # It is created out of band and is NOT committed: it holds real keys. The
@@ -114,10 +130,9 @@ spec:
           # than a bug: those commits did not change the image.
           #
           # HELD BEHIND MAIN on purpose (#592): this is the last image that
-          # loads the live client list. Images from #543 on refuse a record
-          # without `allowed_ips`, and the live Secret's record has none yet.
-          # Update the Secret to the shape in the header first, then pin the
-          # digest the guard names.
+          # loads the live client list. Newer images need the two files the
+          # header describes. Put them in place first, then pin the digest the
+          # guard names.
           image: ghcr.io/quadseven/zippie-clienthome@sha256:e1d241ef51bbffb83a7b053126daa50f2848a0dcc9f55757c35d46fc79f6b994
           args:
             - -listen=:51920           # NOT 51901/51902 - those are the live bond

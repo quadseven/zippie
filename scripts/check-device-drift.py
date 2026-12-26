@@ -7,11 +7,70 @@ import argparse
 import importlib.util
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
+
+
+REPO = Path(__file__).resolve().parents[1]
+# What an install puts on the router. The fingerprint covers the Python package only,
+# so these commits, and not the fingerprint, say whether an engine change waits.
+ROUTER_PATHS = [
+    ":(glob)travel/**",
+    ":(glob,exclude)travel/**/*.md",
+    ":(glob,exclude)travel/**/tests/**",
+    ":(glob)scripts/deploy-openwrt.sh",
+    ":(glob)scripts/lib/**",
+]
+
+
+def git(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - fixed program, and the commit is checked
+        ["git", "-C", str(REPO), *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def report_waiting(label: str, commit: object) -> None:
+    """Say which merged changes are not on this device."""
+    known = (
+        isinstance(commit, str)
+        and re.fullmatch(r"[0-9a-f]{7,40}", commit) is not None
+        and git("merge-base", "--is-ancestor", commit, "HEAD").returncode == 0
+    )
+    if not known:
+        # The device chose this text, so it is not repeated.
+        print(
+            f"::warning title=Merged, not installed::{label} does not name a commit of "
+            "main, so this cannot say what waits"
+        )
+        return
+    log = git("log", "--format=%h %s", f"{commit}..HEAD", "--", *ROUTER_PATHS)
+    if log.returncode != 0:
+        raise SystemExit(f"cannot read the history: {log.stderr.strip()}")
+    waiting = log.stdout.splitlines()
+    if not waiting:
+        print(f"NOTHING WAITS {label}: it runs {commit}")
+        return
+    print(
+        f"::warning title=Merged, not installed::{len(waiting)} merged changes are not "
+        f"on {label}, which runs {commit}. A merge installs nothing: see "
+        "deploy.travel-router.yml"
+    )
+    lines = [f"### Merged, not installed on {label}", "", f"It runs `{commit}`.", ""]
+    lines += [f"- {line}" for line in waiting]
+    print("\n".join(lines))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as out:
+            out.write("\n".join(lines) + "\n")
 
 
 def expected_values(repo: Path) -> tuple[str, str]:
@@ -38,6 +97,10 @@ def check_device(label: str, url: str, code: str, config: str) -> Outcome:
             status = json.load(response)
     except (HTTPError, URLError, TimeoutError, OSError) as exc:
         print(f"UNREACHABLE {label}: {type(exc).__name__}")
+        print(
+            f"::warning title=Device not reached::{label} did not answer, so nobody "
+            "knows here what it runs. A merge installs nothing on it"
+        )
         return "UNREACHABLE"
     except (ValueError, UnicodeError) as exc:
         print(f"INVALID {label}: malformed status ({type(exc).__name__})")
@@ -55,6 +118,10 @@ def check_device(label: str, url: str, code: str, config: str) -> Outcome:
         print(f"INVALID {label}: missing build.fingerprint or config_repo_sha256")
         return "INVALID"
 
+    report_waiting(
+        label,
+        reported_build.get("commit") if isinstance(reported_build, dict) else None,
+    )
     differences = []
     if reported_code != code:
         differences.append(f"code device={reported_code} main={code}")
@@ -75,6 +142,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="exit 0 with a warning, not a usage error, when no status URL is configured",
     )
+    parser.add_argument(
+        "--waiting",
+        action="store_true",
+        help="after a merge: say what is not installed yet, and do not fail on drift",
+    )
     args = parser.parse_args(argv)
     urls = args.urls or os.environ.get("ZIPPIE_STATUS_URLS", "").split()
     if not urls and args.skip_unset:
@@ -90,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     if not urls:
         parser.error("supply status URLs or set ZIPPIE_STATUS_URLS")
     try:
-        code, config = expected_values(Path(__file__).resolve().parents[1])
+        code, config = expected_values(REPO)
     except (OSError, ValueError) as exc:
         parser.error(f"cannot read checkout: {exc}")
     outcomes = [
@@ -99,7 +171,9 @@ def main(argv: list[str] | None = None) -> int:
     ]
     compared = outcomes.count("MATCH") + outcomes.count("DRIFT")
     print(f"Compared {compared} of {len(urls)} configured targets")
-    return 2 if "DRIFT" in outcomes or "INVALID" in outcomes else 0
+    if "INVALID" in outcomes:
+        return 2
+    return 2 if "DRIFT" in outcomes and not args.waiting else 0
 
 
 if __name__ == "__main__":
