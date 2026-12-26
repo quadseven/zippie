@@ -457,14 +457,14 @@ func TestAStaleSocketFileIsReclaimedButALiveOneIsNot(t *testing.T) {
 	}
 }
 
-func TestSyncRejectsNonpositiveWeightWithoutChangingLinks(t *testing.T) {
+func TestSyncRejectsNegativeWeightWithoutChangingLinks(t *testing.T) {
 	t.Parallel()
 	tr := newTestTransport(t)
 	good := specFor(t, 0, "ethernet", 100)
 	if _, err := tr.SyncLinks([]LinkSpec{good}); err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
-	for _, weight := range []int{0, -1} {
+	for _, weight := range []int{-1, -100} {
 		bad := specFor(t, 1, "hotspot", weight)
 		if _, err := tr.SyncLinks([]LinkSpec{bad}); err == nil {
 			t.Fatalf("weight %d was accepted", weight)
@@ -478,6 +478,50 @@ func TestSyncRejectsNonpositiveWeightWithoutChangingLinks(t *testing.T) {
 		}
 		if hasInvalid {
 			t.Fatal("rejected sync added the invalid path")
+		}
+	}
+}
+
+// The agent holds a leg out of the bond by sending weight 0 (#92, D38). The
+// sync must take it and keep the leg open, because a held leg is still probed
+// and has to be able to earn its way back.
+func TestSyncHoldsALegAtWeightZero(t *testing.T) {
+	t.Parallel()
+	tr := newTestTransport(t)
+	carrying, held := specFor(t, 0, "ethernet", 100), specFor(t, 1, "hotspot", 0)
+	if _, err := tr.SyncLinks([]LinkSpec{carrying, held}); err != nil {
+		t.Fatalf("a held leg was refused: %v", err)
+	}
+	assertOnlyLegZeroCarries(t, tr)
+
+	// Raised and then held again, through the in-place path of the sync.
+	held.Weight = 50
+	if _, err := tr.SyncLinks([]LinkSpec{carrying, held}); err != nil {
+		t.Fatal(err)
+	}
+	held.Weight = 0
+	res, err := tr.SyncLinks([]LinkSpec{carrying, held})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Rebound) != 0 || len(res.Removed) != 0 {
+		t.Fatalf("holding a leg closed its socket: %+v", res)
+	}
+	assertOnlyLegZeroCarries(t, tr)
+}
+
+func assertOnlyLegZeroCarries(t *testing.T, tr *Transport) {
+	t.Helper()
+	tr.linkMu.Lock()
+	defer tr.linkMu.Unlock()
+	if ps, ok := tr.scheduler.Path(1); !ok || ps.Weight != 0 {
+		t.Fatalf("held leg is %+v (found %t), want it present at weight 0", ps, ok)
+	}
+	for _, mode := range []SendMode{ModeSingle, ModeSpray, ModeDuplicate} {
+		for i := 0; i < 20; i++ {
+			if ids := tr.scheduler.Select(mode); len(ids) != 1 || ids[0] != 0 {
+				t.Fatalf("mode %d packet %d went to %v, want only leg 0", mode, i, ids)
+			}
 		}
 	}
 }

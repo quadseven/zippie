@@ -9,14 +9,19 @@ const (
 	// ModeSingle sends one copy on the heaviest healthy path. Same shape as
 	// weighted-ECMP behaviour; kept so a metered path can be spared.
 	ModeSingle SendMode = iota
-	// ModeDuplicate sends a copy on EVERY healthy path. Costs bandwidth equal
-	// to the path count and buys immunity to loss on any one of them, which is
-	// what keeps a call up through a 3-second obstruction.
+	// ModeDuplicate sends a copy on the best duplicateFanout carrying paths.
+	// It buys immunity to loss on either one, which is what keeps a call up
+	// through a 3-second obstruction.
 	ModeDuplicate
 	// ModeSpray sends one copy, path chosen by weighted round-robin. Aggregate
 	// bandwidth, at the cost of occasional reordering.
 	ModeSpray
 )
+
+// duplicateFanout is how many paths a duplicated packet goes on, however many
+// are up (DECISIONS.md D4). Two covers one path dying or dropping the packet; a
+// copy on every path made each added leg raise the price of every duplicate.
+const duplicateFanout = 2
 
 // PathState is what the scheduler needs to know about one path. Deliberately
 // not the agent's full path type, so this package stays free of config and
@@ -49,6 +54,7 @@ type Scheduler struct {
 func NewScheduler() *Scheduler { return &Scheduler{} }
 
 func (s *Scheduler) AddPath(p PathState) {
+	p.Weight = max(0, p.Weight)
 	for i := range s.paths {
 		if s.paths[i].PathID == p.PathID {
 			s.paths[i] = p
@@ -78,10 +84,11 @@ func (s *Scheduler) SetHealthy(id uint8, healthy bool) {
 	}
 }
 
+// SetWeight installs a path's share. Zero means zero: the agent holds a path
+// out of the bond that way, and raising it to 1 leaked about 1% of the traffic
+// onto a path that may be dead (#92).
 func (s *Scheduler) SetWeight(id uint8, w int) {
-	if w < 1 {
-		w = 1
-	}
+	w = max(0, w)
 	for i := range s.paths {
 		if s.paths[i].PathID == id {
 			s.paths[i].Weight = w
@@ -160,59 +167,78 @@ func (s *Scheduler) NextSeq() uint64 {
 // An empty result is NOT an error the caller should raise on: during a total
 // outage every packet returns empty, and that is precisely the moment the code
 // must stay calm and keep trying.
+//
+// Every mode chooses among the CARRYING paths only, so a path held at weight 0
+// takes no traffic. When every healthy path is at 0 they all count as carrying,
+// so a bond where nothing has proven itself yet can still start.
 func (s *Scheduler) Select(mode SendMode) []uint8 {
-	s.scratch = s.scratch[:0]
-	if s.HealthyCount() == 0 {
-		return s.scratch
+	carrying := s.carryingPaths(s.scratch[:0])
+	s.scratch = carrying
+	if len(carrying) == 0 {
+		return carrying
 	}
-
 	switch mode {
 	case ModeDuplicate:
-		for i := range s.paths {
-			if s.paths[i].Healthy {
-				s.scratch = append(s.scratch, s.paths[i].PathID)
-			}
-		}
-		return s.scratch
-
+		return s.heaviest(carrying, duplicateFanout)
 	case ModeSingle:
-		best, bestW := -1, -1
-		for i := range s.paths {
-			if s.paths[i].Healthy && s.paths[i].Weight > bestW {
-				best, bestW = i, s.paths[i].Weight
-			}
-		}
-		if best >= 0 {
-			s.scratch = append(s.scratch, s.paths[best].PathID)
-		}
-		return s.scratch
-
-	default: // ModeSpray: weighted round-robin by credit
-		total := 0
-		for i := range s.paths {
-			if s.paths[i].Healthy {
-				total += s.paths[i].Weight
-			}
-		}
-		if total == 0 {
-			total = 1
-		}
-		chosen, bestCredit := -1, 0.0
-		for i := range s.paths {
-			if !s.paths[i].Healthy {
-				continue
-			}
-			s.credit[i] += float64(s.paths[i].Weight) / float64(total)
-			if chosen < 0 || s.credit[i] > bestCredit {
-				chosen, bestCredit = i, s.credit[i]
-			}
-		}
-		if chosen >= 0 {
-			s.credit[chosen] -= 1.0
-			s.scratch = append(s.scratch, s.paths[chosen].PathID)
-		}
-		return s.scratch
+		return s.heaviest(carrying, 1)
+	default: // ModeSpray
+		return s.spray(carrying)
 	}
+}
+
+// heaviest narrows ids to its n heaviest paths, heaviest first and ties in the
+// order the paths were added. A set that already fits keeps its order, as
+// Python's does. It works in place, so it allocates nothing.
+func (s *Scheduler) heaviest(ids []uint8, n int) []uint8 {
+	if len(ids) <= n {
+		return ids
+	}
+	for i := 0; i < n; i++ {
+		best := i
+		for j := i + 1; j < len(ids); j++ {
+			if s.weightOf(ids[j]) > s.weightOf(ids[best]) {
+				best = j
+			}
+		}
+		// Shift rather than swap: a swap would reorder the ties behind i.
+		id := ids[best]
+		copy(ids[i+1:best+1], ids[i:best])
+		ids[i] = id
+	}
+	return ids[:n]
+}
+
+func (s *Scheduler) weightOf(id uint8) int {
+	p, _ := s.Path(id)
+	return p.Weight
+}
+
+// spray picks one path by weighted round-robin and returns it as ids[:1].
+func (s *Scheduler) spray(ids []uint8) []uint8 {
+	total := 0
+	for _, id := range ids {
+		total += s.weightOf(id)
+	}
+	chosen, next := -1, 0
+	for i := range s.paths {
+		// ids is an ordered subset of s.paths, so one cursor walks both.
+		if next == len(ids) || s.paths[i].PathID != ids[next] {
+			continue
+		}
+		next++
+		if total > 0 {
+			s.credit[i] += float64(s.paths[i].Weight) / float64(total)
+		} else {
+			s.credit[i] += 1.0 / float64(len(ids))
+		}
+		if chosen < 0 || s.credit[i] > s.credit[chosen] {
+			chosen = i
+		}
+	}
+	s.credit[chosen] -= 1.0
+	ids[0] = s.paths[chosen].PathID
+	return ids[:1]
 }
 
 // Plan selects the target path IDs for mode, copies them into dst, and

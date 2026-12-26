@@ -1565,19 +1565,18 @@ mode, and link-add and re-weight semantics. The Python suite and
 travel/datapath-go/zippie/vectors_test.go both read it in CI (the Go job
 runs on a vector-only change once #384 adds the file to its path filter).
 On the day it
-landed Go matched every frame and auth vector and missed three behaviours,
-each recorded in the file as a `go_gap` that the Go test skips with its
-reason and fails on once the gap closes:
+landed Go matched every frame and auth vector and missed three behaviours:
+the weight floor removal (#92), weight zero carrying nothing, and the duplicate
+fan-out bound (D4). Each would have leaked traffic onto a leg the policy held
+out, which is the failure D4 and #92 were written to end.
 
-- the weight floor removal (#92): Go still raises a weight below 1 to 1;
-- weight zero carries nothing: Go still copies a duplicate onto a leg held at 0;
-- the duplicate fan-out bound (D4): Go copies onto every healthy leg.
+**Closed 2026-12-26 (#733).** Go now meets all three, so the vector file has no
+exception left and the Go test has no way to skip a vector.
 
-Each of those would leak traffic onto a leg the policy held out, which is the
-failure D4 and #92 were written to end. That is the reason a cutover waits:
-the Go adapter (over the control socket's `sync_links`) joins
-`DATAPATH_IMPLS` only after those gaps close and it has carried real traffic,
-since its own client-mode manifest says it has not. Retransmit is flagged
+The adapter is still what is missing. The Go one (over the control socket's
+`sync_links`) joins `DATAPATH_IMPLS` when it exists, as an engine an operator
+can choose; it becomes a default only after it has carried real traffic, since
+its own client-mode manifest says it has not. Retransmit is flagged
 0x20 in Python and 0x40 in Go on purpose (frame.go explains the collision
 with FlagEncrypted); that is not a gap, because neither end reads the other's
 bit.
@@ -1597,8 +1596,8 @@ as one faster link, is the Go datapath's job (travel/datapath-go). It speaks the
 same wire format, is already built for client mode, and needs no eBPF or XDP
 rewrite. The choice is reversible without touching the home end, because the
 home end sees the same frames whichever datapath sent them. D38 still governs
-when that happens: routers stay on the Python datapath until the Go gaps it
-lists close and Go has carried real traffic.
+when that happens: routers stay on the Python datapath by default until Go
+has carried real traffic.
 
 **The readings behind the question, as context only.** On 2026-08-03, with
 both legs healthy, the legs measured 18.2 and 25.1 Mbit/s raw outside the

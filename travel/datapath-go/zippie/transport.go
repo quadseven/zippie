@@ -233,7 +233,7 @@ type Transport struct {
 	// path, and no way for a half-configured transport to emit parity.
 	fecEnc         *FECEncoder
 	fecWire        []byte        // reused parity datagram buffer, owned by readLocal
-	fecHealthy     []uint8       // reused scratch for healthy-path scan, owned by readLocal
+	fecCarrying    []uint8       // reused scratch for carrying-path scan, owned by readLocal
 	fecParitySent  atomic.Uint64 // mirrors fecEnc.Stats.ParitySent for lock-free stats
 	fecGroupsReset atomic.Uint64 // mirrors fecEnc.Stats.GroupsReset for lock-free stats
 
@@ -1034,9 +1034,9 @@ func (t *Transport) sendParity(seq uint64, payload []byte, ids []uint8) {
 		return
 	}
 	t.linkMu.RLock()
-	t.fecHealthy = t.scheduler.HealthyPaths(t.fecHealthy[:0])
+	t.fecCarrying = t.scheduler.carryingPaths(t.fecCarrying[:0])
 	t.linkMu.RUnlock()
-	target, found := pickParityPath(t.fecHealthy, par.Paths)
+	target, found := pickParityPath(t.fecCarrying, par.Paths)
 	if !found {
 		return // total outage: the data did not go out either
 	}
