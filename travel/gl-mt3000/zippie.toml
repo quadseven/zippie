@@ -45,6 +45,9 @@ mode = "aggregate"
 # Packet datapath (#2112). All legs spray to ONE home port; 51902 is the
 # public port redirected to the home transport on 51931.
 datapath = "packet"
+# The Go engine moves the packets on this router (#733); "python" goes back.
+# Kept here because every deploy writes the router's settings from this file.
+datapath_impl = "go"
 transport_port = 51830
 home_port = 51902
 probe_interval_ms = 1000
