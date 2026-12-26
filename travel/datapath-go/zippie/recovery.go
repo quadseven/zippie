@@ -142,10 +142,11 @@ func (r *adaptiveRecovery) relax() bool {
 	return true
 }
 
-// adapt re-judges the reorder deadline and the duplicate fan-out. It is called
+// adapt re-judges the quickest leg, the reorder deadline and the duplicate fan-out. It is called
 // when the agent probes and whenever the deadline timer wakes, so an idle bond
 // gains no wakeup of its own.
 func (t *Transport) adapt(now time.Time) {
+	t.chooseQuickest()
 	if t.cfg.DuplicateLossPct > 0 {
 		t.sampleDuplicateLoss(now)
 	}

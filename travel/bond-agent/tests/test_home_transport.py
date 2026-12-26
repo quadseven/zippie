@@ -275,7 +275,7 @@ def test_home_splits_downstream_packets_across_learned_legs():
 def _assert_downstream_targets(home, sent, expected):
     sent.clear()
     for _ in range(40):
-        assert home.send_payload(b"reply") == 1
+        assert home.send_payload(b"bulk" * 100) == 1
     assert {addr for _data, addr in sent} == expected
 
 
@@ -774,6 +774,12 @@ def test_home_prunes_silent_retired_logical_links():
         assert 3 in home._links
         assert home._links[3].remote == returned_addr
         _assert_downstream_targets(home, sockets[1].sent, {active_addr, returned_addr})
+        sockets[1].sent.clear()
+        for _ in range(40):
+            home.send_payload(b"small")
+        assert {addr for _data, addr in sockets[1].sent} == {active_addr}, (
+            "small packets stay on the leg whose round trip is known"
+        )
     finally:
         home.close()
 

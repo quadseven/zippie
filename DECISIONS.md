@@ -1724,6 +1724,44 @@ and a quick request would buy the packet twice.
 bond asks once for packets that were only late, for about as long as the delay
 between the legs.
 
+### D43. A small packet does not wait for the slowest leg
+
+Every packet shares one sequence, and the receiver handed them up in order. So a
+ping, an acknowledgement, a name lookup or a voice frame that came over the fast
+leg waited for older bulk on a slow one, and each slower leg that joined made the
+whole bond feel slower. On a recorded drive with three legs the bond's ping read
+111 ms at the median, and the best leg 38 ms.
+
+A packet of at most `overtake_max_bytes` (250, the size that also counts as small
+for duplication) is now handed up on arrival. Its place in the sequence stays
+filled, so repair requests, the deadline and the order of the bulk do not change.
+A replay of the recorded delays through the real scheduler and reassembler gives
+68 ms where the old rule gives 119. Zero restores the old rule. Each end applies
+the rule to what it receives, so both ends need it for the whole gain.
+
+**The price.** The last, short packet of a transfer can reach the far program
+before the full ones in front of it. TCP may then send one packet again that was
+only late. The order among small packets on different legs is not kept either.
+
+### D44. Small packets take the quickest leg, bulk goes by weight
+
+A leg's weight says how much it should carry, not how soon it answers. On a
+recorded drive the satellite link answered in 30 ms with weight 40, beside two
+phones at 80 and 140 ms with weights 80 and 64, so the two copies of a small
+packet both took the slow legs. The home end sends one copy, and dealt small
+packets out by share like bulk.
+
+Each end now smooths the round trip of its own probes and names the quickest
+carrying leg. One copy of a duplicate goes there and the others on the heaviest
+of the rest, so the fan-out of D4 does not change. The home end sends its one
+copy there. Bulk is still shared by weight.
+
+Another leg takes over only when its round trip is under 0.8 of the current one,
+so two similar legs do not trade places. A leg is passed over while it is more
+than 2.5 s behind the leg heard last, or loses over 10% of its probes. The
+silence is relative because an idle bond probes less often. With no round trip
+known, everything is chosen as before.
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.

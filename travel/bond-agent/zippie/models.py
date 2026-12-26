@@ -520,6 +520,10 @@ class PolicyConfig:
     # reaches this value at all - it only matters once evidence says the
     # baseline window is too short for what the path is doing right now.
     max_reorder_deadline_ms: int | None = None
+    # The largest tunnel packet the receiver hands up on arrival, without waiting
+    # for older ones on a slower leg. Same size as duplicate_max_bytes, for the
+    # same traffic. 0 holds every packet, as before.
+    overtake_max_bytes: int = 250
     # Home-side transport roams each link's reply target to the last source it
     # heard from, so replies follow whichever ISP delivered last with zero
     # routing churn. Travel side keeps fixed remotes (it dials out), so this is

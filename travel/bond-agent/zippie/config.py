@@ -288,6 +288,7 @@ def parse_config(
             if "max_reorder_deadline_ms" in policy_raw
             else None
         ),
+        overtake_max_bytes=int(policy_raw.get("overtake_max_bytes", 250)),
         transport_roam=bool(policy_raw.get("transport_roam", False)),
         # Refused at load when no adapter has that name, so a typo stops the
         # agent instead of quietly running the Python datapath under a config

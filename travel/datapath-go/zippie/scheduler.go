@@ -6,10 +6,11 @@ package zippie
 type SendMode int
 
 const (
-	// ModeSingle sends one copy on the heaviest healthy path. Same shape as
-	// weighted-ECMP behaviour; kept so a metered path can be spared.
+	// ModeSingle sends one copy on the quickest carrying path, or the heaviest
+	// while no round trip is known.
 	ModeSingle SendMode = iota
-	// ModeDuplicate sends a copy on the best two carrying paths by default.
+	// ModeDuplicate sends a copy on the quickest carrying path and, by default,
+	// one on the heaviest of the rest.
 	// It buys immunity to loss on either one, which is what keeps a call up
 	// through a 3-second obstruction.
 	ModeDuplicate
@@ -58,6 +59,10 @@ type Scheduler struct {
 	fanout     int
 	wide       bool
 	lossStreak int
+
+	// The path small packets go on (chooseQuickest).
+	quickest    uint8
+	hasQuickest bool
 }
 
 func NewScheduler() *Scheduler { return &Scheduler{fanout: minDuplicateFanout} }
@@ -98,6 +103,10 @@ func (s *Scheduler) UpdateDuplicateLoss(threshold float64, loss func(uint8) (flo
 		s.wide, s.lossStreak = !s.wide, 0
 	}
 }
+
+// SetQuickest names the path small packets go on. It counts only while that path
+// carries.
+func (s *Scheduler) SetQuickest(id uint8, ok bool) { s.quickest, s.hasQuickest = id, ok }
 
 func (s *Scheduler) resetDuplicateLoss() { s.wide, s.lossStreak = false, 0 }
 
@@ -238,12 +247,29 @@ func (s *Scheduler) Select(mode SendMode) []uint8 {
 		if s.wide {
 			return carrying
 		}
-		return s.heaviest(carrying, s.fanout)
+		return s.quickestFirst(carrying, s.fanout)
 	case ModeSingle:
-		return s.heaviest(carrying, 1)
+		return s.quickestFirst(carrying, 1)
 	default: // ModeSpray
 		return s.spray(carrying)
 	}
+}
+
+// quickestFirst narrows ids to the quickest path and the heaviest of the rest, n
+// in all, or to the n heaviest while no quickest path carries. In place, like
+// heaviest.
+func (s *Scheduler) quickestFirst(ids []uint8, n int) []uint8 {
+	if s.hasQuickest && len(ids) > n {
+		for i, id := range ids {
+			if id == s.quickest {
+				copy(ids[1:i+1], ids[:i])
+				ids[0] = id
+				s.heaviest(ids[1:], n-1)
+				return ids[:n]
+			}
+		}
+	}
+	return s.heaviest(ids, n)
 }
 
 // heaviest narrows ids to its n heaviest paths, heaviest first and ties in the

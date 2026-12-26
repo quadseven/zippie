@@ -64,6 +64,7 @@ type TravelConfig struct {
 	MaxReorderDeadline time.Duration
 	DuplicateFanout    int
 	DuplicateLossPct   float64
+	OvertakeMaxBytes   int
 }
 
 // DefaultTravelConfig mirrors the defaults the PYTHON AGENT has been running in
@@ -103,6 +104,7 @@ func NewTravel(cfg TravelConfig) (*Transport, error) {
 		MaxReorderDeadline: cfg.MaxReorderDeadline,
 		DuplicateFanout:    cfg.DuplicateFanout,
 		DuplicateLossPct:   cfg.DuplicateLossPct,
+		OvertakeMaxBytes:   cfg.OvertakeMaxBytes,
 	})
 	if err != nil {
 		return nil, err

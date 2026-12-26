@@ -47,6 +47,8 @@ type HomeConfig struct {
 	// always run. NewHome refuses one without the other.
 	Identity *Identity
 	Auth     AuthLevel
+	// See Config.
+	OvertakeMaxBytes int
 }
 
 func DefaultHomeConfig() HomeConfig {
@@ -78,6 +80,8 @@ func NewHome(cfg HomeConfig) (*Transport, error) {
 		FEC:      cfg.FEC,
 		Identity: cfg.Identity,
 		Auth:     cfg.Auth,
+
+		OvertakeMaxBytes: cfg.OvertakeMaxBytes,
 	})
 	if err != nil {
 		return nil, err
