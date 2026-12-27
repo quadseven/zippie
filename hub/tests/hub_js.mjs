@@ -313,6 +313,27 @@ check('a leg on a later tier reads as failover standby',
       'standby, used if the others fail');
 check('a stopped agent on a reachable router is not "not answering"',
       stateWord(node('x', { unreachable: true, reachable: true })), 'agent stopped');
+// #707 part 2: home witness separates a blind hub from a dead bond on the page.
+check('blind hub with home receiving says "cannot see the router" and not down',
+      stateWord(node('x', {
+        state: 'down', unreachable: true, reachable: false,
+        bond: 'cannot_see_router', reason: 'cannot see the router',
+      })), 'cannot see the router');
+check('unanswered router with home silent says "the bond is down"',
+      stateWord(node('x', {
+        state: 'down', unreachable: true, reachable: false,
+        bond: 'down', reason: 'the bond is down',
+      })), 'the bond is down');
+check('unanswered router with stale or missing witness says neither',
+      stateWord(node('x', {
+        state: 'down', unreachable: true, reachable: false,
+        bond: 'unknown', reason: 'not answering',
+      })), 'DOWN · not answering');
+check('parked router stays "agent stopped" even with bond=parked',
+      stateWord(node('x', {
+        state: 'down', unreachable: true, reachable: true,
+        bond: 'parked', reason: 'agent stopped',
+      })), 'DOWN · agent stopped');
 check('durations read as a person would say them', [duration(75), duration(840), duration(7668), duration(7200)],
       ['75 s', '14 min', '2 h 8 min', '2 h']);
 
