@@ -121,6 +121,15 @@ public actor CellularRelay {
         /// report at all for the whole upgrade window.
         public var lastRouterInboundAt: Date?
 
+        /// When home last answered over cellular, or nil for never.
+        /// `upDatagrams` never goes down, so it cannot tell a relay that
+        /// carries from one whose upstream died an hour ago.
+        public var lastHomeReplyAt: Date?
+
+        /// The first packet of the router that home has not answered yet, or
+        /// nil. See `LegReport.unansweredSince`.
+        public var unansweredSince: Date?
+
         // Peer adoption also updates lastRouterInboundAt. Count actual messages
         // separately, before a budget or unavailable uplink can drop them.
         var listenerState = "starting"
@@ -200,6 +209,8 @@ public actor CellularRelay {
             lastDatagramAt = try c.decodeIfPresent(Date.self, forKey: .lastDatagramAt)
             refusedSource = try c.decodeIfPresent(String.self, forKey: .refusedSource)
             lastRouterInboundAt = try c.decodeIfPresent(Date.self, forKey: .lastRouterInboundAt)
+            lastHomeReplyAt = try c.decodeIfPresent(Date.self, forKey: .lastHomeReplyAt)
+            unansweredSince = try c.decodeIfPresent(Date.self, forKey: .unansweredSince)
         }
     }
 
@@ -562,6 +573,8 @@ private final class RelayCore: @unchecked Sendable {
 
     private func noteRouterActivity(at now: Date = Date()) {
         lastRouterActivity = now
+        stats.unansweredSince = LegReport.unansweredSince(
+            stats.unansweredSince, lastInbound: stats.lastRouterInboundAt, now: now)
         stats.lastRouterInboundAt = now
     }
 
@@ -635,6 +648,8 @@ private final class RelayCore: @unchecked Sendable {
     }
 
     private func forwardToRouter(_ data: Data) {
+        stats.lastHomeReplyAt = Date()
+        stats.unansweredSince = nil
         guard let routerPeer else { return }
         routerPeer.send(content: data, completion: .contentProcessed { [weak self] error in
             guard let self else { return }

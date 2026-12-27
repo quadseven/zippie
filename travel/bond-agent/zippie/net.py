@@ -455,11 +455,22 @@ def pin_host_route(host_ip: str, dev: str, gw: str | None) -> bool:
     return proc.returncode == 0
 
 
+def _del_route_or_absent(dest: str) -> None:
+    """Delete a host route; succeed if already gone (ESRCH), raise NetError on real failures."""
+    proc = run_or_dry(["ip", "route", "del", dest], check=False)
+    if proc.returncode == 0:
+        return
+    err = (proc.stderr or "").strip()
+    if "no such process" in err.lower():
+        return
+    raise NetError(f"ip route del {dest} failed (rc={proc.returncode}): {err}")
+
+
 def unpin_host_route(host_ip: str) -> None:
-    """Drop the /32. Safe to call when it was never installed."""
+    """Drop the /32. Safe when already absent; raises NetError on other failures."""
     if not host_ip:
         return
-    run(["ip", "route", "del", f"{host_ip}/32"], check=False)
+    _del_route_or_absent(f"{host_ip}/32")
 
 
 _iwinfo_tls = threading.local()
@@ -808,7 +819,7 @@ def del_host_route(dest: str) -> None:
     stale one silently pins all traffic to the home endpoint down whichever
     link happened to write it last.
     """
-    run_or_dry(["ip", "route", "del", dest], check=False)
+    _del_route_or_absent(dest)
 
 
 def wg_tunnel_evidence(iface: str) -> tuple[float | None, int]:

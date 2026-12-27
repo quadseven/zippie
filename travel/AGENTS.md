@@ -49,3 +49,4 @@ The router runs the Go engine (`datapath_impl = "go"` in `gl-mt3000/zippie.toml`
 - `openwrt-first-boot.sh base` accepts only stock 24.10. `openwrt-first-boot.sh secrets` runs on stock 24.10 and on the vendor's 21.02-SNAPSHOT.
 - dnsmasq advertises the router's own address as resolver with no line in the config. A check that looks only for `dhcp-option=lan,6,` calls a working LAN broken, and `lan-guard.sh` then reverted the config twice (#602). `test_lan_health_resolver.py` holds it.
 - `uci get` proves only that a file was written. For the shaper, `tc qdisc show dev pbz0` is the proof.
+- The time client's step event reports stratum 16: it clears stratum after setting the clock and before the hotplug script. Skipping every stratum 16 also skips the clock-set. `periodic` is not a sync either: a poll timeout can still carry the old stratum after the clock was stepped. Only `step`, and `stratum` at 1..15, write the stamp (`ntp-stamp.sh`).
