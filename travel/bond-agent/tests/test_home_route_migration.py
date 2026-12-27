@@ -26,16 +26,18 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from zippie import cli, net
+from zippie import cli, net, store
 from zippie.agent import _HOME_IP_FAIL_BACKOFF_INITIAL_S, _HOME_IP_TTL_S, BondAgent
 from zippie.config import AgentConfig, Datapath, HomeConfig, PathConfig, PathMatch, PolicyConfig
 from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import PathState
+from zippie.store import PinnedRoutesStore
 
 # What a login page answers for every name: the factory address of its own router.
 _LOGIN_PAGE = "192.168.1.1"  # leak-guard-allow: a factory default, no address of ours
@@ -173,7 +175,6 @@ def test_home_move_pins_new_before_unpinning_old(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC2 (#841): after address change one route is left, and new /32 is set before old goes."""
-    from zippie.store import PinnedRoutesStore
 
     agent = _make_packet_agent(tmp_path)
     state_dir = Path(agent.config.state_dir)
@@ -197,7 +198,6 @@ def test_restarted_agent_recovers_routes_after_kill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC4 (#841): an agent that was killed finds its routes again at the next start."""
-    from zippie.store import PinnedRoutesStore
 
     state_dir = tmp_path / "state"
     state_dir.mkdir(exist_ok=True)
@@ -227,7 +227,6 @@ def test_down_removes_persisted_routes_without_resolver_and_falls_back_on_broken
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC3 (#841): `zippie down` needs no DNS, removes every persisted /32, and tolerates broken toml."""
-    from zippie.store import PinnedRoutesStore
 
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -263,7 +262,6 @@ def test_r1_failed_ip_route_del_keeps_address_while_esrch_removes_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """841-R1: EPERM keeps IP in pinned-home-routes; ESRCH ('No such process') clears it."""
-    from zippie.store import PinnedRoutesStore
 
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -313,7 +311,6 @@ def test_r3_r4_ro_flash_warns_and_still_pins_and_concurrent_down_keeps_new_route
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """841-R4 + 841-R3: RO flash still pins live route; concurrent down keeps newly pinned route."""
-    from zippie.store import PinnedRoutesStore
 
     agent = _make_packet_agent(tmp_path)
     state_dir = Path(agent.config.state_dir)
@@ -445,3 +442,30 @@ def test_a_route_that_cannot_be_removed_is_not_tried_and_logged_every_tick(
     clock.advance(_HOME_IP_FAIL_BACKOFF_INITIAL_S * 2)
     agent._pin_packet_endpoint()
     assert agent._pinned_home_routes == ["203.0.113.20"]
+
+
+def test_a_stop_and_an_agent_writing_together_lose_no_route(tmp_path, monkeypatch):
+    """The init script runs `zippie down` while the agent still runs, so both write the list.
+
+    The stop has read the list and is about to write it when the agent adds a route.
+    """
+    PinnedRoutesStore(tmp_path).save(["203.0.113.10"])
+    real_write = store._atomic_write
+    stop_has_read, agent_has_added = threading.Event(), threading.Event()
+
+    def slow_stop(path, text):
+        if threading.current_thread().name == "stop":
+            stop_has_read.set()
+            agent_has_added.wait(0.5)
+        real_write(path, text)
+
+    monkeypatch.setattr(store, "_atomic_write", slow_stop)
+    stop = threading.Thread(
+        name="stop", target=lambda: PinnedRoutesStore(tmp_path).remove(["203.0.113.10"])
+    )
+    stop.start()
+    assert stop_has_read.wait(5)
+    PinnedRoutesStore(tmp_path).add("203.0.113.20")
+    agent_has_added.set()
+    stop.join(5)
+    assert PinnedRoutesStore(tmp_path).load() == ["203.0.113.20"]

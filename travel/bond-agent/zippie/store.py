@@ -39,6 +39,7 @@ silently rewritten by a program. This store holds what CHANGES.
 from __future__ import annotations
 
 import calendar
+import fcntl
 import json
 import logging
 import math
@@ -47,7 +48,8 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -893,17 +895,32 @@ class PinnedRoutesStore:
         _atomic_write(self.path, payload)
         return True
 
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """One writer from the read to the write.
+
+        The init script runs `zippie down` while the agent still runs, so two
+        processes change this list at once. Without the lock the later write
+        drops what the earlier one added, and that route stays for ever.
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path.with_name(f"{self.path.name}.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def add(self, ip: str, *, seed: Iterable[str] = ()) -> bool:
-        current = self.load_or_none()
-        routes = list(seed) if current is None else list(current)
-        if ip not in routes:
-            routes.append(ip)
-        return self.save(routes)
+        with self._locked():
+            current = self.load_or_none()
+            routes = list(seed) if current is None else list(current)
+            if ip not in routes:
+                routes.append(ip)
+            return self.save(routes)
 
     def remove(self, removed: Iterable[str], *, keep: Iterable[str] = ()) -> bool:
         drop = {r.strip() for r in removed}
-        routes = [ip for ip in self.load() if ip not in drop]
-        for ip in keep:
-            if ip not in routes:
-                routes.append(ip)
-        return self.save(routes)
+        with self._locked():
+            routes = [ip for ip in self.load() if ip not in drop]
+            for ip in keep:
+                if ip not in routes:
+                    routes.append(ip)
+            return self.save(routes)
