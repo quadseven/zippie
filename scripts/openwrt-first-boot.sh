@@ -29,6 +29,10 @@
 #   DD_API_KEY         telemetry key (secrets). Unset: telemetry stays off.
 #   DD_SITE            telemetry site, default datadoghq.com.
 #   ZIPPIE_TAGS        comma-separated telemetry tags (secrets).
+#   MUSTER_BASE_URL    the muster base URL the router refreshes its secrets
+#                      from (secrets). Written into /etc/zippie/env beside
+#                      the telemetry exports. Unset: any muster line already
+#                      in the file is left alone.
 #   ZIPPIE_SSH_OPTS    extra ssh options, same meaning as for the deploy.
 #   ZIPPIE_EXPECT_RELEASE
 #                      OpenWrt release prefix `base` accepts, default 24.10.
@@ -272,15 +276,50 @@ secrets() {
     echo "  wifi-secrets.json: $(ssh_run "ls -l /etc/zippie/wifi-secrets.json" | cut -c1-10) (mode)"
   fi
 
-  say "telemetry environment"
-  if [[ -n "${DD_API_KEY:-}" ]]; then
-    printf '%s\n%s\n%s\n' "${DD_API_KEY}" "${DD_SITE:-datadoghq.com}" "${ZIPPIE_TAGS:-}" \
-      | ssh_run "umask 077; read -r k; read -r s; read -r t; printf 'export DD_API_KEY=%s\nexport DD_SITE=%s\nexport ZIPPIE_TAGS=%s\n' \"\$k\" \"\$s\" \"\$t\" > /etc/zippie/env"
-    ssh_run "grep -c '^export DD_API_KEY=' /etc/zippie/env" >/dev/null \
-      || die "/etc/zippie/env did not read back"
+  say "telemetry environment and muster URL"
+  # THE MERGE, NOT THE OVERWRITE (#650). /etc/zippie/env also carries
+  # MUSTER_BASE_URL, and this step used to overwrite the file with the
+  # telemetry exports alone, so a router set up with it never refreshed from
+  # muster. The four lines this script owns are replaced when this run gives
+  # a value and left exactly as they are when it does not; every other line
+  # survives. The values travel on stdin, one per line, never on a command
+  # line, and the rewrite lands through a same-directory mv, so a half-read
+  # file is never what a boot finds. The router's busybox ash runs this; no
+  # bashisms beyond what it already ships.
+  env_merge="umask 077
+read -r k; read -r s; read -r t; read -r m
+src=/etc/zippie/env; tmp=\"\$src.new\"
+: > \"\$tmp\"
+if [ -f \"\$src\" ]; then
+  while IFS= read -r line || [ -n \"\$line\" ]; do
+    case \"\$line\" in
+      \"export DD_API_KEY=\"*) if [ -n \"\$k\" ]; then continue; fi ;;
+      \"export DD_SITE=\"*) if [ -n \"\$s\" ]; then continue; fi ;;
+      \"export ZIPPIE_TAGS=\"*) if [ -n \"\$t\" ]; then continue; fi ;;
+      \"export MUSTER_BASE_URL=\"*) if [ -n \"\$m\" ]; then continue; fi ;;
+    esac
+    printf '%s\n' \"\$line\"
+  done < \"\$src\" >> \"\$tmp\"
+fi
+if [ -n \"\$k\" ]; then printf 'export DD_API_KEY=%s\n' \"\$k\" >> \"\$tmp\"; fi
+if [ -n \"\$s\" ]; then printf 'export DD_SITE=%s\n' \"\$s\" >> \"\$tmp\"; fi
+if [ -n \"\$t\" ]; then printf 'export ZIPPIE_TAGS=%s\n' \"\$t\" >> \"\$tmp\"; fi
+if [ -n \"\$m\" ]; then printf 'export MUSTER_BASE_URL=%s\n' \"\$m\" >> \"\$tmp\"; fi
+mv \"\$tmp\" \"\$src\""
+  if [[ -n "${DD_API_KEY:-}" || -n "${MUSTER_BASE_URL:-}" ]]; then
+    printf '%s\n%s\n%s\n%s\n' "${DD_API_KEY-}" "${DD_SITE:-datadoghq.com}" "${ZIPPIE_TAGS-}" "${MUSTER_BASE_URL-}" \
+      | ssh_run "$env_merge"
+    if [[ -n "${DD_API_KEY:-}" ]]; then
+      ssh_run "grep -c '^export DD_API_KEY=' /etc/zippie/env" >/dev/null \
+        || die "/etc/zippie/env did not read back"
+    fi
+    if [[ -n "${MUSTER_BASE_URL:-}" ]]; then
+      ssh_run "grep -c '^export MUSTER_BASE_URL=' /etc/zippie/env" >/dev/null \
+        || die "the muster URL did not read back"
+    fi
     echo "  /etc/zippie/env: $(ssh_run "ls -l /etc/zippie/env" | cut -c1-10) (mode), key not shown"
   else
-    echo "  DD_API_KEY is not set: telemetry stays off."
+    echo "  DD_API_KEY and MUSTER_BASE_URL are not set: telemetry stays off."
   fi
 
   say "secrets are done"
