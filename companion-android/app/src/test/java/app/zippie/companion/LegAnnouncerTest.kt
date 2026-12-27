@@ -450,6 +450,13 @@ class LegAnnouncerTest {
         assertEquals(listOf("announce", "withdraw:none"), http.sent.toList())
         announcer.stop()
     }
+
+    @Test
+    fun `the wait for the next renewal is never longer than the interval`() {
+        assertEquals(15_000L, LegAnnouncer.nextSleepMs(renewIntervalMs = 15_000L, elapsedMs = -3_600_000L))
+        assertEquals(14_950L, LegAnnouncer.nextSleepMs(renewIntervalMs = 15_000L, elapsedMs = 50L))
+        assertEquals(1_000L, LegAnnouncer.nextSleepMs(renewIntervalMs = 15_000L, elapsedMs = 20_000L))
+    }
 }
 
 /**
