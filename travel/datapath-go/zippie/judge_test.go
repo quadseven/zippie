@@ -94,8 +94,8 @@ func TestBothVersionsSilentPauseTheClock(t *testing.T) {
 }
 
 // The rows are the real trial, one sample every 100 ms, both engines at a
-// 20 ms delay. Loss is the shape of the traffic when it is reckoned as sent
-// minus received, so a pair that matches the engine in service has to pass.
+// 20 ms delay and probe loss zero. Sent minus received is the shape of the
+// traffic, so an upload, a download, and an even pair all pass.
 func TestRealLimitsJudgeAMatchingShapeAsHealthy(t *testing.T) {
 	for _, ratio := range []string{"even", "upload", "download"} {
 		t.Run(ratio, func(t *testing.T) {
@@ -108,24 +108,106 @@ func TestRealLimitsJudgeAMatchingShapeAsHealthy(t *testing.T) {
 	}
 }
 
-func TestAHangAtFullShareEndsWithinTwoSecondsWhenTheOldEngineIsSilent(t *testing.T) {
-	fault := 200 * time.Second
+func TestThreeSecondsOfSilenceAtFullSharePausesWhenNothingProbes(t *testing.T) {
 	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
-	d, when := runReal(tr, fault+3*time.Second, func(now time.Time) (EngineSample, EngineSample) {
-		n := packets(now)
-		oldN := n
-		if !now.Before(epoch(100 * time.Second)) {
-			oldN = packets(epoch(100 * time.Second))
+	freeze := epoch(100*time.Second + 100*time.Millisecond)
+	d, when := runReal(tr, 103*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		if now.Before(freeze) {
+			n := packets(now)
+			return splitAt(n, n, n, n)
 		}
-		if now.Before(epoch(fault)) {
-			return splitAt(oldN, oldN, n, n)
-		}
-		frozen := packets(epoch(fault)) - 1
-		return splitAt(oldN, oldN, frozen, frozen)
+		n := packets(epoch(100 * time.Second))
+		return splitAt(n, n, n, n)
 	})
-	endedWithin(t, d, when, fault, "hung")
-	if d.Note.PausedMS > 1000 {
+	if d.Note.Verdict != VerdictInProgress || d.EndNew || d.EndOld || d.Share != 100 {
+		t.Fatalf("at %s note %+v share %d", when.Sub(time.Unix(0, 0)), d.Note, d.Share)
+	}
+	if d.Note.PausedMS < 3000 {
 		t.Fatalf("paused %d ms", d.Note.PausedMS)
+	}
+}
+
+func TestThreeSecondsOfSilenceWithOneProbeASecondStillPasses(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, 710*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		tick := uint64(now.Sub(time.Unix(0, 0)) / time.Second)
+		if !now.Before(epoch(200*time.Second)) && now.Before(epoch(203*time.Second)) {
+			n = packets(epoch(200 * time.Second))
+		}
+		return splitAt(n+tick, n+tick, n+tick, n+tick)
+	})
+	if when.Sub(time.Unix(0, 0)) < 700*time.Second || d.Note.Verdict != VerdictPass || d.Note.Service != "new" || !d.EndOld || d.EndNew {
+		t.Fatalf("when %s note %+v endNew %v endOld %v", when.Sub(time.Unix(0, 0)), d.Note, d.EndNew, d.EndOld)
+	}
+}
+
+func TestAHealthyUploadPassesWhenTheOldEngineIsFrozenAtFullShare(t *testing.T) {
+	for _, probes := range []bool{false, true} {
+		t.Run(map[bool]string{false: "quiet", true: "probes"}[probes], func(t *testing.T) {
+			tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+			d, when := runReal(tr, 700*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+				return uploadFrozen(now, probes)
+			})
+			passedAtCarry(t, d, when)
+		})
+	}
+}
+
+func TestADownloadThatLosesFortyPercentOfItsProbesIsEnded(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, 30*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		sent, recv := shaped(n, "download")
+		old, neu := splitAt(sent, recv, sent, recv)
+		neu.Loss = 0.4
+		return old, neu
+	})
+	endedWithin(t, d, when, 5*time.Second, "lost a fifth")
+}
+
+func TestFortyPercentProbeLossEndsAQuietHouseAtFullShare(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	freeze := epoch(100*time.Second + 100*time.Millisecond)
+	d, when := runReal(tr, 120*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		if !now.Before(freeze) {
+			n = packets(epoch(100 * time.Second))
+		}
+		old, neu := splitAt(n, n, n, n)
+		if !now.Before(freeze) {
+			neu.Loss = 0.4
+		}
+		return old, neu
+	})
+	endedWithin(t, d, when, 100*time.Second+100*time.Millisecond, "lost a fifth")
+}
+
+func TestTheSamePathAddedThreeHundredMillisecondsIsEnded(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, 30*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		old, neu := splitAt(n, n, n, n)
+		old.Legs = []LegSample{{Path: "1", RTT: 20 * time.Millisecond, RTTKnown: true}}
+		neu.Legs = []LegSample{{Path: "1", RTT: 320 * time.Millisecond, RTTKnown: true}}
+		return old, neu
+	})
+	endedWithin(t, d, when, 5*time.Second, "added 300 milliseconds")
+}
+
+func TestADifferentPathIsNotCountedAsAddedDelay(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, 30*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		old, neu := splitAt(n, n, n, n)
+		old.RTT = 20 * time.Millisecond
+		neu.RTT = 400 * time.Millisecond
+		old.Legs = []LegSample{{Path: "1", RTT: 20 * time.Millisecond, RTTKnown: true}}
+		neu.Legs = []LegSample{{Path: "2", RTT: 400 * time.Millisecond, RTTKnown: true}}
+		return old, neu
+	})
+	if d.Note.Verdict != VerdictInProgress || d.Note.Reason == "added 300 milliseconds" {
+		t.Fatalf("at %s note %+v", when.Sub(time.Unix(0, 0)), d.Note)
 	}
 }
 
@@ -256,6 +338,56 @@ func TestShareUsesTheControlSocket(t *testing.T) {
 	args := NewcomerArgs(path, "odd")
 	if len(args) != 7 || args[3] != "odd" || args[5] != path {
 		t.Fatalf("args %v", args)
+	}
+}
+
+func TestSampleFromControlReadsLossOnEveryPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = bufio.NewReader(conn).ReadBytes('\n')
+		_ = json.NewEncoder(conn).Encode(map[string]any{
+			"ok":   true,
+			"sent": 1,
+			"recv": 1,
+			"stats": map[string]any{
+				"transport": map[string]any{"sent": 8, "received": 9},
+			},
+			"legs": map[string]any{
+				"1": map[string]any{"rtt_ms": 20},
+				"2": map[string]any{"rtt_ms": 400, "loss_pct": 40},
+			},
+		})
+	}()
+	sample, err := SampleFromControl(path, time.Unix(0, 0), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sample.Sent != 8 || sample.Recv != 9 || sample.RTTKnown {
+		t.Fatalf("sample %+v", sample)
+	}
+	if !sample.LossKnown || sample.Loss != 0.4 {
+		t.Fatalf("loss %v known %v", sample.Loss, sample.LossKnown)
+	}
+	got := map[string]LegSample{}
+	for _, leg := range sample.Legs {
+		got[leg.Path] = leg
+	}
+	wifi, cell := got["1"], got["2"]
+	if !wifi.RTTKnown || wifi.RTT != 20*time.Millisecond || wifi.LossKnown {
+		t.Fatalf("path 1 %+v", wifi)
+	}
+	if !cell.RTTKnown || cell.RTT != 400*time.Millisecond || !cell.LossKnown || cell.Loss != 0.4 {
+		t.Fatalf("path 2 %+v", cell)
 	}
 }
 
@@ -431,7 +563,7 @@ func stepMoving(tr *Trial, at time.Time, n uint64) Decision {
 }
 
 func healthy(n uint64) (EngineSample, EngineSample) {
-	s := EngineSample{Alive: true, Sent: n, Recv: n, RTT: 20 * time.Millisecond, RTTKnown: true}
+	s := EngineSample{Alive: true, Sent: n, Recv: n, RTT: 20 * time.Millisecond, RTTKnown: true, LossKnown: true}
 	return s, s
 }
 
@@ -499,9 +631,24 @@ func bothAt(sent, recv uint64) (EngineSample, EngineSample) {
 
 func splitAt(oldSent, oldRecv, newSent, newRecv uint64) (EngineSample, EngineSample) {
 	rtt := 20 * time.Millisecond
-	old := EngineSample{Alive: true, Sent: oldSent, Recv: oldRecv, RTT: rtt, RTTKnown: true}
-	neu := EngineSample{Alive: true, Sent: newSent, Recv: newRecv, RTT: rtt, RTTKnown: true}
+	old := EngineSample{Alive: true, Sent: oldSent, Recv: oldRecv, RTT: rtt, RTTKnown: true, LossKnown: true}
+	neu := EngineSample{Alive: true, Sent: newSent, Recv: newRecv, RTT: rtt, RTTKnown: true, LossKnown: true}
 	return old, neu
+}
+
+func uploadFrozen(now time.Time, probes bool) (EngineSample, EngineSample) {
+	n := packets(now)
+	sent, recv := shaped(n, "upload")
+	oldSent, oldRecv := sent, recv
+	if !now.Before(epoch(100*time.Second + 100*time.Millisecond)) {
+		oldSent, oldRecv = shaped(packets(epoch(100*time.Second)), "upload")
+	}
+	if probes {
+		tick := uint64(now.Sub(time.Unix(0, 0)) / time.Second)
+		sent += tick
+		oldSent += tick
+	}
+	return splitAt(oldSent, oldRecv, sent, recv)
 }
 
 func keepaliveAfter(fault time.Duration) func(time.Time) (EngineSample, EngineSample) {
@@ -582,6 +729,12 @@ func (e *labEngine) sample() EngineSample {
 	if e.known.Load() {
 		s.RTT = time.Duration(e.rtt.Load())
 		s.RTTKnown = true
+	}
+	// The lab has no probe window. Dropping one packet in five is the same
+	// fifth the engine reports as loss_pct 20.
+	if e.mode == "drop" && e.sent.Load() > 0 {
+		s.Loss = 0.2
+		s.LossKnown = true
 	}
 	return s
 }

@@ -10,7 +10,8 @@ import (
 )
 
 // The judge watches the engine in service and a newcomer that joined it.
-// It compares packets those two processes actually move. A bad newcomer is
+// It judges the newcomer's probe loss and the delay of the same path. Sent
+// and received are the shape of the traffic, not loss. A bad newcomer is
 // ended, which is the whole way back: its sockets close and the engine
 // already in service has the packets again. A good one is left running, and
 // the old process is ended only after the long carry. The agent is not
@@ -28,10 +29,10 @@ const (
 
 // TrialLimits are the stage lengths and the lines a newcomer must stay under.
 // A zero StartGrace judges from the first sample. Hang is how long a frozen
-// newcomer is tolerated. A moving old engine is the sign that packets are
-// still flowing, and the gaps between those packets still count. At full
-// share that engine is given none, so a newcomer that has already moved and
-// then freezes is the sign.
+// newcomer is tolerated while the engine in service still moves. FailLoss is
+// a fraction of the newcomer's own probe loss, so 0.2 is loss_pct of 20.
+// ExtraDelay is how much slower the same path may be. MinPackets is not how
+// loss is judged.
 type TrialLimits struct {
 	Probe      time.Duration
 	Tenth      time.Duration
@@ -63,13 +64,30 @@ func DefaultTrialLimits() TrialLimits {
 
 // EngineSample is one reading of one engine. Sent and Recv count packets
 // that engine moved, not a guess. RTTKnown is false when no reply came back.
+// Loss is the probe loss as a fraction from 0 to 1. LossKnown is false when
+// loss_pct was absent, which is not zero. Legs are one reading per path id.
+// Delay is compared only on a path both engines have. An empty Legs list
+// means the single RTT is that path.
 type EngineSample struct {
-	At       time.Time
-	Alive    bool
-	Sent     uint64
-	Recv     uint64
-	RTT      time.Duration
-	RTTKnown bool
+	At        time.Time
+	Alive     bool
+	Sent      uint64
+	Recv      uint64
+	RTT       time.Duration
+	RTTKnown  bool
+	Loss      float64
+	LossKnown bool
+	Legs      []LegSample
+}
+
+// LegSample is one path from the engine's legs object. Loss is a fraction.
+// LossKnown is false when loss_pct was nil.
+type LegSample struct {
+	Path      string
+	RTT       time.Duration
+	RTTKnown  bool
+	Loss      float64
+	LossKnown bool
 }
 
 // StageNote is one stage of the record. Throughput is the words "not judged"
@@ -125,30 +143,26 @@ func ServiceAfterRestart(note TrialNote) string {
 type Trial struct {
 	Limits TrialLimits
 
-	now         time.Time
-	stage       string
-	counted     time.Duration
-	running     time.Duration
-	paused      time.Duration
-	lastOld     EngineSample
-	lastNew     EngineSample
-	seen        bool
-	frozen      time.Duration
-	homeGone    time.Duration
-	baseSent    uint64
-	baseRecv    uint64
-	oldBaseSent uint64
-	oldBaseRecv uint64
-	movedNew    bool
-	hangWatch   bool
-	held        bool
-	judgedOK    bool
-	done        bool
-	verdict     string
-	reason      string
-	service     string
-	gap         time.Duration
-	stages      []StageNote
+	now       time.Time
+	stage     string
+	counted   time.Duration
+	running   time.Duration
+	paused    time.Duration
+	lastOld   EngineSample
+	lastNew   EngineSample
+	seen      bool
+	frozen    time.Duration
+	homeGone  time.Duration
+	baseSent  uint64
+	hangWatch bool
+	held      bool
+	judgedOK  bool
+	done      bool
+	verdict   string
+	reason    string
+	service   string
+	gap       time.Duration
+	stages    []StageNote
 }
 
 // NewTrial starts in the probe stage at start. The service is the old engine.
@@ -179,6 +193,17 @@ func (tr *Trial) Step(now time.Time, old, neu EngineSample) Decision {
 	dt := tr.advanceClock(now)
 	tr.watchHang(old, neu)
 	if tr.seen && !tr.hangWatch && bothQuiet(tr.lastOld, tr.lastNew, old, neu) {
+		// Probe loss does not need the household to move. A bad reading must
+		// not sit out the pause.
+		if tr.running >= tr.Limits.StartGrace || tr.running+dt >= tr.Limits.StartGrace {
+			if reason := tr.lost(old, neu); reason != "" {
+				tr.counted += dt
+				tr.running += dt
+				tr.remember(old, neu)
+				tr.closeStage(old, neu)
+				return tr.finish(VerdictFail, reason, true, false)
+			}
+		}
 		tr.paused += dt
 		tr.remember(old, neu)
 		return tr.decision(false, false)
@@ -230,7 +255,7 @@ func (tr *Trial) rollStage(now time.Time, old, neu EngineSample) {
 	tr.advance(now, old, neu)
 }
 
-func (tr *Trial) advance(now time.Time, old, neu EngineSample) {
+func (tr *Trial) advance(now time.Time, _, neu EngineSample) {
 	switch tr.stage {
 	case "probe":
 		tr.stage = "tenth"
@@ -241,9 +266,6 @@ func (tr *Trial) advance(now time.Time, old, neu EngineSample) {
 	}
 	tr.counted = 0
 	tr.baseSent = neu.Sent
-	tr.baseRecv = neu.Recv
-	tr.oldBaseSent = old.Sent
-	tr.oldBaseRecv = old.Recv
 	tr.now = now
 }
 
@@ -303,24 +325,24 @@ func (tr *Trial) failure(dt time.Duration, old, neu EngineSample) string {
 	return tr.slow(old, neu)
 }
 
-// watchHang keeps the hang clock running across samples where the old
-// engine does not move. One keepalive a second used to reset it, so a two
-// second hang took twenty. At full share the old engine has no packets.
+// watchHang keeps the hang clock running while the newcomer is still and the
+// engine in service still moves. A silent household pauses the clock. That
+// pause is safe only because each engine's own probes keep a live newcomer
+// moving, and loss_pct says when those probes go unanswered. Do not turn the
+// probes down. Full share is not a hang by itself: the engine in service is
+// given no household packets then, so its counters stay still on purpose.
 func (tr *Trial) watchHang(old, neu EngineSample) {
 	if !tr.seen {
 		return
 	}
 	newMoved := neu.Sent != tr.lastNew.Sent || neu.Recv != tr.lastNew.Recv
 	if newMoved {
-		if neu.Sent > tr.lastNew.Sent || neu.Recv > tr.lastNew.Recv {
-			tr.movedNew = true
-		}
 		tr.hangWatch = false
 		tr.frozen = 0
 		return
 	}
 	oldMoved := old.Sent != tr.lastOld.Sent || old.Recv != tr.lastOld.Recv
-	tr.hangWatch = oldMoved || tr.hangWatch || (tr.share() == 100 && tr.movedNew)
+	tr.hangWatch = oldMoved || tr.hangWatch
 }
 
 func died(neu EngineSample) string {
@@ -362,71 +384,94 @@ func (tr *Trial) home(dt time.Duration, old, neu EngineSample) (string, bool) {
 	return "", tr.homeGone > 0 && tr.Limits.Hang > 0
 }
 
-func (tr *Trial) lost(old, neu EngineSample) string {
-	worse, ok := tr.worse(old, neu)
+func (tr *Trial) lost(_, neu EngineSample) string {
+	loss, ok := probeLoss(neu)
 	if !ok {
 		return ""
 	}
-	if worse >= tr.Limits.FailLoss {
+	if loss >= tr.Limits.FailLoss {
 		return "lost a fifth"
 	}
 	return ""
 }
 
-// worse is how much more of the newcomer's traffic is missing than the old
-// engine's, over this stage. Sent minus received on one engine is the shape
-// of the traffic, not loss. A pair with the same shape is even. More packets
-// in than out is a full receive, not a wrapped subtraction.
-func (tr *Trial) worse(old, neu EngineSample) (float64, bool) {
-	if neu.Sent < tr.baseSent || tr.Limits.MinPackets == 0 {
-		return 0, false
+// probeLoss is the newcomer's own probe loss as a fraction. loss_pct on the
+// wire is a percent. Nil is not known, and is not zero. Several legs use the
+// worst known one. Sent minus received is not loss.
+func probeLoss(neu EngineSample) (float64, bool) {
+	worst := 0.0
+	known := false
+	for _, leg := range neu.Legs {
+		if !leg.LossKnown {
+			continue
+		}
+		known = true
+		if leg.Loss > worst {
+			worst = leg.Loss
+		}
 	}
-	sent := neu.Sent - tr.baseSent
-	if sent < tr.Limits.MinPackets {
-		return 0, false
+	if known {
+		return worst, true
 	}
-	newLoss := ratioLoss(sent, clampedDelta(neu.Recv, tr.baseRecv, sent))
-	if old.Sent < tr.oldBaseSent {
-		return newLoss, true
+	if neu.LossKnown {
+		return neu.Loss, true
 	}
-	oldSent := old.Sent - tr.oldBaseSent
-	if oldSent < tr.Limits.MinPackets {
-		return newLoss, true
-	}
-	oldLoss := ratioLoss(oldSent, clampedDelta(old.Recv, tr.oldBaseRecv, oldSent))
-	gap := newLoss - oldLoss
-	if gap < 0 {
-		return 0, true
-	}
-	return gap, true
-}
-
-func clampedDelta(recv, base, sent uint64) uint64 {
-	if recv <= base {
-		return 0
-	}
-	delta := recv - base
-	if delta > sent {
-		return sent
-	}
-	return delta
-}
-
-func ratioLoss(sent, recv uint64) float64 {
-	if sent == 0 {
-		return 0
-	}
-	return float64(sent-recv) / float64(sent)
+	return 0, false
 }
 
 func (tr *Trial) slow(old, neu EngineSample) string {
-	if !neu.RTTKnown || !old.RTTKnown {
-		return ""
-	}
-	if neu.RTT-old.RTT >= tr.Limits.ExtraDelay {
+	extra, ok := extraDelay(old, neu)
+	if ok && extra >= tr.Limits.ExtraDelay {
 		return "added 300 milliseconds"
 	}
 	return ""
+}
+
+// extraDelay is how much slower the newcomer is on a path both engines have.
+// A path the other engine does not have is not compared: Wi-Fi against
+// cellular can be 300 ms and still be a different path. With no legs, the
+// single RTT is that one path.
+func extraDelay(old, neu EngineSample) (time.Duration, bool) {
+	if len(old.Legs) > 0 || len(neu.Legs) > 0 {
+		return sharedPathExtra(old.Legs, neu.Legs)
+	}
+	if !old.RTTKnown || !neu.RTTKnown {
+		return 0, false
+	}
+	extra := neu.RTT - old.RTT
+	if extra < 0 {
+		extra = 0
+	}
+	return extra, true
+}
+
+func sharedPathExtra(old, neu []LegSample) (time.Duration, bool) {
+	base := make(map[string]time.Duration, len(old))
+	for _, leg := range old {
+		if leg.RTTKnown {
+			base[leg.Path] = leg.RTT
+		}
+	}
+	var worst time.Duration
+	found := false
+	for _, leg := range neu {
+		if !leg.RTTKnown {
+			continue
+		}
+		was, ok := base[leg.Path]
+		if !ok {
+			continue
+		}
+		extra := leg.RTT - was
+		if extra < 0 {
+			extra = 0
+		}
+		if !found || extra > worst {
+			worst = extra
+			found = true
+		}
+	}
+	return worst, found
 }
 
 func (tr *Trial) markJudged(old, neu EngineSample) {
@@ -440,18 +485,15 @@ func (tr *Trial) markJudged(old, neu EngineSample) {
 }
 
 func (tr *Trial) measured(old, neu EngineSample) bool {
-	if !neu.RTTKnown || !old.RTTKnown {
+	extra, ok := extraDelay(old, neu)
+	if !ok || extra >= tr.Limits.ExtraDelay {
 		return false
 	}
-	worse, ok := tr.worse(old, neu)
-	if !ok || worse >= tr.Limits.FailLoss {
+	loss, known := probeLoss(neu)
+	if !known || loss >= tr.Limits.FailLoss {
 		return false
 	}
-	extra := neu.RTT - old.RTT
-	if extra < 0 {
-		extra = 0
-	}
-	return extra < tr.Limits.ExtraDelay
+	return true
 }
 
 func (tr *Trial) closeStage(old, neu EngineSample) {
@@ -475,22 +517,19 @@ func (tr *Trial) closeStage(old, neu EngineSample) {
 	tr.stages = append(tr.stages, note)
 }
 
-func (tr *Trial) fillLoss(note *StageNote, old, neu EngineSample) {
-	worse, ok := tr.worse(old, neu)
+func (tr *Trial) fillLoss(note *StageNote, _, neu EngineSample) {
+	loss, ok := probeLoss(neu)
 	if !ok {
 		return
 	}
-	note.Loss = worse
+	note.Loss = loss
 	note.LossKnown = true
 }
 
 func (tr *Trial) fillDelay(note *StageNote, old, neu EngineSample) {
-	if !old.RTTKnown || !neu.RTTKnown {
+	extra, ok := extraDelay(old, neu)
+	if !ok {
 		return
-	}
-	extra := neu.RTT - old.RTT
-	if extra < 0 {
-		extra = 0
 	}
 	note.ExtraDelayMS = extra.Milliseconds()
 	note.DelayKnown = true
@@ -605,9 +644,12 @@ type controlReply struct {
 			Received uint64 `json:"received"`
 		} `json:"transport"`
 	} `json:"stats"`
-	Legs map[string]struct {
-		RTTMS *float64 `json:"rtt_ms"`
-	} `json:"legs"`
+	Legs map[string]controlLeg `json:"legs"`
+}
+
+type controlLeg struct {
+	RTTMS   *float64 `json:"rtt_ms"`
+	LossPct *float64 `json:"loss_pct"`
 }
 
 // SetShare asks an engine for that percent of the tunnel's packets.
@@ -643,15 +685,32 @@ func SampleFromControl(socket string, now time.Time, alive bool) (EngineSample, 
 		sample.RTT = time.Duration(*reply.RTTMS * float64(time.Millisecond))
 		sample.RTTKnown = true
 	}
-	for _, leg := range reply.Legs {
-		if leg.RTTMS == nil {
-			continue
-		}
-		sample.RTT = time.Duration(*leg.RTTMS * float64(time.Millisecond))
-		sample.RTTKnown = true
-		break
+	sample.Legs = legsFrom(reply.Legs)
+	if loss, ok := probeLoss(sample); ok {
+		sample.Loss = loss
+		sample.LossKnown = true
 	}
 	return sample, nil
+}
+
+func legsFrom(raw map[string]controlLeg) []LegSample {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]LegSample, 0, len(raw))
+	for path, leg := range raw {
+		one := LegSample{Path: path}
+		if leg.RTTMS != nil {
+			one.RTT = time.Duration(*leg.RTTMS * float64(time.Millisecond))
+			one.RTTKnown = true
+		}
+		if leg.LossPct != nil {
+			one.Loss = *leg.LossPct / 100
+			one.LossKnown = true
+		}
+		out = append(out, one)
+	}
+	return out
 }
 
 func callControl(socket string, req judgeRequest, reply *controlReply) error {
