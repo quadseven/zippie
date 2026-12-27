@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Relay leg report",
+  "description": "Sent by every phone relay inside its leg announce, under the key leg_report. A phone that is held, because its cellular is not bound, sends the same object on its withdraw instead, and is not a leg. A relay that stops sends state stopped on its last withdraw, and never on an announce. Labels only: no free text, address, network name or configuration. Defined once here; the router, the hub and both apps test against fixtures.json.",
+  "version": 1,
+  "type": "object",
+  "required": ["v", "state"],
+  "additionalProperties": false,
+  "properties": {
+    "v": {"const": 1},
+    "state": {
+      "enum": [
+        "carrying",
+        "ready_idle",
+        "cellular_not_ready",
+        "dropped_upstream",
+        "listener_not_ready",
+        "paused",
+        "stopped"
+      ]
+    },
+    "reason": {
+      "description": "Optional. Never sent with carrying or ready_idle.",
+      "enum": [
+        "cellular_unusable",
+        "cellular_lost",
+        "dropped_upstream",
+        "listener_failed",
+        "budget_spent",
+        "other",
+        "stopped_by_owner",
+        "other_vpn_active",
+        "wifi_changed",
+        "configuration_changed",
+        "relay_failed",
+        "stopped_by_system"
+      ]
+    }
+  },
+  "if": {"properties": {"state": {"enum": ["carrying", "ready_idle"]}}, "required": ["state"]},
+  "then": {"not": {"required": ["reason"]}},
+  "allOf": [
+    {
+      "description": "The reasons for a stop go with the state stopped, and with no other.",
+      "if": {"properties": {"state": {"const": "stopped"}}, "required": ["state"]},
+      "then": {"properties": {"reason": {"enum": ["other", "stopped_by_owner", "other_vpn_active", "wifi_changed", "configuration_changed", "relay_failed", "stopped_by_system"]}}},
+      "else": {"properties": {"reason": {"not": {"enum": ["stopped_by_owner", "other_vpn_active", "wifi_changed", "configuration_changed", "relay_failed", "stopped_by_system"]}}}}
+    }
+  ],
+  "x-state-order": "Both apps pick the first that applies: paused, listener_not_ready, cellular_not_ready, dropped_upstream (the router is sending and nothing has been forwarded), carrying, ready_idle.",
+  "x-hub-words": {
+    "carrying": "carrying",
+    "ready_idle": "ready, nothing to carry",
+    "cellular_not_ready": "cellular not ready",
+    "dropped_upstream": "dropped upstream",
+    "listener_not_ready": "listener not ready",
+    "paused": "paused",
+    "stopped": "relay stopped"
+  }
+}
