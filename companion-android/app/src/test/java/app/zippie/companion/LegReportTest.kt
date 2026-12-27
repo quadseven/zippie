@@ -37,6 +37,7 @@ class LegReportTest {
         up: Long = 1,
         replyAgoMs: Long? = 1_000,
         inboundAgoMs: Long? = 1_000,
+        unansweredAgoMs: Long? = null,
         lastError: String? = null,
         budgetExhausted: String? = null,
     ) = RelayStats(
@@ -45,6 +46,7 @@ class LegReportTest {
         upDatagrams = up,
         lastRouterInboundAtMs = inboundAgoMs?.let { now - it },
         lastHomeReplyAtMs = replyAgoMs?.let { now - it },
+        unansweredSinceMs = unansweredAgoMs?.let { now - it },
         lastError = lastError,
         budgetExhausted = budgetExhausted,
     )
@@ -59,7 +61,7 @@ class LegReportTest {
             stats(up = 0, inboundAgoMs = null),
             stats(cellularReady = false),
             stats(cellularReady = false, lastError = "cellular lost; the relay is not carrying"),
-            stats(up = 0, replyAgoMs = null),
+            stats(up = 0, replyAgoMs = null, unansweredAgoMs = 25_001),
             stats(listening = false),
             stats(budgetExhausted = "day cap spent"),
         ).map { report(it).toJson().toString() }
@@ -89,7 +91,7 @@ class LegReportTest {
 
     @Test
     fun `the router sending with nothing forwarded is dropped upstream`() {
-        val r = report(stats(up = 0, replyAgoMs = null, inboundAgoMs = 2_000))
+        val r = report(stats(up = 0, replyAgoMs = null, inboundAgoMs = 2_000, unansweredAgoMs = 25_001))
         assertEquals("dropped_upstream", r.state)
         assertEquals("dropped_upstream", r.reason)
     }
@@ -97,8 +99,28 @@ class LegReportTest {
     @Test
     fun `a relay that once carried and gets no answer now is dropped upstream`() {
         assertEquals("carrying", report(stats(up = 5_000, replyAgoMs = 25_000)).state)
-        assertEquals("dropped_upstream", report(stats(up = 5_000, replyAgoMs = 25_001)).state)
-        assertEquals("dropped_upstream", report(stats(up = 5_000, replyAgoMs = null)).state)
+        assertEquals("dropped_upstream", report(stats(up = 5_000, replyAgoMs = 25_001, unansweredAgoMs = 25_001)).state)
+        assertEquals("dropped_upstream", report(stats(up = 5_000, replyAgoMs = null, unansweredAgoMs = 25_001)).state)
+    }
+
+    @Test
+    fun `a packet that home had no time to answer is not dropped upstream`() {
+        assertEquals("ready_idle", report(stats(up = 1, replyAgoMs = null, inboundAgoMs = 50, unansweredAgoMs = 50)).state)
+        assertEquals("ready_idle", report(stats(replyAgoMs = 60_000, inboundAgoMs = 50, unansweredAgoMs = 25_000)).state)
+    }
+
+    @Test
+    fun `the time without an answer starts again after a pause of the router`() {
+        assertEquals(now, LegReport.unansweredSince(null, null, now))
+        assertEquals(now - 9_000, LegReport.unansweredSince(now - 9_000, now - 1_000, now))
+        assertEquals(now, LegReport.unansweredSince(now - 90_000, now - 25_001, now))
+        // The clock went back since the last packet.
+        assertEquals(now, LegReport.unansweredSince(now + 9_000, now + 10_000, now))
+    }
+
+    @Test
+    fun `a clock that went back does not make a silent relay carry`() {
+        assertEquals("ready_idle", report(stats(replyAgoMs = -3_600_000, inboundAgoMs = -3_600_000)).state)
     }
 
     @Test
@@ -294,7 +316,59 @@ class LegReportTest {
         }
     }
 
+    /** The gate was read as closed and cellular bound a moment later. */
+    @Test
+    fun `a held phone never explains itself with a healthy state`() {
+        val wire = Wire()
+        val passes = java.util.concurrent.atomic.AtomicInteger()
+        val announcer = LegAnnouncer(wire, renewIntervalMs = 20)
+        announcer.start(
+            phone,
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { "cellular lost" },
+            legReport = { LegReport(if (passes.incrementAndGet() % 2 == 0) "ready_idle" else "carrying") },
+        ) {}
+        waitUntil("four held passes") { passes.get() >= 4 }
+        announcer.stop()
+        assertEquals(emptyList<String>(), wire.all().map { it.first })
+    }
+
+    @Test
+    fun `a held worker that was replaced does not take the new leg away`() {
+        val wire = Wire()
+        val asked = java.util.concurrent.atomic.AtomicBoolean()
+        val go = java.util.concurrent.atomic.AtomicBoolean()
+        val oldPassDone = java.util.concurrent.atomic.AtomicBoolean()
+        val announcer = LegAnnouncer(wire, renewIntervalMs = 60_000)
+        announcer.start(
+            phone,
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { "cellular lost" },
+            legReport = {
+                asked.set(true)
+                // Not a wait that the interrupt of the new start would end.
+                while (!go.get()) Thread.yield()
+                LegReport("cellular_not_ready", "cellular_lost")
+            },
+        ) { oldPassDone.set(true) }
+        waitUntil("the held pass") { asked.get() }
+        announcer.start(phone, address = { "192.0.2.151" }) {}
+        waitUntil("the announce of the new worker") { wire.all().isNotEmpty() }
+        go.set(true)
+        waitUntil("the end of the old pass") { oldPassDone.get() }
+        val seen = wire.all().map { it.first }
+        announcer.stop()
+        assertEquals(listOf("announce"), seen)
+    }
+
     /** RelayService needs a real Android runtime (#48), so its source is read. */
+    @Test
+    fun `the gate names the cap before cellular as the report does`() {
+        val src = File("src/main/java/app/zippie/companion/RelayService.kt").readText()
+        val gate = src.substringAfter("override fun closedBecause(): String? =").substringBefore("override fun")
+        assertTrue(gate, gate.indexOf("ledger.verdict().reason") in 0 until gate.indexOf("CELLULAR_UNBOUND"))
+    }
+
     @Test
     fun `the service takes the cap from the ledger as its gate does`() {
         val src = File("src/main/java/app/zippie/companion/RelayService.kt").readText()

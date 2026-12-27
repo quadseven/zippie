@@ -26,6 +26,9 @@ import org.json.JSONObject
  */
 data class LegReport(val state: String, val reason: String? = null) {
 
+    /** Says that nothing is wrong, which cannot explain why a phone is held. */
+    val healthy: Boolean get() = state == "carrying" || state == "ready_idle"
+
     fun toJson(): JSONObject {
         val json = JSONObject().put("v", VERSION).put("state", state)
         if (reason != null) json.put("reason", reason)
@@ -46,12 +49,35 @@ data class LegReport(val state: String, val reason: String? = null) {
                 val lost = stats.lastError?.startsWith("cellular lost") == true
                 return LegReport("cellular_not_ready", if (lost) "cellular_lost" else "cellular_unusable")
             }
-            fun recent(atMs: Long?) = atMs != null && nowMs - atMs <= quietAfterMs
+            fun recent(atMs: Long?) = atMs != null && nowMs - atMs in 0..quietAfterMs
             if (!recent(stats.lastRouterInboundAtMs)) return LegReport("ready_idle")
             // The router is sending, and home answers every keepalive. A count
             // of packets sent would say "carrying" for good after the first one.
-            return if (recent(stats.lastHomeReplyAtMs)) LegReport("carrying")
-            else LegReport("dropped_upstream", "dropped_upstream")
+            if (recent(stats.lastHomeReplyAtMs)) return LegReport("carrying")
+            // The first packet after a pause has had no time for an answer.
+            val asked = stats.unansweredSinceMs
+            return if (asked != null && nowMs - asked > quietAfterMs) {
+                LegReport("dropped_upstream", "dropped_upstream")
+            } else {
+                LegReport("ready_idle")
+            }
         }
+
+        /**
+         * Since when the router has been sending without an answer from home,
+         * for a packet that arrives now. A pause of the router, or a clock that
+         * went back, starts it again.
+         */
+        fun unansweredSince(
+            sinceMs: Long?,
+            lastInboundAtMs: Long?,
+            nowMs: Long,
+            quietAfterMs: Long = RelayVerdict.ROUTER_QUIET_AFTER_MS,
+        ): Long =
+            if (sinceMs != null && lastInboundAtMs != null && nowMs - lastInboundAtMs in 0..quietAfterMs) {
+                sinceMs
+            } else {
+                nowMs
+            }
     }
 }

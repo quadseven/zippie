@@ -310,6 +310,11 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(controller, "RelayStart.comesUp {", "the wait for a start is out of reach of its tests")
         let start = try XCTUnwrap(controller.components(separatedBy: "func startIfDown(").last?
             .components(separatedBy: "private func reportNotRunning(").first)
+        let decided = try XCTUnwrap(start.components(separatedBy: "RelayStart.decide(").first)
+        assertCalls(decided, "guard !restarting", "the app's own restart is reported as an owner's Stop")
+        assertCalls(decided, "RelayConfiguration.stored(in: shared) != nil",
+                    "before the first unlock an owner's Stop reads as absent, and the relay is started")
+        assertCalls(decided, "guard installedRelay != nil", "a client profile is started at the router")
         assertDoesNotContain(start, "Task.sleep", "a cancelled sleep turns a wait of its own into a spin")
     }
 

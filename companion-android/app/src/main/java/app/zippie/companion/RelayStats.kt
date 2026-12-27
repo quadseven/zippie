@@ -112,6 +112,9 @@ data class RelayStats(
      * so it is not part of the report file.
      */
     val lastHomeReplyAtMs: Long? = null,
+    /** The first packet of the router that home has not answered yet, or null.
+     *  See [LegReport.unansweredSince]. */
+    val unansweredSinceMs: Long? = null,
 ) {
     /** One line for the notification and the top of the relay section.
      *

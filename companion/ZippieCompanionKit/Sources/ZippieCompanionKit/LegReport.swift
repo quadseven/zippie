@@ -46,13 +46,26 @@ public struct LegReport: Equatable, Sendable {
             return .init(state: "cellular_not_ready", reason: lost ? "cellular_lost" : "cellular_unusable")
         }
         func recent(_ at: Date?) -> Bool {
-            at.map { now.timeIntervalSince($0) <= quietAfter } ?? false
+            at.map { (0...quietAfter).contains(now.timeIntervalSince($0)) } ?? false
         }
         guard recent(stats.lastRouterInboundAt) else { return .init(state: "ready_idle") }
         // The router is sending, and home answers every keepalive. A count of
         // packets sent would say "carrying" for good after the first one.
-        return recent(stats.lastHomeReplyAt)
-            ? .init(state: "carrying")
-            : .init(state: "dropped_upstream", reason: "dropped_upstream")
+        if recent(stats.lastHomeReplyAt) { return .init(state: "carrying") }
+        // The first packet after a pause has had no time for an answer.
+        guard let asked = stats.unansweredSince, now.timeIntervalSince(asked) > quietAfter else {
+            return .init(state: "ready_idle")
+        }
+        return .init(state: "dropped_upstream", reason: "dropped_upstream")
+    }
+
+    /// Since when the router has been sending without an answer from home, for
+    /// a packet that arrives now. A pause of the router, or a clock that went
+    /// back, starts it again.
+    static func unansweredSince(_ since: Date?, lastInbound: Date?, now: Date,
+                                quietAfter: TimeInterval = RelayVerdict.routerQuietAfter) -> Date {
+        guard let since, let lastInbound,
+              (0...quietAfter).contains(now.timeIntervalSince(lastInbound)) else { return now }
+        return since
     }
 }

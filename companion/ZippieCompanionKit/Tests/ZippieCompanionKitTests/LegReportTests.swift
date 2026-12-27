@@ -24,14 +24,15 @@ final class LegReportTests: XCTestCase {
 
     /// Cellular up, listening, the router heard a second ago, home answered as well.
     private func stats(listener: String = "ready", cellular: Bool = true, up: Int = 1,
-                       replyAgo: TimeInterval? = 1, inboundAgo: TimeInterval? = 1, lastError: String? = nil,
-                       budget: String? = nil) -> CellularRelay.Stats {
+                       replyAgo: TimeInterval? = 1, inboundAgo: TimeInterval? = 1, unansweredAgo: TimeInterval? = nil,
+                       lastError: String? = nil, budget: String? = nil) -> CellularRelay.Stats {
         var s = CellularRelay.Stats()
         s.listenerState = listener
         s.cellularReady = cellular
         s.upDatagrams = up
         s.lastRouterInboundAt = inboundAgo.map { now.addingTimeInterval(-$0) }
         s.lastHomeReplyAt = replyAgo.map { now.addingTimeInterval(-$0) }
+        s.unansweredSince = unansweredAgo.map { now.addingTimeInterval(-$0) }
         s.lastError = lastError
         s.budgetExhausted = budget
         return s
@@ -44,7 +45,7 @@ final class LegReportTests: XCTestCase {
         let sent = [
             stats(), stats(up: 0, inboundAgo: nil), stats(cellular: false),
             stats(cellular: false, lastError: "cellular lost; the relay is not carrying"),
-            stats(up: 0, replyAgo: nil), stats(listener: "failed"), stats(budget: "day cap spent"),
+            stats(up: 0, replyAgo: nil, unansweredAgo: 26), stats(listener: "failed"), stats(budget: "day cap spent"),
         ].map { NSDictionary(dictionary: report($0).json) }
         for json in sent {
             XCTAssertTrue(valid.contains { $0.isEqual(json) }, "not in docs/leg-report/fixtures.json: \(json)")
@@ -65,14 +66,32 @@ final class LegReportTests: XCTestCase {
     }
 
     func testTheRouterSendingWithNothingForwardedIsDroppedUpstream() {
-        XCTAssertEqual(report(stats(up: 0, replyAgo: nil, inboundAgo: 2)),
+        XCTAssertEqual(report(stats(up: 0, replyAgo: nil, inboundAgo: 2, unansweredAgo: 26)),
                        .init(state: "dropped_upstream", reason: "dropped_upstream"))
     }
 
     func testARelayThatOnceCarriedAndGetsNoAnswerNowIsDroppedUpstream() {
         XCTAssertEqual(report(stats(up: 5000, replyAgo: 25)).state, "carrying")
-        XCTAssertEqual(report(stats(up: 5000, replyAgo: 26)).state, "dropped_upstream")
-        XCTAssertEqual(report(stats(up: 5000, replyAgo: nil)).state, "dropped_upstream")
+        XCTAssertEqual(report(stats(up: 5000, replyAgo: 26, unansweredAgo: 26)).state, "dropped_upstream")
+        XCTAssertEqual(report(stats(up: 5000, replyAgo: nil, unansweredAgo: 26)).state, "dropped_upstream")
+    }
+
+    func testAPacketThatHomeHadNoTimeToAnswerIsNotDroppedUpstream() {
+        XCTAssertEqual(report(stats(replyAgo: nil, inboundAgo: 0.05, unansweredAgo: 0.05)).state, "ready_idle")
+        XCTAssertEqual(report(stats(replyAgo: 60, inboundAgo: 0.05, unansweredAgo: 25)).state, "ready_idle")
+    }
+
+    func testTheTimeWithoutAnAnswerStartsAgainAfterAPauseOfTheRouter() {
+        func ago(_ seconds: TimeInterval) -> Date { now.addingTimeInterval(-seconds) }
+        XCTAssertEqual(LegReport.unansweredSince(nil, lastInbound: nil, now: now), now)
+        XCTAssertEqual(LegReport.unansweredSince(ago(9), lastInbound: ago(1), now: now), ago(9))
+        XCTAssertEqual(LegReport.unansweredSince(ago(90), lastInbound: ago(26), now: now), now)
+        // The clock went back since the last packet.
+        XCTAssertEqual(LegReport.unansweredSince(ago(-9), lastInbound: ago(-10), now: now), now)
+    }
+
+    func testAClockThatWentBackDoesNotMakeASilentRelayCarry() {
+        XCTAssertEqual(report(stats(replyAgo: -3600, inboundAgo: -3600)).state, "ready_idle")
     }
 
     func testAReportFromAnOlderExtensionStillDecodesWithoutTheReplyTime() throws {

@@ -329,11 +329,21 @@ final class TunnelController: ObservableObject {
     /// - Parameter atRouter: the console answered on its LAN address, over the
     ///   app's trusted connection.
     func startIfDown(atRouter: Bool, now: Date = Date()) async {
+        // A restart by `supervise` passes through "disconnected", and through an
+        // owner's Stop that nobody pressed. A goodbye now would take away the
+        // leg that is coming back.
+        guard !restarting else { return }
+        // Before the first unlock the shared store reads as empty, and so does
+        // an owner's Stop in it. Neither a start nor a report is safe then.
+        guard let shared = RelayConfiguration.sharedDefaults,
+              RelayConfiguration.stored(in: shared) != nil else { return }
+        // Only a relay. A client profile at the router would send the router's
+        // own network into a tunnel.
+        guard installedRelay != nil else { return }
         let running = status != .disconnected && status != .invalid
         let decision = RelayStart.decide(
             installed: installed, running: running, atRouter: atRouter,
-            ownerStopped: RelayConfiguration.sharedDefaults
-                .map { RelayOwnerStop.isRecorded(in: $0) } ?? true,
+            ownerStopped: RelayOwnerStop.isRecorded(in: shared),
             otherVPNActive: OtherVPN.isActive(LiveInterfaces.snapshot()),
             lastTriedAt: lastStartTry, now: now)
         guard decision != .nothing, let manager else { return }
@@ -363,11 +373,17 @@ final class TunnelController: ObservableObject {
         // up in the meantime.
         guard let connection = manager?.connection,
               connection.status == .disconnected || connection.status == .invalid,
-              let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol,
-              case let .contribute(config, _) = TunnelPlan.installed(
-                providerConfiguration: proto.providerConfiguration, appGroupRelay: nil),
-              let announce = config.announceConfig else { return }
+              !restarting, let announce = installedRelay?.announceConfig else { return }
         await LegAnnouncer().withdraw(announce, report: .stopped(why))
+    }
+
+    /// The relay settings in the saved profile, or nil when it is no relay.
+    private var installedRelay: RelayConfiguration? {
+        guard let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol,
+              case let .contribute(config, _) = TunnelPlan.installed(
+                providerConfiguration: proto.providerConfiguration, appGroupRelay: nil)
+        else { return nil }
+        return config
     }
 
     // MARK: - supervision

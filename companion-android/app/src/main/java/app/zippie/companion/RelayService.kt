@@ -171,6 +171,7 @@ class RelayService : Service() {
 
     /** When home last answered over cellular. See [RelayStats.lastHomeReplyAtMs]. */
     @Volatile private var lastHomeReplyAtMs: Long? = null
+    @Volatile private var unansweredSinceMs: Long? = null
 
     private val ispResolver = IspResolver()
 
@@ -385,8 +386,9 @@ class RelayService : Service() {
             // Nor past its data cap (#777): the pump refuses the router's frames
             // then, so an announced leg would only lose them.
             gate = object : LegAnnouncer.Gate {
+                // The cap first, as in LegReport, so both words of one goodbye agree.
                 override fun closedBecause(): String? =
-                    if (!cellularReady) CELLULAR_UNBOUND else ledger.verdict().reason
+                    ledger.verdict().reason ?: if (cellularReady) null else CELLULAR_UNBOUND
                 override fun goodbyeReason(closed: String): String =
                     if (closed == CELLULAR_UNBOUND) {
                         LegAnnouncer.WITHDRAW_NETWORK_LOST
@@ -878,7 +880,9 @@ class RelayService : Service() {
             // everything from here on is about whether THIS PHONE can get the
             // bytes out, which is a separate question from whether the router
             // is there.
-            lastRouterInboundAtMs = System.currentTimeMillis()
+            val inboundAtMs = System.currentTimeMillis()
+            unansweredSinceMs = LegReport.unansweredSince(unansweredSinceMs, lastRouterInboundAtMs, inboundAtMs)
+            lastRouterInboundAtMs = inboundAtMs
 
             // THE CAP IS ENFORCED, NOT DISPLAYED. A budget that only warns is
             // what produces a surprise bill, and this phone is the one place in
@@ -931,6 +935,7 @@ class RelayService : Service() {
             }
             faults.worked(FaultSource.CELL_RECEIVE)
             lastHomeReplyAtMs = System.currentTimeMillis()
+            unansweredSinceMs = null
             // THE TWO SILENT DROPS (#186).
             //
             // These were bare `?: continue`. No counter, no note, nothing - so a
@@ -1101,6 +1106,7 @@ class RelayService : Service() {
             announce = announceState,
             lastRouterInboundAtMs = lastRouterInboundAtMs,
             lastHomeReplyAtMs = lastHomeReplyAtMs,
+            unansweredSinceMs = unansweredSinceMs,
             ignoringBatteryOptimizations = batteryExemptionCache.cachedValue(),
         )
     }

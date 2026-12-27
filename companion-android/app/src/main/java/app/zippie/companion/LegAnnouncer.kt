@@ -350,8 +350,11 @@ class LegAnnouncer(
                     // there is no leg. It never adds one. With no report to
                     // give, one goodbye is enough. Not after stop(): a relay
                     // that is stopped or opted out has nothing to explain.
-                    val why = legReport()
-                    if (running && (announced || why != null)) {
+                    // A gate that opened in this moment makes the report healthy:
+                    // the next pass announces, and this one explains nothing.
+                    val why = legReport()?.takeUnless { it.healthy }
+                    // Nor after another worker took over: its announce is newer.
+                    if (running && !superseded.get() && (announced || why != null)) {
                         // The short reason belongs to the goodbye of a leg, once.
                         val reason = if (announced) gate.goodbyeReason(closed) else null
                         announced = false
