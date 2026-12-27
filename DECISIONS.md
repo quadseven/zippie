@@ -1846,9 +1846,11 @@ buffer and the count of losses do not change. A second leg that carries brings t
 order back.
 
 **The price.** TCP inside the tunnel sees the reordering. So it is off, and stays off
-until a bulk transfer was measured with it. Home counts the legs that it hears from:
-until the router tells it about a leg it has shed (#647), home sees two legs there
-and keeps the order. The Go home role has one socket, cannot count, and refuses it.
+until a bulk transfer was measured with it.
+
+**Only the router may use it.** It dials its legs and knows them. Home learns a leg
+when it hears from it, so it would count one while the first packet of a second is
+still on its way. Both home roles, in Python and in Go, refuse the setting.
 
 
 ## Two rules that generalize

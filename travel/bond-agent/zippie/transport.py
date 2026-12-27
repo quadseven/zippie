@@ -892,6 +892,11 @@ class Transport:
         # a separate return target for each path id. Off by default: travel
         # dials fixed remotes and must not roam to a spoofed source.
         self._roam = roam
+        if deliver_at_once_on_one_leg and home_downstream:
+            raise ValueError(
+                "deliver_at_once_on_one_leg: the home end cannot tell how many legs "
+                "the far end has, so it cannot use this setting"
+            )
         self._home_downstream = home_downstream
         self._last_home_probe_at = self._clock()
         # Has the far end answered any home probe since this process started?

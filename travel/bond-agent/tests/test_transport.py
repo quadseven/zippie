@@ -1165,12 +1165,11 @@ def test_keepalive_reply_on_shed_leg_preserves_widened_duplicate_fanout(monkeypa
 
 class TestDeliverAtOnceOnOneLeg:
     """#648. With one leg carrying, a gap is a loss rather than a slow leg, so
-    an end that was given the setting hands every packet up as it arrives. Two
+    a router that was given the setting hands every packet up as it arrives. Two
     legs carrying again put the order back.
 
-    Both ends run the same code with the role flags the agent and
-    build_home_transport set: the router dials fixed legs, home learns one
-    logical leg per path id that speaks.
+    The router dials its legs and can count them. Home learns a leg only when it
+    speaks, so it refuses the setting, as the Go home role does.
     """
 
     PEER = ("192.0.2.9", 51900)
@@ -1196,9 +1195,8 @@ class TestDeliverAtOnceOnOneLeg:
             t.set_link_health(0, False)
         return t
 
-    def _second_leg(self, t, home):
-        if not home:
-            t.add_link(LinkEndpoint(1, "b", None, self.PEER))
+    def _second_leg(self, t):
+        t.add_link(LinkEndpoint(1, "b", None, self.PEER))
 
     def _arrive(self, t, seq, payload, path_id=0, flags=0):
         wire = Frame(seq=seq, path_id=path_id, payload=payload, flags=flags, epoch=1).pack()
@@ -1232,11 +1230,10 @@ class TestDeliverAtOnceOnOneLeg:
         finally:
             t.close()
 
-    @pytest.mark.parametrize("home", [False, True])
-    def test_with_it_on_one_leg_delivers_across_a_loss(self, home):
+    def test_with_it_on_one_leg_delivers_across_a_loss(self):
         clock = _Clock()
         created = []
-        t = self._end(home, clock, created, deliver_at_once_on_one_leg=True)
+        t = self._end(False, clock, created, deliver_at_once_on_one_leg=True)
         try:
             assert self._arrive(t, 0, b"a") == [b"a"]
             assert self._arrive(t, 1, b"b") == [b"b"]
@@ -1246,11 +1243,10 @@ class TestDeliverAtOnceOnOneLeg:
         finally:
             t.close()
 
-    @pytest.mark.parametrize("home", [False, True])
-    def test_a_late_repair_is_not_delivered_twice(self, home):
+    def test_a_late_repair_is_not_delivered_twice(self):
         clock = _Clock()
         created = []
-        t = self._end(home, clock, created, deliver_at_once_on_one_leg=True)
+        t = self._end(False, clock, created, deliver_at_once_on_one_leg=True)
         try:
             out = []
             for seq, payload in ((0, b"a"), (1, b"b"), (3, b"d"), (4, b"e")):
@@ -1266,16 +1262,15 @@ class TestDeliverAtOnceOnOneLeg:
         finally:
             t.close()
 
-    @pytest.mark.parametrize("home", [False, True])
-    def test_a_second_carrying_leg_restores_ordered_delivery(self, home):
+    def test_a_second_carrying_leg_restores_ordered_delivery(self):
         clock = _Clock()
         created = []
-        t = self._end(home, clock, created, deliver_at_once_on_one_leg=True)
+        t = self._end(False, clock, created, deliver_at_once_on_one_leg=True)
         try:
             out = []
             for seq, payload in ((0, b"a"), (1, b"b"), (3, b"d")):
                 out += self._arrive(t, seq, payload)
-            self._second_leg(t, home)
+            self._second_leg(t)
             assert self._arrive(t, 5, b"f", path_id=1) == [], "two legs carry: 5 waits for 4"
             out += self._arrive(t, 4, b"e")
             clock.advance(0.2)
@@ -1284,14 +1279,13 @@ class TestDeliverAtOnceOnOneLeg:
         finally:
             t.close()
 
-    @pytest.mark.parametrize("home", [False, True])
-    def test_losing_a_leg_down_to_one_releases_held_packets_once(self, home):
+    def test_losing_a_leg_down_to_one_releases_held_packets_once(self):
         clock = _Clock()
         created = []
-        t = self._end(home, clock, created, deliver_at_once_on_one_leg=True)
+        t = self._end(False, clock, created, deliver_at_once_on_one_leg=True)
         try:
             out = [b"a", b"b"]
-            self._second_leg(t, home)
+            self._second_leg(t)
             assert self._arrive(t, 0, b"a") == [b"a"]
             assert self._arrive(t, 1, b"b") == [b"b"]
             assert self._arrive(t, 3, b"d", path_id=1) == []
@@ -1313,17 +1307,8 @@ class TestDeliverAtOnceOnOneLeg:
         finally:
             t.close()
 
-    def test_home_passes_the_setting_on(self):
-        from zippie.home_transport import HomeTransportConfig, build_home_transport
-
-        t = build_home_transport(
-            HomeTransportConfig(
-                local_addr=("127.0.0.1", 0),
-                listen_addr=("127.0.0.1", 0),
-                deliver_at_once_on_one_leg=True,
-            )
-        )
-        try:
-            assert t._deliver_at_once_on_one_leg is True
-        finally:
-            t.close()
+    def test_the_home_end_refuses_it(self):
+        """Home would count one leg while the first packet of a second one is still
+        on its way, and hand up out of order what that packet belongs before."""
+        with pytest.raises(ValueError, match="home end cannot tell how many legs"):
+            self._end(True, _Clock(), [], deliver_at_once_on_one_leg=True)

@@ -82,8 +82,6 @@ class HomeTransportConfig:
     max_reorder_deadline_ms: int | None = None
     # See PolicyConfig.overtake_max_bytes.
     overtake_max_bytes: int = 250
-    # See PolicyConfig.deliver_at_once_on_one_leg (#648).
-    deliver_at_once_on_one_leg: bool = False
     # See PolicyConfig.first_max_kbps. WireGuard's packets carry the mark that
     # zippie_home.py sets on the answers to a device that goes first.
     first_max_kbps: int = 0
@@ -133,7 +131,6 @@ def build_home_transport(
         "reorder_deadline_ms": cfg.reorder_deadline_ms,
         "max_reorder_deadline_ms": cfg.max_reorder_deadline_ms,
         "overtake_max_bytes": cfg.overtake_max_bytes,
-        "deliver_at_once_on_one_leg": cfg.deliver_at_once_on_one_leg,
         "first_max_kbps": cfg.first_max_kbps,
         "roam": True,
         "home_downstream": True,
@@ -488,12 +485,6 @@ def main(argv: list[str] | None = None) -> int:
         "still missing before it; 0 holds every packet",
     )
     ap.add_argument(
-        "--deliver-at-once-on-one-leg",
-        action="store_true",
-        help="hand every packet up as it arrives while exactly one leg carries, "
-        "instead of holding it behind a gap until the reorder deadline (#648)",
-    )
-    ap.add_argument(
         "--first-max-kbps",
         type=int,
         default=2000,
@@ -547,7 +538,6 @@ def main(argv: list[str] | None = None) -> int:
         reorder_deadline_ms=args.reorder_deadline_ms,
         max_reorder_deadline_ms=args.max_reorder_deadline_ms,
         overtake_max_bytes=args.overtake_max_bytes,
-        deliver_at_once_on_one_leg=args.deliver_at_once_on_one_leg,
         first_max_kbps=args.first_max_kbps,
         # parse_auth_level refuses an unrecognised value rather than
         # defaulting, because a typo that silently meant "off" would look
