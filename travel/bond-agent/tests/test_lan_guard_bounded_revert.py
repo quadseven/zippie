@@ -126,6 +126,7 @@ def _build_rig(tmp_path: Path, *, use_real_carrying: bool = False):
     src = src.replace("/etc/zippie/carrying.sh", str(carrying_lib))
     src = src.replace("/tmp/zippie-lan-guard.fails", str(tmp_path / "fails"))
     src = src.replace("/tmp/zippie-lan-guard.reverts", str(tmp_path / "reverts"))
+    src = src.replace("/tmp/zippie-snapshot-apply.pending", str(tmp_path / "apply-pending"))
     src = src.replace("/tmp/zippie-lan-guard-rollback.log", str(tmp_path / "log"))
     guard = tmp_path / "lan-guard.sh"
     guard.write_text(src)

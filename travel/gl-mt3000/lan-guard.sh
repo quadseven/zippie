@@ -21,10 +21,106 @@ HEALTH=/etc/zippie/lan-health.sh
 SNAP=/etc/zippie/config-snapshot.sh
 STATE=/tmp/zippie-lan-guard.fails
 COUNT=/tmp/zippie-lan-guard.reverts
+APPLY_PENDING=/tmp/zippie-snapshot-apply.pending
 FAILS_NEEDED=3
 MAX_REVERTS=2
+ACTIVE_TMP=""
+
+cleanup_tmp() { [ -n "${ACTIVE_TMP:-}" ] && rm -f "$ACTIVE_TMP" 2>/dev/null || true; }
+trap 'cleanup_tmp; exit 130' INT
+trap 'cleanup_tmp; exit 143' TERM
 
 log() { logger -t zippie-lan-guard "$*"; }
+
+parse_uint() {
+    _raw="$1"
+    case "$_raw" in ''|*[!0-9]*) return 1 ;; esac
+    while :; do
+        case "$_raw" in 0[0-9]*) _raw="${_raw#0}" ;; *) break ;; esac
+    done
+    printf '%s\n' "$_raw"
+}
+
+write_int_atomic() {
+    _target="$1"
+    _val="$2"
+    [ -e "$_target" ] && [ ! -w "$_target" ] && return 1
+    _tmp="${_target}.new.$$"
+    ACTIVE_TMP="$_tmp"
+    rm -f "$_tmp"
+    if ! printf '%s\n' "$_val" > "$_tmp" 2>/dev/null || [ "$(cat "$_tmp" 2>/dev/null || echo '')" != "$_val" ] || ! mv "$_tmp" "$_target" 2>/dev/null; then
+        rm -f "$_tmp"
+        return 1
+    fi
+    ACTIVE_TMP=""
+    return 0
+}
+
+# Is this process number another run of this guard? Numbers are used again: a
+# service that got the number of a killed run must not look like a run at work,
+# or the guard would hold back for as long as that service lives.
+is_live_guard() {
+    [ "$1" != "$$" ] && kill -0 "$1" 2>/dev/null && grep -q lan-guard "/proc/$1/cmdline" 2>/dev/null
+}
+
+# Move any pending.<deadpid> left by a killed run back to pending so it is not lost.
+reclaim_dead_pending() {
+    for _old in "${APPLY_PENDING}".[0-9]*; do
+        [ -f "$_old" ] || continue
+        _pid="${_old##*.}"
+        case "$_pid" in ''|*[!0-9]*) continue ;; esac
+        is_live_guard "$_pid" && continue
+        if [ ! -e "$APPLY_PENDING" ]; then
+            mv "$_old" "$APPLY_PENDING" 2>/dev/null || true
+            continue
+        fi
+        _u=$(cat "$_old" "$APPLY_PENDING" 2>/dev/null | tr ' ' '\n' | grep -E '^(network|wireless)$' | sort -u | tr '\n' ' ')
+        _tmp="${APPLY_PENDING}.merge.$$"
+        ACTIVE_TMP="$_tmp"
+        if [ -n "$_u" ] && printf '%s\n' "$_u" > "$_tmp" 2>/dev/null && mv "$_tmp" "$APPLY_PENDING" 2>/dev/null; then
+            rm -f "$_old" 2>/dev/null || true
+        else
+            rm -f "$_tmp" 2>/dev/null || true
+        fi
+        ACTIVE_TMP=""
+    done
+}
+
+has_live_apply() {
+    for _f in "${APPLY_PENDING}".[0-9]*; do
+        [ -f "$_f" ] || continue
+        _pid="${_f##*.}"
+        case "$_pid" in ''|*[!0-9]*) continue ;; esac
+        is_live_guard "$_pid" && return 0
+    done
+    return 1
+}
+
+# Claim pending atomically via mv; whoever wins applies it and then removes its claim.
+apply_pending_if_any() {
+    _claimed="${APPLY_PENDING}.$$"
+    mv "$APPLY_PENDING" "$_claimed" 2>/dev/null || return 1
+    _args=""
+    for _tok in $(cat "$_claimed" 2>/dev/null || true); do
+        case "$_tok" in
+            network|wireless) _args="${_args:+$_args }$_tok" ;;
+        esac
+    done
+    if [ -n "$_args" ]; then
+        # shellcheck disable=SC2086
+        "$SNAP" apply-net $_args >/dev/null 2>&1 || return 2
+    fi
+    rm -f "$_claimed"
+    return 0
+}
+
+read_state_int() {
+    if [ -f "$STATE" ]; then
+        _raw=$(cat "$STATE" 2>/dev/null || echo "")
+        parse_uint "$_raw" 2>/dev/null && return 0
+    fi
+    echo 0
+}
 
 # The shared carrying predicate - see carrying.sh, and watchdog.sh for the same
 # loader. A MISSING LIBRARY MUST NOT SILENTLY REMOVE THE GUARD: the fallback
@@ -41,10 +137,21 @@ fi
 
 [ -x "$HEALTH" ] || exit 0
 
+reclaim_dead_pending
+apply_rc=0
+apply_pending_if_any || apply_rc=$?
+if [ "$apply_rc" -eq 2 ]; then
+    log "apply-net interrupted or failed; keeping claim for next run"
+    exit 1
+elif [ "$apply_rc" -ne 0 ] && has_live_apply; then
+    log "network/wireless apply already in progress; deferring LAN check"
+    exit 0
+fi
+
 if out=$("$HEALTH" 2>&1); then
-    prev=$(cat "$STATE" 2>/dev/null || echo 0)
-    [ "$prev" -gt 0 ] 2>/dev/null && log "recovered after $prev failed check(s): $out"
-    echo 0 > "$STATE"
+    prev=$(read_state_int)
+    [ "$prev" -gt 0 ] && log "recovered after $prev failed check(s): $out"
+    write_int_atomic "$STATE" 0 || true
     exit 0
 fi
 
@@ -76,25 +183,56 @@ fi
 # about the config, so partial outage counts must not bank against a newly
 # formed leg.
 if ! any_leg_carrying; then
-    echo 0 > "$STATE"
+    write_int_atomic "$STATE" 0 || true
     log "NOT reverting: no leg is carrying, so the config is not what is between clients and the internet and restoring it cannot help; not counted: $out"
     exit 0
 fi
 
-n=$(( $(cat "$STATE" 2>/dev/null || echo 0) + 1 ))
-echo "$n" > "$STATE"
+n=$(( $(read_state_int) + 1 ))
+write_int_atomic "$STATE" "$n" || true
 log "check $n/$FAILS_NEEDED failed: $out"
 
 [ "$n" -lt "$FAILS_NEEDED" ] && exit 0
 
-reverts=$(cat "$COUNT" 2>/dev/null || echo 0)
+if [ -e "$COUNT" ]; then
+    if ! _raw_reverts=$(cat "$COUNT" 2>/dev/null) || ! reverts=$(parse_uint "$_raw_reverts"); then
+        log "NOT reverting: revert counter $COUNT is unreadable, empty, or corrupt; failing closed to prevent revert loop: $out"
+        exit 0
+    fi
+else
+    reverts=0
+fi
 if [ "$reverts" -ge "$MAX_REVERTS" ]; then
     log "NOT reverting: already reverted $reverts time(s) this boot and the LAN is still unhealthy. Reverting again would loop. Leaving it broken and visible: $out"
     exit 0
 fi
 
-echo $((reverts + 1)) > "$COUNT"
-log "reverting to known-good config (attempt $((reverts + 1))/$MAX_REVERTS)"
+next_reverts=$((reverts + 1))
+if ! write_int_atomic "$COUNT" "$next_reverts"; then
+    log "NOT reverting: cannot record revert count in $COUNT (full or read-only /tmp); failing closed to prevent revert loop: $out"
+    exit 0
+fi
+log "reverting to known-good config (attempt $next_reverts/$MAX_REVERTS)"
 result=$("$SNAP" revert 2>&1)
+rc=$?
 log "revert result: $result"
-echo 0 > "$STATE"
+write_int_atomic "$STATE" 0 || true
+if [ "$rc" -ne 0 ]; then
+    apply_pending_if_any || true
+    log "revert failed (exit $rc); LAN not verified"
+else
+    apply_rc=0
+    apply_pending_if_any || apply_rc=$?
+    if [ "$apply_rc" -eq 2 ]; then
+        log "apply-net interrupted or failed; LAN not verified"
+        exit 1
+    elif [ "$apply_rc" -ne 0 ] && has_live_apply; then
+        log "network/wireless apply already in progress; deferring LAN check"
+        exit 0
+    fi
+    if check_out=$("$HEALTH" 2>&1); then
+        log "revert worked: LAN healthy after revert: $check_out"
+    else
+        log "revert did NOT restore LAN: $check_out"
+    fi
+fi
