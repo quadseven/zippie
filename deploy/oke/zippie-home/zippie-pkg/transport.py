@@ -827,6 +827,9 @@ class Transport:
         # reorder_deadline_ms itself - see ADAPT_MAX_DEADLINE_MULTIPLIER.
         max_reorder_deadline_ms: int | None = None,
         overtake_max_bytes: int = 0,
+        # #648. Hand every packet up as it arrives while exactly one leg
+        # carries, instead of holding it behind a gap until the deadline.
+        deliver_at_once_on_one_leg: bool = False,
         # How much of what WireGuard marks ECT(1) may go first (_fetch_local).
         # Zero ignores the mark.
         first_max_kbps: int = 0,
@@ -893,6 +896,11 @@ class Transport:
         # a separate return target for each path id. Off by default: travel
         # dials fixed remotes and must not roam to a spoofed source.
         self._roam = roam
+        if deliver_at_once_on_one_leg and home_downstream:
+            raise ValueError(
+                "deliver_at_once_on_one_leg: the home end cannot tell how many legs "
+                "the far end has, so it cannot use this setting"
+            )
         self._home_downstream = home_downstream
         self._last_home_probe_at = self._clock()
         # Has the far end answered any home probe since this process started?
@@ -908,6 +916,7 @@ class Transport:
             overtake_max_bytes=overtake_max_bytes,
             _clock=_clock,
         )
+        self._deliver_at_once_on_one_leg = bool(deliver_at_once_on_one_leg)
         self.retransmit = RetransmitBuffer(retransmit, _clock=_clock)
         self.nacks = NackTracker(
             nack_delay_ms,
@@ -1622,6 +1631,7 @@ class Transport:
         # FLAG_RETRANSMIT.
         reanchors_before = self.reassembler.stats.reanchors
         implausible_before = self.reassembler.stats.implausible_seq
+        self.reassembler.deliver_at_once = self._deliver_at_once()
         delivered = self.reassembler.push(frame)
         if self.reassembler.stats.reanchors != reanchors_before:
             self._reset_gap_tracking()
@@ -2235,6 +2245,7 @@ class Transport:
                     for path in self.scheduler.healthy_paths
                 }
                 self.scheduler.update_duplicate_loss(losses, self._adaptive_duplicate_loss_pct)
+        self.reassembler.deliver_at_once = self._deliver_at_once()
         self._deliver_to_wireguard(self.reassembler.tick())
         due = self.nacks.due()
         if due:
@@ -2242,6 +2253,12 @@ class Transport:
             for seq in due:
                 self._send_nack(seq, healthy_paths)
         self._maybe_adapt_recovery(now)
+
+    def _deliver_at_once(self) -> bool:
+        """Whether the reassembler hands packets up across a gap: the setting
+        is on and exactly one leg carries, so there is no slower leg a missing
+        packet could still be on (#648)."""
+        return self._deliver_at_once_on_one_leg and len(self.scheduler.carrying_paths) == 1
 
     def _choose_quickest(self) -> None:
         """Judge the carrying legs again and tell the scheduler."""

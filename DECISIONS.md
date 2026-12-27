@@ -1834,6 +1834,25 @@ rule needs `nft`. Without it the router works as before and logs one warning.
 The router's kernel 5.4 makes the change: a second counter behind the rule saw no large
 packet with the mark. Count behind such a statement, since a match proves nothing.
 
+### D48. One leg that carries may deliver across a gap, off by default
+
+With several legs a missing packet is probably still on a slower one, so waiting
+for it keeps the order. With one leg that carries there is no slower one: the gap is
+a loss, and every later packet waits for the deadline.
+
+`deliver_at_once_on_one_leg` hands each packet up on arrival while exactly one leg
+carries (#648). Its place stays filled, as in D43, so repairs, the bound of the
+buffer and the count of losses do not change. A second leg that carries brings the
+order back.
+
+**The price.** TCP inside the tunnel sees the reordering. So it is off, and stays off
+until a bulk transfer was measured with it.
+
+**Only the router may use it.** It dials its legs and knows them. Home learns a leg
+when it hears from it, so it would count one while the first packet of a second is
+still on its way. Both home roles, in Python and in Go, refuse the setting.
+
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.

@@ -3585,6 +3585,7 @@ class BondAgent:
             reorder_deadline_ms=self.config.policy.reorder_deadline_ms,
             max_reorder_deadline_ms=self.config.policy.max_reorder_deadline_ms,
             overtake_max_bytes=self.config.policy.overtake_max_bytes,
+            deliver_at_once_on_one_leg=self.config.policy.deliver_at_once_on_one_leg,
             first_max_kbps=(
                 self.config.policy.first_max_kbps if self.config.policy.first_devices else 0
             ),
