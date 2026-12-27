@@ -163,6 +163,15 @@ def _positive_int(raw: Any, key: str) -> int:
     return value
 
 
+def _boolean(raw: Any, key: str) -> bool:
+    """A config value that must be a real boolean. `bool("false")` and
+    `bool(1)` are both true, so a string or a number written where a switch
+    belongs would turn one on by accident; refuse it at load instead."""
+    if not isinstance(raw, bool):
+        raise ValueError(f"{key} must be true or false, got {raw!r}")
+    return raw
+
+
 def _management_uplinks(agent_raw: dict) -> tuple[str, ...]:
     management = agent_raw.get("management_uplinks", [])
     if not isinstance(management, list) or any(
@@ -299,6 +308,9 @@ def parse_config(
             else None
         ),
         overtake_max_bytes=int(policy_raw.get("overtake_max_bytes", 250)),
+        deliver_at_once_on_one_leg=_boolean(
+            policy_raw.get("deliver_at_once_on_one_leg", False), "deliver_at_once_on_one_leg"
+        ),
         takeover_after_ms=max(0, int(policy_raw.get("takeover_after_ms", 500))),
         first_devices=_mac_addresses(policy_raw.get("first_devices", []), "first_devices"),
         first_max_kbps=max(0, int(policy_raw.get("first_max_kbps", 2000))),

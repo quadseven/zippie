@@ -67,6 +67,8 @@ type TravelConfig struct {
 	OvertakeMaxBytes   int
 	TakeoverAfter      time.Duration
 	FirstMaxKbps       int
+	// See Config.DeliverAtOnceOnOneLeg. Off unless set.
+	DeliverAtOnceOnOneLeg bool
 }
 
 // DefaultTravelConfig mirrors the defaults the PYTHON AGENT has been running in
@@ -109,6 +111,8 @@ func NewTravel(cfg TravelConfig) (*Transport, error) {
 		OvertakeMaxBytes:   cfg.OvertakeMaxBytes,
 		TakeoverAfter:      cfg.TakeoverAfter,
 		FirstMaxKbps:       cfg.FirstMaxKbps,
+
+		DeliverAtOnceOnOneLeg: cfg.DeliverAtOnceOnOneLeg,
 	})
 	if err != nil {
 		return nil, err

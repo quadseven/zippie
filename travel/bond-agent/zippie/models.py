@@ -524,6 +524,11 @@ class PolicyConfig:
     # for older ones on a slower leg. Same size as duplicate_max_bytes, for the
     # same traffic. 0 holds every packet, as before.
     overtake_max_bytes: int = 250
+    # #648. With exactly one leg carrying, a gap is a loss rather than a slow
+    # leg, so the receiver may hand every packet up as it arrives and keep only
+    # a marker where it was. Off unless written: the tunnel inside takes
+    # packets out of order while this is on.
+    deliver_at_once_on_one_leg: bool = False
     # When nothing at all has come back for this long, although packets went out and
     # the legs were asked, the Go engine lets the next reserve tier carry without
     # waiting for the agent (PACKET_LINK_STALE_S, 6 s). Longer on a slow leg. Until

@@ -619,6 +619,15 @@ class Reassembler:
         # the slowest leg's delay behind bulk they had nothing to do with. The
         # tunnel inside takes packets out of order. 0 holds every packet.
         self.overtake_max_bytes = overtake_max_bytes
+        # #648. Set by the transport on every received frame and every tick:
+        # with exactly one leg carrying, a gap is a loss rather than a slow
+        # leg, so every packet that arrives behind one is handed up at once
+        # and leaves a marker where it was.
+        self.deliver_at_once = False
+        # Whether a packet may be sitting in the buffer with its payload still
+        # held. Only then does a tick have anything to release, so the scan
+        # below costs nothing while markers are all that is left.
+        self._held_may_exist = False
         self._clock = _clock
         # How long to wait before committing to a stream origin. Defaults to
         # the reorder deadline: the window in which an out-of-order packet is
@@ -753,15 +762,19 @@ class Reassembler:
             return out
 
         arrived = self._clock()
-        early = (
-            self._origin_committed
-            and self.overtake_max_bytes > 0
-            and (frame.flags & FLAG_FIRST or len(frame.payload) <= self.overtake_max_bytes)
+        early = self._origin_committed and (
+            self.deliver_at_once
+            or (
+                self.overtake_max_bytes > 0
+                and (frame.flags & FLAG_FIRST or len(frame.payload) <= self.overtake_max_bytes)
+            )
         )
         out = []
         if early:
             self.stats.overtaken += 1
             self._hand_up(frame.payload, out)
+        else:
+            self._held_may_exist = True
         # The place stays filled, so the gap in front is still asked for and
         # still given up at the deadline.
         self._buffer[frame.seq] = (None if early else frame.payload, arrived)
@@ -784,6 +797,20 @@ class Reassembler:
         out.append(payload)
         self.stats.delivered += 1
         self.stats.delivered_bytes += len(payload)
+
+    def _release_held(self) -> list[bytes]:
+        """Hand up every packet still held behind a gap, in sequence order, and
+        leave a marker where each one was: the gap in front is still asked for
+        and still given up at the deadline."""
+        out: list[bytes] = []
+        for seq in sorted(self._buffer):
+            payload, arrived = self._buffer[seq]
+            if payload is None:
+                continue
+            self._buffer[seq] = (None, arrived)
+            self.stats.overtaken += 1
+            self._hand_up(payload, out)
+        return out
 
     def _drain(self) -> list[bytes]:
         out: list[bytes] = []
@@ -878,10 +905,16 @@ class Reassembler:
             # `_lowest` is min(buffer): the sweep above already derived it.
             self._next_seq = _lowest
             return self._drain()
+        out: list[bytes] = []
+        if self.deliver_at_once and self._held_may_exist:
+            # One leg is carrying now, so nothing held waits for the deadline.
+            self._held_may_exist = False
+            out.extend(self._release_held())
         if oldest_arrival is None or (self._clock() - oldest_arrival) < self.reorder_deadline_s:
-            return []
+            return out
         self._force_skip()
-        return self._drain()
+        out.extend(self._drain())
+        return out
 
 
 @dataclass

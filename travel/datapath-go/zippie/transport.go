@@ -205,6 +205,12 @@ type Config struct {
 	// OvertakeMaxBytes is the largest packet handed up without waiting for older
 	// ones (Reassembler.overtakeMaxBytes). Zero holds every packet.
 	OvertakeMaxBytes int
+	// DeliverAtOnceOnOneLeg hands every packet up as it arrives while exactly
+	// one leg carries, instead of holding packets behind a gap (#648). The ZERO
+	// VALUE IS OFF, and it is a travel-role setting: the home role refuses it,
+	// because it listens on one socket and cannot tell how many legs the far
+	// end has. The tunnel inside takes packets out of order while this is on.
+	DeliverAtOnceOnOneLeg bool
 	// TakeoverAfter is how long nothing may come back before a reserve leg
 	// carries. Zero never does (takeover.go).
 	TakeoverAfter time.Duration
@@ -258,6 +264,9 @@ type Transport struct {
 	// once the current stream has been quiet for epochTakeoverIdle.
 	lastGoodFrame time.Time
 	recovery      *adaptiveRecovery // nil unless Config.AdaptiveRecovery
+	// Reused scratch for the carrying-path scan behind setDeliverAtOnceLocked,
+	// guarded by rxMu like the rest of the receive state.
+	rxCarrying []uint8
 
 	// linkMu guards link membership, scheduler state, and keepalive/RTT maps.
 	linkMu sync.RWMutex
@@ -322,6 +331,13 @@ func New(cfg Config) (*Transport, error) {
 	}
 	if cfg.Identity == nil && cfg.Auth != AuthOff {
 		return nil, fmt.Errorf("%w: auth level %s needs an Identity", ErrNoAuthKey, cfg.Auth)
+	}
+	// Refused rather than read as one leg: a home end that handed every packet
+	// up across a gap while the far end still had three legs carrying would
+	// take the order out of a bond that is not down to one.
+	if cfg.DeliverAtOnceOnOneLeg && cfg.Roam {
+		return nil, errors.New("deliver-at-once-on-one-leg: the home end cannot tell " +
+			"how many legs the far end has, so it cannot use this setting")
 	}
 	if cfg.ReorderDeadline == 0 {
 		cfg.ReorderDeadline = 150 * time.Millisecond
@@ -485,6 +501,7 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 	// Register the reader before Close can take the lock and wait for it.
 	t.wg.Add(1)
 	t.linkMu.Unlock()
+	t.wakeOnCarryingChange()
 	if oldConn != nil {
 		oldConn.Close()
 	}
@@ -511,8 +528,31 @@ func (t *Transport) RemoveLink(id uint8) {
 	}
 	t.linkMu.Unlock()
 	if ok {
+		t.wakeOnCarryingChange()
 		l.conn.Close() // unblocks its reader goroutine
 	}
+}
+
+// wakeOnCarryingChange makes the event-driven ticker run a tick now, because
+// the set of carrying legs just changed: with the setting on, a leg going down
+// to one releases what was held on the next tick rather than at the deadline.
+func (t *Transport) wakeOnCarryingChange() {
+	if t.cfg.DeliverAtOnceOnOneLeg {
+		t.signalWake()
+	}
+}
+
+// setDeliverAtOnceLocked tells the reassembler whether a gap is a loss rather
+// than a slow leg: the setting is on and exactly one leg carries, so there is
+// no slower leg a missing packet could still be on (#648). Requires rxMu.
+func (t *Transport) setDeliverAtOnceLocked() {
+	if !t.cfg.DeliverAtOnceOnOneLeg {
+		return
+	}
+	t.linkMu.RLock()
+	t.rxCarrying = t.scheduler.carryingPaths(t.rxCarrying[:0])
+	t.linkMu.RUnlock()
+	t.reassembler.deliverAtOnce = len(t.rxCarrying) == 1
 }
 
 // RestSilentLinks takes every link out of the spray that has had no answer for
@@ -975,6 +1015,7 @@ func (t *Transport) readLink(l *link) {
 				continue
 			}
 			seq, payload, ok := t.recoverLocked(f)
+			t.setDeliverAtOnceLocked()
 			needWake := false
 			if ok {
 				// Copy out of t.fecDec.scratch before Push: on the in-order
@@ -1040,6 +1081,7 @@ func (t *Transport) readLink(l *link) {
 			// arrived on (#108, FlagRetransmit), and a re-anchor inside Push
 			// moves the NACK tracker into the new sequence space with it.
 			var needWake bool
+			t.setDeliverAtOnceLocked()
 			out, needWake = pushAndTrackWithWakeOwned(t.reassembler, t.nacks, f, out[:0], &owned)
 			t.rxMu.Unlock()
 			if needWake {
@@ -1376,6 +1418,7 @@ func (t *Transport) tickOnce(out [][]byte, due []uint64) ([][]byte, []uint64) {
 
 func (t *Transport) tickOnceDeadline(out [][]byte, due []uint64, owned *[]*[]byte) ([][]byte, []uint64, time.Time, bool) {
 	t.rxMu.Lock()
+	t.setDeliverAtOnceLocked()
 	out = t.reassembler.tickWithOwned(out[:0], owned)
 	// A gap the deadline just gave up on is not worth a NACK any more.
 	t.nacks.ForgetBefore(t.reassembler.nextSeq)

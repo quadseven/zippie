@@ -131,6 +131,7 @@ func (t *Transport) setHealthLocked(id uint8, healthy bool) {
 		t.recordLocked(id).clearEvidence()
 	}
 	t.scheduler.SetHealthy(id, healthy)
+	t.wakeOnCarryingChange()
 }
 
 func (t *Transport) setWeightLocked(id uint8, weight int) {
@@ -138,6 +139,7 @@ func (t *Transport) setWeightLocked(id uint8, weight int) {
 		t.recordLocked(id).clearEvidence()
 	}
 	t.scheduler.SetWeight(id, weight)
+	t.wakeOnCarryingChange()
 }
 
 // ForgetLink drops what RemoveLink keeps, because the path id now belongs to
