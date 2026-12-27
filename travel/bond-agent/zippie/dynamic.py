@@ -532,10 +532,24 @@ class DynamicLegs:
         the clock has already killed.
         """
         with self._lock:
+            return self._reasons(self._clock())
+
+    def _reasons(self, now: float) -> list[tuple[str, str]]:
+        """The caller holds the lock, here and in `_reports`."""
+        for name in [n for n, (_, until) in self._withdrawn.items() if until <= now]:
+            del self._withdrawn[name]
+        return [(name, reason) for name, (reason, _) in self._withdrawn.items()]
+
+    def absent(self) -> tuple[list[tuple[str, str]], dict[str, dict], frozenset[str]]:
+        """The reasons, the reports and the names that hold a lease, in one step.
+
+        One by one, a phone that announces in between would keep one half of its
+        goodbye.
+        """
+        with self._lock:
             now = self._clock()
-            for name in [n for n, (_, until) in self._withdrawn.items() if until <= now]:
-                del self._withdrawn[name]
-            return [(name, reason) for name, (reason, _) in self._withdrawn.items()]
+            live = frozenset(n for n, leg in self._legs.items() if leg.available(now))
+            return self._reasons(now), self._reports(now), live
 
     def _drop_old_reports(self, now: float) -> None:
         """Forget reports past their time. The caller holds the lock."""
@@ -548,12 +562,14 @@ class DynamicLegs:
     def withdrawn_reports(self) -> dict[str, dict]:
         """Each absent phone's latest report with its age, while it is still kept."""
         with self._lock:
-            now = self._clock()
-            self._drop_old_reports(now)
-            return {
-                name: {**report, "age_s": round(max(0.0, now - at), 1)}
-                for name, (report, at) in self._withdrawn_reports.items()
-            }
+            return self._reports(self._clock())
+
+    def _reports(self, now: float) -> dict[str, dict]:
+        self._drop_old_reports(now)
+        return {
+            name: {**report, "age_s": round(max(0.0, now - at), 1)}
+            for name, (report, at) in self._withdrawn_reports.items()
+        }
 
     def live(self) -> list[DynamicLeg]:
         """Unexpired legs. Expiry happens HERE rather than on a timer, so there

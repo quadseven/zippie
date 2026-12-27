@@ -220,6 +220,22 @@ def test_a_phone_that_joins_while_the_table_is_read_is_not_taken_for_another_dev
     assert lan.presence.idle() == {}
 
 
+def test_a_phone_that_leaves_while_the_table_is_read_does_not_get_the_next_device():
+    lan = Lan()
+    lan.presence.observe([_leg()])
+
+    def read_and_leave():
+        lan.presence.observe([])
+        return {HERE: OTHER}
+
+    lan.presence._neighbours = read_and_leave
+    lan.presence.check()
+    lan.presence._neighbours = lambda: {MOVED: OTHER}
+    lan.closed = {MOVED}
+    lan.presence.check()
+    assert lan.presence.idle() == {}
+
+
 def test_a_refusal_from_before_the_phone_came_back_is_not_kept():
     lan = Lan()
     lan.was_a_leg()

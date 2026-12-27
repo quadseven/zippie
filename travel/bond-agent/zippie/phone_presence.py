@@ -181,7 +181,9 @@ class PhonePresence:
         if hardware is None:
             return
         with self._lock:
-            if self._known.get(name) == phone:
+            # Not when it left while the table was read: the address may be
+            # another device's by then.
+            if name in self._live and self._known.get(name) == phone:
                 self._known[name] = replace(phone, hardware=hardware)
 
     def _record(self, name: str, phone: _Known, idle: bool) -> None:

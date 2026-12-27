@@ -11,6 +11,7 @@ the published leg row and telemetry.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -322,6 +323,36 @@ def test_a_phone_that_returns_while_the_status_is_read_keeps_no_half_goodbye(tmp
     [entry] = agent.status_dict()["withdrawn_legs"]
     assert entry["reason"] == "user_stop"
     assert entry["leg_report"]["state"] == "stopped"
+
+
+def test_the_status_waits_for_an_announce_without_the_bond_lock(tmp_path, monkeypatch):
+    """An announce reads the neighbour table while it holds the lease store."""
+    agent = _agent(tmp_path)
+    agent.paths.clear()
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_table(_host):
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(dynamic, "lan_neighbor", slow_table)
+    announce = threading.Thread(
+        target=lambda: agent.dynamic.announce(name="phone", host=PHONE_HOST, port=51999)
+    )
+    announce.start()
+    assert entered.wait(5)
+    status = threading.Thread(target=agent._capture_status_memory)
+    status.start()
+    status.join(0.2)
+    waiting = status.is_alive()
+    free = agent._lock.acquire(timeout=0.2)
+    if free:
+        agent._lock.release()
+    release.set()
+    announce.join(5)
+    status.join(5)
+    assert waiting
+    assert free
 
 
 def test_telemetry_counts_a_held_phone_too():

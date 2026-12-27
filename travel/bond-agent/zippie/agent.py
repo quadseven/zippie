@@ -3394,6 +3394,9 @@ class BondAgent:
         self,
     ) -> tuple[dict[str, Any], tuple[tuple[str, str | None, str | None, status_doc.LegFacts], ...]]:
         """Copy in-memory agent and per-leg state under `self._lock` with no I/O."""
+        # Before the lock: an announce reads the neighbour table while it holds the
+        # lease store, and a dead uplink must not wait for that to be withdrawn.
+        reasons, reports, leased = self.dynamic.absent()
         with self._lock:
             transport = getattr(self, "_transport", None)
             stats = transport.stats_dict() if transport is not None else None
@@ -3415,16 +3418,12 @@ class BondAgent:
             )
             names = {p.name for p in self.paths}
             # A phone that has just announced has a lease before it has a path.
-            present = names | {leg.name for leg in self.dynamic.live()}
+            present = names | leased
             fields: dict[str, Any] = {
                 "mode": self.config.policy.mode.value,
-                # Read next to the reports, not after the disk reads: a phone that
-                # announces in between would keep one half of its goodbye.
-                "withdrawn": tuple(self.dynamic.withdrawn()),
+                "withdrawn": tuple(reasons),
                 "withdrawn_reports": tuple(
-                    item
-                    for item in sorted(self.dynamic.withdrawn_reports().items())
-                    if item[0] not in names
+                    item for item in sorted(reports.items()) if item[0] not in names
                 ),
                 "idle_phones": tuple(
                     item for item in self.phone_presence.idle().items() if item[0] not in present
