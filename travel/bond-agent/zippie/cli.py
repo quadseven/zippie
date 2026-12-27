@@ -49,7 +49,7 @@ def _clear_pinned_home_routes(state_dir: str | None, failures: list[str]) -> Non
     if not state_dir:
         return
     store = PinnedRoutesStore(state_dir)
-    with store.locked():
+    with store.locked() as held:
         routes = store.load_or_none()
         if routes is None:
             legacy_ip = HomeAddressStore(state_dir).load()
@@ -66,7 +66,9 @@ def _clear_pinned_home_routes(state_dir: str | None, failures: list[str]) -> Non
                 failed.append(ip)
             else:
                 deleted.append(ip)
-        if not net.dry_run():
+        # Without the lock the agent may be setting one of these right now. The list
+        # stays, so the next stop finds it; deleting a route twice does no harm.
+        if held and not net.dry_run():
             try:
                 store.remove(deleted, keep=failed)
             except OSError as exc:

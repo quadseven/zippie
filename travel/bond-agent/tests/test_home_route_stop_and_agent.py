@@ -194,3 +194,5 @@ def test_a_stop_goes_on_when_the_lock_stays_taken(
         assert cli.cmd_down(argparse.Namespace(config=cfg)) == 0
     assert deleted == [f"{_HOME}/32"]
     assert "no lock on the pinned home routes" in caplog.text
+    # The agent may set the route a moment later, so the next stop must find it.
+    assert PinnedRoutesStore(tmp_path).load() == [_HOME]

@@ -902,7 +902,7 @@ class PinnedRoutesStore:
         return True
 
     @contextmanager
-    def locked(self) -> Iterator[None]:
+    def locked(self) -> Iterator[bool]:
         """One process at a time changes the list and the routes it names.
 
         The init script runs `zippie down` while the agent still runs. Held only
@@ -910,21 +910,24 @@ class PinnedRoutesStore:
         other takes its address off the list, and that route stays for ever.
         With no lock to be had (a full or read-only disk, or two seconds of
         waiting) the caller goes on: a stop must not hang, and reaching home
-        comes first. The write itself reports a fault of the disk.
+        comes first. The write itself reports a fault of the disk. Yields whether
+        the lock is held.
         """
         if self._holding:
-            yield
+            yield True
             return
         lock = None
+        held = False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             lock = open(self.path.with_name(f"{self.path.name}.lock"), "w")
             self._wait_for(lock)
+            held = True
         except OSError as exc:
             log.warning("no lock on the pinned home routes: %s", exc)
         self._holding = True
         try:
-            yield
+            yield held
         finally:
             self._holding = False
             if lock is not None:
