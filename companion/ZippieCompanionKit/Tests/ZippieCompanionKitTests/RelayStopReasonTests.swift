@@ -84,7 +84,7 @@ final class RelayStopReasonTests: XCTestCase {
         let started = Date()
         await announcer.stop(config, report: .stopped(.wifiChanged), within: 0.3)
         XCTAssertLessThan(Date().timeIntervalSince(started), 2)
-        XCTAssertLessThan(LegAnnouncer.goodbyeLimit, 4, "longer than the request's own timeout")
+        XCTAssertEqual(LegAnnouncer.goodbyeLimit, 2, "the stop waits longer than it promises")
     }
 
     // MARK: - starting from the app

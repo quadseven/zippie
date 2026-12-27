@@ -47,7 +47,7 @@
       "else": {"properties": {"reason": {"not": {"enum": ["stopped_by_owner", "other_vpn_active", "wifi_changed", "configuration_changed", "relay_failed", "stopped_by_system"]}}}}
     }
   ],
-  "x-state-order": "Both apps pick the first that applies: paused, listener_not_ready, cellular_not_ready, dropped_upstream (the router is sending and home has not answered for 25 seconds), carrying, ready_idle.",
+  "x-state-order": "Both apps pick the first that applies: paused, listener_not_ready, cellular_not_ready, dropped_upstream (the router is sending and home does not answer), carrying, ready_idle.",
   "x-hub-words": {
     "carrying": "carrying",
     "ready_idle": "ready, nothing to carry",

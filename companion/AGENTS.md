@@ -13,3 +13,4 @@ Read the root `AGENTS.md` first. `README.md` here holds the build steps and when
 - After `saveToPreferences()` the manager is stale. Call `loadFromPreferences()` before the start, or the start fails with an error that does not say so.
 - `stopVPNTunnel()` returns before the tunnel is down, and a start right after it is accepted and ignored. Wait for the disconnect (`waitForDisconnect` in `TunnelController.swift`).
 - The on-demand rule starts the relay again after a stop on the router's Wi-Fi (#55). A stop by the owner also switches the rule off.
+- The system asks an on-demand probe without the app's pin. Aimed at a pinned HTTPS console it never matches and nothing says so. Probe the plain console port, as `TunnelProfile.routerProbeURL` does.

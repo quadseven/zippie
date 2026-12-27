@@ -284,7 +284,7 @@ final class CallSiteWiringTests: XCTestCase {
         let goodbye = try XCTUnwrap(stop.range(of: "await announcer.stop(goodbye, report: .stopped(why))"))
         let done = try XCTUnwrap(stop.range(of: "completionHandler()"))
         XCTAssertLessThan(goodbye.lowerBound, done.lowerBound)
-        assertCalls(stop, "endingItselfBecause ?? RelayStopReason(reason)",
+        assertCalls(stop, "ownEnding ?? RelayStopReason(reason)",
                     "a relay that ended itself reports the system's reason and not its own")
         XCTAssertEqual(ext.components(separatedBy: "announcer.stop(").count - 1, 1)
     }

@@ -58,8 +58,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var presenceWatch: Task<Void, Never>?
     /// Set before this process cancels its own tunnel. The stop that follows
     /// is then never stored as the owner's, and the goodbye gives this reason
-    /// and not the system's.
-    private var endingItselfBecause: RelayStopReason?
+    /// and not the system's. Locked: a task writes it, the system's stop reads it.
+    private let endingItselfBecause = OSAllocatedUnfairLock<RelayStopReason?>(initialState: nil)
     /// Set only in client mode. Nil means this is a contributor tunnel, which
     /// is the mode that has been shipping.
     private var clientTunnel: ClientTunnel?
@@ -355,7 +355,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// saved profile, which this process cannot reach, so they stay armed and
     /// start the relay again where one of them matches.
     private func endTunnel(_ why: TunnelSupervisionError, because reason: RelayStopReason) {
-        endingItselfBecause = reason
+        endingItselfBecause.withLock { $0 = reason }
         cancelTunnelWithError(why)
     }
 
@@ -400,6 +400,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
         Self.log.log("stopping, reason=\(reason.rawValue, privacy: .public)")
+        let ownEnding = endingItselfBecause.withLock { $0 }
         // A COOLDOWN FROM AN AUTOMATIC RESTART MUST NOT SUPPRESS THE FIRST
         // SUPERVISION OF A RELAY A PERSON JUST STARTED. Only on a deliberate
         // stop: `.providerFailed` is how a supervision cancel comes back
@@ -410,7 +411,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // The switch in the system settings is an owner's Stop too, and
             // this is the only process that hears about it (#691). Client mode
             // has no relay to repair.
-            if clientTunnel == nil, endingItselfBecause == nil { RelayOwnerStop.record(to: shared) }
+            if clientTunnel == nil, ownEnding == nil { RelayOwnerStop.record(to: shared) }
         }
         presenceWatch?.cancel()
         presenceWatch = nil
@@ -431,7 +432,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if case let .contribute(config, _) = resolveInstalledTunnel() {
             goodbye = config.announceConfig
         }
-        let why = endingItselfBecause ?? RelayStopReason(reason)
+        let why = ownEnding ?? RelayStopReason(reason)
         // Stopped whatever the mode: a resolver left running would keep
         // querying over the radio for a relay that is gone.
         ispResolver.stop()
