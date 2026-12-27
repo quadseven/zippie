@@ -39,6 +39,7 @@ silently rewritten by a program. This store holds what CHANGES.
 from __future__ import annotations
 
 import calendar
+import fcntl
 import json
 import logging
 import math
@@ -47,10 +48,12 @@ import socket
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from zippie.models import CostClass
 from zippie.transport import LINK_BYTES_DEFINITION
@@ -795,10 +798,10 @@ class HomeAddressStore:
         addresses) is policy and lives with the rest of the home-endpoint policy.
         """
         try:
-            raw = self.path.read_text()
+            raw = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             log.warning("home-ip unreadable (%s); cold start will need DNS", exc)
             return None
         addr = raw.strip()
@@ -827,3 +830,132 @@ class HomeAddressStore:
             return False
         _atomic_write(self.path, addr + "\n")
         return True
+
+
+def _is_dotted_ipv4(raw: str) -> bool:
+    addr = raw.strip()
+    try:
+        socket.inet_pton(socket.AF_INET, addr)
+    except OSError:
+        return False
+    return True
+
+
+# Two seconds in all. Counted, so no clock can stretch it.
+_LOCK_TRIES = 40
+_LOCK_PAUSE_S = 0.05
+
+
+class PinnedRoutesStore:
+    """Host /32 routes pinned by the agent to home endpoints, persisted on disk (#841)."""
+
+    def __init__(self, state_dir: str | Path) -> None:
+        self.path = Path(state_dir) / "pinned-home-routes"
+        self._holding = False
+
+    def load_or_none(self) -> list[str] | None:
+        """Return deduplicated IPv4 routes, or None if missing, unreadable, or damaged."""
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError) as exc:
+            log.warning("pinned-home-routes unreadable (%s)", exc)
+            return None
+        seen: set[str] = set()
+        out: list[str] = []
+        invalid = 0
+        for line in raw.splitlines():
+            addr = line.strip()
+            if not addr:
+                continue
+            if not _is_dotted_ipv4(addr):
+                invalid += 1
+                log.warning("pinned-home-routes holds %r, not a dotted quad - ignoring", addr)
+                continue
+            if addr not in seen:
+                seen.add(addr)
+                out.append(addr)
+        if not out and invalid:
+            return None
+        return out
+
+    def load(self) -> list[str]:
+        return self.load_or_none() or []
+
+    def save(self, routes: Iterable[str]) -> bool:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in routes:
+            addr = raw.strip()
+            if _is_dotted_ipv4(addr) and addr not in seen:
+                seen.add(addr)
+                cleaned.append(addr)
+        payload = ("\n".join(cleaned) + "\n") if cleaned else ""
+        try:
+            existing: str | None = self.path.read_text(encoding="utf-8")
+        except (FileNotFoundError, OSError, UnicodeDecodeError):
+            existing = None
+        if existing == payload:
+            return False
+        _atomic_write(self.path, payload)
+        return True
+
+    @contextmanager
+    def locked(self) -> Iterator[bool]:
+        """One process at a time changes the list and the routes it names.
+
+        The init script runs `zippie down` while the agent still runs. Held only
+        for the write, the lock would still let one side set a route while the
+        other takes its address off the list, and that route stays for ever.
+        With no lock to be had (a full or read-only disk, or two seconds of
+        waiting) the caller goes on: a stop must not hang, and reaching home
+        comes first. The write itself reports a fault of the disk. Yields whether
+        the lock is held.
+        """
+        if self._holding:
+            yield True
+            return
+        lock = None
+        held = False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lock = open(self.path.with_name(f"{self.path.name}.lock"), "w")
+            self._wait_for(lock)
+            held = True
+        except OSError as exc:
+            log.warning("no lock on the pinned home routes: %s", exc)
+        self._holding = True
+        try:
+            yield held
+        finally:
+            self._holding = False
+            if lock is not None:
+                lock.close()
+
+    @staticmethod
+    def _wait_for(lock: IO[str]) -> None:
+        for _ in range(_LOCK_TRIES):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                time.sleep(_LOCK_PAUSE_S)
+        raise TimeoutError("another process holds it")
+
+    def add(self, ip: str, *, seed: Iterable[str] = ()) -> bool:
+        with self.locked():
+            current = self.load_or_none()
+            routes = list(seed) if current is None else list(current)
+            if ip not in routes:
+                routes.append(ip)
+            return self.save(routes)
+
+    def remove(self, removed: Iterable[str], *, keep: Iterable[str] = ()) -> bool:
+        drop = {r.strip() for r in removed}
+        with self.locked():
+            routes = [ip for ip in self.load() if ip not in drop]
+            for ip in keep:
+                if ip not in routes:
+                    routes.append(ip)
+            return self.save(routes)
