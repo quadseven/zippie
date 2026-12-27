@@ -43,6 +43,7 @@ import http.client
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -99,6 +100,10 @@ LIVE_MIN_INTERVAL_S = 2.0
 SERIES_CACHE_TTL_S = 5.0
 # Upstream fetch timeout for /api/series over a slow bonded WAN link.
 SERIES_FETCH_TIMEOUT_S = 45
+# How many requests may wait for a router's history at once. The rest are told
+# to come back: a slow router must not hold every connection the hub has, or
+# /livez goes unanswered and the pod is restarted (_MAX_CONNECTIONS).
+SERIES_WAITING_MAX = 8
 # Largest /api/report body the hub will read. A ceiling rather than a guess: a
 # real report is a few hundred bytes, and Content-Length is attacker-controlled,
 # so the bound is what stops one request from tying up a thread and the memory
@@ -714,6 +719,19 @@ def _merge_series_increment(
     )
 
 
+def _finite(text: str) -> float | None:
+    number = float(text)
+    return number if math.isfinite(number) else None
+
+
+def read_json(body: str | bytes) -> Any:
+    """Parse JSON from a node. NaN and the infinities become null: Python reads
+    and writes them, but they are not JSON, and one of them in /api/nodes makes
+    a browser refuse the whole page.
+    """
+    return json.loads(body, parse_constant=lambda _word: None, parse_float=_finite)
+
+
 def _http_get_router(url: str, timeout: float) -> tuple[bytes, str]:
     """Perform a validated HTTP(S) GET to a router, always requesting gzip."""
     parsed = urlsplit(url)
@@ -752,7 +770,7 @@ def _fetch_router_series(url: str) -> dict[str, Any]:
             body = gzip.decompress(body)
         except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise ValueError(f"corrupt gzip series body: {exc}") from exc
-    doc = json.loads(body)
+    doc = read_json(body)
     if not isinstance(doc, dict):
         raise ValueError(f"series payload was {type(doc).__name__}, not an object")
     return doc
@@ -793,6 +811,7 @@ class SeriesCache:
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
         self._in_flight: dict[str, _SeriesFlight] = {}
+        self._waiting = 0
 
     def _begin_lookup(
         self, router_name: str
@@ -808,6 +827,9 @@ class SeriesCache:
                 time.monotonic() - entry["fetched_at"] < SERIES_CACHE_TTL_S
             ):
                 return entry, None, None, False
+            if self._waiting >= SERIES_WAITING_MAX:
+                return None, None, None, False
+            self._waiting += 1
             existing = self._in_flight.get(router_name)
             if existing is not None:
                 return None, existing, None, False
@@ -840,7 +862,22 @@ class SeriesCache:
         fresh, flight, prior, is_leader = self._begin_lookup(router_name)
         if fresh is not None:
             return 200, fresh, b""
-        assert flight is not None
+        if flight is None:
+            return 503, None, b'{"error":"router is slow, try again"}'
+        try:
+            return self._wait_or_fetch(router_name, base_url, flight, prior, is_leader)
+        finally:
+            with self._lock:
+                self._waiting -= 1
+
+    def _wait_or_fetch(
+        self,
+        router_name: str,
+        base_url: str,
+        flight: _SeriesFlight,
+        prior: dict[str, Any] | None,
+        is_leader: bool,
+    ) -> tuple[int, dict[str, Any] | None, bytes]:
         if not is_leader:
             flight.done.wait()
             return flight.status_code, flight.snapshot, flight.error_body
@@ -2072,11 +2109,11 @@ def fetch_router_status(name: str, url: str) -> tuple[dict | None, bool]:
             if encoding == "gzip":
                 try:
                     with gzip.GzipFile(fileobj=resp) as gz:
-                        status = json.load(gz)
+                        status = read_json(gz.read())
                 except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
                     raise ValueError(f"corrupt gzip status body: {exc}") from exc
             else:
-                status = json.load(resp)
+                status = read_json(resp.read())
         if not isinstance(status, dict):
             # A JSON array, string or number is not a status document. Both
             # readers of this value call .get() on it, so storing one would
@@ -2732,7 +2769,7 @@ def _read_json_post(handler: BaseHTTPRequestHandler) -> dict | None:
         handler._send(400, b'{"error":"body 1..262144 bytes"}', "application/json")
         return None
     try:
-        payload = json.loads(handler.rfile.read(length))
+        payload = read_json(handler.rfile.read(length))
     except TimeoutError:
         raise
     except (ValueError, OSError):
@@ -2790,7 +2827,7 @@ def handle_report(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
             400, b'{"error":"body 1..262144 bytes"}', "application/json"
         )
     try:
-        payload = json.loads(handler.rfile.read(length))
+        payload = read_json(handler.rfile.read(length))
         if not isinstance(payload, dict):
             raise ValueError("client report must be a JSON object")
         name = str(payload["name"])
