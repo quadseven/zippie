@@ -1792,6 +1792,10 @@ class Transport:
             self._peer_rtt_dirty = False
             keep_probe = (path_id, frame.seq) if answered and path_id is not None else None
             self._reset_probe_state_for_epoch(keep_probe)
+            if self._home_downstream and path_id is not None:
+                # The other legs still have the addresses of sockets that died
+                # with the old stream: send nothing there until they are heard.
+                self._came_in = path_id, self._clock()
         self._peer_epoch = frame.epoch
         return True
 
