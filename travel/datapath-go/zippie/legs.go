@@ -3,6 +3,7 @@ package zippie
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -205,12 +206,27 @@ func (t *Transport) probePayloadLocked(id uint8) []byte {
 	if t.toldToRestLocked(id) {
 		return t.restPayloadLocked()
 	}
+	if t.shedLocked(id) {
+		return probeOnly
+	}
 	rtt, ok := t.linkRTT[id]
 	if !ok {
 		return nil
 	}
 	ms := math.Min(math.MaxUint16, math.Max(0, math.Round(milliseconds(rtt))))
 	return binary.BigEndian.AppendUint16(nil, uint16(ms))
+}
+
+// carryingLocked reports whether this leg is one the scheduler sends on. Requires linkMu.
+func (t *Transport) carryingLocked(id uint8) bool {
+	var ids [8]uint8
+	return slices.Contains(t.scheduler.carryingPaths(ids[:0]), id)
+}
+
+// shedLocked reports whether other legs carry and this one does not. With none
+// carrying there is nothing to tell apart. Requires linkMu.
+func (t *Transport) shedLocked(id uint8) bool {
+	return t.scheduler.HealthyCount() > 0 && !t.carryingLocked(id)
 }
 
 // notePeerRTT keeps the round trip the far end put on its own probe.
