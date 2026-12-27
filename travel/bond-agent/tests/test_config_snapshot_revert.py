@@ -479,3 +479,46 @@ def test_leading_zero_and_corrupt_counters_safe_under_dash(tmp_path):
     finally:
         rig2.reverts_file.chmod(0o644)
     assert rig2.log_text().count("reverting to known-good config") == 0
+
+
+def _failing_reload(rig: _RevertRig, fails: int) -> None:
+    """A network reload that fails that many times and works after that."""
+    _write_exec(
+        rig.initd / "network",
+        f'#!/bin/sh\necho "network $*" >> "{rig.calls}"\n'
+        f'printf ok > "{rig.verdict}"\n'
+        f'[ "$(grep -c network "{rig.calls}")" -gt {fails} ]\n',
+    )
+
+
+def test_a_network_reload_that_fails_once_is_tried_again(tmp_path):
+    rig = _RevertRig(tmp_path)
+    rig.diverge("network")
+    rig.verdict.write_text("fail")
+    _failing_reload(rig, 1)
+    rig.run_guard(3)
+    assert rig.service_calls().count("network reload") == 2
+    assert "revert worked" in rig.log_text()
+
+
+def test_a_network_reload_that_keeps_failing_is_named_and_not_repeated_for_ever(tmp_path):
+    """The old network runs on, so a healthy LAN is no proof of the revert."""
+    rig = _RevertRig(tmp_path)
+    rig.diverge("network")
+    rig.verdict.write_text("fail")
+    _failing_reload(rig, 99)
+    rig.run_guard(3)
+    assert "revert worked" not in rig.log_text()
+    assert "the reload failed" in rig.log_text()
+    rig.run_guard(5)
+    assert rig.service_calls().count("network reload") == 3
+    assert rig.service_calls().count("zippie restart") == 1
+
+
+def test_a_revert_says_when_it_could_not_keep_the_old_config(tmp_path):
+    rig = _RevertRig(tmp_path)
+    rig.diverge("network")
+    rig.pre_revert.write_text("a file where the folder should be")
+    rig.run_revert()
+    assert rig.live_files["network"].read_text() == "good-network\n"
+    assert "no copy kept of" in rig.log_text()

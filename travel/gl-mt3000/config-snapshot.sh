@@ -29,6 +29,17 @@ trap 'cleanup_tmp; exit 143' TERM
 
 log_msg() { logger -t zippie-config-snapshot "$*" 2>/dev/null || true; }
 
+# Three tries, then the caller goes on. Trying in every cron run would restart
+# the agent every two minutes for as long as the reload fails.
+reload_with_retry() {
+    for _try in 1 2 3; do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 5
+    done
+    log_msg "$* failed 3 times"
+    return 1
+}
+
 # Remove stray <file>.zippie-revert.<pid> files left by killed/crashed runs (#840-R8).
 sweep_stale_revert_temps() {
     _dir=$(dirname "$1")
@@ -117,7 +128,8 @@ revert)
         b=$(basename "$f")
         if [ -f "$f" ]; then
             rm -f "/tmp/zippie-pre-revert/$b"
-            cp -p "$f" "/tmp/zippie-pre-revert/$b" 2>/dev/null || true
+            # A full /tmp must not keep clients offline, so the revert goes on.
+            cp -p "$f" "/tmp/zippie-pre-revert/$b" 2>/dev/null || log_msg "no copy kept of $f, /tmp/zippie-pre-revert cannot take it"
         fi
     done
     n=0
@@ -212,11 +224,12 @@ apply-net)
         exit 0
     fi
     log_msg "applying reverted settings: $run_args"
+    apply_rc=0
     if [ "$do_net" -eq 1 ]; then
-        /etc/init.d/network reload >/dev/null 2>&1 || log_msg "network reload failed"
+        reload_with_retry /etc/init.d/network reload || apply_rc=3
     fi
     if [ "$do_wifi" -eq 1 ]; then
-        wifi reload >/dev/null 2>&1 || log_msg "wifi reload failed"
+        reload_with_retry wifi reload || apply_rc=3
     fi
     /etc/init.d/dnsmasq reload  >/dev/null 2>&1 || true
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
@@ -229,6 +242,8 @@ apply-net)
             log_msg "post-apply LAN check UNHEALTHY: $out"
         fi
     fi
+    # 3 = done, but a reload failed and the old settings may still run.
+    exit "$apply_rc"
     ;;
 
 show)

@@ -106,12 +106,16 @@ apply_pending_if_any() {
             network|wireless) _args="${_args:+$_args }$_tok" ;;
         esac
     done
+    _rc=0
     if [ -n "$_args" ]; then
         # shellcheck disable=SC2086
-        "$SNAP" apply-net $_args >/dev/null 2>&1 || return 2
+        "$SNAP" apply-net $_args >/dev/null 2>&1 || _rc=$?
     fi
+    # 3 = finished, but a reload failed three times. Anything else but 0 is an
+    # apply that was cut off: keep the claim, the next run finishes it.
+    case "$_rc" in 0|3) ;; *) return 2 ;; esac
     rm -f "$_claimed"
-    return 0
+    return "$_rc"
 }
 
 read_state_int() {
@@ -225,6 +229,9 @@ else
     apply_pending_if_any || apply_rc=$?
     if [ "$apply_rc" -eq 2 ]; then
         log "apply-net interrupted or failed; LAN not verified"
+        exit 1
+    elif [ "$apply_rc" -eq 3 ]; then
+        log "files restored, but the reload failed; the old settings may still run, LAN not verified"
         exit 1
     elif [ "$apply_rc" -ne 0 ] && has_live_apply; then
         log "network/wireless apply already in progress; deferring LAN check"
