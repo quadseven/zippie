@@ -33,6 +33,10 @@ const (
 	restNotices    = 3
 )
 
+// probeOnly on a probe tells home that this leg is probed and carries nothing (#647).
+// An older home answers it like any other.
+var probeOnly = []byte{0}
+
 // restPayloadLocked on a probe tells home that this leg is not used, so nothing may
 // go down it. It names the number of the next packet: one with a lower number that
 // arrives later was only late, and does not put the leg back in use. An older home
@@ -316,6 +320,9 @@ func (t *Transport) sendUncounted(l *link, payload []byte) {
 	t.linkMu.Lock()
 	t.kaProbe++
 	probe := t.kaProbe
+	if payload == nil && t.shedLocked(l.ep.PathID) {
+		payload = probeOnly
+	}
 	t.linkMu.Unlock()
 	t.sendOnLink(l, Frame{Seq: probe, PathID: l.ep.PathID, Flags: FlagKeepalive, Payload: payload,
 		Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth))
