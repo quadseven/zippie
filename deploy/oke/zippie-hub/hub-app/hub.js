@@ -388,6 +388,14 @@ function updateNodeRow(li, node) {
   detail.replaceChildren(...(node.legs || []).map(legRow));
 }
 
+// Why a phone took its leg away, as its goodbye said it (#651).
+const GOODBYE = new Map([
+  ['off_by_choice', 'Relaying was turned off on the phone.'],
+  ['cellular_unbound', 'The phone has no mobile data connection to relay over.'],
+  ['budget_exhausted', 'The phone has used up its relay data limit.'],
+]);
+const inWords = (reason) => GOODBYE.get(reason) || reason;
+
 function legRow(leg) {
   const row = document.createElement('div');
   row.className = 'leg';
@@ -399,7 +407,7 @@ function legRow(leg) {
     row.querySelector('.age').textContent = lastSeen(leg.lastSeen);
     const note = document.createElement('p');
     note.className = 'note bad';
-    note.textContent = leg.last_error
+    note.textContent = inWords(leg.last_error)
       || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
     row.append(note);
     return row;
@@ -437,7 +445,11 @@ function legRow(leg) {
   row.querySelector('.age').textContent =
     leg.rtt_ms == null ? '' : `${Math.round(leg.rtt_ms)} ms`;
   const n = document.createElement('p');
-  if (silentS != null) {
+  if (leg.withdraw_reason) {
+    n.className = 'note';
+    n.textContent = inWords(leg.withdraw_reason);
+    row.append(n);
+  } else if (silentS != null) {
     // The router's own sentence counts probes and checks ("6060 probes;
     // still waiting, not dropped (3/8)"). That is for the router's log; the
     // reader needs what it means.
