@@ -484,7 +484,8 @@ PEER_SILENT_S = 30.0
 # Home tests the return direction independently. Three unanswered probes over
 # six seconds stand a path down even if it still sends frames upstream.
 HOME_PROBE_INTERVAL_S = 2.0
-# How often the leg for small packets is judged again: the agent's probe interval.
+# How often the leg for small packets is judged again, so that a silent leg is noticed
+# long before its next probe is due.
 QUICKEST_JUDGE_S = 0.1
 # A leg's longest pause is kept for one to two of these.
 GAP_WINDOW_S = 2.0
