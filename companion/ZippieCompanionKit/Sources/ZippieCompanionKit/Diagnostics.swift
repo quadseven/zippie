@@ -223,6 +223,20 @@ public struct Diagnostics: Equatable, Sendable {
         self.measuredAt = measuredAt
     }
 
+    /// Fill the relay-derived fields from the SAME `RelayVerdict` the Relay
+    /// screen renders, leaving every other measurement untouched (#710).
+    ///
+    /// A blank leg name is ignored so the Bond row never prints
+    /// `"known to the router as "`.
+    public func withRelay(verdict: RelayVerdict, legName: String? = nil) -> Diagnostics {
+        var copy = self
+        copy.carrying = verdict.isCarryingLeg
+        if let name = legName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            copy.legName = name
+        }
+        return copy
+    }
+
     /// The single sentence at the top. It answers the question the operator
     /// actually has, which is never "what is the state of six subsystems".
     ///

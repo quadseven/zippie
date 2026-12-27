@@ -45,7 +45,8 @@ def _is_kept(path: str, kept: list[str]) -> bool:
 
 
 # In memory, or gone before the installer ends.
-NOT_KEPT = ("/tmp/", "/dev/", "/opt/python.new", "/opt/python.old", "/opt/zippie-runtime.stage")  # noqa: S108 - compared, never opened
+IN_MEMORY = {"tmp", "dev"}
+NOT_KEPT = ("/opt/python.new", "/opt/python.old", "/opt/zippie-runtime.stage")
 
 
 def written_paths(script: str) -> set[str]:
@@ -70,7 +71,11 @@ def written_paths(script: str) -> set[str]:
             "-i",
         ]:
             found.add([w for w in words if not w.startswith((">", "<", "2>"))][-1])
-    return {p.rstrip(";") for p in found if p.startswith("/") and not p.startswith(NOT_KEPT)}
+    return {
+        p.rstrip(";")
+        for p in found
+        if p.startswith("/") and p.split("/")[1] not in IN_MEMORY and not p.startswith(NOT_KEPT)
+    }
 
 
 @pytest.mark.parametrize(

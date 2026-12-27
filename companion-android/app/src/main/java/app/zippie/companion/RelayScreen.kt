@@ -227,8 +227,11 @@ private fun RelaySection(
                 color = Ink.secondary,
             )
         }
-        stats.lastError?.let {
-            Text(it, style = Kind.caption, color = Ink.down)
+        // Red only while it is still happening. A fault that is over stays on
+        // the screen in the supporting colour, because a relay that drops now
+        // and then should not look like one that never has.
+        for (line in RelayFaultLines.of(stats.faults, state.relay?.updatedAtMs ?: state.nowMs)) {
+            Text(line.text, style = Kind.caption, color = if (line.alarming) Ink.down else Ink.secondary)
         }
     }
 

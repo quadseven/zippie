@@ -405,6 +405,16 @@ corrections on the same change:
    getting keepalives and keeps measuring, while its health flag and weight keep
    payload off it.
 
+**Amended 2026-12-22 (#697).** The tail rises to one sample at once, so one slow
+answer was enough to shed a leg. On an almost idle bond, single answers of 210 to
+513 ms among 53 to 85 ms ones shed two phone legs 22 times in about 150 seconds.
+A carrying leg now also needs `shed_slow_probes` slow keepalive answers within
+`shed_window_passes` control passes, 3 in 12 by default. Answers are counted, not
+passes, because the transport repeats its last answer until the next one arrives.
+A leg already shed is still judged on its tail alone, so rejoining is unchanged.
+Traffic is not part of the test: the measured legs were carrying 0.1 to 0.5 Mbps,
+and an uplink whose capacity has collapsed can fill a queue at that rate.
+
 The rule that was walked past on the way is written in the transport's own
 comments: probing only healthy links makes unhealthy absorbing, and a bond that
 cannot recover a recovered link is not a bond.
@@ -1543,10 +1553,9 @@ now.** The Python datapath remains the router and home default.
 
 What changed instead is the seam. The agent reaches the datapath only through
 `DatapathPort` (travel/bond-agent/zippie/datapath_port.py), and
-`policy.datapath_impl` picks the adapter. `python` is the only adapter built,
-and it is pure delegation, so the wire is unchanged. A name with no adapter
-behind it, `go` included, is refused at load rather than quietly running
-Python under a config that claims a cutover.
+`policy.datapath_impl` picks the adapter. The `python` one is pure delegation,
+so the wire is unchanged. A name with no adapter behind it is refused at load
+rather than quietly running Python under a config that claims a cutover.
 
 Parity is now a test rather than a habit.
 travel/bond-agent/tests/fixtures/datapath_wire_vectors.json pins frame bytes,
@@ -1555,22 +1564,59 @@ mode, and link-add and re-weight semantics. The Python suite and
 travel/datapath-go/zippie/vectors_test.go both read it in CI (the Go job
 runs on a vector-only change once #384 adds the file to its path filter).
 On the day it
-landed Go matched every frame and auth vector and missed three behaviours,
-each recorded in the file as a `go_gap` that the Go test skips with its
-reason and fails on once the gap closes:
+landed Go matched every frame and auth vector and missed three behaviours:
+the weight floor removal (#92), weight zero carrying nothing, and the duplicate
+fan-out bound (D4). Each would have leaked traffic onto a leg the policy held
+out, which is the failure D4 and #92 were written to end.
 
-- the weight floor removal (#92): Go still raises a weight below 1 to 1;
-- weight zero carries nothing: Go still copies a duplicate onto a leg held at 0;
-- the duplicate fan-out bound (D4): Go copies onto every healthy leg.
+**Closed 2026-12-26 (#733).** Go now meets all three, so the vector file has no
+exception left and the Go test has no way to skip a vector.
 
-Each of those would leak traffic onto a leg the policy held out, which is the
-failure D4 and #92 were written to end. That is the reason a cutover waits:
-the Go adapter (over the control socket's `sync_links`) joins
-`DATAPATH_IMPLS` only after those gaps close and it has carried real traffic,
-since its own client-mode manifest says it has not. Retransmit is flagged
-0x20 in Python and 0x40 in Go on purpose (frame.go explains the collision
-with FlagEncrypted); that is not a gap, because neither end reads the other's
-bit.
+**The Go adapter exists since #733, and Python stays the default.**
+`datapath_impl = "go"` runs `zippie-datapath` as a child of the agent
+(travel/bond-agent/zippie/go_datapath.py). It becomes a default only after it
+has carried real traffic, since its own client-mode manifest says it has not.
+The travel router alone names it, in travel/gl-mt3000/zippie.toml, since
+2026-12-26. Measured there with two parallel downloads on one satellite leg:
+the Python packet thread used 74% of a core at 1183 received frames a second,
+the Go process 15% at 1057. The link limited both runs, so this shows a lower
+processor cost and no gain in throughput.
+Three rules hold it:
+
+- The agent owns the links and the engine is told the whole set each time, so an
+  engine that restarts needs nothing from the agent.
+- An engine that dies, stops answering or passes its memory limit is restarted.
+  Three failures in ten minutes, or a program that cannot start, hand the bond to
+  Python until the agent restarts. Python is the way back because a slow bond
+  beats none on a router that may be somebody's only internet.
+- The status document's `datapath_engine` names what runs now, not what was
+  asked for. A fall back that showed only in a log would read as a working
+  cutover.
+
+**The deploy ships the engine inside the package (#733)**, so one snapshot and one
+rollback cover both. It is built from the deployed commit, checked by its sum and
+run once on the router before the restart. It stays out of `build.fingerprint`,
+because the drift checks compute that from a source tree with no built program;
+the deploy stamp's `engine_sha256` covers it instead.
+
+**Go delivers in the reassembler's order (#733).** It has one reader per leg, and
+two of them could write to WireGuard in the wrong order, which TCP inside the
+tunnel reads as loss. `deliverMu` now holds the order until the packets are
+written. travel/bond-agent/tests/test_go_travel_python_home.py runs a Go travel
+end against the Python home end with loss and skew at every auth rung, and
+tools/engine_comparison.py measures both engines on one machine.
+
+Retransmit is flagged 0x40 by both; the older 0x20 is only still read, by
+Python, from a peer that predates the change.
+
+**The Python home end sets the terms (#733).** The vectors pin the frames, not
+what a Python home expects of the end that sends them. A Go travel end now
+carries its round trip on each probe, because home shares its downstream by it;
+follows a restarted home on the answer to its own probe, because home only
+answers; widens its reorder deadline from the skew home reports (#62); and sends
+the tunnel's own handshakes once, so an idle bond stays idle. The control
+socket's `stats` reply carries what the agent asks about each leg, and
+`forget_link` drops the record a removed leg keeps.
 
 ### D39. Packet mode trades throughput for failover
 
@@ -1587,8 +1633,8 @@ as one faster link, is the Go datapath's job (travel/datapath-go). It speaks the
 same wire format, is already built for client mode, and needs no eBPF or XDP
 rewrite. The choice is reversible without touching the home end, because the
 home end sees the same frames whichever datapath sent them. D38 still governs
-when that happens: routers stay on the Python datapath until the Go gaps it
-lists close and Go has carried real traffic.
+when that happens: routers stay on the Python datapath by default until Go
+has carried real traffic.
 
 **The readings behind the question, as context only.** On 2026-08-03, with
 both legs healthy, the legs measured 18.2 and 25.1 Mbit/s raw outside the
@@ -1603,6 +1649,209 @@ CPython loop is a hypothesis, not a measured fact. The figures above predate
 the fix and do not describe the current code. This decision does not depend
 on them: it holds whatever the current ceiling is, because failover is the
 property being bought.
+
+### D40. The router keeps a relay phone's Wi-Fi awake, with a packet the relay never sees
+
+**2026-12-22 (#699).** A phone's Wi-Fi dozes between packets. From the travel
+router, echo packets to two relay phones came back in 3 to 5 ms or in 100 to
+900 ms; at one a second 9 to 72% took over 100 ms, at one every 50 ms 0 to 6%.
+So while the bond carries client traffic, `relay_wake.py` sends a local relay
+phone an echo request whenever nothing else has gone to it for about 50 ms.
+
+**Not a bond frame.** A relay forwards every datagram on its port over cellular
+without looking inside, so there is no frame it ignores, and a packet from a
+second router socket would move one relay app's return path to that socket. The
+phone's own network stack answers an echo request and the relay never sees it.
+
+**Not a lock in the phone app.** From API level 34 the platform turns the
+high-performance Wi-Fi lock into the low-latency one, which holds only with the
+screen on and the app in front. A phone relaying in a car has neither.
+
+**Not in the transport loop.** `transport.py` is shipped to the home end too, so
+changing it restarts the far end of the bond. The waker only reads what the
+transport already publishes, which is also why it cannot disturb a round-trip,
+loss or usage reading.
+
+**When it stops.** 30 s after the last client traffic, so a phone on battery is
+not kept awake for a bond nobody uses. `client_idle_for_s` cannot say when that
+is: the agent's delivery check pings through the tunnel every 5 s and the
+transport counts those as client data. The waker compares byte totals and takes
+the check's own bytes off.
+
+### D41. The bond asks for its own socket buffers
+
+**2026-12-26.** Evidence: #750.
+
+A download on one satellite leg lost 303 datagrams in 10 seconds because the
+engine's receive buffer was full, and nothing reported it. The bond carried
+15.5 Mbit/s; the link alone carried 49.
+
+**The sizes.** Both engines ask for 2 MiB to receive and 512 KiB to send, on each
+leg socket and on the WireGuard side. The kernel doubles both, and charges a
+1400 byte frame about 2304 bytes, so:
+
+- Receive holds about 1800 frames: 0.4 s at 49 Mbit/s, 0.1 s at 200. That covers
+  a burst after a radio gap and a pause of the engine on a busy two-core router.
+  The kernel's default holds 92, which is 21 ms at 49 Mbit/s.
+- Send holds about 450 frames. It is smaller on purpose. A send buffer that is
+  larger than the link can drain only adds delay.
+
+**The memory.** Four legs and the WireGuard side can hold 25 MiB if every buffer
+is full at once. The router has 490 MB, about 150 free. The kernel takes the
+memory only while packets wait.
+
+**Forced, not a kernel setting.** The agent and the home end have CAP_NET_ADMIN,
+so `SO_RCVBUFFORCE` passes `net.core.rmem_max` and nothing has to be written on
+the router or the node. Without that right the engine takes what the limit allows
+and says so in its log, with the size it really got.
+
+### D42. With one leg carrying, a gap is asked for at once, and again
+
+**2026-12-26.** Evidence: #757.
+
+The 60 ms wait and the leg evidence of #108 exist because a missing packet may
+be on a slower leg. With one leg there is none, so a gap is a loss. Both engines
+ask after 2 ms and repeat an unanswered request after the answer time they
+measured. Three requests is the bound, because the sender answers a sequence at
+most twice and one request may be lost itself.
+
+The ordinary wait stays in three cases. A second leg counts as carrying until it
+has been quiet for a second. A new stream waits a second too, because a slower
+leg may not have been heard yet. With FEC on, parity often repairs the gap first,
+and a quick request would buy the packet twice.
+
+**The price.** When a slower leg joins or comes back after a quiet second, the
+bond asks once for packets that were only late, for about as long as the delay
+between the legs.
+
+### D43. A small packet does not wait for the slowest leg
+
+Every packet shares one sequence, and the receiver handed them up in order. So a
+ping, an acknowledgement, a name lookup or a voice frame that came over the fast
+leg waited for older bulk on a slow one, and each slower leg that joined made the
+whole bond feel slower. On a recorded drive the bond's ping read 102 ms at the
+median over the whole recording of 27 minutes, and the best leg 38 ms. The first
+six minutes alone read 111 ms.
+
+A packet of at most `overtake_max_bytes` (250, the size that also counts as small
+for duplication) is now handed up on arrival. Its place in the sequence stays
+filled, so repair requests, the deadline and the order of the bulk do not change.
+Zero restores the old rule. Each end applies the rule to what it receives, so both
+ends need it for the whole gain.
+
+A replay sent the recorded delays of three legs through the real scheduler and
+reassembler, without loss or queues. With 800 packets a second the median fell
+from 119 ms to 68, and with 100 a second from 98 ms to 70. These are figures of a
+model; the drive above is the measurement.
+
+**The price.** The last, short packet of a transfer can reach the far program
+before the full ones in front of it. TCP may then send one packet again that was
+only late. The order among small packets on different legs is not kept either.
+
+### D44. Small packets take the quickest leg, bulk goes by weight
+
+A leg's weight says how much it should carry, not how soon it answers. On a
+recorded drive the satellite link answered in 30 ms with weight 40, beside two
+phones at 80 and 140 ms with weights 80 and 64, so the two copies of a small
+packet both took the slow legs. The home end sends one copy, and dealt small
+packets out by share like bulk.
+
+Each end now smooths the round trip of its own probes and names the quickest
+carrying leg. One copy of a duplicate goes there and the others on the heaviest
+of the rest, so the fan-out of D4 does not change. The home end sends its one
+copy there. Bulk is still shared by weight.
+
+Another leg takes over only when its round trip is under 0.8 of the current one,
+so two similar legs do not trade places. A leg is passed over while it is more
+than 2.5 s behind the leg heard last, or loses over 10% of its probes. The
+silence is relative because an idle bond probes less often. With no round trip
+known, everything is chosen as before.
+
+The home end sends its small packets once, so a quickest leg that falls silent takes
+a call with it. Home therefore waits only 2.5 times the longest pause that leg showed
+in the last two to four seconds, from 0.4 s up to the 2.5 s above. The router sends
+two copies and keeps the fixed limit.
+
+### D45. The engine lets a reserve carry after half a second of silence
+
+**What:** The agent hands the Go engine the next tier in advance. The engine keeps
+those sockets open and silent. When packets go out and nothing comes back on any
+carrying leg for `takeover_after_ms` (500), the reserve carries until one of those
+legs has answered steadily for a second, or until the agent has decided. Zero turns
+it off.
+
+**Why:** The agent calls a leg dead after six seconds, which is right for one leg
+among several and too long for a call when it was the only one. Only the engine sees
+every packet. It asks the silent legs before it acts, since not every packet has an
+answer, and it waits four round trips on a slow leg, up to one second.
+
+A reserve stays fully silent because home shares its downstream with every leg it
+hears, and the reserve is the leg with the data limit. So one byte that is no frame
+wakes the phone's radio shortly before a takeover, and a probe tells home afterwards
+that the leg rests. It names the router's next packet, because a packet that arrives
+after it may only be late, and home would go on using the reserve. Home stops sending into legs that
+fell silent before the reserve came in. An older home answers that probe like any
+other, and finds the new leg by itself, only more slowly.
+
+### D46. Packets of named devices go first, marked with ECT(1)
+
+**What:** `first_devices` lists MAC addresses. The router's firewall sets ECT(1) on
+what they send into the bond and clears it on everything else. The engine reads the
+mark, sends the packet on the quickest leg with DSCP EF, and flags the frame, so that
+the receiver hands it up without waiting for older ones. Home keeps the mark on the
+connection and sets it on the answers. Its loop empties the WireGuard socket in one
+go and sends marked packets first. `first_max_kbps` (2000) bounds it on each side.
+
+**Why:** WireGuard hides who sent a packet and clears its DSCP, but it copies the ECN
+bits to the outside. They are the only thing the engine can read without a second
+tunnel. The price is that ECT(1) cannot be used for its own purpose inside the bond.
+ECT(0) and CE pass unchanged for every other device.
+
+A second socket at home for marked packets would need the kernel to choose by packet.
+NAT chooses by connection, and all of them share one. Emptying the socket needs no
+such rule, and the loop is the slow part, not the reading.
+
+A device over the rate loses the first place until it is clearly under the rate
+again. Judged packet by packet, half of one stream would pass the other half.
+
+The flag shares its bit with the answer to a probe, which older ends read only on a
+probe. So an older end treats the packet like any other.
+
+### D47. The router splits large UDP packets that forbid it
+
+**What:** The agent keeps an nftables rule that takes "do not fragment" off UDP packets
+larger than the tunnel, before routing. HTTP/3 and what comes out of the bond keep it.
+
+**Why:** A VPN app with a tunnel of 1280 sends packets of 1340 bytes, and the bond
+carries 1263. The kernel drops them with an ICMP message that such an app may ignore,
+so small packets pass and its handshake stalls. A larger tunnel is no way out: its
+frames would not fit the smallest leg. TCP has its MSS clamp for the same reason.
+Splitting costs a second packet, and the loss of either half loses both. HTTP/3 finds
+its own size, so it is better off without. iptables cannot change the mark, so this one
+rule needs `nft`. Without it the router works as before and logs one warning.
+
+**Limit:** Kernel 7.0 loads the rule but stops it at the write, so it does nothing there.
+The router's kernel 5.4 makes the change: a second counter behind the rule saw no large
+packet with the mark. Count behind such a statement, since a match proves nothing.
+
+### D48. One leg that carries may deliver across a gap, off by default
+
+With several legs a missing packet is probably still on a slower one, so waiting
+for it keeps the order. With one leg that carries there is no slower one: the gap is
+a loss, and every later packet waits for the deadline.
+
+`deliver_at_once_on_one_leg` hands each packet up on arrival while exactly one leg
+carries (#648). Its place stays filled, as in D43, so repairs, the bound of the
+buffer and the count of losses do not change. A second leg that carries brings the
+order back.
+
+**The price.** TCP inside the tunnel sees the reordering. So it is off, and stays off
+until a bulk transfer was measured with it.
+
+**Only the router may use it.** It dials its legs and knows them. Home learns a leg
+when it hears from it, so it would count one while the first packet of a second is
+still on its way. Both home roles, in Python and in Go, refuse the setting.
+
 
 ## Two rules that generalize
 

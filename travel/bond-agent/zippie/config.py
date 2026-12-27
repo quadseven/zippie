@@ -142,6 +142,16 @@ def validate_dashboard_tls(
     return all(parts)
 
 
+def _mac_addresses(raw: Any, key: str) -> list[str]:
+    """A name or a typo would mark nobody, and nothing would say so."""
+    if not isinstance(raw, list) or not all(
+        isinstance(mac, str) and re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac)
+        for mac in raw
+    ):
+        raise ValueError(f"policy.{key} must be a list of MAC addresses, got {raw!r}")
+    return [mac.lower() for mac in raw]
+
+
 def _positive_int(raw: Any, key: str) -> int:
     """A config value that must be a positive integer once present at all -
     used where a present-but-<=0 value would otherwise reach a caller as a
@@ -151,6 +161,15 @@ def _positive_int(raw: Any, key: str) -> int:
     if value <= 0:
         raise ValueError(f"{key} must be a positive integer, got {value}")
     return value
+
+
+def _boolean(raw: Any, key: str) -> bool:
+    """A config value that must be a real boolean. `bool("false")` and
+    `bool(1)` are both true, so a string or a number written where a switch
+    belongs would turn one on by accident; refuse it at load instead."""
+    if not isinstance(raw, bool):
+        raise ValueError(f"{key} must be true or false, got {raw!r}")
+    return raw
 
 
 def _management_uplinks(agent_raw: dict) -> tuple[str, ...]:
@@ -194,6 +213,11 @@ def parse_config(
         idle_after_s=float(policy_raw.get("idle_after_s", 60.0)),
         idle_probe_interval_ms=int(policy_raw.get("idle_probe_interval_ms", 2000)),
         idle_persistent_keepalive=int(policy_raw.get("idle_persistent_keepalive", 25)),
+        # BondAgent clamps standby to 1 through 10 seconds. Zero disables it.
+        relay_standby_interval_s=float(policy_raw.get("relay_standby_interval_s", 3.0)),
+        # Clamped where they are read, in relay_wake.wake_settings.
+        relay_wake_interval_ms=int(policy_raw.get("relay_wake_interval_ms", 50)),
+        relay_wake_idle_after_s=float(policy_raw.get("relay_wake_idle_after_s", 30.0)),
         failover_loss_pct=float(policy_raw.get("failover_loss_pct", 15.0)),
         failover_rtt_ms=float(policy_raw.get("failover_rtt_ms", 400.0)),
         degraded_loss_pct=float(policy_raw.get("degraded_loss_pct", 5.0)),
@@ -221,6 +245,9 @@ def parse_config(
         # here - 0 or below disables it, degrading toward the cross-leg ratio
         # alone, same direction every other knob in this block degrades.
         bufferbloat_spread_ratio=float(policy_raw.get("bufferbloat_spread_ratio", 1.5)),
+        # Clamped where they are read, in policy._slow_probe_window.
+        shed_slow_probes=int(policy_raw.get("shed_slow_probes", 3)),
+        shed_window_passes=int(policy_raw.get("shed_window_passes", 12)),
         sticky_primary_ms=int(policy_raw.get("sticky_primary_ms", 3000)),
         sticky_rtt_slack_ms=float(policy_raw.get("sticky_rtt_slack_ms", 40.0)),
         on_all_paths_down=str(policy_raw.get("on_all_paths_down", "degrade")),
@@ -234,6 +261,10 @@ def parse_config(
         # a car must not stop the agent booting.
         join_streak_miss_penalty=float(policy_raw.get("join_streak_miss_penalty", 1.0)),
         probation_after_ms=int(policy_raw.get("probation_after_ms", 30_000)),
+        # Dead-leg eviction. Unvalidated here like the rest of the block; the
+        # policy helpers clamp toward evicting sooner.
+        evict_after_ms=int(policy_raw.get("evict_after_ms", 120_000)),
+        evict_loss_pct=float(policy_raw.get("evict_loss_pct", 100.0)),
         # Adaptive cake rate (#41). Not validated here, same reasoning as the
         # rest of this block: a bad value degrades toward less shaping or no
         # auto-adjustment at all, never toward a wrong rate silently applied,
@@ -243,7 +274,7 @@ def parse_config(
         shaper_min_download_kbit=float(policy_raw.get("shaper_min_download_kbit", 1000.0)),
         shaper_min_upload_kbit=float(policy_raw.get("shaper_min_upload_kbit", 500.0)),
         shaper_reapply_hysteresis_pct=float(policy_raw.get("shaper_reapply_hysteresis_pct", 20.0)),
-        shaper_capacity_decay_s=float(policy_raw.get("shaper_capacity_decay_s", 300.0)),
+        shaper_capacity_decay_s=float(policy_raw.get("shaper_capacity_decay_s", 30.0)),
         # Router DNS must survive a route flip (#21, the travel router 2026-08-02). The
         # OpenWrt path is only the DEFAULT - an empty string disables the kick,
         # and any other init script can be named instead, because this agent
@@ -278,10 +309,17 @@ def parse_config(
             if "max_reorder_deadline_ms" in policy_raw
             else None
         ),
+        overtake_max_bytes=int(policy_raw.get("overtake_max_bytes", 250)),
+        deliver_at_once_on_one_leg=_boolean(
+            policy_raw.get("deliver_at_once_on_one_leg", False), "deliver_at_once_on_one_leg"
+        ),
+        takeover_after_ms=max(0, int(policy_raw.get("takeover_after_ms", 500))),
+        first_devices=_mac_addresses(policy_raw.get("first_devices", []), "first_devices"),
+        first_max_kbps=max(0, int(policy_raw.get("first_max_kbps", 2000))),
         transport_roam=bool(policy_raw.get("transport_roam", False)),
-        # Refused at load when no adapter has that name, so a typo or a "go"
-        # set ahead of the adapter stops the agent instead of quietly running
-        # the Python datapath under a config that claims otherwise.
+        # Refused at load when no adapter has that name, so a typo stops the
+        # agent instead of quietly running the Python datapath under a config
+        # that claims otherwise.
         datapath_impl=parse_datapath_impl(str(policy_raw.get("datapath_impl", "python"))),
         # Validated HERE, at load, rather than at first use. parse_auth_level
         # refuses an unrecognised rung, and a typo that silently meant "off"

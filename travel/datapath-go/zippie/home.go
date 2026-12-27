@@ -47,6 +47,12 @@ type HomeConfig struct {
 	// always run. NewHome refuses one without the other.
 	Identity *Identity
 	Auth     AuthLevel
+	// See Config.
+	OvertakeMaxBytes int
+	// DeliverAtOnceOnOneLeg exists only so that asking for it is refused with
+	// a word that names the setting: a home end has one link whatever the far
+	// end sprays over, so it can never tell that exactly one leg carries.
+	DeliverAtOnceOnOneLeg bool
 }
 
 func DefaultHomeConfig() HomeConfig {
@@ -78,6 +84,10 @@ func NewHome(cfg HomeConfig) (*Transport, error) {
 		FEC:      cfg.FEC,
 		Identity: cfg.Identity,
 		Auth:     cfg.Auth,
+
+		OvertakeMaxBytes: cfg.OvertakeMaxBytes,
+
+		DeliverAtOnceOnOneLeg: cfg.DeliverAtOnceOnOneLeg,
 	})
 	if err != nil {
 		return nil, err

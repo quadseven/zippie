@@ -110,4 +110,20 @@ final class CellularWaitingRetryTests: XCTestCase {
         var r = CellularWaitingRetry()
         XCTAssertFalse(r.shouldRetry(scheduledFor: 0, now: t0.addingTimeInterval(1_000_000), timeout: 45))
     }
+
+    func testOnlyAnEndedConnectionIsNotReadAgain() {
+        XCTAssertTrue(CellularRelay.canStillReceive(.ready))
+        XCTAssertTrue(CellularRelay.canStillReceive(.waiting(.posix(.ENETDOWN))))
+        XCTAssertFalse(CellularRelay.canStillReceive(.cancelled))
+        XCTAssertFalse(CellularRelay.canStillReceive(.failed(.posix(.ENETDOWN))))
+    }
+
+    func testFailedCellularStateRecordsFaultWithoutImmediateTightLoopRetry() async {
+        let relay = CellularRelay(config: .init(listenPort: 0, homeHost: "127.0.0.1", homePort: 51_902))
+        await relay.testCellularState(.failed(.posix(.ENETDOWN)), at: t0)
+        let stats = await relay.testCurrentStats(at: t0)
+        XCTAssertFalse(stats.cellularReady)
+        XCTAssertEqual(stats.cellularRetries, 0)
+        XCTAssertEqual(stats.errors, 1)
+    }
 }

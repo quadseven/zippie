@@ -36,7 +36,11 @@ on:
       # (see the deploytest job), and a path filter that misses it would let
       # that tooling change without a single test running.
       - 'deploy/oke/**'
-      - '.github/workflows/check.agent-tests.yml'
+      # The agent suite compares the workflows with each other and with
+      # .loom/validation.conf. A PR that changed one of them used to turn main
+      # red after the merge, because the suite had not run on it (#679).
+      - '.github/workflows/**'
+      - '.loom/**'
   # EVERY pull request, no path filter, on purpose (#120, infra#2182).
   # `zippie datapath go test` is a REQUIRED check on main, and a required
   # check whose workflow never starts stays "pending" forever, blocking every
@@ -104,7 +108,7 @@ jobs:
           CHANGED=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
           echo "files changed by this PR:"
           printf '%s\n' "$CHANGED" | sed 's/^/  /'
-          AGENT_RE='^(travel/|companion/scripts/setup-gomobile\.sh$|home/|hub/|deploy/oke/|\.github/workflows/check\.agent-tests\.yml$)'
+          AGENT_RE='^(travel/|companion/scripts/setup-gomobile\.sh$|home/|hub/|deploy/oke/|\.github/workflows/|\.loom/)'
           DATAPATH_RE='^(travel/datapath-go/|travel/bond-agent/tests/fixtures/datapath_wire_vectors\.json$|companion/scripts/setup-gomobile\.sh$|\.github/workflows/check\.agent-tests\.yml$)'
           agent=false; datapath=false
           if printf '%s\n' "$CHANGED" | grep -Eq "$AGENT_RE"; then agent=true; fi

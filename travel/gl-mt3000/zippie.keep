@@ -45,5 +45,8 @@
 /usr/bin/zippie-guest-deny
 /etc/hotplug.d/net/90-zippie-guest-deny
 
+# The hook that records when the clock was last set from the network.
+/etc/hotplug.d/ntp/20-zippie-ntp-stamp
+
 # This list.
 /lib/upgrade/keep.d/zippie

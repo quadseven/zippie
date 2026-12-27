@@ -11,7 +11,7 @@ import ZippieCompanionKit
 ///
 /// So identity is evidence or nothing: the router publishes the address:port it
 /// dials for each companion leg, and a leg is only marked as yours when that
-/// endpoint matches this phone's own wifi address and listen port. No match
+/// endpoint matches one of this phone's own local addresses and its listen port. No match
 /// means no row is marked, which is the honest outcome when the phone is on
 /// cellular, on another network, or behind a config that no longer matches.
 enum BondLegs {
@@ -19,7 +19,7 @@ enum BondLegs {
     /// Rows for the whole bond, in the router's own order - which is priority
     /// order, so the leg most likely to be carrying is nearest the top.
     static func rows(from status: BondStatus,
-                     localIP: String?,
+                     localIPs: [String],
                      listenPort: UInt16) -> [Leg] {
         let active = status.activeTier
         return (status.paths ?? [])
@@ -28,7 +28,7 @@ enum BondLegs {
                 guard let name = path.name, !name.isEmpty else { return nil }
                 let mine = LegIdentity.identifies(endpoint: path.relayEndpoint,
                                                   listenPort: listenPort,
-                                                  localIP: localIP)
+                                                  localIPs: localIPs)
 
                 return Leg(
                     id: name,

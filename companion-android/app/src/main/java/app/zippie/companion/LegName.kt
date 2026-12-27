@@ -1,5 +1,6 @@
 package app.zippie.companion
 
+import android.content.Context
 import android.content.SharedPreferences
 import kotlin.random.Random
 
@@ -145,11 +146,39 @@ object LegName {
         return name
     }
 
+    /** The stored name as it stands, or null when there is none the service would
+     *  use. [resolve] replaces a name the router would refuse, so such a name is
+     *  not this phone's name and is not reported as one. */
+    fun stored(prefs: SharedPreferences): String? = prefs.getString(KEY, null)?.takeIf { isValid(it) }
+
     fun resolve(prefs: SharedPreferences, deviceName: String): String = resolve(
         deviceName = deviceName,
-        read = { prefs.getString(KEY, null) },
+        read = { stored(prefs) },
         write = { prefs.edit().putString(KEY, it).apply() },
     )
+}
+
+/**
+ * Where this phone's leg name is kept, for the service that mints it and for
+ * every screen that shows it.
+ *
+ * ONE STORE, REACHED THROUGH ONE FUNCTION. The service minted the name in
+ * device-protected storage while the Relay screen looked in the storage that
+ * follows the lock state. On an unlocked phone those are two stores, so a phone
+ * announcing itself every 15 seconds said it had not chosen a name yet.
+ */
+object LegNameStore {
+
+    private fun store(context: Context): SharedPreferences = RelayConfiguration.stablePrefs(context)
+
+    /** The name the service has minted, or null. NEVER MINTS: a name the service
+     *  has not used would put a leg on the screen that the router has never
+     *  heard of. */
+    fun read(context: Context): String? = LegName.stored(store(context))
+
+    /** The service's half: the stored name, minted on first use. */
+    fun resolve(context: Context, deviceName: String): String =
+        LegName.resolve(store(context), deviceName)
 }
 
 /**

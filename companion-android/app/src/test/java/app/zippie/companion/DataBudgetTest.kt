@@ -200,6 +200,36 @@ class DataBudgetTest {
         assertEquals(2_000L, ledger.monthUsed)
     }
 
+    @Test
+    fun `a clock that is not set yet does not hand back a used limit`() {
+        val ledger = BudgetLedger(DataBudget(dailyBytes = 1 * MB, monthlyBytes = 5 * MB), day)
+        ledger.record(5 * MB, day)
+
+        assertFalse(ledger.verdict(LocalDate.of(1970, 1, 1)).isAllowed)
+        assertFalse(ledger.verdict(day).isAllowed)
+        assertEquals(5 * MB, ledger.dayUsed)
+        assertEquals(5 * MB, ledger.monthUsed)
+    }
+
+    @Test
+    fun `a step back keeps what was used and the next day counts again`() {
+        val ledger = BudgetLedger(DataBudget(dailyBytes = 1 * MB), day)
+        ledger.record(1 * MB, day)
+
+        assertFalse(ledger.verdict(day.minusDays(1)).isAllowed)
+        assertTrue(ledger.verdict(day).isAllowed)
+    }
+
+    @Test
+    fun `a clock that ran years ahead does not keep a limit used up`() {
+        val ahead = LocalDate.of(2099, 1, 1)
+        val ledger = BudgetLedger(DataBudget(dailyBytes = 1 * MB, monthlyBytes = 1 * MB), ahead)
+        ledger.record(1 * MB, ahead)
+
+        assertFalse(ledger.verdict(day).isAllowed)
+        assertTrue(ledger.verdict(day.plusMonths(1)).isAllowed)
+    }
+
     companion object {
         private const val MB = 1_048_576L
     }

@@ -80,6 +80,8 @@ struct ZippieCompanionApp: App {
             // First, so a repair that runs out of time still has a successor.
             await Self.scheduleRefresh()
             await bond.tunnel.rearmIfNeeded()
+            let atRouter = await RouterPresence.consoleAnswers(Settings.consoleLANHost)
+            await bond.tunnel.startIfDown(atRouter: atRouter)
         }
     }
 

@@ -39,6 +39,7 @@ type Classifier struct {
 	Single     atomic.Uint64
 	Sprayed    atomic.Uint64
 	Duplicated atomic.Uint64
+	Overhead   atomic.Uint64
 }
 
 func NewClassifier(cfg ClassifierConfig) *Classifier { return &Classifier{cfg: cfg} }
@@ -65,12 +66,19 @@ func (c *Classifier) Stats() map[string]uint64 {
 		// banker's rounding to hide; noted so nobody reads a 1-point gap as a
 		// counting bug.
 		"duplicate_pct": (duplicated*100 + total/2) / total,
+		"overhead":      c.Overhead.Load(),
 	}
 }
 
 // ModeFor chooses how to send a payload of this size given how many paths are
-// currently usable.
-func (c *Classifier) ModeFor(size, pathsAvailable int) SendMode {
+// currently usable. overhead marks the tunnel's own traffic, which is sent once.
+// quickestKnown says whether the scheduler can name the quickest path.
+func (c *Classifier) ModeFor(size, pathsAvailable int, overhead, quickestKnown bool) SendMode {
+	if overhead {
+		c.Overhead.Add(1)
+		c.Single.Add(1)
+		return ModeSingle
+	}
 	if pathsAvailable <= 1 {
 		c.Single.Add(1)
 		return ModeSingle
@@ -78,6 +86,11 @@ func (c *Classifier) ModeFor(size, pathsAvailable int) SendMode {
 	if c.cfg.DuplicateEnabled && (c.cfg.DuplicateAll || size <= c.cfg.DuplicateMaxBytes) {
 		c.Duplicated.Add(1)
 		return ModeDuplicate
+	}
+	if quickestKnown && size <= c.cfg.DuplicateMaxBytes {
+		// Sent once, so it goes where it arrives first rather than in turn.
+		c.Single.Add(1)
+		return ModeSingle
 	}
 	c.Sprayed.Add(1)
 	return ModeSpray

@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional, Protocol
 
 from zippie import net, wifi_uci
-from zippie.dynamic import DynamicLeg, DynamicLegs
+from zippie.dynamic import RELAY_BRIDGE, DynamicLeg, DynamicLegs
 from zippie.models import CostClass, PathConfig, PathMatch, PathRuntime, PathState
 from zippie.store import LegStore
 
@@ -134,23 +134,23 @@ class LegRoster:
         # the wrong model.
         self.dynamic = dynamic if dynamic is not None else DynamicLegs()
         self.dynamic_paths: dict[str, PathRuntime] = {}
-        # The values that came from zippie.toml, captured before any override
-        # touches them. Without this, overrides are ONE WAY: clearing one leaves
-        # the overridden value in place until a restart re-reads the file, so
-        # "I set that cap by mistake and removed it" does not actually remove
-        # it. Verified live - legs.json was emptied and the cap stayed at 15.
+        # Clearing an override restores the configured or announced value.
+        # Each dynamic leg owns its baseline for the lifetime of its lease.
         self.config_baseline: dict[str, dict[str, Any]] = {
-            path.name: {
-                field: getattr(path.config, field)
-                for field in LegStore.OVERRIDABLE
-                if hasattr(path.config, field)
-            }
-            for path in paths
+            path.name: self._baseline(path.config) for path in paths
         }
         # Per-interface wireless flag captured during match() from LinkInfo.is_wireless.
         # Absent entries (e.g. direct test calls without match, or stubs that omit
         # is_wireless) fall back to querying host.station_info.
         self._iface_wireless: dict[str, bool] = {}
+
+    @staticmethod
+    def _baseline(config: PathConfig) -> dict[str, Any]:
+        return {
+            field: getattr(config, field)
+            for field in LegStore.OVERRIDABLE
+            if hasattr(config, field)
+        }
 
     def is_dynamic(self, name: str) -> bool:
         """True for a leg that announced itself rather than came from the file."""
@@ -605,6 +605,7 @@ class LegRoster:
         for name in list(self.dynamic_paths):
             if name not in live:
                 path = self.dynamic_paths.pop(name)
+                self.config_baseline.pop(name, None)
                 if path in paths:
                     paths.remove(path)
                 expired.append(name)
@@ -628,7 +629,7 @@ class LegRoster:
                 )
                 cfg = PathConfig(
                     name=name,
-                    match=PathMatch(type="interface", interface="br-lan"),
+                    match=PathMatch(type="interface", interface=RELAY_BRIDGE),
                     # BORN WITH THE OPERATOR'S NAME, not born wrong and
                     # corrected. apply_leg_overrides would fix this a few lines
                     # later either way, but between the two a telemetry sample
@@ -641,6 +642,9 @@ class LegRoster:
                     cost_class=CostClass.METERED,
                     relay_endpoint=leg.relay_endpoint,
                 )
+                # Keep the device's own values even when it arrives already renamed.
+                self.config_baseline[name] = self._baseline(cfg)
+                self.config_baseline[name]["label"] = leg.label
                 path = PathRuntime(name=name, config=cfg, isp_name=leg.isp_name)
                 self.dynamic_paths[name] = path
                 paths.append(path)
@@ -684,62 +688,23 @@ class LegRoster:
         if existing.isp_name != leg.isp_name:
             log.info("dynamic leg %s ISP name changed to %r", name, leg.isp_name)
             existing.isp_name = leg.isp_name
-        # THE OPERATOR'S NAME WINS OVER THE DEVICE'S (#80).
-        #
-        # Without this the two writers fight forever. reconcile_dynamic_legs
-        # reinstates the announced label, apply_leg_overrides re-applies the
-        # legs.json one immediately after, and the pair runs every tick - so
-        # the field flips twice per pass and the override logs a line each
-        # time. Measured on the travel router: that message was 25 of the last 25 log
-        # entries, about one every 1.3 s, which evicted everything else from
-        # the router's small in-RAM ring buffer.
-        #
-        # A phone announces what it calls itself and cannot know it is
-        # "Operator - iPhone 17 Pro Max"; legs.json is a human saying so. That
-        # is the precedence apply_leg_overrides already documents - "an
-        # override is the more recent human decision" - and this path simply
-        # never learned about it.
-        #
-        # Only the OVERRIDDEN field is skipped. A leg nobody has named still
-        # tracks its announced label, including when that label changes, and
-        # clearing the override hands the announced name straight back on
-        # the next pass.
-        # RE-RESOLVED ON EVERY RENEWAL, not just at first join (#79).
-        #
-        # The tier used to be decided once, in the branch above, and every
-        # later announcement updated the endpoint and the label and nothing
-        # else. So the tier a leg landed on at announce time was the tier it
-        # kept. Measured on the travel router: a phone joined at tier 2 beside two
-        # physical legs, the operator moved those legs back to tier 1, and
-        # the phone stayed at 2 - leased, healthy, and carrying nothing,
-        # because packet_mode_legs admits only min(tier).
-        #
-        # That is the mild direction of #67 and still a leg silently not
-        # carrying. Only a leg that did NOT ask for a tier follows the bond;
-        # an explicit tier is an instruction and is never overruled.
-        if leg.tier is None:
-            wanted = self._joinable_tier(paths, exclude=name)
-            if existing.config.tier != wanted:
-                log.info(
-                    "dynamic leg %s: tier %s -> %s, following the carrying tier",
-                    name,
-                    existing.config.tier,
-                    wanted,
-                )
-                object.__setattr__(existing.config, "tier", wanted)
-        named_by_operator = "label" in (overrides.get(name) or {})
-        if not named_by_operator and existing.config.label != leg.label:
-            # LOGGED, because this is also the path an override RETURNS
-            # through. Clearing a label in legs.json leaves no baseline for
-            # a dynamic leg to restore from - apply_leg_overrides only
-            # restores values that came from zippie.toml - so the announced
-            # name comes back here, and without this line that handover was
-            # completely silent. An override that quietly stops applying is
-            # how a leg changes identity with nobody noticing.
-            #
-            # Safe to log unconditionally now: it fires only on a real
-            # change, and the every-tick flip that made this message the
-            # entire contents of `logread` is what the guard above ended.
+        # A phone without an explicit tier follows the carrying tier on
+        # every renewal (#79). Like the label (#80), an operator tier wins.
+        entry = overrides.get(name) or {}
+        wanted = leg.tier if leg.tier is not None else self._joinable_tier(paths, exclude=name)
+        # Refresh the fallback while the operator owns the live field. Writing
+        # the carrying tier here would undo the override on every control pass.
+        self.config_baseline[name].update(tier=wanted, weight=leg.weight, label=leg.label)
+        if "tier" not in entry and existing.config.tier != wanted:
+            log.info(
+                "dynamic leg %s: tier %s -> %s, %s",
+                name,
+                existing.config.tier,
+                wanted,
+                "following the carrying tier" if leg.tier is None else "announced",
+            )
+            object.__setattr__(existing.config, "tier", wanted)
+        if "label" not in entry and existing.config.label != leg.label:
             log.info(
                 "dynamic leg %s: label %r -> %r (announced)", name, existing.config.label, leg.label
             )
@@ -806,6 +771,8 @@ class LegRoster:
         """Coerced to the type the config already uses. A hand-typed "15" for a
         float field would otherwise compare and arithmetic differently
         everywhere downstream. bool before int: a bool is an int."""
+        if isinstance(current, CostClass):
+            return CostClass(value)
         if isinstance(current, bool):
             return bool(value)
         if isinstance(current, int):

@@ -22,27 +22,27 @@ public struct ForegroundPollingGate: Sendable {
 }
 
 /// Caches the local LAN IPv4 lookup (`getifaddrs`) so 1 Hz UI rebuilds reuse
-/// the last address and only re-enumerate network interfaces on the slower
+/// the last addresses and only re-enumerate network interfaces on the slower
 /// console poll cadence or when invalidated by a network path change.
 public struct LocalAddressCache: Sendable {
     public let refreshInterval: TimeInterval
-    public private(set) var cachedIPv4: String?
+    public private(set) var cachedIPv4s: [String] = []
     private var lastRefreshedAt: Date?
 
     public init(refreshInterval: TimeInterval = 5) {
         self.refreshInterval = refreshInterval
     }
 
-    public mutating func current(at now: Date, resolve: () -> String?) -> String? {
+    public mutating func current(at now: Date, resolve: () -> [String]) -> [String] {
         if let last = lastRefreshedAt {
             let elapsed = now.timeIntervalSince(last)
             if elapsed >= 0, elapsed < refreshInterval {
-                return cachedIPv4
+                return cachedIPv4s
             }
         }
-        cachedIPv4 = resolve()
+        cachedIPv4s = resolve()
         lastRefreshedAt = now
-        return cachedIPv4
+        return cachedIPv4s
     }
 
     public mutating func invalidate() {

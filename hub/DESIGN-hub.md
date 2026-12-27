@@ -114,11 +114,18 @@ it now says what it sees, per router, on every cycle:
 | --- | --- |
 | `custom.zippie.hub.router.reachable` | anything answered at the router's address at all |
 | `custom.zippie.hub.router.answering` | the agent returned a usable status document |
-| `custom.zippie.hub.router.carrying_legs` | how many legs are carrying |
+| `custom.zippie.hub.router.carrying_legs` | how many legs are carrying, or `unknown` when the router did not answer |
 | `custom.zippie.hub.router.config_error` | the hub had no usable address to poll THIS cycle |
+| `bond` (on `router_health` and `/api/nodes`) | combined verdict with the home end's received-packet witness (`carrying`, `cannot_see_router`, `down`, `parked`, or `unknown`) (#707) |
 
-**The values are always explicit, and zero is a measurement.** A metric that
-merely stops arriving cannot be told from a hub that is itself down or a router
+**The values are always explicit, and zero is a measurement.** So a leg
+count the hub could not take is logged as `unknown`, never as 0 and never left
+out (#707). When the router does not answer (`reachable=0 answering=0`), the
+home end's received-packet witness (`POST /api/home-witness`) separates a blind
+hub (`cannot_see_router` / "cannot see the router") from a dead bond (`down` /
+"the bond is down"); a stale or missing witness leaves `bond=unknown` and says
+neither, and a parked router (`reachable=1 answering=0`) stays `parked` /
+"agent stopped" regardless of the witness. A metric that merely stops arriving cannot be told from a hub that is itself down or a router
 correctly parked in its own driveway - which is precisely why the one existing
 monitor that fired on silence had to be defanged into a status indicator that
 notifies nobody. Nothing here is ever omitted to mean "bad".

@@ -173,7 +173,7 @@ def test_the_python_adapter_satisfies_the_port():
     dp.close()
 
 
-def test_python_is_the_default_and_only_built_adapter():
+def test_python_is_the_default_adapter():
     cfg = parse_config(
         {
             "home": {"endpoint": "h.example", "server_public_key": "k"},
@@ -182,10 +182,10 @@ def test_python_is_the_default_and_only_built_adapter():
         }
     )
     assert cfg.policy.datapath_impl == "python"
-    assert DATAPATH_IMPLS == ("python",)
+    assert DATAPATH_IMPLS == ("python", "go")
 
 
-@pytest.mark.parametrize("impl", ["go", "pyhton", ""])
+@pytest.mark.parametrize("impl", ["golang", "pyhton", ""])
 def test_an_adapter_that_does_not_exist_is_refused_at_load(impl):
     """A typo that silently meant python would look like a working cutover."""
     with pytest.raises(ValueError, match="datapath_impl"):
@@ -200,7 +200,7 @@ def test_an_adapter_that_does_not_exist_is_refused_at_load(impl):
 
 def test_the_factory_refuses_an_unknown_adapter():
     with pytest.raises(ValueError, match="datapath_impl"):
-        make_datapath("go", ("127.0.0.1", 0))
+        make_datapath("golang", ("127.0.0.1", 0))
 
 
 def test_a_vector_change_runs_the_go_suite_too():

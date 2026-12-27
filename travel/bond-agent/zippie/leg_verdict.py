@@ -34,6 +34,9 @@ class LegFacts:
     shed_for_latency: bool
     weight: int
     rx_age_s: float | None
+    # An evicted leg is out of the bond whatever the transport table holds: it
+    # stays a link only so keepalives can reach it.
+    evicted: bool = False
 
 
 @dataclass(frozen=True)
@@ -47,7 +50,7 @@ class LegVerdict:
 
 def judge(facts: LegFacts) -> LegVerdict:
     """Decide one leg. The docstring of `_leg_activity_facts` says why each half exists."""
-    in_bond = facts.linked and not facts.shed_for_latency
+    in_bond = facts.linked and not facts.shed_for_latency and not facts.evicted
     contributing = in_bond and facts.weight > 0 and bytes_arriving(facts.rx_age_s)
     activity = "carrying" if contributing else "idle" if in_bond else "out"
     return LegVerdict(in_bond=in_bond, contributing=contributing, activity=activity)

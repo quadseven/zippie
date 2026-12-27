@@ -8,6 +8,7 @@ deploy time and are never in this public repository.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -20,6 +21,7 @@ KEEP = ROOT / "travel" / "gl-mt3000" / "zippie.keep"
 DEPLOY = ROOT / "scripts" / "deploy-openwrt.sh"
 FIRST_BOOT = ROOT / "scripts" / "openwrt-first-boot.sh"
 DRIFT = ROOT / "travel" / "gl-mt3000" / "drift-check.sh"
+INIT = ROOT / "travel" / "gl-mt3000" / "zippie.init"
 
 BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREFIXTUREFIXTUREFIXTUREFIXTUREFIXTURE0"
 
@@ -229,6 +231,55 @@ def test_a_confirmed_key_swap_stays_after_the_timer(tmp_path: Path) -> None:
     time.sleep(1.5)
     assert live.read_text() == key("new") + "\n"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["authorized_keys"]
+
+
+def test_a_boot_undoes_a_swap_whose_timer_died_with_the_power(tmp_path: Path) -> None:
+    live = _staged(tmp_path)
+    live.with_name("authorized_keys.prev").write_text(live.read_text())
+    live.with_name("authorized_keys.armed").touch()
+    live.with_name("authorized_keys.new").replace(live)
+
+    boot = subprocess.run(
+        ["sh", "-c", f'crontab() {{ return 1; }}; . "{INIT}"; start() {{ :; }}; boot'],
+        env={
+            **os.environ,
+            "ZIPPIE_IDENTITY_CHECK": str(HELPER),
+            "ZIPPIE_AUTHORIZED_KEYS": str(live),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert boot.returncode == 0, boot.stderr
+    assert live.read_text() == key("old") + "\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["authorized_keys"]
+
+
+def test_an_empty_copy_never_replaces_the_login_file(tmp_path: Path) -> None:
+    live = _staged(tmp_path)
+    live.with_name("authorized_keys.prev").touch()
+    live.with_name("authorized_keys.armed").touch()
+    assert run(f"keys_undo {live}").returncode == 0
+    assert live.read_text() == key("old") + "\n"
+
+
+def test_a_boot_leaves_a_confirmed_key_set_alone(tmp_path: Path) -> None:
+    live = _staged(tmp_path)
+    assert run(f"keys_swap {live} 1; keys_confirm {live}; keys_undo {live}").returncode == 0
+    assert live.read_text() == key("new") + "\n"
+
+
+def test_a_second_swap_falls_back_to_the_last_confirmed_keys(tmp_path: Path) -> None:
+    live = _staged(tmp_path)
+    assert run(f"keys_swap {live} 1").returncode == 0
+    Path(f"{live}.new").write_text(key("third") + "\n")
+    assert run(f"keys_swap {live} 1").returncode == 0
+    assert live.read_text() == key("third") + "\n"
+    deadline = time.monotonic() + 10
+    while live.read_text() != key("old") + "\n" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert live.read_text() == key("old") + "\n"
 
 
 def test_a_swap_with_nothing_staged_leaves_the_live_file(tmp_path: Path) -> None:

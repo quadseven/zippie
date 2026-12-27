@@ -227,7 +227,7 @@ class TestSkewIsNotLoss:
 
     @pytest.mark.parametrize("skew_ms", [40, 60, 80, 150, 300])
     def test_reported_leg_rtt_spread_prevents_a_retransmit_cliff(self, skew_ms):
-        r = Receiver(reorder_deadline_ms=250, nack_delay_ms=60)
+        r = Receiver(reorder_deadline_ms=250, nack_delay_ms=60, roam=True)
         for leg, rtt_ms in ((FAST, 20), (SLOW, 20 + skew_ms)):
             r.t._on_link_data(
                 Frame(
@@ -238,6 +238,7 @@ class TestSkewIsNotLoss:
                     epoch=EPOCH,
                 ).pack(),
                 path_id=0,
+                addr=("192.0.2.1", 40000 + leg),
             )
         for i in range(900):
             r.arrive(2 * i, FAST)
@@ -252,7 +253,7 @@ class TestSkewIsNotLoss:
     def test_equal_rtts_leave_genuine_loss_timing_at_the_60ms_floor(self):
         outcomes = []
         for reported in (False, True):
-            r = Receiver(reorder_deadline_ms=250, nack_delay_ms=60)
+            r = Receiver(reorder_deadline_ms=250, nack_delay_ms=60, roam=True)
             if reported:
                 for leg in (FAST, SLOW):
                     r.t._on_link_data(
@@ -264,6 +265,7 @@ class TestSkewIsNotLoss:
                             epoch=EPOCH,
                         ).pack(),
                         path_id=0,
+                        addr=("192.0.2.1", 40000 + leg),
                     )
             for i in range(250):
                 r.arrive(2 * i, FAST)

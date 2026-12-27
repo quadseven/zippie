@@ -214,14 +214,13 @@ class TestTeardownTouchesOnlyWhatItInstalled:
         net.clear_link_tables([0x6400, 0x6401], [100, 101])
         net.clear_firewall()
 
+        owned = ("0x6400", "0x6401", "100", "101", "ZIPPIE", "zippie_split")
         for cmd in issued:
             joined = " ".join(cmd)
             assert "pref 800" not in joined
             assert "pref 9910" not in joined
             assert "pref 9920" not in joined
-            assert any(token in joined for token in ("0x6400", "0x6401", "100", "101", "ZIPPIE")), (
-                f"unscoped teardown command: {joined}"
-            )
+            assert any(token in joined for token in owned), f"unscoped teardown command: {joined}"
 
 
 class TestTeardownFindsItsOwnTunnels:

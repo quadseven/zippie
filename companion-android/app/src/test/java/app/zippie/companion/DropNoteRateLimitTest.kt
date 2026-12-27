@@ -76,7 +76,7 @@ class DropNoteRateLimitTest {
 
         assertFalse("packet loops must not call unthrottled note()", pumpSection.contains("note(\""))
         assertTrue(pumpSection.contains("noteRateLimited(\"upstream receive:"))
-        assertTrue(pumpSection.contains("noteRateLimited(\"dropped upstream: cellular not ready\")"))
+        assertTrue(pumpSection.contains("noteRateLimited(\"dropped upstream: cellular not ready\", FaultSource.CELL_SEND)"))
         assertTrue(pumpSection.contains("noteRateLimited(\"up:"))
         assertTrue(pumpSection.contains("noteRateLimited(\"downstream receive:"))
         assertTrue(pumpSection.contains("noteRateLimited(\"down:"))

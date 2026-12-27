@@ -76,6 +76,18 @@ keys_adopt() {
     (umask 077; key_comments "$1" > "$2.new") && mv "$2.new" "$2"
 }
 
+# keys_undo LIVE: put the previous file back when a swap was never confirmed, and
+# do nothing otherwise. The timer calls it, the next swap calls it, and the boot
+# service calls it, because the timer does not outlive a power cut.
+keys_undo() {
+    # Taking the marker away is what decides, so a late confirm and the timer
+    # can never both win.
+    mv "$1.armed" "$1.fired" 2>/dev/null || return 0
+    # Never an empty file: that would lock out everybody.
+    if [ -s "$1.prev" ]; then mv "$1.prev" "$1"; fi
+    rm -f "$1.fired"
+}
+
 # keys_swap LIVE WAIT_S: put LIVE.new in place of LIVE, and put LIVE back after
 # WAIT_S seconds unless keys_confirm is called first. The timer runs on the
 # router, so a key set that locks the deploy out repairs itself with nobody at
@@ -83,18 +95,18 @@ keys_adopt() {
 keys_swap() {
     _live="$1"; _wait="$2"
     [ -s "$_live.new" ] || { echo "no staged key file"; return 1; }
+    # A swap nobody confirmed must not become the file this one falls back to.
+    keys_undo "$_live"
     rm -f "$_live.prev"
     if [ -f "$_live" ]; then cp -p "$_live" "$_live.prev" || return 1; fi
     : > "$_live.armed" || return 1
+    # On the flash before the live file changes, or a power cut leaves a marker
+    # with no copy to go back to.
+    sync
     (
         trap '' HUP
         sleep "$_wait"
-        # Taking the marker away is what decides, so a late confirm and the
-        # timer can never both win.
-        if mv "$_live.armed" "$_live.fired" 2>/dev/null; then
-            if [ -f "$_live.prev" ]; then mv "$_live.prev" "$_live"; fi
-            rm -f "$_live.fired"
-        fi
+        keys_undo "$_live"
     ) </dev/null >/dev/null 2>&1 &
     chmod 600 "$_live.new" && mv "$_live.new" "$_live"
 }

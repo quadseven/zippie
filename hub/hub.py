@@ -40,8 +40,11 @@ import errno
 import gzip
 import hashlib
 import http.client
+import io
+import itertools
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -77,6 +80,9 @@ STATUS_STALE_CYCLES = 3
 # A client that has not pushed in this long is reported stale rather than
 # dropped. Disappearing from the list would read as "not a problem".
 CLIENT_STALE_S = 30.0
+# How old a home-end traffic witness may be before the hub treats it as stale
+# and declines to call a blind router either blind or down (#707).
+HOME_WITNESS_STALE_S = 30.0
 # A report name longer than this is refused, and so is a new name once this many
 # distinct clients are retained. Without both, one token holder could grow the
 # registry by name alone (#392). A household's phones number in single digits.
@@ -95,6 +101,15 @@ LIVE_MIN_INTERVAL_S = 2.0
 SERIES_CACHE_TTL_S = 5.0
 # Upstream fetch timeout for /api/series over a slow bonded WAN link.
 SERIES_FETCH_TIMEOUT_S = 45
+# How many requests may wait for a router's history at once. The rest are told
+# to come back: a slow router must not hold every connection the hub has, or
+# /livez goes unanswered and the pod is restarted (_MAX_CONNECTIONS).
+SERIES_WAITING_MAX = 8
+# The same for reads that go straight to the router (`?live=1`).
+LIVE_READS_MAX = 8
+# The largest answer a router may give, packed or not. An hour of history is
+# about half a megabyte; the pod has 192.
+ROUTER_BODY_MAX = 8 * 1024 * 1024
 # Largest /api/report body the hub will read. A ceiling rather than a guess: a
 # real report is a few hundred bytes, and Content-Length is attacker-controlled,
 # so the bound is what stops one request from tying up a thread and the memory
@@ -139,11 +154,15 @@ _KNOWN_ROUTES = frozenset(
         "/api/status",
         "/api/series",
         "/api/report",
+        "/api/home-witness",
+        "/api/leg-after-update",
         "/livez",
         "/readyz",
     }
 )
 _STATIC_ROUTE = "/static/*"
+# Answered about, or from, the first configured router. See serve_primary.
+_PRIMARY_ROUTES = frozenset({"/api/status", "/api/series", "/api/leg-after-update"})
 
 
 def request_route(path: str) -> str:
@@ -183,7 +202,8 @@ def request_route(path: str) -> str:
 #
 #   reachable      1 if anything answered at the router's address at all
 #   answering      1 if the agent returned a usable status document
-#   carrying_legs  how many legs are carrying, as last reported
+#   carrying_legs  how many legs are carrying, or `unknown` when the router did
+#                  not answer (answering=0), so nobody could count them
 #   config_error   1 if the hub had no usable address to poll at all (#17)
 #
 # reachable=1 answering=0 is the router PARKED AT HOME with the agent
@@ -235,8 +255,8 @@ def host_answered(exc: BaseException) -> bool:
         # A status line came back: the agent is there and unhappy, which is a
         # different problem from the box being gone.
         return True
-    if isinstance(exc, ValueError):
-        # json.load failed, or the body was not an object. Something served a
+    if isinstance(exc, (ValueError, http.client.HTTPException)):
+        # json.load failed, the answer was cut short, or it was not an object. Something served a
         # body, so something is there.
         return True
     # urllib wraps the real error in URLError.reason; a bare OSError carries it
@@ -244,6 +264,164 @@ def host_answered(exc: BaseException) -> bool:
     reason = getattr(exc, "reason", None)
     err = reason if isinstance(reason, BaseException) else exc
     return isinstance(err, OSError) and err.errno in _HOST_ANSWERED_ERRNOS
+
+
+# THE LEG-REPORT VOCABULARY, version 1, as the hub accepts it. The router has
+# already validated it; the hub checks again because the status document is read
+# off the network and the page renders what comes out of here. The words are
+# defined once in docs/leg-report/schema.json and tests/test_hub_leg_report.py
+# fails if this copy drifts from it.
+LEG_REPORT_VERSION = 1
+LEG_REPORT_STATES = (
+    "carrying",
+    "ready_idle",
+    "cellular_not_ready",
+    "dropped_upstream",
+    "listener_not_ready",
+    "paused",
+    "stopped",
+)
+LEG_REPORT_STOP_REASONS = (
+    "stopped_by_owner",
+    "other_vpn_active",
+    "wifi_changed",
+    "configuration_changed",
+    "relay_failed",
+    "stopped_by_system",
+)
+LEG_REPORT_REASONS = (
+    "cellular_unusable",
+    "cellular_lost",
+    "dropped_upstream",
+    "listener_failed",
+    "budget_spent",
+    "other",
+    *LEG_REPORT_STOP_REASONS,
+)
+# A relay renews every 15 s. Four missed renewals is a stale report: shown with
+# its age, never allowed to override what the router measured.
+LEG_REPORT_FRESH_S = 60.0
+# A relay that stopped says so once and then nothing more, so its report stays
+# true for as long as the router keeps it.
+STOPPED_REPORT_S = 24 * 3600.0
+
+
+def _leg_report(leg: dict) -> dict | None:
+    """The leg's relay report if it is wholly in the vocabulary, else None."""
+    report = leg.get("leg_report")
+    if not isinstance(report, dict) or set(report) - {"v", "state", "reason", "age_s"}:
+        return None
+    if type(report.get("v")) is not int or report["v"] != LEG_REPORT_VERSION:
+        return None
+    state = report.get("state")
+    if not isinstance(state, str) or state not in LEG_REPORT_STATES:
+        return None
+    age = report.get("age_s")
+    if type(age) not in (int, float) or not 0 <= age < float("inf"):
+        return None
+    if "reason" in report:
+        reason = report["reason"]
+        if (
+            not isinstance(reason, str)
+            or reason not in LEG_REPORT_REASONS
+            or state in ("carrying", "ready_idle")
+            or (
+                reason != "other"
+                and (reason in LEG_REPORT_STOP_REASONS) != (state == "stopped")
+            )
+        ):
+            return None
+    return report
+
+
+def _with_clean_report(leg: dict) -> dict:
+    """The leg with an out-of-vocabulary report removed, never the leg itself."""
+    if "leg_report" not in leg or _leg_report(leg) is not None:
+        return leg
+    return {k: v for k, v in leg.items() if k != "leg_report"}
+
+
+def _reported_fault(leg: dict) -> str | None:
+    """The state a relay gives for not carrying, when it said so freshly.
+
+    A report of "carrying" or "ready_idle" explains nothing here: this is asked
+    only about a leg the router cannot hear.
+    """
+    report = _leg_report(leg)
+    if report is None or report["state"] in ("carrying", "ready_idle"):
+        return None
+    limit = STOPPED_REPORT_S if report["state"] == "stopped" else LEG_REPORT_FRESH_S
+    return report["state"] if report["age_s"] <= limit else None
+
+
+def withdrawn_reports(status: dict | None) -> dict[str, dict]:
+    """What phones that are held say about themselves, by name.
+
+    A phone whose cellular is not bound withdraws instead of announcing, so it
+    has no leg and no row in `paths`. This only explains an absence: nothing
+    here is a leg, and nothing here is counted.
+    """
+    rows = status.get("withdrawn_legs") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["name"]: row["leg_report"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and _leg_report(row) is not None
+    }
+
+
+def idle_phones(status: dict | None) -> dict[str, float]:
+    """Phones the router found on its LAN with no relay running, by name.
+
+    The router's own finding, so it covers a phone whose app says nothing when
+    it stops. The value is how many seconds that has been so.
+    """
+    rows = status.get("idle_phones") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["name"]: row["age_s"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and type(row.get("age_s")) in (int, float)
+        and 0 <= row["age_s"] < float("inf")
+    }
+
+
+def _off_by_choice(status: dict | None) -> set[str]:
+    """Names whose goodbye says relaying was switched off, and nothing else."""
+    rows = status.get("withdrawn_legs") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return set()
+    return {
+        row["name"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and row.get("reason") == "off_by_choice"
+    }
+
+
+def _choice_leg(name: str) -> dict:
+    """A declared phone that is absent because it was switched off.
+
+    Not missing and not down: the page must not count it as a failed path.
+    """
+    return {
+        "name": name,
+        "by_choice": True,
+        "relay_state": "off_by_choice",
+        "state": "absent",
+        "in_bond": False,
+        "contributing": False,
+        "effective_weight": 0,
+        "last_error": "off_by_choice",
+        "missing": False,
+    }
 
 
 def bond_legs(status: dict) -> list[dict]:
@@ -261,7 +439,7 @@ def bond_legs(status: dict) -> list[dict]:
     if not isinstance(paths, list):
         return []
     legs = [
-        p
+        _with_clean_report(p)
         for p in paths
         if isinstance(p, dict) and (p.get("interface") or p.get("relay_endpoint"))
     ]
@@ -283,8 +461,18 @@ def bond_legs(status: dict) -> list[dict]:
             continue
         names.remove(name)
         result.append(_relay_status(leg, held))
+    chosen = _off_by_choice(status)
+    reports = withdrawn_reports(status)
     for name in sorted(names):
-        result.append(_relay_status({"name": name, "missing": True}, held))
+        # A live path already consumed its name above. What remains was
+        # declared and is absent. Off by choice is not a failed path.
+        if name in chosen:
+            result.append(_choice_leg(name))
+            continue
+        leg = {"name": name, "missing": True}
+        if name in reports:
+            leg["leg_report"] = reports[name]
+        result.append(_relay_status(leg, held))
     return result
 
 
@@ -294,9 +482,13 @@ def _relay_status(leg: dict, held: bool) -> dict:
     if held:
         verdict = "bypassed"
     elif leg.get("missing"):
-        verdict = "silent"
+        verdict = _reported_fault(leg) or "silent"
     elif type(rtt) not in (float, int) or not 0 < rtt < float("inf"):
-        verdict = "heartbeat_only"
+        # THE ROUTER MEASURED NO REPLY. If the relay has said, freshly, why it
+        # is not carrying, say that instead of the bare heartbeat: the phone
+        # knows what the router can only guess. A report of "carrying" is not
+        # believed over a silent link, and a stale one is not believed at all.
+        verdict = _reported_fault(leg) or "heartbeat_only"
     elif leg.get("contributing") is True:
         return dict(leg, relay_state="carrying")
     else:
@@ -351,12 +543,53 @@ def log_value(value: str) -> str:
     return _LOG_VALUE_UNSAFE.sub("_", value)[:_LOG_VALUE_MAX]
 
 
+# What `carrying_legs` says when nobody could count: a value, not an absence.
+UNKNOWN_LEGS = "unknown"
+
+
+def bond_verdict(
+    status: dict | None,
+    reachable: bool,
+    config_error: bool = False,
+    home_receiving: bool | None = None,
+) -> str:
+    """What the hub and the home witness together say about the bond (#707).
+
+    Always an explicit word, never omitted:
+      carrying          router answered with at least one carrying leg
+      down              router answered with 0 carrying legs, or router did not
+                        answer (reachable=0) and a fresh home witness received
+                        nothing from it
+      cannot_see_router router did not answer (reachable=0), but a fresh home
+                        witness is receiving packets from it
+      parked            router refused (reachable=1, answering=0): parked with
+                        the agent stopped, told apart from blind and down
+      unknown           hub misconfigured, or router did not answer with no
+                        fresh home witness
+    """
+    if config_error:
+        return "unknown"
+    if status is not None:
+        return "carrying" if carrying_legs(bond_legs(status)) > 0 else "down"
+    if reachable:
+        return "parked"
+    if home_receiving is True:
+        return "cannot_see_router"
+    if home_receiving is False:
+        return "down"
+    return "unknown"
+
+
 def router_health(
-    name: str, status: dict | None, reachable: bool, config_error: bool = False
+    name: str,
+    status: dict | None,
+    reachable: bool,
+    config_error: bool = False,
+    home_receiving: bool | None = None,
 ) -> dict:
     """One poll cycle's path-health reading for one router.
 
-    ALL FOUR VALUES ARE ALWAYS PRESENT. There is no branch here that
+    ALL FIVE VALUES ARE ALWAYS PRESENT. There is no branch here that
     returns fewer and there must never be: the moment a failure produces
     less data than a success, the failure reads as the hub having stopped,
     and the whole point of taking the reading from outside is lost.
@@ -366,20 +599,20 @@ def router_health(
         "router": log_value(name),
         "reachable": 1 if reachable else 0,
         "answering": 1 if status is not None else 0,
-        # ZERO WHEN THE ROUTER IS NOT ANSWERING, deliberately. The hub
-        # cannot count legs it cannot ask about, and "the hub can see
-        # nothing carrying" is the true and useful statement to make about
-        # a box that has vanished. Omitting the value instead would put
-        # the outage back where it started - a gap in the record, which a
-        # deploy, a restart or a correctly parked router produces just as
-        # readily. `answering` beside it is what says which of those it is.
-        "carrying_legs": carrying_legs(legs),
+        # UNKNOWN WHEN THE ROUTER IS NOT ANSWERING, and never 0 (#707). The hub
+        # cannot count legs it cannot ask about: on 2026-12-22 it lost its own
+        # path to the router and logged 0 for two minutes while the bond was
+        # carrying. The key still stays on the line, because a missing one
+        # cannot be told from a hub that has stopped. A word and not -1, so a
+        # reader that expects a number fails where it can be seen.
+        "carrying_legs": UNKNOWN_LEGS if status is None else carrying_legs(legs),
         # #17. 1 means the hub never had a usable address to poll THIS
         # cycle - a fact about the hub's own configuration, not about the
         # router. A reader working from `reachable` alone cannot separate
         # this from a box that is genuinely gone; this value is what lets
         # it.
         "config_error": 1 if config_error else 0,
+        "bond": bond_verdict(status, reachable, config_error, home_receiving),
     }
 
 
@@ -388,16 +621,17 @@ def log_router_health(reading: dict) -> None:
 
     key=value in a fixed order, so the line is greppable by a human and
     parseable by anything that reads the hub's log stream, with no
-    dependency on either side beyond the four names above.
+    dependency on either side beyond the names above.
     """
     log.info(
         "router_health router=%s reachable=%d answering=%d "
-        "carrying_legs=%d config_error=%d",
+        "carrying_legs=%s config_error=%d bond=%s",
         reading["router"],
         reading["reachable"],
         reading["answering"],
         reading["carrying_legs"],
         reading["config_error"],
+        reading["bond"],
     )
 
 
@@ -417,10 +651,13 @@ class PathHealthLog:
         status: dict | None,
         reachable: bool,
         config_error: bool = False,
+        home_receiving: bool | None = None,
     ) -> None:
         """Log one poll cycle's reading for one router. ON THE POLL LOOP."""
         try:
-            log_router_health(router_health(name, status, reachable, config_error))
+            log_router_health(
+                router_health(name, status, reachable, config_error, home_receiving)
+            )
         except Exception:  # noqa: BLE001 - a bug here must not stop the poller
             # A logging call does not raise: the logging module routes a
             # handler failure to Handler.handleError, so no inner guard is needed.
@@ -526,6 +763,41 @@ def _merge_series_increment(
     )
 
 
+def _finite(text: str) -> float | None:
+    number = float(text)
+    return number if math.isfinite(number) else None
+
+
+def read_json(body: str | bytes) -> Any:
+    """Parse JSON from a node. NaN and the infinities become null: Python reads
+    and writes them, but they are not JSON, and one of them in /api/nodes makes
+    a browser refuse the whole page.
+    """
+    return json.loads(body, parse_constant=lambda _word: None, parse_float=_finite)
+
+
+def _read_body(resp: http.client.HTTPResponse) -> bytes:
+    """A router's whole answer. ValueError when it is too large or cut short."""
+    body = resp.read(ROUTER_BODY_MAX + 1)
+    if len(body) > ROUTER_BODY_MAX:
+        raise ValueError(f"router answer is over {ROUTER_BODY_MAX} bytes")
+    if resp.length:
+        raise ValueError(f"router answer ended {resp.length} bytes early")
+    return body
+
+
+def _unpack(body: bytes) -> bytes:
+    """The gzip body unpacked. ValueError when it is broken or too large."""
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(body)) as packed:
+            plain = packed.read(ROUTER_BODY_MAX + 1)
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError(f"corrupt gzip body: {exc}") from exc
+    if len(plain) > ROUTER_BODY_MAX:
+        raise ValueError(f"router answer unpacks to over {ROUTER_BODY_MAX} bytes")
+    return plain
+
+
 def _http_get_router(url: str, timeout: float) -> tuple[bytes, str]:
     """Perform a validated HTTP(S) GET to a router, always requesting gzip."""
     parsed = urlsplit(url)
@@ -546,7 +818,7 @@ def _http_get_router(url: str, timeout: float) -> tuple[bytes, str]:
     try:
         conn.request("GET", target, headers={"Accept-Encoding": "gzip"})
         resp = conn.getresponse()
-        body = resp.read()
+        body = _read_body(resp)
         encoding = resp.getheader("Content-Encoding") or ""
         if not 200 <= resp.status < 300:
             raise http.client.HTTPException(f"HTTP {resp.status}")
@@ -560,11 +832,8 @@ def _fetch_router_series(url: str) -> dict[str, Any]:
     body, raw_encoding = _http_get_router(url, SERIES_FETCH_TIMEOUT_S)
     encoding = raw_encoding.strip().lower()
     if encoding == "gzip":
-        try:
-            body = gzip.decompress(body)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise ValueError(f"corrupt gzip series body: {exc}") from exc
-    doc = json.loads(body)
+        body = _unpack(body)
+    doc = read_json(body)
     if not isinstance(doc, dict):
         raise ValueError(f"series payload was {type(doc).__name__}, not an object")
     return doc
@@ -605,6 +874,7 @@ class SeriesCache:
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
         self._in_flight: dict[str, _SeriesFlight] = {}
+        self._waiting = 0
 
     def _begin_lookup(
         self, router_name: str
@@ -620,6 +890,9 @@ class SeriesCache:
                 time.monotonic() - entry["fetched_at"] < SERIES_CACHE_TTL_S
             ):
                 return entry, None, None, False
+            if self._waiting >= SERIES_WAITING_MAX:
+                return None, None, None, False
+            self._waiting += 1
             existing = self._in_flight.get(router_name)
             if existing is not None:
                 return None, existing, None, False
@@ -652,7 +925,22 @@ class SeriesCache:
         fresh, flight, prior, is_leader = self._begin_lookup(router_name)
         if fresh is not None:
             return 200, fresh, b""
-        assert flight is not None
+        if flight is None:
+            return 503, None, b'{"error":"router is slow, try again"}'
+        try:
+            return self._wait_or_fetch(router_name, base_url, flight, prior, is_leader)
+        finally:
+            with self._lock:
+                self._waiting -= 1
+
+    def _wait_or_fetch(
+        self,
+        router_name: str,
+        base_url: str,
+        flight: _SeriesFlight,
+        prior: dict[str, Any] | None,
+        is_leader: bool,
+    ) -> tuple[int, dict[str, Any] | None, bytes]:
         if not is_leader:
             flight.done.wait()
             return flight.status_code, flight.snapshot, flight.error_body
@@ -730,6 +1018,7 @@ LEG_REASON_PHRASES = (
     ("not answering", "no_reply"),
     ("no reply yet", "no_reply"),
     ("probe failed", "probe_failed"),
+    ("evicted", "evicted"),
 )
 
 
@@ -947,6 +1236,356 @@ def _log_leg_lines(lines: list[str]) -> None:
         log.info("%s", line)
 
 
+# ---------------------------------------------------------------------------
+# DID A LEG COME BACK WELL AFTER ITS PHONE WAS UPDATED (#715).
+#
+# Two phones get a new build one after the other, and the second may have it only
+# when the first one's leg carries again. "Carries" cannot mean "in every
+# reading": the router drops a slow phone leg and takes it back all day. After an
+# update that went well one leg was up in 120 of 120 readings and carrying in 56,
+# and it had been about the same before.
+#
+# THE RULE, over any whole 15 minutes: up in 95% of the readings, carrying at
+# least once in every 3 minutes, bytes moved both ways, a round trip measured. The
+# 15 minutes before the update are measured the same way, and a leg that carries
+# in less than half as many readings as then is worse. "Carrying" is
+# carrying_legs, the hub's one definition.
+#
+# TWO VERDICTS STOP A BUILD FOR GOOD, `worse` and `lost again`, so nothing the hub
+# could not see may end in one of them:
+#   - while the router does not answer, or has stood the bond down, the clock
+#     stops: that time counts neither for the leg nor against it;
+#   - no window crosses a gap in which the router answered nobody because nobody
+#     asked. The 15 minutes start again after it;
+#   - a leg that has not carried yet is `not yet`, however long that lasts. The 15
+#     minutes for a verdict against it start when it first carries.
+#
+# IN MEMORY ONLY. After a restart the 15 minutes before an update that is already
+# out are gone, and the answer is `cannot judge`, never half a history.
+# ---------------------------------------------------------------------------
+
+LEG_RULE_WINDOW_S = 900.0
+LEG_RULE_UP_SHARE = 0.95
+LEG_RULE_QUIET_S = 180.0
+LEG_RULE_KEPT_SHARE = 0.5
+# Four hours. A phone may take two to check in, so the 15 minutes before its
+# update can be that old when the 15 minutes after it are over.
+LEG_HISTORY_READINGS = int(4 * 3600 / POLL_INTERVAL_S)
+# The router calls a slow leg `degraded`, and it carries all the same.
+LEG_UP_STATES = frozenset({"up", "degraded"})
+_LEG_QUERY_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+class LegSample(NamedTuple):
+    """One leg in one reading."""
+
+    up: bool = False
+    carrying: bool = False
+    sent: int | None = None
+    received: int | None = None
+    rtt_ms: float | None = None
+
+
+_LEG_NOT_THERE = LegSample()
+
+
+class RouterReading(NamedTuple):
+    """One poll. `legs` is None when it says nothing about any leg."""
+
+    at: float
+    legs: dict[str, LegSample] | None
+
+
+class LegPoint(NamedTuple):
+    """One leg in one judgeable reading, on a clock that stops while nobody can
+    judge. Points of different `run`s have a gap between them."""
+
+    run: int
+    clock: float
+    at: float
+    resumed: bool
+    sample: LegSample
+
+
+def _leg_count(row: dict, field: str) -> int | None:
+    """A byte counter of a row. The datapath's own where it has one: the plain
+    fields stay 0 in packet mode."""
+    for key in (f"link_{field}", field):
+        if type(row.get(key)) is int:
+            return row[key]
+    return None
+
+
+def _leg_sample(row: dict) -> LegSample:
+    reading = _leg_reading(row)
+    rtt = row.get("rtt_ms")
+    return LegSample(
+        reading.state in LEG_UP_STATES,
+        reading.carrying == 1,
+        _leg_count(row, "tx_bytes"),
+        _leg_count(row, "rx_bytes"),
+        float(rtt) if type(rtt) in (int, float) and 0 < rtt < 1e6 else None,
+    )
+
+
+class LegHistory:
+    """One router's readings, and whether it answers. Used under the registry lock."""
+
+    def __init__(self, now: float) -> None:
+        self.readings: deque[RouterReading] = deque(maxlen=LEG_HISTORY_READINGS)
+        self.answering_since = now
+        self.last_answer: float | None = None
+        # When the first of the polls failed that have failed in a row.
+        self.failing_since: float | None = now
+
+    def observe(self, status: dict | None, now: float) -> None:
+        if status is None:
+            if self.failing_since is None:
+                self.failing_since = now
+            self.readings.append(RouterReading(now, None))
+            return
+        if self.last_answer is None or not self.answers(now):
+            self.answering_since = now
+        self.last_answer, self.failing_since = now, None
+        legs = None
+        if status.get("bond_standdown") is not True:
+            rows = list(_leg_log_rows(status).items())[:CLIENT_LEG_MAX]
+            legs = {name: _leg_sample(row) for name, row in rows}
+        self.readings.append(RouterReading(now, legs))
+
+    def copy(self) -> LegHistory:
+        other = LegHistory(self.answering_since)
+        other.readings = self.readings.copy()
+        other.last_answer = self.last_answer
+        other.failing_since = self.failing_since
+        return other
+
+    def answers(self, now: float) -> bool:
+        """One missed poll is not a router that is away."""
+        if self.failing_since is None:
+            return True
+        return (
+            self.last_answer is not None and now - self.last_answer <= LEG_REPORT_GAP_S
+        )
+
+    def router(self, now: float) -> dict:
+        answering = self.answers(now)
+        since = self.answering_since if answering else self.failing_since
+        return {"answering": answering, "since": int(since)}
+
+
+def _leg_points(readings: list[RouterReading], leg: str) -> list[LegPoint]:
+    points: list[LegPoint] = []
+    paused = False
+    for reading in readings:
+        if reading.legs is None:
+            paused = True
+            continue
+        run, clock = (points[-1].run, points[-1].clock) if points else (0, 0.0)
+        if points and not paused:
+            step = reading.at - points[-1].at
+            # A wall clock that went back measures nothing either.
+            if 0 <= step <= LEG_REPORT_GAP_S:
+                clock += step
+            else:
+                run += 1
+        sample = reading.legs.get(leg, _LEG_NOT_THERE)
+        points.append(LegPoint(run, clock, reading.at, paused, sample))
+        paused = False
+    return points
+
+
+def _whole(first: LegPoint, last: LegPoint) -> bool:
+    return first.run == last.run and last.clock - first.clock >= LEG_RULE_WINDOW_S
+
+
+def _last_window(points: list[LegPoint]) -> list[LegPoint]:
+    """The last 15 minutes, or what there is of them since the last gap."""
+    start = len(points) - 1
+    while (
+        start > 0
+        and points[start - 1].run == points[-1].run
+        and not _whole(points[start], points[-1])
+    ):
+        start -= 1
+    return points[max(start, 0) :]
+
+
+def _moved(points: list[LegPoint], field: str) -> int:
+    """Bytes a counter gained. A step back is a counter that started again."""
+    total = 0
+    for before, after in itertools.pairwise(points):
+        old, new = getattr(before.sample, field), getattr(after.sample, field)
+        if old is not None and new is not None and not after.resumed:
+            total += max(0, new - old)
+    return total
+
+
+def _measure(points: list[LegPoint]) -> dict:
+    """The four parts of the rule for one window, and which of them failed."""
+    count = len(points)
+    carried = [p.clock for p in points if p.sample.carrying]
+    marks = [points[0].clock, *carried, points[-1].clock]
+    quiet = max(after - before for before, after in itertools.pairwise(marks))
+    rtts = sorted(p.sample.rtt_ms for p in points if p.sample.rtt_ms is not None)
+    sent, received = _moved(points, "sent"), _moved(points, "received")
+    up = sum(p.sample.up for p in points) / count
+    passed = {
+        "up": up >= LEG_RULE_UP_SHARE,
+        "carrying": bool(carried) and quiet <= LEG_RULE_QUIET_S,
+        "bytes": sent > 0 and received > 0,
+        "round_trip": bool(rtts),
+    }
+    return {
+        "from": int(points[0].at),
+        "to": int(points[-1].at),
+        "seconds": round(points[-1].clock - points[0].clock),
+        "readings": count,
+        "up": round(up, 3),
+        "carrying": round(len(carried) / count, 3),
+        "longest_quiet_s": round(quiet),
+        "bytes": sent + received,
+        "bytes_sent": sent,
+        "bytes_received": received,
+        "rtt_ms": round(rtts[len(rtts) // 2]) if rtts else None,
+        "failed": [part for part, ok in passed.items() if not ok],
+    }
+
+
+def _keeps_up(after: dict, before: dict) -> bool:
+    return after["carrying"] >= LEG_RULE_KEPT_SHARE * before["carrying"]
+
+
+def _good_window(points: list[LegPoint], before: dict) -> dict | None:
+    """The first whole 15 minutes that meet the rule and hold up to `before`."""
+    start = 0
+    for end, last in enumerate(points):
+        if not _whole(points[start], last):
+            if points[start].run != last.run:
+                start = end
+            continue
+        while _whole(points[start + 1], last):
+            start += 1
+        window = _measure(points[start : end + 1])
+        if not window["failed"] and _keeps_up(window, before):
+            return window
+    return None
+
+
+def _lost(points: list[LegPoint]) -> bool:
+    """Whether a leg that carried was quiet for too long in the last window.
+
+    `points` starts with a reading in which it carried.
+    """
+    window = _last_window(points)[0].clock
+    marks = [p.clock for p in points if p.sample.carrying] + [points[-1].clock]
+    return any(
+        after - before > LEG_RULE_QUIET_S and after > window
+        for before, after in itertools.pairwise(marks)
+    )
+
+
+def _judge_since(points: list[LegPoint], before: dict) -> tuple[str, str]:
+    """The verdict on a leg with no good window since its update, and why."""
+    if not points:
+        return "not yet", "no_readings_since_the_update"
+    recent = [p for p in points if p.run == points[-1].run]
+    if len(recent) < len(points) and not _whole(recent[0], recent[-1]):
+        return "unknown", "readings_missing_since_the_update"
+    first = next((n for n, p in enumerate(recent) if p.sample.carrying), None)
+    if first is None:
+        return "not yet", "has_not_carried"
+    proving = recent[first:]
+    if _lost(proving):
+        return "lost again", "carried_and_stopped"
+    if not _whole(proving[0], proving[-1]):
+        return "not yet", "15_minutes_not_over"
+    window = _measure(_last_window(proving))
+    if window["failed"] and before["failed"]:
+        return "not yet", "no_better_than_before"
+    # A window that meets the rule and holds up to `before` is `carried`, and never
+    # gets here. So this one fails where `before` did not, or meets the rule and
+    # carries in less than half as many readings.
+    return "worse", "not_as_good_as_before"
+
+
+def _cannot_see(history: LegHistory, leg: str, now: float) -> tuple[str, str] | None:
+    """The verdict when the hub does not see the leg now, or never did."""
+    last = history.readings[-1] if history.readings else None
+    if last is None or not history.answers(now):
+        return "cannot judge", "router_does_not_answer"
+    if now - last.at > LEG_REPORT_GAP_S:
+        return "unknown", "hub_stopped_asking"
+    if last.legs is None and history.failing_since is None:
+        return "cannot judge", "bond_stood_down"
+    if not any(leg in (reading.legs or ()) for reading in history.readings):
+        return "unknown", "leg_never_seen"
+    return None
+
+
+def _nothing_to_compare(
+    points: list[LegPoint], earlier: list[LegPoint]
+) -> tuple[str, str]:
+    """The verdict when there are no whole 15 minutes before the update."""
+    if earlier and earlier[0].run > points[0].run:
+        return "unknown", "readings_missing_before_the_update"
+    return "cannot judge", "no_15_minutes_before_the_update"
+
+
+def judge_leg(
+    history: LegHistory, leg: str, before: float, since: float, now: float
+) -> dict:
+    """The answer to "did this leg come back well after `since`"."""
+    points = _leg_points(list(history.readings), leg)
+    earlier = _last_window([p for p in points if p.at <= before])
+    later = [p for p in points if p.at >= since]
+    whole = bool(earlier) and _whole(earlier[0], earlier[-1])
+    compared = _measure(earlier) if whole else None
+    after = _measure(_last_window(later)) if later else None
+
+    if blind := _cannot_see(history, leg, now):
+        verdict, why = blind
+    elif compared is None:
+        verdict, why = _nothing_to_compare(points, earlier)
+    elif good := _good_window(later, compared):
+        verdict, why, after = "carried", "met_the_rule", good
+    else:
+        verdict, why = _judge_since(later, compared)
+    return {
+        "leg": leg,
+        "verdict": verdict,
+        "reason": why,
+        "router": history.router(now),
+        "before": compared,
+        "after": after,
+    }
+
+
+def _leg_question(request_path: str) -> tuple[str, float, float] | None:
+    """(leg, before, since) of a request, or None when it makes no sense."""
+    query = parse_qs(request_path.partition("?")[2])
+    leg = query.get("leg", [""])[0]
+    try:
+        before, since = (float(query[key][0]) for key in ("before", "since"))
+    except (KeyError, ValueError):
+        return None
+    if not _LEG_QUERY_NAME.fullmatch(leg) or not 0 <= before <= since < float("inf"):
+        return None
+    return leg, before, since
+
+
+def serve_leg_after_update(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
+    question = _leg_question(handler.path)
+    if question is None:
+        return handler._send(
+            400,
+            b'{"error":"needs leg, and before <= since in Unix seconds"}',
+            "application/json",
+        )
+    answer = reg.leg_after_update(*question)
+    return handler._send(200, json.dumps(answer).encode(), "application/json")
+
+
 class FleetHistory:
     """Keep only display fields from old reports. Called under the registry lock."""
 
@@ -1011,6 +1650,7 @@ class FleetHistory:
             }
         if router:
             self._observe_withdrawals(status.get("withdrawn_legs"))
+            self._observe_withdrawals([{"name": n} for n in idle_phones(status)])
 
     def _observe_withdrawals(self, withdrawn):
         """A withdrawal supplies a reason without advancing lastSeen."""
@@ -1033,10 +1673,29 @@ class FleetHistory:
             return self.reason
         if node["kind"] == "client":
             return "stopped reporting"
-        return "agent stopped" if node["reachable"] else "not answering"
+        if node["reachable"]:
+            return "agent stopped"
+        if node.get("bond") == "cannot_see_router":
+            return "cannot see the router"
+        if node.get("bond") == "down":
+            return "the bond is down"
+        return "not answering"
 
-    def complete(self, node: dict) -> dict:
-        """Keep the node's poll age separate from successful observations."""
+    def complete(
+        self,
+        node: dict,
+        reports: dict[str, dict] | None = None,
+        idle: dict[str, float] | None = None,
+    ) -> dict:
+        """Keep the node's poll age separate from successful observations.
+
+        `reports` is what held phones say in the router's current document, so
+        a known leg that is absent can say why. `idle` is what the router found
+        on its LAN with no relay running. Neither is kept here: once the router
+        stops repeating it, the row is a plain absence again.
+        """
+        reports = reports or {}
+        idle = idle or {}
         node["lastSeen"] = self.last_seen
         node["state"] = "down" if node["unreachable"] else "reporting"
         node["reason"] = self._down_reason(node) if node["unreachable"] else None
@@ -1061,16 +1720,36 @@ class FleetHistory:
                 if record["lastSeen"] is None
                 else node["reason"] or "absent from report"
             )
-            node["legs"].append(
-                {
-                    **record,
-                    "state": "down",
-                    "missing": True,
-                    "in_bond": False,
-                    "effective_weight": 0,
-                    "last_error": record.get("last_error") or fallback,
-                }
-            )
+            leg = {
+                **record,
+                "state": "down",
+                "missing": True,
+                "in_bond": False,
+                "effective_weight": 0,
+                "last_error": record.get("last_error") or fallback,
+            }
+            if name in reports:
+                leg["leg_report"] = reports[name]
+                if fault := _reported_fault(leg):
+                    # The phone's own account replaces the guess, not both.
+                    leg.update(relay_state=fault, last_error=None)
+            node["legs"].append(leg)
+        for leg in node["legs"]:
+            name = _leg_name(leg)
+            if (
+                leg.get("missing")
+                and name in idle
+                and leg.get("relay_state") != "bypassed"
+            ):
+                # Where the phone is now outranks what it said when it stopped.
+                # What it said itself stays on the row as the reason: its
+                # report, or the short word of its goodbye. Never our guess.
+                said = (self.legs.get(name) or {}).get("last_error")
+                leg.update(
+                    relay_state="on_wifi_relay_stopped",
+                    idle_on_wifi_s=idle[name],
+                    last_error=None if leg.get("leg_report") else said,
+                )
         return node
 
 
@@ -1084,10 +1763,14 @@ class Registry:
             ("router", name): FleetHistory(cfg) for name, cfg in self._routers.items()
         }
         self._router_state: dict[str, dict] = {}
+        self._home_witness: dict[str, dict[str, Any]] = {}
         self._clients: dict[str, dict] = {}
         self._live_at = float("-inf")
         self._leg_log = LegLog()
+        started = time.time()
+        self._leg_history = {name: LegHistory(started) for name in self._routers}
         self.series_cache = SeriesCache()
+        self.live_reads = threading.BoundedSemaphore(LIVE_READS_MAX)
 
     def live_wait_s(self) -> float:
         """Seconds to wait for a live fetch; 0 means go, and the slot is claimed."""
@@ -1121,6 +1804,8 @@ class Registry:
         leg_lines = []
         with self._lock:
             now = time.time()
+            if name in self._leg_history:
+                self._leg_history[name].observe(status, now)
             if status is not None and name in self._routers:
                 self._history["router", name].observe(status, now)
                 leg_lines = self._leg_log.observe(
@@ -1133,6 +1818,19 @@ class Registry:
                 "config_error": config_error,
             }
         _log_leg_lines(leg_lines)
+
+    def leg_after_update(self, leg: str, before: float, since: float) -> dict | None:
+        """judge_leg for the primary router, or None when there is no router.
+
+        A copy is judged, so the poll loop does not wait for it.
+        """
+        with self._lock:
+            history = next(iter(self._leg_history.values()), None)
+            if history is None:
+                return None
+            history = history.copy()
+            now = time.time()
+        return judge_leg(history, leg, before, since, now)
 
     def router_sample(
         self, name: str
@@ -1169,28 +1867,119 @@ class Registry:
     def note_client(self, name: str, payload: dict) -> bool:
         """Record a report. False when client or leg capacity would be exceeded."""
         now = time.time()
+        resumed = None
         with self._lock:
             if name not in self._clients and len(self._clients) >= CLIENT_MAX:
                 return False
             history = self._history.get(("client", name)) or FleetHistory({})
             # An authenticated client can rotate names across many small
             # reports. Bound retained identities as well as each HTTP body.
-            names = {_leg_name(path) for path in bond_legs(payload)}
+            legs = bond_legs(payload)
+            names = {_leg_name(path) for path in legs}
             if (
-                any(len(n) > 128 for n in names)
+                len(legs) > CLIENT_LEG_MAX
+                or any(len(n) > 128 for n in names)
                 or len(names | history.legs.keys()) > CLIENT_LEG_MAX
             ):
                 return False
             history.observe(payload, now, router=False)
             self._history["client", name] = history
+            heard = self._clients.get(name)
+            if heard is not None and (
+                heard.get("stale") or now - heard["at"] > CLIENT_STALE_S
+            ):
+                # The silence ends with this report, so it is said once, here.
+                # That holds for a silence the poll loop already named and for
+                # one that ended between two polls, before it could. The legs
+                # below are still compared with their last known reading: no
+                # report is not a change.
+                resumed = (
+                    f"client_reported client={log_value(name)} "
+                    f"silent_s={round(now - heard['at'])}"
+                )
+            # A new record, so the mark a stale client carried is gone with it.
             self._clients[name] = {
                 "status": payload,
                 "at": now,
                 "label": payload.get("label") or name,
             }
             leg_lines = self._leg_log.observe("client", name, payload, time.monotonic())
+        if resumed is not None:
+            log.info("%s", resumed)
         _log_leg_lines(leg_lines)
         return True
+
+    def stale_client_lines(self) -> list[str]:
+        """One line for each client that has gone silent since the last call.
+
+        ON THE POLL LOOP, not in snapshot: snapshot runs only when somebody
+        opens the page, so a check there would never see a phone nobody is
+        looking at. It uses the same span and edge as the page, and `at` is the
+        wall clock note_client stamped. Each client is said once: the mark lives on
+        its record, and a report replaces that record.
+        """
+        lines = []
+        with self._lock:
+            now = time.time()
+            for name, seen in self._clients.items():
+                if seen.get("stale") or now - seen["at"] <= CLIENT_STALE_S:
+                    continue
+                seen["stale"] = True
+                lines.append(
+                    f"client_stale client={log_value(name)} "
+                    f"last_heard_s={round(now - seen['at'])}"
+                )
+        return lines
+
+    def note_home_witness(
+        self,
+        router: str,
+        *,
+        received: int,
+        sent: int = 0,
+        now: float | None = None,
+    ) -> bool:
+        """Record a fresh home-end traffic witness for one router (#707).
+
+        Only `received` decides whether home hears the router; `sent` is kept
+        for diagnostics and never counts as proof the bond carries.
+        """
+        if (
+            not isinstance(router, str)
+            or not 1 <= len(router) <= CLIENT_NAME_MAX
+            or not _non_negative_int(received)
+            or not _non_negative_int(sent)
+        ):
+            return False
+        # MONOTONIC: with the wall clock, a correction backwards would keep a
+        # witness that stopped long ago fresh until the clock caught up.
+        at = time.monotonic() if now is None else now
+        with self._lock:
+            if (
+                router not in self._home_witness
+                and router not in self._routers
+                and len(self._home_witness) >= CLIENT_MAX
+            ):
+                return False
+            self._home_witness[router] = {
+                "received": received,
+                "sent": sent,
+                "at": at,
+            }
+        return True
+
+    def _home_receiving_unlocked(self, router: str, now: float) -> bool | None:
+        seen = self._home_witness.get(router)
+        if seen is None or now - seen["at"] > HOME_WITNESS_STALE_S:
+            return None
+        return seen["received"] > 0
+
+    def home_receiving(self, router: str, now: float | None = None) -> bool | None:
+        """True when a fresh home witness received packets from `router`,
+        False when a fresh witness received none, None when missing or stale."""
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            return self._home_receiving_unlocked(router, current)
 
     def snapshot(self) -> list[dict]:
         out = []
@@ -1203,8 +1992,16 @@ class Registry:
                     "router",
                     self._router_state.get(name),
                     now,
+                    home_receiving=self._home_receiving_unlocked(
+                        name, time.monotonic()
+                    ),
                 )
-                out.append(self._history["router", name].complete(node))
+                status = (self._router_state.get(name) or {}).get("status")
+                out.append(
+                    self._history["router", name].complete(
+                        node, withdrawn_reports(status), idle_phones(status)
+                    )
+                )
             for name, seen in self._clients.items():
                 if now - seen["at"] > CLIENT_STALE_S:
                     seen["status"] = None
@@ -1213,7 +2010,15 @@ class Registry:
         return out
 
     @staticmethod
-    def _node(name: str, label: str, kind: str, seen: dict | None, now: float) -> dict:
+    def _node(
+        name: str,
+        label: str,
+        kind: str,
+        seen: dict | None,
+        now: float,
+        *,
+        home_receiving: bool | None = None,
+    ) -> dict:
         if not seen or seen.get("status") is None:
             # UNREACHABLE IS A STATE, not an absence. Omitting the node would
             # make a dead router look like a router nobody added.
@@ -1225,7 +2030,7 @@ class Registry:
             # actually run, `seen` carries WHEN, and that is what a reader
             # should see; "never" is now reserved for the case that is
             # literally true - nothing has been asked yet.
-            return {
+            node = {
                 "name": name,
                 "label": label,
                 "kind": kind,
@@ -1243,6 +2048,18 @@ class Registry:
                 "reachable": bool(seen.get("reachable")) if seen else False,
                 "configError": (seen or {}).get("config_error"),
             }
+            if kind == "router":
+                node["bond"] = (
+                    "unknown"
+                    if not seen
+                    else bond_verdict(
+                        None,
+                        bool(seen.get("reachable")),
+                        bool(seen.get("config_error")),
+                        home_receiving,
+                    )
+                )
+            return node
         status = seen["status"]
         # SHARED WITH THE LOGGED READING, not restated here. What the page
         # calls carrying and what the health line calls carrying_legs have to be the same
@@ -1250,7 +2067,7 @@ class Registry:
         # is online and the graph is the one everybody believes.
         legs = bond_legs(status)
         carrying = carrying_legs(legs)
-        return {
+        node = {
             "name": name,
             "label": label,
             "kind": kind,
@@ -1262,6 +2079,9 @@ class Registry:
             "reachable": bool(seen.get("reachable", True)),
             "configError": seen.get("config_error"),
         }
+        if kind == "router":
+            node["bond"] = "carrying" if carrying > 0 else "down"
+        return node
 
 
 # ---------------------------------------------------------------------------
@@ -1393,14 +2213,8 @@ def fetch_router_status(name: str, url: str) -> tuple[dict | None, bool]:
         # unflagged since the poller was written.
         with urllib.request.urlopen(req, timeout=ROUTER_POLL_TIMEOUT_S) as resp:  # noqa: S310
             encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
-            if encoding == "gzip":
-                try:
-                    with gzip.GzipFile(fileobj=resp) as gz:
-                        status = json.load(gz)
-                except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-                    raise ValueError(f"corrupt gzip status body: {exc}") from exc
-            else:
-                status = json.load(resp)
+            body = _read_body(resp)
+            status = read_json(_unpack(body) if encoding == "gzip" else body)
         if not isinstance(status, dict):
             # A JSON array, string or number is not a status document. Both
             # readers of this value call .get() on it, so storing one would
@@ -1408,7 +2222,7 @@ def fetch_router_status(name: str, url: str) -> tuple[dict | None, bool]:
             # is not answering sensibly" it really is.
             raise ValueError(f"status was {type(status).__name__}, not an object")
         return status, True
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         log.debug("router %s: %s", name, exc)
         return None, host_answered(exc)
 
@@ -1428,7 +2242,9 @@ def _poll_one_router(
     # A failed fetch is recorded as unreachable rather than left at its
     # last good value. See the module docstring.
     reg.note_router(name, status, reachable=reachable)
-    health.observe_router(name, status, reachable)
+    health.observe_router(
+        name, status, reachable, home_receiving=reg.home_receiving(name)
+    )
 
 
 def _run_poll_cycle(
@@ -1438,13 +2254,20 @@ def _run_poll_cycle(
     health: PathHealthLog,
     pool: ThreadPoolExecutor | None,
 ) -> None:
+    def poll(*args: Any) -> None:
+        # The loop is one thread for the life of the pod. If it ended here, the
+        # page would show the last reading of every router for good.
+        try:
+            _poll_one_router(*args)
+        except Exception:
+            log.exception("router %s: poll failed", args[1]["name"])
+
     if pool is None:
         for r in routers:
-            _poll_one_router(reg, r, config_errors[r["name"]], health)
+            poll(reg, r, config_errors[r["name"]], health)
         return
     futures = [
-        pool.submit(_poll_one_router, reg, r, config_errors[r["name"]], health)
-        for r in routers
+        pool.submit(poll, reg, r, config_errors[r["name"]], health) for r in routers
     ]
     for fut in futures:
         fut.result()
@@ -1509,6 +2332,11 @@ def poll_routers(
     try:
         while not stop.is_set():
             _run_poll_cycle(reg, routers, config_errors, health, pool)
+            # A client that stops reporting sends nothing for the leg log to
+            # compare, so nothing in it says the client went quiet. Said here,
+            # on the loop that runs whether or not anybody opens the page.
+            for line in reg.stale_client_lines():
+                log.info("%s", line)
             stop.wait(POLL_INTERVAL_S)
     finally:
         if pool is not None:
@@ -1701,8 +2529,8 @@ def _send_upstream_response(
                 {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
             )
         try:
-            plain = gzip.decompress(body)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            plain = _unpack(body)
+        except ValueError as exc:
             log.debug("proxy corrupt gzip: %s", exc)
             return handler._send(
                 502, b'{"error":"router not answering"}', "application/json"
@@ -1929,7 +2757,7 @@ def serve_cached_series(
 def serve_primary(
     handler: BaseHTTPRequestHandler, reg: Registry, routers: list[dict], path: str
 ) -> None:
-    """/api/status and /api/series, for the PRIMARY router.
+    """/api/status, /api/series and /api/leg-after-update, for the PRIMARY router.
 
     COMPATIBILITY, AND IT IS NOT OPTIONAL. The iOS and Android apps fetch
     /api/status and /api/series at this name, and the name now points here
@@ -1949,6 +2777,8 @@ def serve_primary(
         return handler._send(
             503, b'{"error":"no router configured"}', "application/json"
         )
+    if path == "/api/leg-after-update":
+        return serve_leg_after_update(handler, reg)
     # /api/status IS ANSWERED FROM THE POLLER'S SNAPSHOT (#70). poll_routers
     # already fetches this exact document from this exact router every
     # POLL_INTERVAL_S, so re-fetching it per request bought nothing and cost a
@@ -1973,7 +2803,14 @@ def serve_primary(
                 "application/json",
                 {"Retry-After": str(int(wait) + 1)},
             )
-    return proxy_to_router(handler, primary, path)
+    if not reg.live_reads.acquire(blocking=False):
+        return handler._send(
+            503, b'{"error":"router is slow, try again"}', "application/json"
+        )
+    try:
+        return proxy_to_router(handler, primary, path)
+    finally:
+        reg.live_reads.release()
 
 
 def serve_static(handler: BaseHTTPRequestHandler, path: str) -> None:
@@ -2037,6 +2874,61 @@ def report_authorised(handler: BaseHTTPRequestHandler) -> bool:
     return bool(token) and secrets.compare_digest(offered, token)
 
 
+def _non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _read_json_post(handler: BaseHTTPRequestHandler) -> dict | None:
+    """Read and validate a bounded JSON object POST body; sends 400 on failure."""
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        handler._send(400, b'{"error":"bad length"}', "application/json")
+        return None
+    if length <= 0 or length > REPORT_MAX_BYTES:
+        handler._send(400, b'{"error":"body 1..262144 bytes"}', "application/json")
+        return None
+    try:
+        payload = read_json(handler.rfile.read(length))
+    except TimeoutError:
+        raise
+    except (ValueError, OSError):
+        handler._send(400, b'{"error":"body must be JSON"}', "application/json")
+        return None
+    if not isinstance(payload, dict):
+        handler._send(
+            400, b'{"error":"body must be a JSON object"}', "application/json"
+        )
+        return None
+    return payload
+
+
+def handle_home_witness(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
+    """POST /api/home-witness - the home end reporting packets received from a router."""
+    if not report_authorised(handler):
+        return handler._send(401, b'{"error":"bad token"}', "application/json")
+    payload = _read_json_post(handler)
+    if payload is None:
+        return None
+    router_name = payload.get("router")
+    received = payload.get("received")
+    sent = payload.get("sent", 0)
+    if (
+        not isinstance(router_name, str)
+        or not 1 <= len(router_name) <= CLIENT_NAME_MAX
+        or not _non_negative_int(received)
+        or not _non_negative_int(sent)
+    ):
+        return handler._send(
+            400,
+            b'{"error":"needs router name and non-negative integer counts"}',
+            "application/json",
+        )
+    if not reg.note_home_witness(router_name, received=received, sent=sent):
+        return handler._send(400, b'{"error":"too many routers"}', "application/json")
+    return handler._send(200, b'{"ok":true}', "application/json")
+
+
 def handle_report(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
     """POST /api/report - a client saying where it is and what it has.
 
@@ -2055,7 +2947,7 @@ def handle_report(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
             400, b'{"error":"body 1..262144 bytes"}', "application/json"
         )
     try:
-        payload = json.loads(handler.rfile.read(length))
+        payload = read_json(handler.rfile.read(length))
         if not isinstance(payload, dict):
             raise ValueError("client report must be a JSON object")
         name = str(payload["name"])
@@ -2176,16 +3068,19 @@ def make_handler(reg: Registry, routers: list[dict]):
             if path == "/api/nodes":
                 body = json.dumps({"nodes": reg.snapshot()}).encode()
                 return send_encoded(self, 200, body, "application/json")
-            if path in ("/api/status", "/api/series"):
+            if path in _PRIMARY_ROUTES:
                 return serve_primary(self, reg, routers, path)
             if path in ("/livez", "/readyz"):
                 return self._send(200, b"ok", "text/plain")
             return serve_static(self, path)
 
         def _handle_post(self):
-            if self.path.split("?", 1)[0] != "/api/report":
-                return self._send(404, b"not found", "text/plain")
-            return handle_report(self, reg)
+            path = self.path.split("?", 1)[0]
+            if path == "/api/report":
+                return handle_report(self, reg)
+            if path == "/api/home-witness":
+                return handle_home_witness(self, reg)
+            return self._send(404, b"not found", "text/plain")
 
     return Handler
 

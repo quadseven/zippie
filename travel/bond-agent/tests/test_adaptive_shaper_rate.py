@@ -15,6 +15,7 @@ import subprocess
 
 from zippie.agent import PACKET_IFACE, PACKET_IFACE_INGRESS, BondAgent
 from zippie.config import parse_config
+from zippie.models import PathState
 
 CAKE_TEMPLATE = (
     "qdisc cake 800b: root refcnt 2 bandwidth {kbit:g}Kbit besteffort "
@@ -339,6 +340,19 @@ def test_a_change_past_hysteresis_is_reapplied(tmp_path, monkeypatch):
     agent._update_bond_shaper_rate()
     assert len(host.changes) > before, "a 100% move past a 20% band was not re-applied"
     assert host.down_kbit == 16_000.0
+
+
+def test_the_legs_round_trip_lets_the_rate_climb(tmp_path, monkeypatch):
+    """The agent must hand over each leg's round trip, or no rate ever rises (#756)."""
+    host = _Host(cake=True)
+    agent = _agent(tmp_path, monkeypatch, host, shaper_min_download_kbit=0.0)
+    path = _make_carrying(agent, "leg0", rx_bps=8_000_000.0, tx_bps=2_000_000.0, link_id=0)
+    path.state, path.loss_pct, path.rtt_ms = PathState.UP, 0.0, 28.0
+    agent._update_bond_shaper_rate()
+    first = host.down_kbit
+    path.rx_bps = first * 1000.0  # the shaper is the limit now
+    agent._update_bond_shaper_rate()
+    assert host.down_kbit > first
 
 
 # ---------------------------------------------------------- failure modes
