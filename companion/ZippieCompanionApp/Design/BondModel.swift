@@ -24,6 +24,12 @@ final class BondModel: ObservableObject {
     @Published private(set) var legs: [Leg] = []
     @Published private(set) var budget: BudgetSummary?
     @Published private(set) var report: RelayStatus?
+    // The in-app diagnostic has no extension heartbeat. Sample it on the
+    // same foreground tick as the mailbox, even while Diagnostics is open.
+    var foregroundRelay: CellularRelay? {
+        didSet { foregroundStats = CellularRelay.Stats() }
+    }
+    @Published private(set) var foregroundStats = CellularRelay.Stats()
     @Published private(set) var now: Date = .init()
     /// The router's own view, when it can be reached. Nil means the phone is
     /// somewhere the console is not - which is a fact about location, not a
@@ -199,6 +205,10 @@ final class BondModel: ObservableObject {
     }
 
     func refresh(forceBond: Bool = false) async {
+        if let relay = foregroundRelay {
+            let stats = await relay.currentStats()
+            if foregroundRelay === relay { foregroundStats = stats }
+        }
         now = Date()
         report = RelayStatusStore.read(from: defaults)
         if forceBond {
@@ -356,9 +366,38 @@ final class BondModel: ObservableObject {
     /// A credential saved in the app takes effect on the next start.
     func relayVerdict(run: RelayRun, report: RelayStatus?, now: Date = Date()) -> RelayVerdict {
         let checkFailed = decision.unreachableReason != nil && !Settings.consoleCandidates.isEmpty
-        return RelayVerdict.evaluate(run: run, report: report, now: now,
+        return RelayVerdict.evaluate(run: run, report: latestReport(including: report), now: now,
                                      hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? false,
                                      routerReachable: !checkFailed)
+    }
+
+    /// The provider reply can be newer than the mailbox while Relay is
+    /// polling. Diagnostics keeps receiving the mailbox after leaving that tab.
+    func latestReport(including live: RelayStatus?) -> RelayStatus? {
+        if foregroundRelay != nil { return RelayStatus(stats: foregroundStats, updatedAt: now) }
+        guard let stored = report else { return live }
+        guard let live, live.updatedAt >= stored.updatedAt else { return stored }
+        return live
+    }
+
+    /// This phone's leg name, without minting one if no relay has ever run.
+    var legName: String? {
+        if let active = tunnel.activeRelay?.legName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !active.isEmpty {
+            return active
+        }
+        return LegName.stored(in: defaults)
+    }
+
+    var screenRelayRun: RelayRun {
+        foregroundRelay == nil ? tunnel.relayRun : .running
+    }
+
+    /// Overlay the live relay verdict and leg identity onto measured
+    /// Diagnostics, leaving every other measurement untouched (#710).
+    func diagnostics(from measured: Diagnostics) -> Diagnostics {
+        let verdict = relayVerdict(run: screenRelayRun, report: tunnel.report)
+        return measured.withRelay(verdict: verdict, legName: legName)
     }
 
     /// The mode or released-route warning, said plainly. A client tunnel can

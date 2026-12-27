@@ -607,4 +607,38 @@ final class CallSiteWiringTests: XCTestCase {
                              "RelayScreen.header is evaluating verdict twice per render again")
     }
 
+    /// #710: the Relay screen renders fault history through `RelayFaultLines`,
+    /// and Diagnostics takes carrying and leg name from the same relay verdict
+    /// as the Relay screen.
+    func testRelayScreenUsesRelayFaultLinesAndDiagnosticsSharesTheRelayVerdict() throws {
+        let relay = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
+        assertCalls(relay, "RelayFaultLines.of(shownStats.faults,",
+                    "RelayScreen is not rendering fault history through RelayFaultLines")
+        assertCalls(relay, "line.alarming ? .warning : .plain",
+                    "RelayScreen is not separating current faults from settled history")
+        assertCalls(relay, "let run = bond.screenRelayRun", "Relay must use the shared run state")
+        assertCalls(relay, "return bond.relayVerdict(run: run, report: tunnel.report)",
+                    "RelayScreen is not sharing the relay verdict with Diagnostics")
+
+        let bond = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        assertCalls(bond, "let verdict = relayVerdict(run: screenRelayRun, report: tunnel.report)",
+                    "Diagnostics must use the same run state and report as Relay")
+        assertCalls(bond, "measured.withRelay(verdict: verdict, legName: legName)",
+                    "BondModel.diagnostics is not applying the shared relay verdict and leg name")
+        assertCalls(bond, "LegName.stored(in: defaults)",
+                    "BondModel.legName is not reading the persisted leg name without minting")
+
+        let diag = codeOnly(try source("ZippieCompanionApp/Design/DiagnosticsScreen.swift"), commentPrefix: "//")
+        assertCalls(diag, "bond.diagnostics(from: model.diagnostics)",
+                    "DiagnosticsScreen is not overlaying the live relay verdict")
+
+        let status = codeOnly(try source("ZippieCompanionApp/Design/BondScreen.swift"), commentPrefix: "//")
+        assertCalls(status, "DiagnosticsScreen(\n",
+                    "BondScreen must construct DiagnosticsScreen")
+        assertCalls(status, "bond: model,",
+                    "BondScreen is not passing BondModel into DiagnosticsScreen")
+        assertCalls(status, "tunnel: model.tunnel,",
+                    "BondScreen is not passing TunnelController into DiagnosticsScreen")
+    }
+
 }

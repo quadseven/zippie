@@ -101,6 +101,17 @@ final class TunnelController: ObservableObject {
         return config
     }
 
+    /// Maps the system VPN status onto the Kit's `RelayRun` once, so the Relay
+    /// screen and Diagnostics feed the same run state into `RelayVerdict`.
+    var relayRun: RelayRun {
+        switch status {
+        case .connected:                return .running
+        case .connecting, .reasserting: return .starting
+        case .disconnecting:            return .stopping
+        default:                        return .off
+        }
+    }
+
     // MARK: - discovery
 
     func refresh() async {
