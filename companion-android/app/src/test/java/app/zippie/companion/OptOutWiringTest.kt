@@ -75,6 +75,16 @@ class OptOutWiringTest {
     fun `the switch persists, defaults on, and the screen shows who holds it`() {
         val conf = source(main + "RelayConfiguration.kt")
         assertTrue(conf.contains("getBoolean(KEY_CONTRIBUTE, true)"))
+        assertTrue(
+            "the owner switch must persist in device-protected storage for locked boot",
+            conf.substringAfter("fun setContributeSwitch(").substringBefore("}")
+                .contains("stablePrefs(context)"),
+        )
+        assertTrue(
+            "locked-boot mirroring must migrate legacy KEY_CONTRIBUTE values",
+            conf.substringAfter("fun mirrorForLockedBoot(").substringBefore("fun load(")
+                .contains("KEY_CONTRIBUTE"),
+        )
         val screen = source(main + "RelayScreen.kt")
         assertTrue(screen.contains("ContributeSwitch(onContributeChanged)"))
         assertTrue(screen.contains("optOut = AndroidManagedConfig.optOut(LocalContext.current)"))

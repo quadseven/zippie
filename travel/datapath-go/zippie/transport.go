@@ -205,6 +205,12 @@ type Config struct {
 	// OvertakeMaxBytes is the largest packet handed up without waiting for older
 	// ones (Reassembler.overtakeMaxBytes). Zero holds every packet.
 	OvertakeMaxBytes int
+	// DeliverAtOnceOnOneLeg hands every packet up as it arrives while exactly
+	// one leg carries, instead of holding packets behind a gap (#648). The ZERO
+	// VALUE IS OFF, and it is a travel-role setting: the home role refuses it,
+	// because it listens on one socket and cannot tell how many legs the far
+	// end has. The tunnel inside takes packets out of order while this is on.
+	DeliverAtOnceOnOneLeg bool
 	// TakeoverAfter is how long nothing may come back before a reserve leg
 	// carries. Zero never does (takeover.go).
 	TakeoverAfter time.Duration
@@ -258,6 +264,9 @@ type Transport struct {
 	// once the current stream has been quiet for epochTakeoverIdle.
 	lastGoodFrame time.Time
 	recovery      *adaptiveRecovery // nil unless Config.AdaptiveRecovery
+	// Reused scratch for the carrying-path scan behind setDeliverAtOnceLocked,
+	// guarded by rxMu like the rest of the receive state.
+	rxCarrying []uint8
 
 	// linkMu guards link membership, scheduler state, and keepalive/RTT maps.
 	linkMu sync.RWMutex
@@ -322,6 +331,13 @@ func New(cfg Config) (*Transport, error) {
 	}
 	if cfg.Identity == nil && cfg.Auth != AuthOff {
 		return nil, fmt.Errorf("%w: auth level %s needs an Identity", ErrNoAuthKey, cfg.Auth)
+	}
+	// Refused rather than read as one leg: a home end that handed every packet
+	// up across a gap while the far end still had three legs carrying would
+	// take the order out of a bond that is not down to one.
+	if cfg.DeliverAtOnceOnOneLeg && cfg.Roam {
+		return nil, errors.New("deliver-at-once-on-one-leg: the home end cannot tell " +
+			"how many legs the far end has, so it cannot use this setting")
 	}
 	if cfg.ReorderDeadline == 0 {
 		cfg.ReorderDeadline = 150 * time.Millisecond
@@ -487,6 +503,7 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 	// Register the reader before Close can take the lock and wait for it.
 	t.wg.Add(1)
 	t.linkMu.Unlock()
+	t.wakeOnCarryingChange()
 	if oldConn != nil {
 		oldConn.Close()
 	}
@@ -513,8 +530,31 @@ func (t *Transport) RemoveLink(id uint8) {
 	}
 	t.linkMu.Unlock()
 	if ok {
+		t.wakeOnCarryingChange()
 		l.conn.Close() // unblocks its reader goroutine
 	}
+}
+
+// wakeOnCarryingChange makes the event-driven ticker run a tick now, because
+// the set of carrying legs just changed: with the setting on, a leg going down
+// to one releases what was held on the next tick rather than at the deadline.
+func (t *Transport) wakeOnCarryingChange() {
+	if t.cfg.DeliverAtOnceOnOneLeg {
+		t.signalWake()
+	}
+}
+
+// setDeliverAtOnceLocked tells the reassembler whether a gap is a loss rather
+// than a slow leg: the setting is on and exactly one leg carries, so there is
+// no slower leg a missing packet could still be on (#648). Requires rxMu.
+func (t *Transport) setDeliverAtOnceLocked() {
+	if !t.cfg.DeliverAtOnceOnOneLeg {
+		return
+	}
+	t.linkMu.RLock()
+	t.rxCarrying = t.scheduler.carryingPaths(t.rxCarrying[:0])
+	t.linkMu.RUnlock()
+	t.reassembler.deliverAtOnce = len(t.rxCarrying) == 1
 }
 
 // RestSilentLinks takes every link out of the spray that has had no answer for
@@ -959,7 +999,7 @@ func (t *Transport) readLink(l *link) {
 				reply := Frame{Seq: f.Seq, PathID: l.ep.PathID,
 					Flags: FlagKeepalive | FlagKeepaliveReply,
 					Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
-				t.sendOn(l.ep.PathID, reply)
+				t.sendControlOn(l.ep.PathID, reply)
 			}
 
 		case f.IsParity():
@@ -977,6 +1017,7 @@ func (t *Transport) readLink(l *link) {
 				continue
 			}
 			seq, payload, ok := t.recoverLocked(f)
+			t.setDeliverAtOnceLocked()
 			needWake := false
 			if ok {
 				// Copy out of t.fecDec.scratch before Push: on the in-order
@@ -1008,12 +1049,9 @@ func (t *Transport) readLink(l *link) {
 			if needWake {
 				t.signalWake()
 			}
-			if !t.creditFrame(l, addr, f, n) {
-				t.deliverMu.Unlock()
-				releasePayloads(owned)
-				owned = owned[:0]
-				continue
-			}
+			// Credit the leg only if still registered (#389), but always deliver
+			// payloads the reassembler already drained and advanced nextSeq past.
+			t.creditFrame(l, addr, f, n)
 			if ok {
 				t.deliver(t.wgPeer.Load(), out)
 			}
@@ -1042,17 +1080,13 @@ func (t *Transport) readLink(l *link) {
 			// arrived on (#108, FlagRetransmit), and a re-anchor inside Push
 			// moves the NACK tracker into the new sequence space with it.
 			var needWake bool
+			t.setDeliverAtOnceLocked()
 			out, needWake = pushAndTrackWithWakeOwned(t.reassembler, t.nacks, f, out[:0], &owned)
 			t.rxMu.Unlock()
 			if needWake {
 				t.signalWake()
 			}
-			if !t.creditFrame(l, addr, f, n) {
-				t.deliverMu.Unlock()
-				releasePayloads(owned)
-				owned = owned[:0]
-				continue
-			}
+			t.creditFrame(l, addr, f, n)
 			t.deliver(t.wgPeer.Load(), out)
 			t.deliverMu.Unlock()
 			releasePayloads(owned)
@@ -1081,6 +1115,14 @@ func (t *Transport) deliver(peer *net.UDPAddr, payloads [][]byte) {
 
 // sendOn looks up link id under linkMu.RLock and sends wire unlocked.
 func (t *Transport) sendOn(id uint8, wire []byte) bool {
+	return t.sendOnMode(id, wire, false)
+}
+
+func (t *Transport) sendControlOn(id uint8, wire []byte) bool {
+	return t.sendOnMode(id, wire, true)
+}
+
+func (t *Transport) sendOnMode(id uint8, wire []byte, control bool) bool {
 	// A failed encoding never spends link budget or reaches the socket.
 	if len(wire) == 0 {
 		return false
@@ -1091,12 +1133,20 @@ func (t *Transport) sendOn(id uint8, wire []byte) bool {
 	if !ok {
 		return false
 	}
-	return t.sendOnLink(l, wire)
+	return t.sendOnLinkMode(l, wire, control)
 }
 
 // sendOnLink enforces the link rate limit and writes wire to the link's UDP
 // socket with no Transport lock held.
 func (t *Transport) sendOnLink(l *link, wire []byte) bool {
+	return t.sendOnLinkMode(l, wire, false)
+}
+
+func (t *Transport) sendControlOnLink(l *link, wire []byte) bool {
+	return t.sendOnLinkMode(l, wire, true)
+}
+
+func (t *Transport) sendOnLinkMode(l *link, wire []byte, control bool) bool {
 	if len(wire) == 0 {
 		return false
 	}
@@ -1109,8 +1159,16 @@ func (t *Transport) sendOnLink(l *link, wire []byte) bool {
 	// nothing can route around it. A refused frame is not queued and not
 	// retried on this link: the caller has other legs, and delaying a frame on
 	// a deliberately-tiny link would add latency to a bond whose whole purpose
-	// is to avoid it.
-	if !l.limiter.Load().Allow(len(wire)) {
+	// is to avoid it. Control frames pinned to this leg may borrow briefly from
+	// controlOverdraftBytes while still debiting the link's budget.
+	lim := l.limiter.Load()
+	allowed := false
+	if control {
+		allowed = lim.AllowControl(len(wire))
+	} else {
+		allowed = lim.Allow(len(wire))
+	}
+	if !allowed {
 		t.Stats.RateLimited.Add(1)
 		return false
 	}
@@ -1318,7 +1376,7 @@ func (t *Transport) SendKeepalives() {
 		// never reaches the data stream.
 		wire := Frame{Seq: tgt.probe, PathID: tgt.id, Flags: FlagKeepalive, Payload: tgt.payload,
 			Epoch: t.cfg.Epoch}.PackAuth(ident, t.auth)
-		sent := t.sendOnLink(tgt.l, wire)
+		sent := t.sendControlOnLink(tgt.l, wire)
 		t.linkMu.Lock()
 		if t.links[tgt.id] == tgt.l {
 			if sent {
@@ -1378,6 +1436,7 @@ func (t *Transport) tickOnce(out [][]byte, due []uint64) ([][]byte, []uint64) {
 
 func (t *Transport) tickOnceDeadline(out [][]byte, due []uint64, owned *[]*[]byte) ([][]byte, []uint64, time.Time, bool) {
 	t.rxMu.Lock()
+	t.setDeliverAtOnceLocked()
 	out = t.reassembler.tickWithOwned(out[:0], owned)
 	// A gap the deadline just gave up on is not worth a NACK any more.
 	t.nacks.ForgetBefore(t.reassembler.nextSeq)
@@ -1451,17 +1510,16 @@ func (t *Transport) ticker() {
 	}
 }
 
-// sendNack asks the far end for a missing sequence, on any HEALTHY link.
-// It used to walk t.links, which meant asking down legs already known dead
-// while a working one sat idle - and in randomised map order, so which one was
-// tried first varied per run.
+// sendNack asks the far end for a missing sequence, on a leg that carries. A leg
+// held out at weight zero counts as healthy but may lead nowhere. The frame names
+// the leg it leaves on: home answers and accounts by that number.
 func (t *Transport) sendNack(seq uint64) {
-	wire := Frame{Seq: seq, PathID: 0, Flags: FlagNack,
-		Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
 	t.linkMu.RLock()
-	healthy := t.scheduler.HealthyPaths(nil)
+	carrying := t.scheduler.carryingPaths(nil)
 	t.linkMu.RUnlock()
-	for _, id := range healthy {
+	for _, id := range carrying {
+		wire := Frame{Seq: seq, PathID: id, Flags: FlagNack,
+			Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
 		if t.sendOn(id, wire) {
 			return
 		}

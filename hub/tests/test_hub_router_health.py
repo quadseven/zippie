@@ -596,7 +596,7 @@ def test_a_relay_leg_counts_even_with_no_interface():
 
 
 def test_every_reading_carries_all_four_values():
-    """An absent value and a zero value are not the same thing (#272)."""
+    """An absent value and a zero value are not the same thing (#272, #707)."""
     reading = hub.router_health("travel-router", ROUTER_STATUS, True)
     assert set(reading) == {
         "router",
@@ -604,8 +604,10 @@ def test_every_reading_carries_all_four_values():
         "answering",
         "carrying_legs",
         "config_error",
+        "bond",
     }
     assert reading["carrying_legs"] == 2
+    assert reading["bond"] == "carrying"
 
 
 @pytest.mark.parametrize("reachable", [False, True], ids=["gone", "parked"])
@@ -617,9 +619,10 @@ def test_an_unanswered_poll_does_not_claim_zero_carrying_legs(
     the router and logged carrying_legs=0 on every check, while the home end
     received about 45,000 packets a minute over the bond (#707)."""
     hub.log_router_health(hub.router_health("r", None, reachable, config_error))
+    expected_bond = "parked" if reachable and not config_error else "unknown"
     assert log_lines[-1] == (
         f"router_health router=r reachable={int(reachable)} answering=0 "
-        f"carrying_legs=unknown config_error={int(config_error)}"
+        f"carrying_legs=unknown config_error={int(config_error)} bond={expected_bond}"
     )
 
 
@@ -627,7 +630,7 @@ def test_an_answered_poll_with_no_carrying_leg_says_zero(log_lines):
     """The router said so itself, so this zero is a count."""
     hub.log_router_health(hub.router_health("r", NO_LEGS_STATUS, True))
     assert log_lines[-1] == (
-        "router_health router=r reachable=1 answering=1 carrying_legs=0 config_error=0"
+        "router_health router=r reachable=1 answering=1 carrying_legs=0 config_error=0 bond=down"
     )
 
 
@@ -726,3 +729,308 @@ def test_declared_relay_verdicts_keep_bypass_distinct_from_silence():
     assert len(held) == 3
     assert all(p["relay_state"] == "bypassed" for p in held)
     assert not any(p["contributing"] for p in held)
+
+
+def _opted_out_status():
+    """One carrying path, one phone off by choice, one phone gone for another reason."""
+    return {
+        "declared_relays": ["phone", "other"],
+        "paths": [
+            {
+                "name": "wan",
+                "interface": "eth0",
+                "rtt_ms": 12,
+                "in_bond": True,
+                "contributing": True,
+                "effective_weight": 10,
+                "state": "up",
+            }
+        ],
+        "withdrawn_legs": [
+            {"name": "phone", "reason": "off_by_choice"},
+            {"name": "other", "reason": "network_lost"},
+            None,
+            {"name": 3, "reason": "off_by_choice"},
+        ],
+        "idle_phones": [{"name": "phone", "age_s": 40.0}],
+    }
+
+
+def test_a_declared_relay_off_by_choice_is_not_a_failed_path():
+    """A phone reporting off by choice is not silent and not down (#522)."""
+    legs = {p["name"]: p for p in hub.bond_legs(_opted_out_status())}
+    phone = legs["phone"]
+    assert phone["missing"] is False
+    assert phone["state"] != "down"
+    assert phone["relay_state"] == "off_by_choice"
+    assert phone["last_error"] == "off_by_choice"
+    assert phone["in_bond"] is False
+    assert phone["effective_weight"] == 0
+    assert "idle_on_wifi_s" not in phone
+
+
+def test_another_withdraw_reason_stays_a_failed_path():
+    legs = {p["name"]: p for p in hub.bond_legs(_opted_out_status())}
+    other = legs["other"]
+    assert other["state"] == "down"
+    assert other["relay_state"] == "silent"
+    assert other["missing"] is True
+
+
+def test_a_carrying_sibling_stays_carrying_beside_an_opted_out_phone():
+    assert hub.router_health("r", _opted_out_status(), True)["bond"] == "carrying"
+
+
+def test_the_page_sample_does_not_call_off_by_choice_down():
+    registry = hub.Registry([{"name": "r"}])
+    registry.note_router("r", _opted_out_status())
+    shown = {p["name"]: p for p in registry.snapshot()[0]["legs"]}
+    phone = shown["phone"]
+    assert phone["missing"] is False
+    assert phone["state"] != "down"
+    assert phone["last_error"] == "off_by_choice"
+    assert phone.get("relay_state") == "off_by_choice"
+    assert "idle_on_wifi_s" not in phone
+    assert shown["other"]["missing"] is True
+    assert shown["other"]["state"] == "down"
+
+
+def test_a_live_leg_is_not_rewritten_when_an_old_goodbye_says_off_by_choice():
+    status = {
+        "declared_relays": ["phone"],
+        "paths": [
+            {
+                "name": "phone",
+                "interface": "br-lan",
+                "rtt_ms": 21,
+                "in_bond": True,
+                "contributing": True,
+                "effective_weight": 10,
+                "state": "up",
+            }
+        ],
+        "withdrawn_legs": [{"name": "phone", "reason": "off_by_choice"}],
+    }
+    leg = hub.bond_legs(status)[0]
+    assert leg["relay_state"] == "carrying"
+    assert leg.get("by_choice") is not True
+
+
+# ---------------------------------------------------------------------------
+# Home end traffic as a second witness (#707 part 2).
+# ---------------------------------------------------------------------------
+
+# The four minute-by-minute readings recorded on 2026-12-22 around
+# 13:55:36Z..13:57:42Z from #707: (packets_sent, packets_received).
+_INCIDENT_2026_12_22_READINGS = (
+    (2499, 4882),
+    (29162, 35935),
+    (27938, 45745),
+    (27680, 44925),
+)
+
+
+def _post_witness(
+    hostport: str, payload: object, bearer: str | None = "test-witness-bearer"
+):
+    import http.client
+
+    headers = {"Content-Type": "application/json"}
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    conn = http.client.HTTPConnection(hostport, timeout=10)
+    try:
+        conn.request(
+            "POST",
+            "/api/home-witness",
+            body=json.dumps(payload).encode(),
+            headers=headers,
+        )
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def test_home_traffic_separates_a_blind_hub_from_a_dead_bond(
+    log_lines, run_poller, gone_router, monkeypatch
+):
+    """#707 box 3: with the router unanswered and home receiving packets from
+    it (the 2026-12-22 incident readings), the hub says 'cannot see the router'
+    and not that the bond is down."""
+    monkeypatch.setenv("ZIPPIE_HUB_TOKEN", "test-witness-bearer")
+    routers = [router("travel-router", gone_router)]
+    reg = hub.Registry(routers)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, routers))
+    srv.daemon_threads = True
+    threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
+    hostport = f"127.0.0.1:{srv.server_address[1]}"
+    try:
+        # Feed every reading from the 2026-12-22 incident over the real HTTP route.
+        for sent, received in _INCIDENT_2026_12_22_READINGS:
+            code, body = _post_witness(
+                hostport,
+                {"router": "travel-router", "sent": sent, "received": received},
+            )
+            assert code == 200, body
+
+            monkeypatch.setattr(hub, "ROUTER_POLL_TIMEOUT_S", 0.05)
+            log_lines.clear()
+            hub._poll_one_router(reg, routers[0], None, hub.PathHealthLog())
+            reading = latest(log_lines, "travel-router")
+            assert reading is not None
+            assert reading["reachable"] == "0"
+            assert reading["answering"] == "0"
+            assert reading["carrying_legs"] == "unknown"
+            assert reading["config_error"] == "0"
+            assert reading["bond"] == "cannot_see_router"
+
+            node = next(n for n in reg.snapshot() if n["name"] == "travel-router")
+            assert node["bond"] == "cannot_see_router"
+            assert node["reason"] == "cannot see the router"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_the_bond_is_called_down_only_when_home_is_silent_too(
+    log_lines, gone_router, monkeypatch
+):
+    """#707 box 4: with the router unanswered and home receiving nothing
+    (even when home is still sending), the hub says the bond is down. With a
+    stale or missing witness it says neither."""
+    now = [1000.0]
+    monkeypatch.setattr(hub.time, "time", lambda: now[0])
+    monkeypatch.setattr(hub.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(hub, "ROUTER_POLL_TIMEOUT_S", 0.05)
+
+    routers = [router("travel-router", gone_router)]
+    reg = hub.Registry(routers)
+    health = hub.PathHealthLog()
+
+    # 1. Missing witness -> unknown (neither blind nor down).
+    hub._poll_one_router(reg, routers[0], None, health)
+    missing_reading = latest(log_lines, "travel-router")
+    assert missing_reading["bond"] == "unknown"
+    missing_node = next(n for n in reg.snapshot() if n["name"] == "travel-router")
+    assert missing_node["bond"] == "unknown"
+    assert missing_node["reason"] == "not answering"
+
+    # 2. Fresh witness with home sending 29,162 packets and receiving 0 ->
+    #    received (not sent) decides, so the bond is down.
+    assert reg.note_home_witness("travel-router", received=0, sent=29162) is True
+    hub._poll_one_router(reg, routers[0], None, health)
+    down_reading = latest(log_lines, "travel-router")
+    assert down_reading["bond"] == "down"
+    down_node = next(n for n in reg.snapshot() if n["name"] == "travel-router")
+    assert down_node["bond"] == "down"
+    assert down_node["reason"] == "the bond is down"
+
+    # 3. Stale silent witness -> expires back to unknown (says neither).
+    now[0] += hub.HOME_WITNESS_STALE_S + 1.0
+    hub._poll_one_router(reg, routers[0], None, health)
+    stale_silent = latest(log_lines, "travel-router")
+    assert stale_silent["bond"] == "unknown"
+    stale_node = next(n for n in reg.snapshot() if n["name"] == "travel-router")
+    assert stale_node["bond"] == "unknown"
+    assert stale_node["reason"] == "not answering"
+
+    # 4. Stale receiving witness -> expires back to unknown too (says neither).
+    assert reg.note_home_witness("travel-router", received=35935, sent=29162) is True
+    now[0] += hub.HOME_WITNESS_STALE_S + 1.0
+    hub._poll_one_router(reg, routers[0], None, health)
+    stale_rx = latest(log_lines, "travel-router")
+    assert stale_rx["bond"] == "unknown"
+    stale_rx_node = next(n for n in reg.snapshot() if n["name"] == "travel-router")
+    assert stale_rx_node["bond"] == "unknown"
+    assert stale_rx_node["reason"] == "not answering"
+
+
+@pytest.mark.parametrize(
+    "witness",
+    [None, (0, 29162), (35935, 29162)],
+    ids=["no-witness", "home-silent", "home-receiving"],
+)
+def test_a_parked_router_is_neither_blind_nor_down(log_lines, parked_router, witness):
+    """#707 box 5: a router parked with its agent stopped (reachable=1,
+    answering=0) stays parked/agent stopped regardless of what home reports."""
+    routers = [router("travel-router", parked_router)]
+    reg = hub.Registry(routers)
+    if witness is not None:
+        rx, tx = witness
+        assert reg.note_home_witness("travel-router", received=rx, sent=tx) is True
+    hub._poll_one_router(reg, routers[0], None, hub.PathHealthLog())
+
+    reading = latest(log_lines, "travel-router")
+    assert reading["reachable"] == "1"
+    assert reading["answering"] == "0"
+    assert reading["carrying_legs"] == "unknown"
+    assert reading["config_error"] == "0"
+    assert reading["bond"] == "parked"
+
+    node = next(n for n in reg.snapshot() if n["name"] == "travel-router")
+    assert node["bond"] == "parked"
+    assert node["reason"] == "agent stopped"
+
+
+def test_home_witness_endpoint_enforces_auth_and_rejects_bad_input(monkeypatch):
+    """/api/home-witness requires the hub bearer token and validates fields."""
+    monkeypatch.setenv("ZIPPIE_HUB_TOKEN", "test-witness-bearer")
+    routers = [router("travel-router", "http://192.0.2.1:8787/api/status")]
+    reg = hub.Registry(routers)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, routers))
+    srv.daemon_threads = True
+    threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
+    hostport = f"127.0.0.1:{srv.server_address[1]}"
+    try:
+        # Unauthenticated / wrong bearer -> 401.
+        assert (
+            _post_witness(
+                hostport, {"router": "travel-router", "received": 1}, bearer=None
+            )[0]
+            == 401
+        )
+        assert (
+            _post_witness(
+                hostport, {"router": "travel-router", "received": 1}, bearer="wrong"
+            )[0]
+            == 401
+        )
+        # Hostile or malformed payloads -> 400.
+        for bad in (
+            [],
+            {},
+            {"router": "", "received": 1},
+            {"router": "x" * 65, "received": 1},
+            {"router": "travel-router", "received": -1},
+            {"router": "travel-router", "received": True},
+            {"router": "travel-router", "received": "10"},
+            {"router": "travel-router", "received": 1, "sent": -5},
+            {"router": "travel-router", "received": 1, "sent": False},
+        ):
+            assert _post_witness(hostport, bad)[0] == 400, f"accepted {bad!r}"
+        assert reg.home_receiving("travel-router") is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_a_wall_clock_set_back_does_not_keep_an_old_witness_fresh(monkeypatch):
+    """#707: a witness that stopped must expire even when the clock is corrected."""
+    wall, mono = [1_700_003_600.0], [100.0]
+    monkeypatch.setattr(hub.time, "time", lambda: wall[0])
+    monkeypatch.setattr(hub.time, "monotonic", lambda: mono[0])
+    reg = hub.Registry([router("travel-router", "http://192.0.2.1:8787/api/status")])
+    reg.note_router("travel-router", None, reachable=False)
+    assert reg.note_home_witness("travel-router", received=42) is True
+    assert reg.snapshot()[0]["bond"] == "cannot_see_router"
+
+    wall[0] -= 3600.0
+    mono[0] += hub.HOME_WITNESS_STALE_S + 1.0
+
+    assert reg.home_receiving("travel-router") is None
+    assert reg.snapshot()[0]["bond"] == "unknown"

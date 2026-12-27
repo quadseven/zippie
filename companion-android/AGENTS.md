@@ -12,3 +12,4 @@ Read the root `AGENTS.md` first. `README.md` here holds the build steps, the sig
 - A test that waits for a worker thread's POST counter and then reads what the same thread writes in its callback after the POST fails at random (`SupervisionRecoveryTest`). Wait, with a limit, for the callback's outcome.
 - Unit tests compile against the SDK's `JSONObject`: `toMap()` fails at `compileDebugUnitTestKotlin` although the JVM library has it. Use `length()` and `get(key)`, as in `NearbyListTest.kt`.
 - `catch (e: RuntimeException)` or `runCatching` that returns null without a log is a frequent review finding here. Catch the exact exception and log it.
+- A held phone does not announce (no bound cellular, or its data limit is used up), so a fact sent only on the announce is missing when it is needed most. Send it on the withdraw too: the `withdraw` cases in `docs/leg-report/fixtures.json`.

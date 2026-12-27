@@ -158,7 +158,7 @@ func (t *Transport) adapt(now time.Time) {
 	e := recoveryEvidence{late: t.reassembler.Stats.TooLateDropped}
 	t.linkMu.RLock()
 	for id, rtt := range t.linkRTT {
-		if t.reachedLocked(id, now) {
+		if t.carryingLocked(id) && t.reachedLocked(id, now) {
 			e.worstRTT = max(e.worstRTT, rtt)
 		}
 	}
@@ -174,13 +174,13 @@ func (t *Transport) adapt(now time.Time) {
 	log.Printf("adaptive recovery: reorder deadline now %v (nack ceiling %v)", deadline, t.nacks.maxDelay)
 }
 
-// peerSkewLocked is the spread between the round trips the far end reports,
-// known once two paths have a fresh reading. Requires linkMu.
+// peerSkewLocked is the spread between the round trips the far end reports for the
+// carrying legs, known once two of them have a fresh reading. Requires linkMu.
 func (t *Transport) peerSkewLocked(now time.Time) (time.Duration, bool) {
 	var low, high time.Duration
 	n := 0
-	for _, r := range t.peerRTT {
-		if now.Sub(r.at) >= peerSilent {
+	for id, r := range t.peerRTT {
+		if !t.carryingLocked(id) || now.Sub(r.at) >= peerSilent {
 			continue
 		}
 		if n == 0 || r.rtt < low {

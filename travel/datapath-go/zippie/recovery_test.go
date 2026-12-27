@@ -220,6 +220,9 @@ func TestHomeProbesWidenTheDeadlineThroughTheTransport(t *testing.T) {
 	}
 	t.Cleanup(tr.Close)
 	for id, ms := range map[uint8]byte{0: 20, 1: 220} {
+		if err := tr.AddLink(LinkEndpoint{PathID: id, Name: "leg", Remote: mustSink(t), Weight: 100}); err != nil {
+			t.Fatal(err)
+		}
 		tr.notePeerRTT(Frame{PathID: id, Flags: FlagKeepalive, Payload: []byte{0, ms}})
 	}
 	tr.adapt(time.Now())

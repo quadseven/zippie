@@ -22,7 +22,8 @@ from datetime import date
 import pytest
 
 from zippie.models import PathRuntime
-from zippie.store import LegStore, UsageStore
+from zippie.store import DATE_TRUST_HOLD_S, DATE_TRUST_MIN_CHECKS, LegStore, UsageStore
+from zippie.usage_ledger import MemoryLinkCounters, UsageLedger
 
 # ------------------------------------------------------------------ helpers --
 
@@ -108,6 +109,48 @@ class _Clock:
         return self.t
 
 
+class _Day:
+    """A wall calendar the test moves by hand (#842)."""
+
+    def __init__(self, day: date) -> None:
+        self.day = day
+
+    def __call__(self) -> date:
+        return self.day
+
+
+def _freeze(agent, day: date):
+    """Give the agent's usage store a calendar and a clock the test controls.
+
+    A boundary now needs a date that has held, so a test that expects a roll
+    cannot leave the agent on the real clocks: the hold would take minutes."""
+    from zippie.store import UsageStore as _UsageStore
+
+    day_state = _Day(day)
+    agent.usage_ledger.store = _UsageStore(agent.config.state_dir, clock=_Clock(), today=day_state)
+    return day_state
+
+
+def _trusted_agent(a) -> None:
+    """Hold the agent's current date across the trust window (#842)."""
+    a.roll_usage_period()
+    a.usage_ledger.store._clock.t += DATE_TRUST_HOLD_S + 1.0
+    for _ in range(DATE_TRUST_MIN_CHECKS):
+        a.roll_usage_period()
+
+
+def _hold(ledger, clock) -> None:
+    """Hold the ledger's fixed date across the trust window (#842).
+
+    The store's period bookkeeping - the kept count a departed link leaves
+    behind - only forms on a trusted roll, so a test that wants it has to
+    hold the date first, exactly as the router does."""
+    ledger.roll([], billing_days={})
+    clock.t += DATE_TRUST_HOLD_S + 1.0
+    for _ in range(DATE_TRUST_MIN_CHECKS):
+        ledger.roll([], billing_days={})
+
+
 # ------------------------------------------- characterization: the agent --
 
 
@@ -159,12 +202,16 @@ def test_agent_tolerates_no_transport_and_a_failing_one(tmp_path):
 
 def test_agent_load_restores_usage_and_applies_overrides(tmp_path):
     a = _agent(tmp_path)
+    _freeze(a, date(2026, 8, 3))
     a.paths[0].usage_gb = 3.25
     a.paths[1].usage_gb = 1.5
+    _trusted_agent(a)
     a.save_usage_state(force=True)
     LegStore(tmp_path).update("att", {"monthly_cap_gb": 15.0})
 
     b = _agent(tmp_path)
+    _freeze(b, date(2026, 8, 20))
+    _trusted_agent(b)
     b.load_usage_state()
     assert [p.usage_gb for p in b.paths] == [3.25, 1.5]
     assert b.paths[0].config.monthly_cap_gb == 15.0, "load no longer applies overrides"
@@ -181,6 +228,8 @@ def test_agent_load_rolls_a_period_that_ended_while_powered_off(tmp_path):
         )
     )
     a = _agent(tmp_path)
+    _freeze(a, date(2026, 8, 3))
+    _trusted_agent(a)
     a.load_usage_state()
     assert a.paths[0].usage_gb == 0.0
     assert a.paths[0].previous_usage_gb == pytest.approx(4.0)
@@ -281,17 +330,24 @@ def test_ledger_roll_reports_only_legs_that_changed(tmp_path):
     (tmp_path / "usage.json").write_text(
         json.dumps({"version": 2, "legs": {"att": {"usage_gb": 4.0, "period_start": "2026-07-01"}}})
     )
-    day = [date(2026, 7, 20)]
+    day = _Day(date(2026, 7, 20))
+    clock = _Clock()
     from zippie.usage_ledger import UsageLedger
 
-    ledger = UsageLedger(UsageStore(tmp_path, clock=_Clock(), today=lambda: day[0]))
+    ledger = UsageLedger(UsageStore(tmp_path, clock=clock, today=day))
     paths = [_leg("att"), _leg("tmo")]
     ledger.load(paths, billing_days={})
     assert paths[0].usage_gb == pytest.approx(4.0)
     assert ledger.roll(paths, billing_days={}) == ()
 
-    day[0] = date(2026, 8, 2)
-    assert ledger.roll(paths, billing_days={}) == ("att",)
+    # August arrives and holds, the date and the running time moving together
+    # (#842); the boundary fires once the ledger trusts the calendar.
+    day.day = date(2026, 8, 2)
+    rolled = ()
+    for _ in range(DATE_TRUST_MIN_CHECKS + 1):
+        clock.t += DATE_TRUST_HOLD_S / DATE_TRUST_MIN_CHECKS + 0.1
+        rolled = ledger.roll(paths, billing_days={})
+    assert rolled == ("att",)
     assert paths[0].usage_gb == 0.0
     assert paths[0].previous_usage_gb == pytest.approx(4.0)
     assert paths[0].usage_period_start == "2026-08-01"
@@ -323,3 +379,173 @@ def test_transport_adapter_maps_pids_to_leg_names():
     }
     assert TransportLinkCounters(None, {"att": 0}).read() is None
     assert TransportLinkCounters(_BrokenTransport(), {"att": 0}).read() is None
+
+
+# ------------------------------------------- a link that comes and goes (#843) --
+
+
+def test_a_link_that_leaves_and_comes_back_keeps_its_count_across_a_restart(tmp_path):
+    from zippie.usage_ledger import MemoryLinkCounters
+
+    clock = _Clock()
+    ledger = _ledger(tmp_path, clock=clock)
+    att = _leg("att")
+    counters = MemoryLinkCounters({"att": (0, 0)})
+    ledger.accumulate([att], counters, now=1.0)
+    counters.totals["att"] = (4_000_000_000, 0)
+    ledger.accumulate([att], counters, now=2.0)
+    assert att.usage_gb == pytest.approx(4.0)
+    # The date holds - which is what lets the store's bookkeeping anchor the
+    # count (#842) - and the tick's roll with the leg present, in the order
+    # the agent runs it, is the roll that anchors it.
+    _hold(ledger, clock)
+    ledger.roll([att], billing_days={})
+    assert ledger.save([att], force=True) is True
+
+    # The link leaves. Nothing about it is in the paths any more, and the
+    # flush that follows must still carry its count.
+    ledger.roll([], billing_days={})
+    counters.totals = {}
+    ledger.accumulate([], counters, now=3.0)
+    assert ledger.save([], force=True) is True
+    assert _file_usage(tmp_path) == {"att": 4.0}, "the flush dropped a departed link's count"
+
+    # The agent restarts, and the link is still away when it loads.
+    reborn = _ledger(tmp_path)
+    reborn.load([], billing_days={})
+
+    # It comes back. Its counter starts high, with bytes that were already
+    # counted; the first reading must re-baseline, not add.
+    back = _leg("att")
+    assert reborn.roll([back], billing_days={}) == ()
+    assert back.usage_gb == pytest.approx(4.0), "a restart lost the departed link's count"
+    counters.totals = {"att": (5_000_000_000, 0)}
+    assert reborn.accumulate([back], counters, now=4.0) == {}
+    assert back.usage_gb == pytest.approx(4.0), "the return counted the first reading twice"
+
+
+def test_a_return_does_not_count_the_bytes_of_the_first_reading_twice(tmp_path):
+    from zippie.usage_ledger import MemoryLinkCounters
+
+    ledger = _ledger(tmp_path)
+    att = _leg("att")
+    counters = MemoryLinkCounters({"att": (0, 0)})
+    ledger.accumulate([att], counters, now=1.0)
+    counters.totals["att"] = (5_000_000_000, 0)
+    ledger.accumulate([att], counters, now=2.0)
+    assert att.usage_gb == pytest.approx(5.0)
+
+    # The link leaves and comes back with its counter reading higher than any
+    # mark the ledger held: the first reading starts high, and the bytes in it
+    # must not land on the count a second time.
+    ledger.roll([], billing_days={})
+    counters.totals = {}
+    ledger.accumulate([], counters, now=3.0)
+    counters.totals = {"att": (6_000_000_000, 0)}
+    assert ledger.accumulate([att], counters, now=4.0) == {}
+    assert att.usage_gb == pytest.approx(5.0), "the return added the first reading's bytes again"
+
+
+def test_after_a_thousand_links_come_and_go_the_marks_hold_only_what_is_there(tmp_path):
+    from zippie.usage_ledger import MemoryLinkCounters
+
+    ledger = _ledger(tmp_path)
+    counters = MemoryLinkCounters({})
+    for i in range(1000):
+        name = f"phone{i}"
+        p = _leg(name)
+        counters.totals = {name: (10_000_000, 0)}
+        ledger.accumulate([p], counters, now=float(i))
+        counters.totals = {}
+        ledger.accumulate([], counters, now=float(i) + 0.5)
+
+    att = _leg("att")
+    counters.totals = {"att": (0, 0)}
+    ledger.accumulate([att], counters, now=2000.0)
+    assert set(ledger._marks) == {"att"}, (
+        f"the delta marks held {len(ledger._marks)} links for 1000 that came and went"
+    )
+    assert set(ledger._rate_at) == {"att"}
+    assert set(ledger._tx_at) == {"att"}
+    assert set(ledger._rx_at) == {"att"}
+
+
+@pytest.mark.parametrize("trusted", [True, False], ids=["date held", "date not held yet"])
+def test_a_link_that_leaves_right_after_it_moved_bytes_keeps_all_of_them(tmp_path, trusted):
+    """The agent rolls, then counts, then saves. A link gone before the next roll
+    leaves with bytes that no roll has seen."""
+    clock = _Clock()
+    ledger = _ledger(tmp_path, clock=clock)
+    phone, counters = _leg("phone"), MemoryLinkCounters({"phone": (0, 0)})
+    if trusted:
+        _hold(ledger, clock)
+    ledger.roll([phone], billing_days={})
+    ledger.accumulate([phone], counters, now=1.0)
+    counters.totals = {"phone": (1_500_000_000, 0)}
+    ledger.accumulate([phone], counters, now=2.0)
+
+    ledger.roll([], billing_days={})
+    ledger.accumulate([], counters, now=3.0)
+    assert ledger.save([], force=True) is True
+    assert _file_usage(tmp_path) == {"phone": 1.5}
+
+    back = _leg("phone")
+    ledger.roll([back], billing_days={})
+    assert back.usage_gb == pytest.approx(1.5)
+
+
+def test_a_link_that_is_counted_before_it_is_rolled_still_gets_its_count_back(tmp_path):
+    """A tick that fails before its roll still counts."""
+    clock = _Clock()
+    ledger = _ledger(tmp_path, clock=clock)
+    phone, counters = _leg("phone"), MemoryLinkCounters({"phone": (0, 0)})
+    ledger.accumulate([phone], counters, now=1.0)
+    counters.totals = {"phone": (4_000_000_000, 0)}
+    ledger.accumulate([phone], counters, now=2.0)
+    _hold(ledger, clock)
+    ledger.roll([phone], billing_days={})
+    ledger.roll([], billing_days={})
+
+    back = _leg("phone")
+    ledger.accumulate([back], counters, now=3.0)
+    ledger.roll([back], billing_days={})
+    assert back.usage_gb == pytest.approx(4.0)
+
+
+def test_a_count_left_behind_before_the_date_was_trusted_also_ends(tmp_path):
+    clock, day = _Clock(), _Day(date(2026, 7, 20))
+    ledger = UsageLedger(UsageStore(tmp_path, clock=clock, today=day))
+    phone, counters = _leg("phone"), MemoryLinkCounters({"phone": (0, 0)})
+    ledger.accumulate([phone], counters, now=1.0)
+    counters.totals = {"phone": (1_000_000_000, 0)}
+    ledger.accumulate([phone], counters, now=2.0)
+    _hold(ledger, clock)
+    assert ledger.store.periods["phone"].period_start == "2026-07-01"
+    day.day = date(2026, 9, 5)
+    _hold(ledger, clock)
+    assert ledger.store.periods == {}
+
+
+def test_a_link_that_leaves_during_the_hold_keeps_the_split_of_the_month(tmp_path):
+    """The router restarts while the link is away, and the link returns later."""
+    clock, day = _Clock(), _Day(date(2026, 7, 31))
+    ledger = UsageLedger(UsageStore(tmp_path, clock=clock, today=day))
+    phone, counters = _leg("phone"), MemoryLinkCounters({"phone": (0, 0)})
+    ledger.accumulate([phone], counters, now=1.0)
+    counters.totals = {"phone": (4_000_000_000, 0)}
+    ledger.accumulate([phone], counters, now=2.0)
+    _hold(ledger, clock)
+    ledger.roll([phone], billing_days={})
+    ledger.accumulate([phone], counters, now=2.5)
+    day.day = date(2026, 8, 1)
+    ledger.roll([phone], billing_days={})
+    counters.totals = {"phone": (5_000_000_000, 0)}
+    ledger.accumulate([phone], counters, now=3.0)
+    ledger.save([], force=True)
+
+    ledger = UsageLedger(UsageStore(tmp_path, clock=clock, today=day))
+    ledger.load([], billing_days={})
+    _hold(ledger, clock)
+    back = _leg("phone")
+    ledger.roll([back], billing_days={})
+    assert (back.usage_gb, back.previous_usage_gb) == (pytest.approx(1.0), pytest.approx(4.0))

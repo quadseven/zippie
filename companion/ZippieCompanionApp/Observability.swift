@@ -53,6 +53,10 @@ enum Observability {
         log.error("relay profile repair failed: \(error.localizedDescription, privacy: .public)")
     }
 
+    static func relayNotRunning(_ why: RelayStopReason) {
+        log.info("relay not running at the router: \(why.rawValue, privacy: .public)")
+    }
+
     static func relayRefreshNotScheduled(_ error: Error) {
         log.error("background refresh not scheduled: \(error.localizedDescription, privacy: .public)")
     }

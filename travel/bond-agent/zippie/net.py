@@ -455,11 +455,22 @@ def pin_host_route(host_ip: str, dev: str, gw: str | None) -> bool:
     return proc.returncode == 0
 
 
+def _del_route_or_absent(dest: str) -> None:
+    """Delete a host route; succeed if already gone (ESRCH), raise NetError on real failures."""
+    proc = run_or_dry(["ip", "route", "del", dest], check=False)
+    if proc.returncode == 0:
+        return
+    err = (proc.stderr or "").strip()
+    if "no such process" in err.lower():
+        return
+    raise NetError(f"ip route del {dest} failed (rc={proc.returncode}): {err}")
+
+
 def unpin_host_route(host_ip: str) -> None:
-    """Drop the /32. Safe to call when it was never installed."""
+    """Drop the /32. Safe when already absent; raises NetError on other failures."""
     if not host_ip:
         return
-    run(["ip", "route", "del", f"{host_ip}/32"], check=False)
+    _del_route_or_absent(f"{host_ip}/32")
 
 
 _iwinfo_tls = threading.local()
@@ -808,7 +819,7 @@ def del_host_route(dest: str) -> None:
     stale one silently pins all traffic to the home endpoint down whichever
     link happened to write it last.
     """
-    run_or_dry(["ip", "route", "del", dest], check=False)
+    _del_route_or_absent(dest)
 
 
 def wg_tunnel_evidence(iface: str) -> tuple[float | None, int]:
@@ -1184,8 +1195,45 @@ def _place_jump(table: str, parent: str, ifaces: list[str]) -> None:
 # failover latency and in the control-loop period itself.
 _fw_applied: set | None = None
 
+_SPLIT_TABLE = "zippie_split"
+_split_warned = False
 
-def ensure_firewall(ifaces: list[str], *, force: bool = False, first: Sequence[str] = ()) -> None:
+
+def _split_large_udp(limit: int, tunnels: Sequence[str]) -> None:
+    """Let the router split UDP packets the tunnel cannot carry whole.
+
+    A VPN app behind the router sends packets of about 1340 bytes marked "do not
+    fragment", and may ignore the ICMP message that they are too large. TCP has its
+    MSS clamp; this is the same for UDP. The mark has to go before routing, where the
+    kernel drops the packet, and iptables cannot change it. HTTP/3 keeps its mark: it
+    finds its own size, and a split packet is lost when either half is. What comes out
+    of a tunnel has fitted it, so it is left alone.
+    """
+    global _split_warned
+    inward = ", ".join(f'"{name}"' for name in tunnels)
+    rules = f"""table ip {_SPLIT_TABLE}
+delete table ip {_SPLIT_TABLE}
+table ip {_SPLIT_TABLE} {{
+  chain pre {{
+    type filter hook prerouting priority -150; policy accept;
+    iifname != {{ {inward} }} ip protocol udp ip length > {limit} udp dport != 443 ip frag-off & 0x4000 != 0 ip frag-off set 0
+  }}
+}}
+"""
+    done = run_or_dry(["nft", "-f", "-"], check=False, input_text=rules)
+    if done.returncode != 0 and not _split_warned:
+        _split_warned = True
+        reason = (done.stderr or "").strip()
+        log.warning("firewall: large UDP packets that forbid splitting stay lost: %s", reason)
+
+
+def ensure_firewall(
+    ifaces: list[str],
+    *,
+    force: bool = False,
+    first: Sequence[str] = (),
+    split_over: int | None = None,
+) -> None:
     """Let LAN clients actually USE the tunnels.
 
     pb* interfaces belong to no firewall zone. With the router's FORWARD policy
@@ -1209,9 +1257,11 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False, first: Sequence[s
     `first` names the MAC addresses whose packets go first inside the bond. WireGuard
     copies only the two ECN bits to the outside, so ECT(1) is the mark the engine can
     read. It is taken off everybody else's packets first.
+
+    `split_over` is the size above which a UDP packet is split (_split_large_udp).
     """
     global _fw_applied
-    wanted = {*ifaces, *first}
+    wanted = {*ifaces, *first, split_over}
     if not force and _fw_applied == wanted:
         return
     for table, parent in _FW_SPECS:
@@ -1260,6 +1310,8 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False, first: Sequence[s
         _iptables(*to_bond, "-m", "tos", "--tos", "0x01/0x03", *tos, "0x00/0x03")
         for mac in first:
             _iptables(*to_bond, "-m", "mac", "--mac-source", mac, *tos, "0x01/0x03")
+    if split_over is not None:
+        _split_large_udp(split_over, ifaces)
     # LOG THE CHANGE, NOT THE REBUILD (#87). The agent calls this with
     # force=True periodically as self-heal, so the rebuild happens whether or
     # not anything moved - and announcing each one put a line in the router's
@@ -1280,6 +1332,7 @@ def clear_firewall() -> None:
     """Remove every rule this module added. Only ever deletes."""
     global _fw_applied
     _fw_applied = None
+    run_or_dry(["nft", "delete", "table", "ip", _SPLIT_TABLE], check=False)
     for table, parent in _FW_SPECS:
         # Bounded. A `while rc == 0` loop here never terminates if the delete
         # keeps reporting success, which hangs teardown with the firewall half

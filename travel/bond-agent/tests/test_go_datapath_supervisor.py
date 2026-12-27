@@ -308,6 +308,7 @@ def test_every_setting_reaches_the_engine(tmp_path):
         reorder_deadline_ms=300,
         max_reorder_deadline_ms=900,
         overtake_max_bytes=222,
+        deliver_at_once_on_one_leg=True,
         takeover_after_ms=700,
         first_devices=["00:00:5e:00:53:01"],  # leak-guard-allow: RFC 7042 documentation MAC
         first_max_kbps=1500,
@@ -330,6 +331,7 @@ def test_every_setting_reaches_the_engine(tmp_path):
         f"-local-port={agent.config.policy.transport_port}",
         "-reorder-deadline=300ms",
         "-overtake-max-bytes=222",
+        "-deliver-at-once-on-one-leg=true",
         "-first-max-kbps=1500",
         "-takeover-after=700ms",
         "-duplicate=false",

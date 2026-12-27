@@ -172,6 +172,11 @@ spec:
                    fi ;;
               esac
 
+              HUB_ARGS=""
+              if [ -n "${ZIPPIE_HUB_WITNESS_URL:-}" ] && [ -r /etc/zippie-hub-token/token ]; then
+                HUB_ARGS="--hub-url ${ZIPPIE_HUB_WITNESS_URL} --hub-token-file /etc/zippie-hub-token/token"
+              fi
+
               if [ -n "${ZIPPIE_TRANSPORT_PORT:-}" ]; then
                 (
                   while :; do
@@ -180,6 +185,7 @@ spec:
                       --listen-port "$ZIPPIE_TRANSPORT_PORT" \
                       --wg-server-port "${ZIPPIE_HOME_PORTS%%,*}" \
                       $AUTH_ARGS \
+                      $HUB_ARGS \
                       || echo "[transport] exited rc=$? - restarting in 5s"
                     sleep 5
                   done
@@ -257,6 +263,10 @@ spec:
                   name: zippie-home-config
                   key: auth_peer_id
                   optional: true
+            # Hub witness target (#707). Reached via cluster DNS (this pod has
+            # ClusterFirstWithHostNet); the bearer token is mounted as a file.
+            - name: ZIPPIE_HUB_WITNESS_URL
+              value: http://zippie-hub.zippie.svc.cluster.local/api/home-witness
           volumeMounts:
             - {name: scripts, mountPath: /scripts, readOnly: true}
             # PYTHONPATH=/pkg, so this must land at /pkg/zippie for
@@ -267,6 +277,7 @@ spec:
             # pod spec for anyone with `get pod`. 0400 because auth.py REFUSES
             # to read a key that is group- or world-readable.
             - {name: auth-key, mountPath: /etc/zippie-auth, readOnly: true}
+            - {name: hub-token, mountPath: /etc/zippie-hub-token, readOnly: true}
             - {name: state, mountPath: /var/lib/zippie}
             # wg-quick writes/reads the interface config here. Kept on the same
             # PVC so a restart reuses the existing keys rather than regenerating.
@@ -337,6 +348,11 @@ spec:
         - name: auth-key
           secret:
             secretName: zippie-bond-auth
+            optional: true
+            defaultMode: 0400
+        - name: hub-token
+          secret:
+            secretName: zippie-hub-token
             optional: true
             defaultMode: 0400
         - name: state

@@ -169,6 +169,10 @@ class RelayService : Service() {
      *  quadseven/zippie#44). */
     @Volatile private var lastRouterInboundAtMs: Long? = null
 
+    /** When home last answered over cellular. See [RelayStats.lastHomeReplyAtMs]. */
+    @Volatile private var lastHomeReplyAtMs: Long? = null
+    @Volatile private var unansweredSinceMs: Long? = null
+
     private val ispResolver = IspResolver()
 
     /**
@@ -236,7 +240,11 @@ class RelayService : Service() {
         goForeground(notificationText ?: getString(R.string.relay_starting))
 
         if (intent?.action == ACTION_STOP) {
-            stopReason = intent.getStringExtra(EXTRA_STOP_REASON) ?: LegAnnouncer.WITHDRAW_USER_STOP
+            val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: LegAnnouncer.WITHDRAW_USER_STOP
+            stopReason = reason
+            if (reason == LegAnnouncer.WITHDRAW_USER_STOP) {
+                BootReceiver.cancelRetry(this)
+            }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -382,14 +390,24 @@ class RelayService : Service() {
             // Nor past its data cap (#777): the pump refuses the router's frames
             // then, so an announced leg would only lose them.
             gate = object : LegAnnouncer.Gate {
+                // The cap first, as in LegReport, so both words of one goodbye agree.
                 override fun closedBecause(): String? =
-                    if (!cellularReady) CELLULAR_UNBOUND else ledger.verdict().reason
+                    ledger.verdict().reason ?: if (cellularReady) null else CELLULAR_UNBOUND
                 override fun goodbyeReason(closed: String): String =
                     if (closed == CELLULAR_UNBOUND) {
                         LegAnnouncer.WITHDRAW_NETWORK_LOST
                     } else {
                         LegAnnouncer.WITHDRAW_DATA_CAP
                     }
+            },
+            // Read at each pass, from the same snapshot the screen draws, so the
+            // router hears what the phone's own screen says. It rides on the
+            // announce, or on the withdraw while the gate above is closed.
+            // The cap comes from the ledger, as in that gate: the snapshot learns
+            // of it only from a packet, and a held phone is sent none.
+            legReport = {
+                val stats = snapshot().copy(budgetExhausted = ledger.verdict().reason)
+                LegReport.from(stats, System.currentTimeMillis())
             },
         ) { outcome -> onAnnounced(name, outcome) }
     }
@@ -866,7 +884,9 @@ class RelayService : Service() {
             // everything from here on is about whether THIS PHONE can get the
             // bytes out, which is a separate question from whether the router
             // is there.
-            lastRouterInboundAtMs = System.currentTimeMillis()
+            val inboundAtMs = System.currentTimeMillis()
+            unansweredSinceMs = LegReport.unansweredSince(unansweredSinceMs, lastRouterInboundAtMs, inboundAtMs)
+            lastRouterInboundAtMs = inboundAtMs
 
             // THE CAP IS ENFORCED, NOT DISPLAYED. A budget that only warns is
             // what produces a surprise bill, and this phone is the one place in
@@ -918,6 +938,8 @@ class RelayService : Service() {
                 continue
             }
             faults.worked(FaultSource.CELL_RECEIVE)
+            lastHomeReplyAtMs = System.currentTimeMillis()
+            unansweredSinceMs = null
             // THE TWO SILENT DROPS (#186).
             //
             // These were bare `?: continue`. No counter, no note, nothing - so a
@@ -1087,6 +1109,8 @@ class RelayService : Service() {
             carrier = carrier,
             announce = announceState,
             lastRouterInboundAtMs = lastRouterInboundAtMs,
+            lastHomeReplyAtMs = lastHomeReplyAtMs,
+            unansweredSinceMs = unansweredSinceMs,
             ignoringBatteryOptimizations = batteryExemptionCache.cachedValue(),
         )
     }
@@ -1272,8 +1296,13 @@ class RelayService : Service() {
                 BootReceiver.cancelRetry(this)
                 stopSelf()
             } else {
-                config = updated
-                startAnnouncing()
+                updated.validated()
+                    .onSuccess {
+                        config = it
+                        if (::ledger.isInitialized) ledger.budget = it.budget
+                        startAnnouncing()
+                    }
+                    .onFailure { Log.w(TAG, "restrictions changed: kept the old configuration: ${it.message}") }
             }
         }
         restrictionsReceiver = r

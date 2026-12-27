@@ -147,3 +147,95 @@ func TestAnUncappedLinkIsNotThrottled(t *testing.T) {
 		t.Error("an uncapped link recorded rate-limited frames")
 	}
 }
+
+func TestCappedLinkStillPassesProbesRepliesAndRestNoticesUnderLoad(t *testing.T) {
+	t.Parallel()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	tr, err := NewTravel(TravelConfig{
+		Local:         &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		TakeoverAfter: 300 * time.Millisecond,
+		Epoch:         77,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	if err := tr.AddLink(LinkEndpoint{
+		PathID:  1,
+		Name:    "capped-sim",
+		Remote:  peer.LocalAddr().(*net.UDPAddr),
+		Weight:  100,
+		MaxKbps: 64, // 8000 bytes/s bucket
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exhaust the data token bucket with video + voice/ACK frames, as an active
+	// call does continuously (small voice/ACK frames consume the sub-MTU remainder).
+	received := make(chan []byte, 256)
+	go func() {
+		var buf [2048]byte
+		for {
+			n, _, rerr := peer.ReadFromUDP(buf[:])
+			if rerr != nil {
+				return
+			}
+			cp := make([]byte, n)
+			copy(cp, buf[:n])
+			received <- cp
+		}
+	}()
+
+	for sz := 1300; sz >= 16; sz /= 2 {
+		pkt := Frame{Seq: 1, PathID: 1, Epoch: 77, Payload: make([]byte, sz)}.Pack()
+		for i := 0; i < 16; i++ {
+			tr.sendOn(1, pkt)
+		}
+	}
+	time.Sleep(15 * time.Millisecond)
+	for len(received) > 0 {
+		<-received
+	}
+	for sz := 128; sz >= 8; sz /= 2 {
+		pkt := Frame{Seq: 2, PathID: 1, Epoch: 77, Payload: make([]byte, sz)}.Pack()
+		for i := 0; i < 8; i++ {
+			tr.sendOn(1, pkt)
+		}
+	}
+
+	// Immediately while the data bucket is saturated:
+	// 1) Agent triggers SendKeepalives() to measure RTT/liveness on leg 1.
+	tr.SendKeepalives()
+	// 2) Takeover sends a 9-byte rest notice on the capped leg.
+	tr.linkMu.RLock()
+	l := tr.links[1]
+	rest := tr.restPayloadLocked()
+	tr.linkMu.RUnlock()
+	tr.sendUncounted(l, rest)
+
+	deadline := time.After(80 * time.Millisecond)
+	sawProbe, sawRest := false, false
+	for !(sawProbe && sawRest) {
+		select {
+		case raw := <-received:
+			f, uerr := Unpack(raw)
+			if uerr != nil || !f.IsKeepalive() {
+				continue
+			}
+			if len(f.Payload) == 9 {
+				sawRest = true
+			} else {
+				sawProbe = true
+			}
+		case <-deadline:
+			t.Fatalf("saturated capped leg dropped control frames (sawProbe=%v, sawRest=%v)",
+				sawProbe, sawRest)
+		}
+	}
+}

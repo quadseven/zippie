@@ -105,6 +105,16 @@ data class RelayStats(
      * drives.
      */
     val lastRouterInboundAtMs: Long? = null,
+    /**
+     * When home last answered over cellular, or null for never. [upDatagrams]
+     * never goes down, so it cannot tell a relay that carries from one whose
+     * upstream died an hour ago. Read by [LegReport] in the relay's own process,
+     * so it is not part of the report file.
+     */
+    val lastHomeReplyAtMs: Long? = null,
+    /** The first packet of the router that home has not answered yet, or null.
+     *  See [LegReport.unansweredSince]. */
+    val unansweredSinceMs: Long? = null,
 ) {
     /** One line for the notification and the top of the relay section.
      *

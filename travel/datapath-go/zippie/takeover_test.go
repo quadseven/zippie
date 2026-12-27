@@ -396,3 +396,88 @@ func TestARestNoticeNamesTheNextPacket(t *testing.T) {
 		t.Fatalf("%d of %d questions said that the leg rests, the last one said so: %v", rested, asked, !ordinary)
 	}
 }
+
+func TestAReactivatedTakeoverNeverTellsTheReserveToRest(t *testing.T) {
+	tr, fars := stepped(t, 1)
+	start := time.Now().Add(time.Second)
+	step := func(after time.Duration, heard ...uint8) {
+		at := start.Add(after)
+		tr.linkMu.Lock()
+		for _, id := range heard {
+			tr.linkRX[id] = at
+		}
+		tr.linkMu.Unlock()
+		tr.lastPayloadNano.Store(at.UnixNano())
+		tr.takeoverStep(at)
+	}
+
+	// Primary leg 1 stalls -> reserve leg 2 takes over.
+	step(0)
+	step(600 * time.Millisecond)
+	if tr.Stats.Takeovers.Load() != 1 {
+		t.Fatalf("takeovers = %d, want 1", tr.Stats.Takeovers.Load())
+	}
+
+	// Primary leg 1 answers steadily for 1s -> takeover 1 ends and queues 3 restNotices for leg 2.
+	for at := 700 * time.Millisecond; at <= 1800*time.Millisecond; at += 100 * time.Millisecond {
+		step(at, 1, 2)
+	}
+	tr.linkMu.RLock()
+	activeAfterReturn := tr.takeover.active
+	noticesLeft := tr.takeover.notices[2]
+	tr.linkMu.RUnlock()
+	if activeAfterReturn || noticesLeft == 0 {
+		t.Fatalf("after return: active=%v notices=%d, want false and >0", activeAfterReturn, noticesLeft)
+	}
+
+	// Clear frames sent so far on reserve leg 2, then primary leg 1 fails immediately
+	// (e.g. send error / interface bounce) while restNotices are still pending.
+	time.Sleep(30 * time.Millisecond)
+	for len(fars[1].any) > 0 {
+		<-fars[1].any
+	}
+	tr.SetLinkHealth(1, false)
+	step(1850 * time.Millisecond)
+
+	if tr.Stats.Takeovers.Load() != 2 {
+		t.Fatalf("takeovers = %d, want 2", tr.Stats.Takeovers.Load())
+	}
+	tr.linkMu.RLock()
+	carrying := tr.scheduler.carryingPaths(nil)
+	tr.linkMu.RUnlock()
+	if !slices.Equal(carrying, []uint8{2}) {
+		t.Fatalf("carrying = %v, want [2]", carrying)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	for len(fars[1].any) > 0 {
+		f, err := Unpack(<-fars[1].any)
+		if err != nil {
+			continue
+		}
+		if f.IsKeepalive() && !f.IsKeepaliveReply() && len(f.Payload) == 9 {
+			t.Fatalf("sent 9-byte rest notice (%x) on reserve leg 2 on the tick takeover re-activated", f.Payload)
+		}
+	}
+}
+
+func TestALegNotMeasuredYetDoesNotShortenTheWaitForASlowOne(t *testing.T) {
+	tr, _ := stepped(t, 2)
+	tr.linkMu.Lock()
+	// Four round trips are 800 ms, more than the usual half second.
+	tr.smoothRTT[1] = 200 * time.Millisecond
+	tr.linkMu.Unlock()
+
+	start := time.Now().Add(time.Second)
+	for _, step := range []struct {
+		after time.Duration
+		want  uint64
+	}{{0, 0}, {600 * time.Millisecond, 0}, {810 * time.Millisecond, 1}} {
+		at := start.Add(step.after)
+		tr.lastPayloadNano.Store(at.UnixNano())
+		tr.takeoverStep(at)
+		if got := tr.Stats.Takeovers.Load(); got != step.want {
+			t.Fatalf("after %v: takeovers = %d, want %d", step.after, got, step.want)
+		}
+	}
+}
