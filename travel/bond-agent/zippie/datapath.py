@@ -70,15 +70,19 @@ _SEQ_MAX = 2**64 - 1
 
 # Sequence bounds mirroring travel/datapath-go/zippie/reassembler.go.
 # MAX_FORWARD_JUMP caps how far ahead of the expected sequence a frame may
-# claim to be, and how far below the anchor triggers mis-anchored detection.
+# claim to be.
 MAX_FORWARD_JUMP = 65536
 # MAX_PLAUSIBLE_ORIGIN bounds the sequence a stream's first frame may claim
 # (~9 years at 1M packets/s), preventing a single spoofed frame near 2**64-1
 # from anchoring the stream above all legitimate traffic.
 MAX_PLAUSIBLE_ORIGIN = 1 << 48
-# Consecutive frames more than MAX_FORWARD_JUMP below a committed anchor
-# before the reassembler concludes the anchor is bogus and re-anchors.
+# This many frames in a row, each more than REANCHOR_BELOW under a committed
+# anchor, and the reassembler concludes the anchor is bogus and re-anchors.
+# REANCHOR_BELOW is twice the reorder buffer, so a stream that lost its place
+# finds it again within a few dozen frames (#877). Any accepted frame starts
+# the count again, so a stream that goes on never re-anchors.
 MAX_MISANCHORED_STREAK = 32
+REANCHOR_BELOW = 4096
 
 # path_id is the single "B" between flags and seq, so the id space a leg can be
 # given is 0..255 and nothing larger can be put on the wire. Named because the
@@ -727,7 +731,7 @@ class Reassembler:
                 self._next_seq = seq
                 return True
             self.stats.too_late_dropped += 1
-            if self._next_seq - seq > MAX_FORWARD_JUMP:
+            if self._next_seq - seq > REANCHOR_BELOW:
                 self._misanchored_streak += 1
                 if self._misanchored_streak >= MAX_MISANCHORED_STREAK:
                     self._reanchor_to(seq)

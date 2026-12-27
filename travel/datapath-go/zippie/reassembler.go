@@ -82,6 +82,11 @@ const MaxPlausibleOrigin = 1 << 48
 // enough that a wedge clears in milliseconds on a carrying tunnel.
 const maxMisanchoredStreak = 32
 
+// reanchorDepth is how far below the anchor counts as absurd: twice the reorder
+// buffer, so a stream that lost its place finds it again within a few dozen
+// frames (#877).
+const reanchorDepth = 4096
+
 type ReassemblerStats struct {
 	Delivered        uint64
 	DeliveredBytes   uint64
@@ -323,7 +328,7 @@ func (r *Reassembler) pushWithOwned(f Frame, out [][]byte, owned *[]*[]byte) [][
 		//
 		// Requiring a sustained streak keeps a single stray packet from moving the
 		// anchor, so this cannot itself be used to drag the stream around.
-		if r.nextSeq-f.Seq > MaxForwardJump {
+		if r.nextSeq-f.Seq > reanchorDepth {
 			r.misanchoredStreak++
 			if r.misanchoredStreak < maxMisanchoredStreak {
 				return out

@@ -13,6 +13,7 @@ from zippie.datapath import (
     DEFAULT_DUPLICATE_FANOUT,
     FLAG_DUPLICATE,
     HEADER_LEN,
+    MAX_MISANCHORED_STREAK,
     DatapathError,
     Frame,
     PathState,
@@ -564,6 +565,21 @@ class TestReassemblerSequenceBounds:
         assert delivered == [f"p{s}".encode() for s in range(31, 40)]
         assert r.stats.reanchors == 1
         assert r.stats.too_late_dropped == 32
+
+    def test_a_stream_that_lost_its_place_goes_on_within_a_few_frames(self):
+        now = [100.0]
+        r = Reassembler(reorder_deadline_ms=250, _clock=lambda: now[0])
+        for seq in range(100):
+            r.push(Frame(seq=seq, path_id=1, payload=b"p", epoch=1))
+        r.push(Frame(seq=60_000, path_id=1, payload=b"p", epoch=1))
+        now[0] += 0.3
+        r.tick()
+
+        delivered = sum(
+            len(r.push(Frame(seq=seq, path_id=1, payload=b"p", epoch=1))) for seq in range(100, 200)
+        )
+        assert delivered == 100 - (MAX_MISANCHORED_STREAK - 1)
+        assert r.stats.reanchors == 1
 
     def test_ordinary_late_frames_never_reanchor(self):
         r = Reassembler()
