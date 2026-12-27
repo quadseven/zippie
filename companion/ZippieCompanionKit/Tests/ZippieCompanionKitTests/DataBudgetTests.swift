@@ -134,6 +134,35 @@ final class DataBudgetTests: XCTestCase {
         XCTAssertNotEqual(l.cachedNextMonthBoundary, initialMonthBound)
         XCTAssertEqual(l.verdict(now: date(2026, 9, 1, 1), calendar: cal), .allowed)
     }
+
+    func testAClockThatIsNotSetYetDoesNotHandBackAUsedLimit() {
+        var l = BudgetLedger(budget: DataBudget(dailyBytes: 1_000, monthlyBytes: 5_000),
+                             now: date(2026, 8, 5), calendar: cal)
+        l.record(bytes: 5_000, now: date(2026, 8, 5), calendar: cal)
+
+        XCTAssertFalse(l.verdict(now: date(1970, 1, 2), calendar: cal).isAllowed)
+        XCTAssertFalse(l.verdict(now: date(2026, 8, 5, 13), calendar: cal).isAllowed)
+        XCTAssertEqual(l.dayUsed, 5_000)
+        XCTAssertEqual(l.monthUsed, 5_000)
+    }
+
+    func testAStepBackKeepsWhatWasUsedAndTheNextDayCountsAgain() {
+        var l = BudgetLedger(budget: DataBudget(dailyBytes: 1_000),
+                             now: date(2026, 8, 5), calendar: cal)
+        l.record(bytes: 1_000, now: date(2026, 8, 5), calendar: cal)
+
+        XCTAssertFalse(l.verdict(now: date(2026, 8, 4), calendar: cal).isAllowed)
+        XCTAssertTrue(l.verdict(now: date(2026, 8, 5), calendar: cal).isAllowed)
+    }
+
+    func testAClockThatRanYearsAheadDoesNotKeepALimitUsedUp() {
+        var l = BudgetLedger(budget: DataBudget(dailyBytes: 1_000, monthlyBytes: 1_000),
+                             now: date(2099, 1, 1), calendar: cal)
+        l.record(bytes: 1_000, now: date(2099, 1, 1), calendar: cal)
+
+        XCTAssertFalse(l.verdict(now: date(2026, 8, 5), calendar: cal).isAllowed)
+        XCTAssertTrue(l.verdict(now: date(2026, 9, 5), calendar: cal).isAllowed)
+    }
 }
 
 extension DataBudgetTests {

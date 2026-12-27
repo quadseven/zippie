@@ -240,7 +240,11 @@ class RelayService : Service() {
         goForeground(notificationText ?: getString(R.string.relay_starting))
 
         if (intent?.action == ACTION_STOP) {
-            stopReason = intent.getStringExtra(EXTRA_STOP_REASON) ?: LegAnnouncer.WITHDRAW_USER_STOP
+            val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: LegAnnouncer.WITHDRAW_USER_STOP
+            stopReason = reason
+            if (reason == LegAnnouncer.WITHDRAW_USER_STOP) {
+                BootReceiver.cancelRetry(this)
+            }
             stopSelf()
             return START_NOT_STICKY
         }
