@@ -258,6 +258,19 @@ class LegUsage:
     period_start: str = ""
     previous_usage_gb: float = 0.0
     previous_period_start: str = ""
+    #: The period that a date not trusted yet would open, and the count when that
+    #: was first seen (#842). In the file too, so that a restart keeps the split.
+    pending_period_start: str = ""
+    pending_usage_gb: float = 0.0
+
+
+def _stored_gb(raw: Any) -> float:
+    """A count from the file. Python's json also reads NaN and Infinity, and a leg
+    that starts from one of those never counts again."""
+    gb = float(raw)
+    if not math.isfinite(gb) or gb < 0:
+        raise ValueError(f"not a count: {raw!r}")
+    return gb
 
 
 class UsageStore:
@@ -288,8 +301,6 @@ class UsageStore:
         self._held_date: date | None = None
         self._held_since: float | None = None
         self._held_checks = 0
-        # Each leg's count when that date was first seen.
-        self._held_usage: dict[str, float] = {}
         self._untrusted_logged = False
 
     def load(self, billing_days: dict[str, Any] | None = None) -> dict[str, float]:
@@ -304,7 +315,6 @@ class UsageStore:
         trade on a device someone is relying on for connectivity.
         """
         self.periods = {}
-        self._held_usage = {}  # the file's counts replace the ones it was taken from
         try:
             raw = json.loads(self.path.read_text())
         except FileNotFoundError:
@@ -334,7 +344,7 @@ class UsageStore:
         legs = raw.get("legs")
         for name, v in (legs if isinstance(legs, dict) else {}).items():
             try:
-                gb = float(v.get("usage_gb", 0.0) if isinstance(v, dict) else v)
+                gb = _stored_gb(v.get("usage_gb", 0.0) if isinstance(v, dict) else v)
             except (TypeError, ValueError):
                 continue
             key = str(name)
@@ -342,10 +352,12 @@ class UsageStore:
             if isinstance(v, dict):
                 rec.period_start = str(v.get("period_start") or "")
                 rec.previous_period_start = str(v.get("previous_period_start") or "")
-                try:
-                    rec.previous_usage_gb = float(v.get("previous_usage_gb", 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    rec.previous_usage_gb = 0.0
+                rec.pending_period_start = str(v.get("pending_period_start") or "")
+                for field in ("previous_usage_gb", "pending_usage_gb"):
+                    try:
+                        setattr(rec, field, _stored_gb(v.get(field) or 0.0))
+                    except (TypeError, ValueError):
+                        setattr(rec, field, 0.0)
             self.periods[key] = rec
             out[key] = gb
         return self.roll(out, billing_days=billing_days)
@@ -384,7 +396,8 @@ class UsageStore:
         in the log that it is doing so.
 
         The bytes counted during that hold are not lost: the count at the first
-        sight of the date is kept, and only that much closes the old period.
+        sight of the new period is kept, in the file too, and only that much
+        closes the old one.
         """
         today = self._today()
         if today < CLOCK_SANITY_FLOOR:
@@ -407,16 +420,30 @@ class UsageStore:
             self._held_date = today
             self._held_since = now
             self._held_checks = 1
-            self._held_usage = {}
             self._untrusted_logged = False
         else:
             self._held_checks += 1
-        for name, gb in usage.items():
-            self._held_usage.setdefault(name, gb)
         trusted = (
             self._held_checks >= DATE_TRUST_MIN_CHECKS
             and (now - self._held_since) >= DATE_TRUST_HOLD_S  # type: ignore[operator]
         )
+        for name, gb in usage.items():
+            rec = self.periods.get(name)
+            stored = _parse_date(rec.period_start) if rec is not None else None
+            if stored is None:
+                continue
+            start = period_start(today, days.get(name, DEFAULT_BILLING_DAY))
+            if start > stored:
+                if rec.pending_period_start != start.isoformat():
+                    rec.pending_period_start = start.isoformat()
+                    rec.pending_usage_gb = gb
+                    self._dirty = True
+            elif trusted and rec.pending_period_start:
+                # The date that would have opened it was wrong. One step back is not
+                # enough to say so: a clock may cross midnight twice.
+                rec.pending_period_start = ""
+                rec.pending_usage_gb = 0.0
+                self._dirty = True
         if not trusted:
             if not self._untrusted_logged:
                 deferred = any(
@@ -482,8 +509,9 @@ class UsageStore:
                 continue
             # What was counted while the date proved itself belongs to the new
             # period, so only the count from before that date closes the old one.
-            before = min(self._held_usage[name], gb)
-            self._held_usage[name] = 0.0
+            before = min(rec.pending_usage_gb, gb)
+            rec.pending_period_start = ""
+            rec.pending_usage_gb = 0.0
             rec.previous_usage_gb = before
             rec.previous_period_start = rec.period_start
             rec.usage_gb = gb - before
@@ -529,6 +557,9 @@ class UsageStore:
                     # gets ignored.
                     entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
                     entry["previous_period_start"] = rec.previous_period_start
+                if rec.pending_period_start:
+                    entry["pending_usage_gb"] = round(rec.pending_usage_gb, 4)
+                    entry["pending_period_start"] = rec.pending_period_start
             legs[k] = entry
         payload = json.dumps(
             {

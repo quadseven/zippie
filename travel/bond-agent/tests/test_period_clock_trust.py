@@ -143,6 +143,56 @@ def test_bytes_counted_while_the_date_proves_itself_open_the_new_month(tmp_path,
     assert router.book() == ("2026-08-01", 1.5, 4.0)
 
 
+def test_restarts_during_the_hold_keep_the_new_months_bytes_in_the_new_month(tmp_path):
+    router = _Router(tmp_path, date(2026, 7, 31))
+    router.hold()
+    router.count(4.0)
+    router.ledger.save([router.path], force=True)
+    for _ in range(3):
+        router = _Router(tmp_path, date(2026, 8, 1))
+        router.ledger.roll([router.path], {})
+        router.count(0.5)
+        router.ledger.save([router.path], force=True)
+    router.hold()
+    assert router.book() == ("2026-08-01", 1.5, 4.0)
+
+
+def test_a_clock_that_crosses_midnight_twice_splits_the_month_at_the_first(tmp_path):
+    router = _Router(tmp_path, date(2026, 7, 31))
+    router.hold()
+    router.count(4.0)
+    for day in (date(2026, 8, 1), date(2026, 7, 31), date(2026, 8, 1)):
+        router.today.day = day
+        router.ledger.roll([router.path], {})
+        router.count(0.5)
+    router.hold()
+    assert router.book() == ("2026-08-01", 1.5, 4.0)
+
+
+def test_a_date_that_was_wrong_leaves_no_split_for_the_real_month_change(tmp_path):
+    router = _Router(tmp_path, date(2026, 7, 10))
+    router.hold()
+    router.count(1.0)
+    router.today.day = date(2026, 8, 1)
+    router.ledger.roll([router.path], {})
+    router.today.day = date(2026, 7, 10)
+    router.hold()
+    router.count(3.0)
+    router.today.day = date(2026, 8, 1)
+    router.hold()
+    assert router.book() == ("2026-08-01", 0.0, 4.0)
+
+
+@pytest.mark.parametrize("bad", ["NaN", "Infinity", "1e999", "-1.0"])
+def test_a_count_that_is_no_number_starts_from_zero(tmp_path, bad):
+    leg = f'{{"usage_gb": {bad}, "period_start": "2026-08-01"}}'
+    (tmp_path / "usage.json").write_text(f'{{"version": 2, "legs": {{"hotspot": {leg}}}}}')
+    router = _Router(tmp_path, date(2026, 8, 10))
+    router.count(2.0)
+    router.hold()
+    assert router.book() == ("2026-08-01", 2.0, 0.0)
+
+
 def test_a_clock_a_month_behind_does_not_cost_the_running_month(tmp_path):
     """A router starts with an old date and has no internet for some minutes. That
     file looks the same as one a clock ahead left behind, so neither is touched."""
