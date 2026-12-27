@@ -524,3 +524,28 @@ def test_a_count_left_behind_before_the_date_was_trusted_also_ends(tmp_path):
     day.day = date(2026, 9, 5)
     _hold(ledger, clock)
     assert ledger.store.periods == {}
+
+
+def test_a_link_that_leaves_during_the_hold_keeps_the_split_of_the_month(tmp_path):
+    """The router restarts while the link is away, and the link returns later."""
+    clock, day = _Clock(), _Day(date(2026, 7, 31))
+    ledger = UsageLedger(UsageStore(tmp_path, clock=clock, today=day))
+    phone, counters = _leg("phone"), MemoryLinkCounters({"phone": (0, 0)})
+    ledger.accumulate([phone], counters, now=1.0)
+    counters.totals = {"phone": (4_000_000_000, 0)}
+    ledger.accumulate([phone], counters, now=2.0)
+    _hold(ledger, clock)
+    ledger.roll([phone], billing_days={})
+    ledger.accumulate([phone], counters, now=2.5)
+    day.day = date(2026, 8, 1)
+    ledger.roll([phone], billing_days={})
+    counters.totals = {"phone": (5_000_000_000, 0)}
+    ledger.accumulate([phone], counters, now=3.0)
+    ledger.save([], force=True)
+
+    ledger = UsageLedger(UsageStore(tmp_path, clock=clock, today=day))
+    ledger.load([], billing_days={})
+    _hold(ledger, clock)
+    back = _leg("phone")
+    ledger.roll([back], billing_days={})
+    assert (back.usage_gb, back.previous_usage_gb) == (pytest.approx(1.0), pytest.approx(4.0))

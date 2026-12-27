@@ -273,6 +273,28 @@ def _stored_gb(raw: Any) -> float:
     return gb
 
 
+def _file_entry(usage_gb: float, rec: LegUsage | None) -> dict[str, Any]:
+    """One leg as `usage.json` holds it."""
+    entry: dict[str, Any] = {"usage_gb": round(usage_gb, 4)}
+    if rec is not None and rec.period_start:
+        # The anchor the next start compares against. Omitted when
+        # unknown rather than invented, so a caller that never rolled
+        # writes a file that says so instead of one asserting a
+        # boundary nothing checked.
+        entry["period_start"] = rec.period_start
+        if rec.previous_period_start:
+            # LAST PERIOD'S TOTAL, kept because "why was this leg
+            # demoted last month" has no answer once the counter is
+            # zeroed, and a cap alert nobody can explain afterwards
+            # gets ignored.
+            entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
+            entry["previous_period_start"] = rec.previous_period_start
+        if rec.pending_period_start:
+            entry["pending_usage_gb"] = round(rec.pending_usage_gb, 4)
+            entry["pending_period_start"] = rec.pending_period_start
+    return entry
+
+
 class UsageStore:
     """Measured bytes per leg, surviving restarts, counted per billing period."""
 
@@ -577,40 +599,15 @@ class UsageStore:
                 return False
         legs: dict[str, dict[str, Any]] = {}
         for k, v in usage.items():
-            entry: dict[str, Any] = {"usage_gb": round(v, 4)}
-            rec = self.periods.get(k)
-            if rec is not None and rec.period_start:
-                # The anchor the next start compares against. Omitted when
-                # unknown rather than invented, so a caller that never rolled
-                # writes a file that says so instead of one asserting a
-                # boundary nothing checked.
-                entry["period_start"] = rec.period_start
-                if rec.previous_period_start:
-                    # LAST PERIOD'S TOTAL, kept because "why was this leg
-                    # demoted last month" has no answer once the counter is
-                    # zeroed, and a cap alert nobody can explain afterwards
-                    # gets ignored.
-                    entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
-                    entry["previous_period_start"] = rec.previous_period_start
-                if rec.pending_period_start:
-                    entry["pending_usage_gb"] = round(rec.pending_usage_gb, 4)
-                    entry["pending_period_start"] = rec.pending_period_start
-            legs[k] = entry
+            legs[k] = _file_entry(v, self.periods.get(k))
         # A link that has left keeps its count here until its period and the
         # one after it are over (#843). The caller only knows the links that
         # are there now; writing only those would erase a departed link's
         # month at the next flush, and the restart after it would send a
         # capped phone back to zero in the middle of its plan.
         for k, rec in self.periods.items():
-            if k in legs:
-                continue
-            entry = {"usage_gb": round(rec.usage_gb, 4)}
-            if rec.period_start:
-                entry["period_start"] = rec.period_start
-                if rec.previous_period_start:
-                    entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
-                    entry["previous_period_start"] = rec.previous_period_start
-            legs[k] = entry
+            if k not in legs:
+                legs[k] = _file_entry(rec.usage_gb, rec)
         payload = json.dumps(
             {
                 "version": 2,
