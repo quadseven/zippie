@@ -525,6 +525,11 @@ check('never reported is explicit', legRow(missing).querySelector('.age').textCo
 check('missing leg keeps the reported reason', legRow(missing).querySelector('.note').textContent, 'no signal');
 for (const [reason, words] of [
   ['off_by_choice', 'Relaying was turned off on the phone.'],
+  ['user_stop', 'Relaying was stopped on the phone.'],
+  ['self_check', 'The app on the phone stopped a relay that had hung.'],
+  ['service_stopped', 'The app on the phone stopped relaying.'],
+  ['network_lost', 'The phone lost its mobile data connection.'],
+  ['data_cap', 'The phone has used up its relay data limit.'],
   ['cellular_unbound', 'The phone has no mobile data connection to relay over.'],
   ['budget_exhausted', 'The phone has used up its relay data limit.'],
   ['constructor', 'constructor'],
