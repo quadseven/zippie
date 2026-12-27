@@ -95,6 +95,7 @@ class LegFacts:
     linked: bool
     link_bytes: tuple[int, int] | None
     relay_stats: dict | None = None
+    leg_report: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,11 @@ class StatusSnapshot:
     shaper_auto_rate: bool
     shaper_applied_kbit: tuple[int, int] | None
     pid: int
+    # Phones that are held and say why. Not legs: never counted, never routed.
+    withdrawn_reports: tuple[tuple[str, dict], ...] = ()
+    # Known phones that are on the LAN with their relay port closed, and for how
+    # long. The router's own finding (phone_presence.py), and not legs either.
+    idle_phones: tuple[tuple[str, float], ...] = ()
     config_meta: dict[str, Any] = field(default_factory=dict)
     resolver_watchdog_last_check: bool | None = None
     resolver_watchdog_restarts: int = 0
@@ -238,6 +244,8 @@ def path_status(leg: LegFacts) -> dict[str, Any]:
         d["lease_s"] = round(leg.lease_s, 1)
         if leg.relay_stats is not None:
             d["relay_stats"] = leg.relay_stats
+        if leg.leg_report is not None:
+            d["leg_report"] = leg.leg_report
     # A usable uplink this leg's pattern matched and nobody took (#212).
     # Empty for every correctly-configured leg, so a non-empty list is
     # always a real finding.
@@ -340,6 +348,18 @@ def economy_status(facts: EconomyFacts | None, legs: tuple[LegFacts, ...]) -> di
     }
 
 
+def _withdrawn_entries(
+    reasons: tuple[tuple[str, str], ...], reports: tuple[tuple[str, dict], ...]
+) -> list[dict[str, Any]]:
+    """One entry per absent phone, with its short reason, its report, or both."""
+    entries: dict[str, dict[str, Any]] = {
+        name: {"name": name, "reason": reason} for name, reason in reasons
+    }
+    for name, report in reports:
+        entries.setdefault(name, {"name": name})["leg_report"] = report
+    return list(entries.values())
+
+
 def build(snap: StatusSnapshot) -> dict[str, Any]:
     """The status document for one snapshot. Pure: no I/O, no lock, no net."""
     path_dicts = [path_status(leg) for leg in snap.legs]
@@ -381,6 +401,7 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
             if leg.effective_weight > 0 and (snap.datapath != "packet" or leg.activity["in_bond"])
         ],
         "paths": path_dicts,
+        "idle_phones": [{"name": n, "age_s": age} for n, age in snap.idle_phones],
         # THE DISCREPANCY, MADE LEGIBLE, NOT IMPLIED (#26's third
         # acceptance criterion). A reader was left to notice by hand
         # that a bond "2 of 4 carrying" also listed 4 legs as
@@ -395,7 +416,7 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "legs_total": len(path_dicts),
         # The reasons phones gave for legs that are gone, oldest first. A name may
         # also be in `paths` above while the control pass has not run since the goodbye.
-        "withdrawn_legs": [{"name": name, "reason": reason} for name, reason in snap.withdrawn],
+        "withdrawn_legs": _withdrawn_entries(snap.withdrawn, snap.withdrawn_reports),
         # Phones on ethernet waiting for the operator to approve them.
         # Never carries the pairing code: this payload is open to the
         # LAN, and the code is what proves the phone is in hand.
