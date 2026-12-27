@@ -1300,6 +1300,22 @@ for f in "${HELPER_SCRIPTS[@]}"; do
   echo "  ${f}: ${got}"
 done
 
+# The time-server stamp. The client's hotplug runs every executable in
+# /etc/hotplug.d/ntp. A copy that stayed under /etc/zippie would never see the
+# event, the stamp file would never appear, and a future usage period would
+# keep waiting. A merge does not run this step; the travel-router deploy does.
+say "installing the time-server stamp"
+NTP_STAMP_SRC="${REPO_ROOT}/travel/gl-mt3000/ntp-stamp.sh"
+[[ -f "${NTP_STAMP_SRC}" ]] || die "missing ${NTP_STAMP_SRC}"
+ssh_run "mkdir -p /etc/hotplug.d/ntp && cat > /etc/hotplug.d/ntp/20-zippie-ntp-stamp && chmod 755 /etc/hotplug.d/ntp/20-zippie-ntp-stamp" \
+  < "${NTP_STAMP_SRC}" \
+  || die "could not write /etc/hotplug.d/ntp/20-zippie-ntp-stamp"
+want=$(md5_of "${NTP_STAMP_SRC}")
+got=$(ssh_run "md5sum /etc/hotplug.d/ntp/20-zippie-ntp-stamp 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] \
+  || die "the time-server stamp differs after copy (want ${want}, got ${got})"
+echo "  ntp-stamp.sh: ${got}"
+
 
 # Web root guard against TESTKEY / throwaway APKs (zippie#241).
 # A TESTKEY APK in /www previously reached production handsets over HTTP.
