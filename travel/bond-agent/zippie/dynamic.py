@@ -509,7 +509,15 @@ class DynamicLegs:
                 self._withdrawn[name] = (reason, now + DEFAULT_LEASE_S)
                 while len(self._withdrawn) > WITHDRAWN_REASON_MAX:
                     del self._withdrawn[next(iter(self._withdrawn))]
+            if reason is not None and known:
+                # A newer goodbye that brings no report ends the older report: a
+                # stop kept for a day must not outvote it. The other way round the
+                # reason stays, because a held phone gives it once and then
+                # repeats only the report.
+                self._withdrawn_reports.pop(name, None)
             if report is not None:
+                # Expired first, so a store nobody read cannot push out a live one.
+                self._drop_old_reports(self._clock())
                 # Re-inserted, so the oldest arrival is always first out.
                 self._withdrawn_reports.pop(name, None)
                 while len(self._withdrawn_reports) >= MAX_WITHDRAWN_REPORTS:
@@ -529,16 +537,19 @@ class DynamicLegs:
                 del self._withdrawn[name]
             return [(name, reason) for name, (reason, _) in self._withdrawn.items()]
 
+    def _drop_old_reports(self, now: float) -> None:
+        """Forget reports past their time. The caller holds the lock."""
+        self._withdrawn_reports = {
+            name: (report, at)
+            for name, (report, at) in self._withdrawn_reports.items()
+            if now - at < (STOPPED_REPORT_S if report["state"] == "stopped" else DEFAULT_LEASE_S)
+        }
+
     def withdrawn_reports(self) -> dict[str, dict]:
         """Each absent phone's latest report with its age, while it is still kept."""
         with self._lock:
             now = self._clock()
-            self._withdrawn_reports = {
-                name: (report, at)
-                for name, (report, at) in self._withdrawn_reports.items()
-                if now - at
-                < (STOPPED_REPORT_S if report["state"] == "stopped" else DEFAULT_LEASE_S)
-            }
+            self._drop_old_reports(now)
             return {
                 name: {**report, "age_s": round(max(0.0, now - at), 1)}
                 for name, (report, at) in self._withdrawn_reports.items()

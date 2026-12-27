@@ -3414,15 +3414,20 @@ class BondAgent:
                 for p in self.paths
             )
             names = {p.name for p in self.paths}
+            # A phone that has just announced has a lease before it has a path.
+            present = names | {leg.name for leg in self.dynamic.live()}
             fields: dict[str, Any] = {
                 "mode": self.config.policy.mode.value,
+                # Read next to the reports, not after the disk reads: a phone that
+                # announces in between would keep one half of its goodbye.
+                "withdrawn": tuple(self.dynamic.withdrawn()),
                 "withdrawn_reports": tuple(
                     item
                     for item in sorted(self.dynamic.withdrawn_reports().items())
                     if item[0] not in names
                 ),
                 "idle_phones": tuple(
-                    item for item in self.phone_presence.idle().items() if item[0] not in names
+                    item for item in self.phone_presence.idle().items() if item[0] not in present
                 ),
                 "datapath": self.config.policy.datapath.value,
                 "transport_stats": stats,
@@ -3468,6 +3473,8 @@ class BondAgent:
         configured = {
             name for name, _, _, _ in captured_legs if not self.leg_roster.is_dynamic(name)
         }
+        # A goodbye under a configured leg's name says nothing about that leg.
+        fields["withdrawn"] = tuple(g for g in fields["withdrawn"] if g[0] not in configured)
         wg_ifaces = dict.fromkeys(wg for _, _, wg, _ in captured_legs if wg)
         peer_endpoints = {wg: net.wg_peer_endpoint(wg) for wg in wg_ifaces}
         legs = tuple(
@@ -3485,12 +3492,6 @@ class BondAgent:
             legs=legs,
             watchdog=watchdog,
             pid=os.getpid(),
-            # A goodbye under a configured leg's name says nothing about that leg.
-            withdrawn=tuple(
-                (name, reason)
-                for name, reason in self.dynamic.withdrawn()
-                if name not in configured
-            ),
             **fields,
         )
 

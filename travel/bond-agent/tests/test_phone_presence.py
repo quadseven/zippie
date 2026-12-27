@@ -194,9 +194,56 @@ def test_the_neighbour_table_is_read_and_unresolved_entries_are_skipped(tmp_path
         f"{MOVED}       0x1         0x0         HW-TWO     *        br-lan\n"
         "short line\n"
         "192.0.2.22       0x1         zz          HW-THREE     *        br-lan\n"
+        "192.0.2.23       0x1         0x2         HW-FOUR     *        eth0\n"
+        f"192.0.2.24       0x1         0x2         {':'.join(['00'] * 6)}     *        br-lan\n"
     )
     assert read_neighbours(table) == {HERE: "hw-one"}
     assert read_neighbours(tmp_path / "absent") == {}
+
+
+def test_a_phone_that_joins_while_the_table_is_read_is_not_taken_for_another_device():
+    lan = Lan()
+    lan.presence.observe([_leg("seed", "192.0.2.30")])
+    before = {HERE: OTHER}
+
+    def read_and_join():
+        lan.presence.observe([_leg("seed", "192.0.2.30"), _leg()])
+        return before
+
+    lan.presence._neighbours = read_and_join
+    lan.presence.check()
+    lan.presence.observe([])
+    # The phone has left. The other device is there, on a new address.
+    lan.presence._neighbours = lambda: {MOVED: OTHER}
+    lan.closed = {MOVED}
+    lan.presence.check()
+    assert lan.presence.idle() == {}
+
+
+def test_a_refusal_from_before_the_phone_came_back_is_not_kept():
+    lan = Lan()
+    lan.was_a_leg()
+
+    def comes_back_and_leaves(_host, _port):
+        lan.presence.observe([_leg()])
+        lan.presence.observe([])
+        return True
+
+    lan.presence._refused = comes_back_and_leaves
+    lan.presence.check()
+    assert lan.presence.idle() == {}
+
+
+def test_a_phone_that_has_just_announced_is_not_called_idle(tmp_path):
+    agent = _agent(tmp_path)
+    lan = Lan()
+    lan.was_a_leg()
+    lan.closed = {HERE}
+    lan.presence.check()
+    agent.__dict__["_phone_presence"] = lan.presence
+    assert [p["name"] for p in agent.status_dict()["idle_phones"]] == ["phone"]
+    agent.dynamic.announce(name="phone", host=PHONE_HOST, port=51999)
+    assert agent.status_dict()["idle_phones"] == []
 
 
 def test_only_a_refusal_counts_as_a_closed_port():

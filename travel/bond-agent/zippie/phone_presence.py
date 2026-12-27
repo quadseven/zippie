@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from zippie.dynamic import DynamicLeg
+from zippie.dynamic import RELAY_BRIDGE, DynamicLeg
 
 log = logging.getLogger("zippie.presence")
 
@@ -41,7 +41,7 @@ _ARP_COMPLETE = 0x2
 
 
 def read_neighbours(table: Path = ARP_TABLE) -> dict[str, str]:
-    """IPv4 address -> hardware address, for the entries the kernel resolved."""
+    """IPv4 address -> hardware address, for resolved entries on the LAN bridge."""
     try:
         lines = table.read_text(encoding="ascii", errors="replace").splitlines()[1:]
     except OSError as exc:
@@ -50,13 +50,14 @@ def read_neighbours(table: Path = ARP_TABLE) -> dict[str, str]:
     result = {}
     for line in lines:
         fields = line.split()
-        if len(fields) < 6:
+        if len(fields) < 6 or fields[5] != RELAY_BRIDGE:
             continue
         try:
             complete = int(fields[2], 16) & _ARP_COMPLETE
         except ValueError:
             continue
-        if complete:
+        # Nothing but zeros is a placeholder, not a device.
+        if complete and fields[3].strip("0:"):
             result[fields[0]] = fields[3].lower()
     return result
 
@@ -92,6 +93,9 @@ class _Known:
     host: str
     port: int
     hardware: str | None = None
+    # Counts the times it came back as a leg, so an answer asked for before it
+    # came back is not taken for one about now.
+    returns: int = 0
 
 
 class PhonePresence:
@@ -124,6 +128,8 @@ class PhonePresence:
                 known = self._known.pop(leg.name, None)
                 if known is None or (known.host, known.port) != (leg.host, leg.port):
                     known = _Known(leg.host, leg.port)
+                elif leg.name not in self._live:
+                    known = replace(known, returns=known.returns + 1)
                 # Re-inserted, so the phone seen longest ago is first out.
                 self._known[leg.name] = known
                 self._idle.pop(leg.name, None)
@@ -155,11 +161,13 @@ class PhonePresence:
 
     def check(self) -> None:
         """One pass over the known phones."""
-        table = self._neighbours()
-        address_of = {hardware: host for host, hardware in table.items()}
+        # The phones first, then the table. The other way round, a phone that got
+        # an address meanwhile is matched with the device that had it before.
         with self._lock:
             phones = list(self._known.items())
             live = self._live
+        table = self._neighbours()
+        address_of = {hardware: host for host, hardware in table.items()}
         for name, phone in phones:
             if name in live:
                 self._learn(name, phone, table.get(phone.host))
@@ -179,9 +187,8 @@ class PhonePresence:
     def _record(self, name: str, phone: _Known, idle: bool) -> None:
         with self._lock:
             if self._known.get(name) != phone:
-                # Asked without the lock, and the phone was a leg at another
-                # address since. That cleared its finding, and this answer is
-                # about the old address.
+                # Asked without the lock, and the phone was a leg again since.
+                # That cleared its finding, and this answer is older.
                 return
             if not idle or name in self._live:
                 if self._idle.pop(name, None):

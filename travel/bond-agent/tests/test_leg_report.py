@@ -282,6 +282,48 @@ def test_a_bare_goodbye_does_not_erase_the_reason():
     assert legs.withdrawn_reports()["phone"]["reason"] == stopped["reason"]
 
 
+def test_a_newer_reason_without_a_report_ends_the_older_report():
+    legs = DynamicLegs(clock=lambda: 0.0)
+    legs.withdraw("phone", leg_report=dict(STOPPED[0][1]))
+    legs.withdraw("phone", "cellular_unbound")
+    assert legs.withdrawn_reports() == {}
+    assert legs.withdrawn() == [("phone", "cellular_unbound")]
+
+
+def test_a_held_phone_that_repeats_only_its_report_keeps_the_reason_it_gave():
+    legs = DynamicLegs(clock=lambda: 0.0)
+    legs.withdraw("phone", "cellular_unbound", leg_report=HELD)
+    legs.withdraw("phone", leg_report=HELD)
+    assert legs.withdrawn() == [("phone", "cellular_unbound")]
+    assert legs.withdrawn_reports() == {"phone": {**HELD, "age_s": 0.0}}
+
+
+def test_expired_reports_do_not_push_out_a_stop_that_still_counts():
+    now = [0.0]
+    legs = DynamicLegs(clock=lambda: now[0])
+    legs.withdraw("stopped-phone", leg_report=dict(STOPPED[0][1]))
+    for i in range(MAX_WITHDRAWN_REPORTS - 1):
+        legs.withdraw(f"held-{i}", leg_report=HELD)
+    now[0] = LEASE_S
+    legs.withdraw("new-phone", leg_report=HELD)
+    assert set(legs.withdrawn_reports()) == {"stopped-phone", "new-phone"}
+
+
+def test_a_phone_that_returns_while_the_status_is_read_keeps_no_half_goodbye(tmp_path, monkeypatch):
+    agent = _agent(tmp_path)
+    agent.dynamic.withdraw("phone", "user_stop", leg_report=dict(STOPPED[0][1]))
+    load = agent._leg_store.load
+
+    def announces_meanwhile():
+        agent.dynamic.announce(name="phone", host=PHONE_HOST, port=51999)
+        return load()
+
+    monkeypatch.setattr(agent._leg_store, "load", announces_meanwhile)
+    [entry] = agent.status_dict()["withdrawn_legs"]
+    assert entry["reason"] == "user_stop"
+    assert entry["leg_report"]["state"] == "stopped"
+
+
 def test_telemetry_counts_a_held_phone_too():
     held = [{"name": "phone", "leg_report": {**HELD, "age_s": 1.0}}]
     samples = telemetry._samples({"mode": "aggregate", "paths": [], "withdrawn_legs": held})
