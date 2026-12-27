@@ -14,7 +14,7 @@ import pytest
 
 from zippie.classify import ClassifierConfig
 from zippie.datapath import FLAG_KEEPALIVE, FLAG_KEEPALIVE_REPLY, Frame
-from zippie.transport import FLAG_NACK, LinkEndpoint, Transport
+from zippie.transport import FLAG_NACK, FLAG_RETRANSMIT, LinkEndpoint, Transport
 
 
 # Linux-only constant; the socket here is a fake, so its Linux value (25)
@@ -1090,6 +1090,28 @@ def _deliver_keepalive_reply(transport, path_id):
     transport.run_once()
 
 
+@pytest.mark.parametrize("home", [False, True])
+def test_recovery_ignores_fresh_rtt_on_noncarrying_legs(home):
+    clock = _Clock()
+    t, _ = _transport(_clock=clock, home_downstream=home, reorder_deadline_ms=250)
+    for pid, rtt in enumerate((30, 410, 500)):
+        t.add_link(LinkEndpoint(pid, str(pid), None, ("192.0.2.1", 40000 + pid)))
+        t._link_rtt[pid] = rtt
+        t._peer_rtt[pid] = (rtt, clock())
+    t.set_link_weight(1, 0)
+    t.set_link_health(2, False)
+    assert t._worst_known_rtt_ms() == 30
+    t._maybe_adapt_recovery()
+    clock.advance(1.1)
+    t._maybe_adapt_recovery()
+    assert t._adaptive.deadline_ms == 250
+    t.set_link_weight(1, 20)
+    clock.advance(1.1)
+    t._maybe_adapt_recovery()
+    assert t._adaptive.deadline_ms == 667
+    t.close()
+
+
 def test_keepalive_reply_does_not_reenable_shed_leg_for_nack_traffic():
     clock = _Clock()
     transport, _ = _transport(_clock=clock)
@@ -1098,12 +1120,16 @@ def test_keepalive_reply_does_not_reenable_shed_leg_for_nack_traffic():
     transport.set_link_health(0, False)
 
     transport.send_keepalives()
+    assert Frame.unpack(transport._socks[0].sent[-1][0]).payload == b"\x00"
+    assert Frame.unpack(transport._socks[1].sent[-1][0]).payload == b""
     clock.advance(0.02)
     _deliver_keepalive_reply(transport, 0)
 
     assert not transport.scheduler._paths[0].healthy
     assert transport.link_rtt_ms(0) == pytest.approx(20.0, abs=0.5)
     assert transport._healthy_path_ids() == [1]
+    transport.send_keepalives()
+    assert Frame.unpack(transport._socks[0].sent[-1][0]).payload == b"\x00"
 
     transport._socks[0].sent.clear()
     transport._socks[1].sent.clear()
@@ -1161,3 +1187,154 @@ def test_keepalive_reply_on_shed_leg_preserves_widened_duplicate_fanout(monkeypa
     assert resets == []
     assert transport.scheduler.select(SendMode.DUPLICATE) == [1, 2, 3]
     transport.close()
+
+
+class TestDeliverAtOnceOnOneLeg:
+    """#648. With one leg carrying, a gap is a loss rather than a slow leg, so
+    a router that was given the setting hands every packet up as it arrives. Two
+    legs carrying again put the order back.
+
+    The router dials its legs and can count them. Home learns a leg only when it
+    speaks, so it refuses the setting, as the Go home role does.
+    """
+
+    PEER = ("192.0.2.9", 51900)
+    WG = ("127.0.0.1", 51821)
+
+    def _end(self, home, clock, created, **kw):
+        t = Transport(
+            ("127.0.0.1", 51820),
+            socket_factory=_factory(created),
+            selector_factory=_FakeSelector,
+            roam=home,
+            home_downstream=home,
+            reorder_deadline_ms=150,
+            wg_peer=self.WG,
+            _clock=clock,
+            epoch=1,
+            **kw,
+        )
+        t.add_link(LinkEndpoint(0, "wan" if home else "a", None, self.PEER))
+        if home:
+            # What build_home_transport does: the one listener is held out of
+            # scheduling until a frame proves where the path is.
+            t.set_link_health(0, False)
+        return t
+
+    def _second_leg(self, t):
+        t.add_link(LinkEndpoint(1, "b", None, self.PEER))
+
+    def _arrive(self, t, seq, payload, path_id=0, flags=0):
+        wire = Frame(seq=seq, path_id=path_id, payload=payload, flags=flags, epoch=1).pack()
+        return t._on_link_data(wire, path_id, self.PEER)
+
+    @staticmethod
+    def _tick(t, created, out):
+        """One pass of the loop. What a tick hands to WireGuard goes out on
+        the local socket, which is the first one the transport opened."""
+        t.tick()
+        out.extend(data for data, _addr in created[0].sent)
+        created[0].sent.clear()
+
+    @pytest.mark.parametrize("home", [False, True])
+    def test_with_it_off_one_leg_still_delivers_in_order(self, home):
+        clock = _Clock()
+        created = []
+        t = self._end(home, clock, created, deliver_at_once_on_one_leg=False)
+        try:
+            out = []
+            assert self._arrive(t, 0, b"a") == [b"a"]
+            assert self._arrive(t, 1, b"b") == [b"b"]
+            out += [b"a", b"b"]
+            assert self._arrive(t, 3, b"d") == [], "a packet behind a gap waits"
+            self._tick(t, created, out)
+            assert out == [b"a", b"b"], "not before the deadline"
+            clock.advance(0.2)
+            self._tick(t, created, out)
+            assert out == [b"a", b"b", b"d"]
+            assert t.reassembler.stats.gaps_abandoned == 1
+        finally:
+            t.close()
+
+    def test_with_it_on_one_leg_delivers_across_a_loss(self):
+        clock = _Clock()
+        created = []
+        t = self._end(False, clock, created, deliver_at_once_on_one_leg=True)
+        try:
+            assert self._arrive(t, 0, b"a") == [b"a"]
+            assert self._arrive(t, 1, b"b") == [b"b"]
+            assert self._arrive(t, 3, b"d") == [b"d"], "seq 2 is lost; 3 must not wait for it"
+            assert self._arrive(t, 4, b"e") == [b"e"]
+            assert 2 in t.nacks._pending, "the gap is still asked for"
+        finally:
+            t.close()
+
+    def test_a_late_repair_is_not_delivered_twice(self):
+        clock = _Clock()
+        created = []
+        t = self._end(False, clock, created, deliver_at_once_on_one_leg=True)
+        try:
+            out = []
+            for seq, payload in ((0, b"a"), (1, b"b"), (3, b"d"), (4, b"e")):
+                out += self._arrive(t, seq, payload)
+            assert out == [b"a", b"b", b"d", b"e"]
+            out += self._arrive(t, 2, b"c", flags=FLAG_RETRANSMIT)
+            assert self._arrive(t, 2, b"c", flags=FLAG_RETRANSMIT) == [], "a second copy"
+            clock.advance(0.2)
+            self._tick(t, created, out)
+            assert out == [b"a", b"b", b"d", b"e", b"c"]
+            assert t.reassembler.stats.duplicates_dropped == 1
+            assert t.reassembler.stats.gaps_abandoned == 0
+        finally:
+            t.close()
+
+    def test_a_second_carrying_leg_restores_ordered_delivery(self):
+        clock = _Clock()
+        created = []
+        t = self._end(False, clock, created, deliver_at_once_on_one_leg=True)
+        try:
+            out = []
+            for seq, payload in ((0, b"a"), (1, b"b"), (3, b"d")):
+                out += self._arrive(t, seq, payload)
+            self._second_leg(t)
+            assert self._arrive(t, 5, b"f", path_id=1) == [], "two legs carry: 5 waits for 4"
+            out += self._arrive(t, 4, b"e")
+            clock.advance(0.2)
+            self._tick(t, created, out)
+            assert out == [b"a", b"b", b"d", b"e", b"f"]
+        finally:
+            t.close()
+
+    def test_losing_a_leg_down_to_one_releases_held_packets_once(self):
+        clock = _Clock()
+        created = []
+        t = self._end(False, clock, created, deliver_at_once_on_one_leg=True)
+        try:
+            out = [b"a", b"b"]
+            self._second_leg(t)
+            assert self._arrive(t, 0, b"a") == [b"a"]
+            assert self._arrive(t, 1, b"b") == [b"b"]
+            assert self._arrive(t, 3, b"d", path_id=1) == []
+            assert self._arrive(t, 4, b"e", path_id=1) == []
+            self._tick(t, created, out)
+            assert out == [b"a", b"b"], "two legs carry: nothing is released"
+
+            t.remove_link(1)
+            self._tick(t, created, out)
+            assert out == [b"a", b"b", b"d", b"e"]
+            self._tick(t, created, out)
+            assert out == [b"a", b"b", b"d", b"e"], "released once"
+            assert 2 in t.nacks._pending, "the gap in front is still asked for"
+
+            clock.advance(0.2)
+            self._tick(t, created, out)
+            assert out == [b"a", b"b", b"d", b"e"]
+            assert (t.reassembler.stats.gaps_abandoned, t.reassembler.stats.lost_estimate) == (1, 1)
+        finally:
+            t.close()
+
+    def test_the_home_end_refuses_it(self):
+        """Home would count one leg while the first packet of a second one is still
+        on its way, and hand up out of order what that packet belongs before."""
+        with pytest.raises(ValueError, match="home end cannot tell how many legs"):
+            self._end(True, _Clock(), [], deliver_at_once_on_one_leg=True)

@@ -1,6 +1,7 @@
 package app.zippie.companion
 
 import android.content.Context
+import android.os.SystemClock
 import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -104,6 +105,16 @@ data class RelayStats(
      * drives.
      */
     val lastRouterInboundAtMs: Long? = null,
+    /**
+     * When home last answered over cellular, or null for never. [upDatagrams]
+     * never goes down, so it cannot tell a relay that carries from one whose
+     * upstream died an hour ago. Read by [LegReport] in the relay's own process,
+     * so it is not part of the report file.
+     */
+    val lastHomeReplyAtMs: Long? = null,
+    /** The first packet of the router that home has not answered yet, or null.
+     *  See [LegReport.unansweredSince]. */
+    val unansweredSinceMs: Long? = null,
 ) {
     /** One line for the notification and the top of the relay section.
      *
@@ -168,7 +179,16 @@ data class RelayStats(
  * counters it left behind would then sit on screen looking current. A report
  * older than the heartbeat means "not reporting", not "idle".
  */
-data class RelayReport(val stats: RelayStats, val updatedAtMs: Long) {
+data class RelayReport(
+    val stats: RelayStats,
+    val updatedAtMs: Long,
+    /**
+     * The same moment on the clock the heartbeat waits on, which stands still
+     * while the phone sleeps (#777). [RelayLiveness] judges by this one. Not
+     * persisted: it means nothing in another process or after a reboot.
+     */
+    val beatMs: Long = updatedAtMs,
+) {
     val isAnnounced: Boolean
         get() = stats.isAnnounced
 
@@ -245,7 +265,7 @@ object RelayStatusStore {
         )
 
     fun publish(context: Context, stats: RelayStats, nowMs: Long = System.currentTimeMillis()) {
-        val report = RelayReport(stats, nowMs)
+        val report = RelayReport(stats, nowMs, beatMs = SystemClock.uptimeMillis())
         _report.value = report
         file(context).publish(report)
         // The home-screen tile reads this same record from disk, in a different

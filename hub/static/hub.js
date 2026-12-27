@@ -22,6 +22,55 @@ const STALE_AFTER_MS = 30_000;
 // never parses the router's error sentence.
 const SILENT_AFTER_S = 120;
 
+// WHAT A RELAY SAYS ABOUT ITS OWN LEG. The phone knows why it is not carrying;
+// the router can only count missed replies. The words are defined once in
+// docs/leg-report/schema.json (x-hub-words) and hub_js.mjs tests this table
+// against that file, so the hub cannot drift from the apps.
+const REPORT_WORDS = {
+  carrying: 'carrying',
+  ready_idle: 'ready, nothing to carry',
+  cellular_not_ready: 'cellular not ready',
+  dropped_upstream: 'dropped upstream',
+  listener_not_ready: 'listener not ready',
+  paused: 'paused',
+  stopped: 'relay stopped',
+};
+// Four missed 15 s renewals: older than this, the report is shown with its age
+// and never allowed to replace what the router measured.
+const REPORT_FRESH_S = 60;
+// A relay that stopped says so once and then nothing more. The router keeps
+// that for a day, and it stays true until the phone announces again.
+const STOPPED_REPORT_S = 24 * 3600;
+
+/** The leg's relay report if its state is a word we know, else null. The hub
+ *  server already validates it; this only refuses to print what it cannot name. */
+const STOP_REASONS = ['stopped_by_owner', 'other_vpn_active', 'wifi_changed',
+  'configuration_changed', 'relay_failed', 'stopped_by_system'];
+const REPORT_REASONS = ['cellular_unusable', 'cellular_lost', 'dropped_upstream',
+  'listener_failed', 'budget_spent', 'other', ...STOP_REASONS];
+
+function legReport(leg) {
+  const r = leg && leg.leg_report;
+  if (!r || typeof r !== 'object' || Array.isArray(r) || r.v !== 1) return null;
+  if (Object.keys(r).some((k) => !['v', 'state', 'reason', 'age_s'].includes(k))) return null;
+  if (typeof r.state !== 'string' || !Object.hasOwn(REPORT_WORDS, r.state)) return null;
+  if ('reason' in r && (!REPORT_REASONS.includes(r.reason)
+      || r.state === 'carrying' || r.state === 'ready_idle'
+      || (r.reason !== 'other'
+          && STOP_REASONS.includes(r.reason) !== (r.state === 'stopped')))) return null;
+  if (typeof r.age_s !== 'number' || !Number.isFinite(r.age_s) || r.age_s < 0) return null;
+  return r;
+}
+
+/** The relay's own fault word, only when it is fresh, names a fault, and the
+ *  router measured no reply. Otherwise null and the router's word stands. */
+function reportedFault(leg) {
+  const r = legReport(leg);
+  const limit = r && r.state === 'stopped' ? STOPPED_REPORT_S : REPORT_FRESH_S;
+  if (!r || r.age_s > limit || leg.rtt_ms != null) return null;
+  return r.state === 'carrying' || r.state === 'ready_idle' ? null : REPORT_WORDS[r.state];
+}
+
 // WHICH NODES THE READER HAS OPENED, kept OUTSIDE the DOM on purpose.
 //
 // render() reconciles rows in place keyed on node.name so existing <details>
@@ -67,6 +116,15 @@ function createAnnouncer() {
 
 const announceStatus = createAnnouncer();
 
+/** A phone that reported relaying was switched off. Not a failed path (#522). */
+function absentByChoice(leg) {
+  return !!(leg && (
+    leg.by_choice === true
+    || leg.last_error === 'off_by_choice'
+    || leg.relay_state === 'off_by_choice'
+  ));
+}
+
 /** Worry, high first. The whole design is this function.
  *
  * DEGRADED-BUT-CARRYING IS NOT WORRY. Legs on this bond read degraded
@@ -83,7 +141,7 @@ function worry(node) {
   if (node.configError) return 0;               // the hub never asked - its own bug
   if (node.unreachable) return 0;               // cannot be seen at all
   if (node.staleMs > STALE_AFTER_MS) return 1;  // reporting stopped
-  if ((node.legs || []).some((leg) => leg.missing)) return 2;
+  if ((node.legs || []).some((leg) => leg.missing && !absentByChoice(leg))) return 2;
   if (node.carrying === 0) return 2;            // present and carrying nothing
   if (node.degraded) return 8;                  // holding on - notable, not urgent
   return 9;                                     // fine, and quiet about it
@@ -115,6 +173,7 @@ function silentLegs(nodes) {
   const out = [];
   for (const node of nodes) {
     for (const leg of node.legs || []) {
+      if (absentByChoice(leg)) continue;
       const s = legSilentS(leg);
       if (s != null) out.push({ node, leg, s });
     }
@@ -127,8 +186,14 @@ function lastSeen(value) {
 }
 
 function stateWord(node) {
+  // #707: the home end's traffic separates a blind hub from a dead bond.
+  // Checked before node.state === 'down' so a blind hub does not print DOWN.
+  if (node.unreachable && !node.configError && !node.reachable) {
+    if (node.bond === 'cannot_see_router') return 'cannot see the router';
+    if (node.bond === 'down') return 'the bond is down';
+  }
   if (node.state === 'down') return 'DOWN · ' + (node.reason || 'not answering');
-  const missing = (node.legs || []).filter((leg) => leg.missing).length;
+  const missing = (node.legs || []).filter((leg) => leg.missing && !absentByChoice(leg)).length;
   if (missing) return (node.carrying ? 'carrying' : 'carrying nothing') + ' · ' + missing + ' DOWN';
   // #17: a bad hub config and a genuinely dead router used to read as the
   // identical "not answering" banner. This is a claim about THE HUB, not the
@@ -148,6 +213,8 @@ function stateWord(node) {
 /** A leg's tick class. Weight alone is NOT membership - a tier-gated leg keeps
  *  whatever weight it last had and carries nothing. */
 function legClass(leg) {
+  // Switched off on purpose is not a down tick.
+  if (absentByChoice(leg)) return '';
   // A silent leg is drawn as down: dashed reads as "idle by choice", and a leg
   // that has not answered for minutes did not choose anything.
   if (legSilentS(leg) != null) return 'down';
@@ -182,7 +249,10 @@ function render(nodes) {
     headlineText = `${needing} needing attention`;
     stateKey = `needing:${needing}`;
   } else if (silent.length === 1) {
-    headlineText = `${legName(silent[0])} silent for ${duration(silent[0].s)}`;
+    // The relay's own reason replaces "silent" when it has told us (freshly).
+    const why = reportedFault(silent[0].leg);
+    headlineText = why ? `${legName(silent[0])} ${why}`
+      : `${legName(silent[0])} silent for ${duration(silent[0].s)}`;
     stateKey = `silent:${silent[0].node.name}/${silent[0].leg.name}`;
   } else if (silent.length > 1) {
     headlineText = `${silent.length} legs silent`;
@@ -201,7 +271,7 @@ function render(nodes) {
   const nodesWord = `${carryingNodes} node${carryingNodes === 1 ? '' : 's'} carrying`;
   let subhead;
   if (needing > 0) {
-    const missing = ordered.flatMap((n) => (n.legs || []).filter((leg) => leg.missing));
+    const missing = ordered.flatMap((n) => (n.legs || []).filter((leg) => leg.missing && !absentByChoice(leg)));
     subhead = missing.length ? 'DOWN · ' + missing.map((leg) => leg.label || leg.name).join(', ')
       : 'Sorted by how much attention each one needs.';
   } else if (silent.length === 1) {
@@ -388,20 +458,69 @@ function updateNodeRow(li, node) {
   detail.replaceChildren(...(node.legs || []).map(legRow));
 }
 
+// Why a phone took its leg away, as its goodbye said it (#651).
+const GOODBYE = new Map([
+  ['off_by_choice', 'Relaying was turned off on the phone.'],
+  ['user_stop', 'Relaying was stopped on the phone.'],
+  ['self_check', 'The app on the phone stopped a relay that had hung.'],
+  ['service_stopped', 'The app on the phone stopped relaying.'],
+  ['network_lost', 'The phone lost its mobile data connection.'],
+  ['data_cap', 'The phone has used up its relay data limit.'],
+  ['cellular_unbound', 'The phone has no mobile data connection to relay over.'],
+  ['budget_exhausted', 'The phone has used up its relay data limit.'],
+]);
+const inWords = (reason) => GOODBYE.get(reason) || reason;
+
+/** The relay's own state, reason and age, as a line under its row. */
+function appendReport(row, leg) {
+  const report = legReport(leg);
+  if (!report) return;
+  const note = document.createElement('p');
+  note.className = 'note relay-report';
+  const reason = typeof report.reason === 'string'
+    ? ` (${report.reason.replaceAll('_', ' ')})` : '';
+  note.textContent = `Relay reports: ${REPORT_WORDS[report.state]}${reason} · ${duration(report.age_s)} ago`;
+  row.append(note);
+}
+
+/** What the router sees for itself: the phone is here and its relay is not. */
+function appendIdle(row, leg) {
+  if (typeof leg.idle_on_wifi_s !== 'number') return;
+  const note = document.createElement('p');
+  note.className = 'note relay-idle';
+  note.textContent = `The router sees this phone with its relay port closed · ${duration(leg.idle_on_wifi_s)}`;
+  row.append(note);
+}
+
 function legRow(leg) {
   const row = document.createElement('div');
   row.className = 'leg';
   const carrying = (leg.effective_weight || 0) > 0 && (leg.in_bond !== false);
   row.innerHTML = `<span class="name"></span><span class="word"></span><span class="age"></span>`;
   row.querySelector('.name').textContent = leg.label || leg.name;
+  if (absentByChoice(leg)) {
+    row.querySelector('.word').textContent = inWords('off_by_choice');
+    row.querySelector('.age').textContent = leg.missing ? lastSeen(leg.lastSeen) : '';
+    return row;
+  }
   if (leg.missing) {
-    row.querySelector('.word').textContent = 'DOWN';
+    // A HELD PHONE SAYS WHY IT IS ABSENT. With no bound cellular it does not
+    // announce, so there is no leg, but its withdraw carries its own reason.
+    // The router can also see a phone on its LAN with no relay running. That is
+    // where it is now, so it comes first; the phone's own reason is the note.
+    const why = typeof leg.idle_on_wifi_s === 'number'
+      ? 'on Wi-Fi, relay not running' : reportedFault(leg);
+    row.querySelector('.word').textContent = why || 'DOWN';
     row.querySelector('.age').textContent = lastSeen(leg.lastSeen);
-    const note = document.createElement('p');
-    note.className = 'note bad';
-    note.textContent = leg.last_error
-      || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
-    row.append(note);
+    if (!why || GOODBYE.has(leg.last_error)) {
+      const note = document.createElement('p');
+      note.className = 'note bad';
+      note.textContent = inWords(leg.last_error)
+        || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
+      row.append(note);
+    }
+    appendIdle(row, leg);
+    appendReport(row, leg);
     return row;
   }
   // A LEG WITH NOTHING AT ITS ADDRESS IS NOT "UP". A companion leg whose
@@ -425,8 +544,10 @@ function legRow(leg) {
   // passing traffic at 0% loss.
   const silentS = legSilentS(leg);
   const tier = typeof leg.tier === 'number' ? leg.tier : 1;
+  const fault = reportedFault(leg);
   row.querySelector('.word').textContent =
-    silentS != null ? `silent for ${duration(silentS)}`
+    fault ? fault
+    : silentS != null ? `silent for ${duration(silentS)}`
     : carrying ? (leg.state === 'degraded' ? 'carrying, degraded' : 'carrying')
     : neverAnswered ? 'not connected'
     : leg.shed_for_latency ? 'standby, slower than the others'
@@ -437,7 +558,11 @@ function legRow(leg) {
   row.querySelector('.age').textContent =
     leg.rtt_ms == null ? '' : `${Math.round(leg.rtt_ms)} ms`;
   const n = document.createElement('p');
-  if (silentS != null) {
+  if (leg.withdraw_reason) {
+    n.className = 'note';
+    n.textContent = inWords(leg.withdraw_reason);
+    row.append(n);
+  } else if (silentS != null) {
     // The router's own sentence counts probes and checks ("6060 probes;
     // still waiting, not dropped (3/8)"). That is for the router's log; the
     // reader needs what it means.
@@ -450,6 +575,7 @@ function legRow(leg) {
     n.textContent = leg.last_error;
     row.append(n);
   }
+  appendReport(row, leg);
   const stats = leg.relay_stats;
   if (stats && typeof stats.listener === 'string' && Number.isSafeInteger(stats.from_router)) {
     const note = document.createElement('p');

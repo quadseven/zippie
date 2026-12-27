@@ -253,12 +253,22 @@ _TRANSPORT_COUNTERS = {
         "nacks_received",
         "no_path",
         "rate_limited",
+        # Lost in the bond's own sockets, not on a link (#750).
+        "leg_receive_drops",
+        "local_receive_drops",
+        "send_buffer_full",
+        "local_send_errors",
+        # A reserve leg stepped in within a second.
+        "takeovers",
+        # Packets of the devices that go first.
+        "sent_first",
     ),
     "reassembly": (
         "delivered",
         "delivered_bytes",
         "duplicates_dropped",
         "too_late_dropped",
+        "overtaken",
         "gaps_abandoned",
         "lost_estimate",
         "stream_restarts",
@@ -281,6 +291,7 @@ _TRANSPORT_COUNTERS = {
     # in a step rather than drifting" episode on the travel router the first time.
     "nacks": (
         "nacks_sent",
+        "repeated",
         "abandoned",
         "dropped",
         "reordered",
@@ -435,6 +446,11 @@ def _path_samples(
     # failing its streak and keeps being let back in on the bound, which is the
     # bond quietly running on a floor share.
     out.append(("path.on_probation", 1 if p.get("on_probation") else 0, tags))
+    # 1 while a leg is EVICTED: it answered once, then read total loss for the
+    # eviction window, and only the proving ladder can bring it back. Distinct
+    # from on_probation (a leg that is still being judged and carries a share).
+    # The transitions are the leg_evicted and leg_readmitted counts.
+    out.append(("path.evicted", 1 if p.get("evicted") else 0, tags))
     out.append(("path.tx_bytes", p.get("tx_bytes", 0), tags))
     out.append(("path.rx_bytes", p.get("rx_bytes", 0), tags))
     # Rates, not just totals: the counters are per-wg-interface and RESET on
@@ -665,6 +681,23 @@ def _free_leg_idle(paths: list[dict], *, membership_known: bool = False) -> int:
     return 1 if free_idle else 0
 
 
+def _leg_report_samples(paths: list, bond: list[str]) -> list[tuple[str, float, list[str]]]:
+    """How many relays report each state and reason, so a fleet of silent
+    phones is one series to alarm on. Labels come from the router's validated
+    vocabulary, so tag cardinality is bounded."""
+    counts: dict[tuple[str, str], int] = {}
+    for p in paths:
+        report = p.get("leg_report") if isinstance(p, dict) else None
+        if not isinstance(report, dict):
+            continue
+        key = (str(report.get("state")), str(report.get("reason") or "none"))
+        counts[key] = counts.get(key, 0) + 1
+    return [
+        ("relay_legs", n, bond + [f"relay_state:{state}", f"relay_reason:{reason}"])
+        for (state, reason), n in sorted(counts.items())
+    ]
+
+
 def _samples(status: dict, deltas: _Deltas | None = None) -> list[tuple[str, float, list[str]]]:
     """(metric, value, tags) triples. Shared by both transports."""
     out: list[tuple[str, float, list[str]]] = []
@@ -696,6 +729,9 @@ def _samples(status: dict, deltas: _Deltas | None = None) -> list[tuple[str, flo
         )
     )
     out.append(("agent_up", 1, bond))
+    # A held phone has no path, and is the case most worth an alarm.
+    held = status.get("withdrawn_legs")
+    out.extend(_leg_report_samples(paths + (held if isinstance(held, list) else []), bond))
     out.append(("uptime_s", status.get("uptime_s", 0), bond))
     # 0 here means address-loss withdrawal is degraded to probe speed. A
     # monitor that dies silently would otherwise be invisible until the next

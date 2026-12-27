@@ -67,4 +67,20 @@ class RelayLivenessTest {
         val future = RelayReport(RelayStats(), updatedAtMs = now + 60_000)
         assertEquals(RelayLiveness.Healthy, RelayLiveness.evaluate(future, now))
     }
+
+    @Test
+    fun `a relay whose phone slept is healthy, however old its wall clock stamp is`() {
+        // #777: Thread.sleep does not run while the processor is suspended, so
+        // the heartbeat of a sleeping phone is old by the wall clock and young
+        // by the clock it waits on. Ten minutes old on one, one second on the other.
+        val beforeSleep = RelayReport(RelayStats(listening = true), updatedAtMs = 400_000L, beatMs = 999_000L)
+        assertEquals(RelayLiveness.Healthy, RelayLiveness.evaluate(beforeSleep, nowMs = 1_000_000L))
+    }
+
+    @Test
+    fun `a heartbeat that stopped while the phone was awake is frozen`() {
+        // The wall clock stepped back after the write, so only awake time shows it.
+        val dead = RelayReport(RelayStats(listening = true), updatedAtMs = 5_000_000L, beatMs = 80_000L)
+        assertEquals(RelayLiveness.Frozen(12_000L), RelayLiveness.evaluate(dead, nowMs = 92_000L))
+    }
 }

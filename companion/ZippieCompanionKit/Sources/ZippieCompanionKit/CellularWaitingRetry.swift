@@ -40,8 +40,8 @@ struct CellularWaitingRetry: Sendable, Equatable {
         return generation
     }
 
-    /// Cellular left `.waiting` on its own (reached `.ready`, or failed
-    /// outright - either way there is nothing left to retry).
+    /// Cellular left `.waiting` on its own, so there is nothing left to retry.
+    /// A failed connection does not count: it needs a new one.
     mutating func leftWaiting() {
         waitingSince = nil
     }

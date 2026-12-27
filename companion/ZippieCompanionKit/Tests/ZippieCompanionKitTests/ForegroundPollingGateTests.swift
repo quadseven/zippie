@@ -30,43 +30,43 @@ final class ForegroundPollingGateTests: XCTestCase {
     func testLocalAddressCacheRefreshesOnlyOnFiveSecondCadenceOrInvalidation() {
         var cache = LocalAddressCache(refreshInterval: 5)
         var resolveCalls = 0
-        var address: String? = "192.0.2.10"
+        var addresses = ["192.0.2.10"]
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
 
         let first = cache.current(at: t0) {
             resolveCalls += 1
-            return address
+            return addresses
         }
-        XCTAssertEqual(first, "192.0.2.10")
+        XCTAssertEqual(first, ["192.0.2.10"])
         XCTAssertEqual(resolveCalls, 1)
 
         // 1 Hz calls at +1s, +2s, +3s, +4s reuse the cached IP without calling getifaddrs.
-        address = "198.51.100.20"
+        addresses = ["198.51.100.20"]
         for seconds in [1.0, 2.0, 3.0, 4.0] {
             let value = cache.current(at: t0.addingTimeInterval(seconds)) {
                 resolveCalls += 1
-                return address
+                return addresses
             }
-            XCTAssertEqual(value, "192.0.2.10")
+            XCTAssertEqual(value, ["192.0.2.10"])
         }
         XCTAssertEqual(resolveCalls, 1)
 
         // At +5s (console poll cadence), cache refreshes.
         let atFive = cache.current(at: t0.addingTimeInterval(5)) {
             resolveCalls += 1
-            return address
+            return addresses
         }
-        XCTAssertEqual(atFive, "198.51.100.20")
+        XCTAssertEqual(atFive, ["198.51.100.20"])
         XCTAssertEqual(resolveCalls, 2)
 
         // Network path change invalidates cache immediately even 1s later.
-        address = "203.0.113.30"
+        addresses = ["203.0.113.30"]
         cache.invalidate()
         let afterPathChange = cache.current(at: t0.addingTimeInterval(6)) {
             resolveCalls += 1
-            return address
+            return addresses
         }
-        XCTAssertEqual(afterPathChange, "203.0.113.30")
+        XCTAssertEqual(afterPathChange, ["203.0.113.30"])
         XCTAssertEqual(resolveCalls, 3)
     }
 }

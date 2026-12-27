@@ -81,4 +81,36 @@ class ConfigSourceWiringTest {
             text.contains("AndroidManagedConfig.effectiveConfig("),
         )
     }
+
+    @Test
+    fun `both auto-start deciders gate on the local data budget`() {
+        decidingFiles.forEach { path ->
+            val text = source(path)
+            assertTrue(
+                "$path must pass budgetAllowed from BootConfigStore to AutoStartDecision.decide",
+                text.substringAfter("AutoStartDecision.decide(").substringBefore("\n        )")
+                    .contains("budgetAllowed = BootConfigStore.read("),
+            )
+        }
+    }
+
+    @Test
+    fun `a user stop cancels the pending supervision retry alarm`() {
+        val svc = source("app/src/main/java/app/zippie/companion/RelayService.kt")
+        val stopBranch = svc.substringAfter("if (intent?.action == ACTION_STOP) {")
+            .substringBefore("return START_NOT_STICKY")
+        assertTrue(
+            "user ACTION_STOP must cancel BootReceiver supervision retry",
+            stopBranch.contains("BootReceiver.cancelRetry(this)"),
+        )
+    }
+
+    @Test
+    fun `a changed restriction is checked and its data limit reaches the counter`() {
+        val changed = source("app/src/main/java/app/zippie/companion/RelayService.kt")
+            .substringAfter("RestrictionsChangedReceiver { updated ->")
+            .substringBefore("restrictionsReceiver = r")
+        assertTrue(changed.contains("updated.validated()"))
+        assertTrue(changed.contains("ledger.budget = it.budget"))
+    }
 }

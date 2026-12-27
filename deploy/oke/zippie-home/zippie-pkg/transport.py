@@ -35,11 +35,13 @@ is being told to stop.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import selectors
 import socket
 import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -57,13 +59,16 @@ from zippie.datapath import (
     DEFAULT_DUPLICATE_FANOUT,
     FLAG_DUPLICATE,
     FLAG_KEEPALIVE,
+    FLAG_FIRST,
     FLAG_KEEPALIVE_REPLY,
     MAX_FORWARD_JUMP,
     DatapathError,
     Frame,
+    LegReading,
     PathState,
     Reassembler,
     Scheduler,
+    quickest_leg,
 )
 from zippie.retransmit import NackTracker, RetransmitBuffer, RetransmitConfig
 
@@ -88,6 +93,10 @@ FLAG_NACK = 0x04
 FLAG_RETRANSMIT = 0x40
 # Recognize the legacy Python hint on receive during rolling upgrades.
 _LEGACY_PYTHON_RETRANSMIT = 0x20
+
+# Travel keepalive requests use zero bytes before an RTT is known, two
+# for an RTT, and exactly this one byte for a leg outside the carrying set.
+_PROBE_ONLY = b"\x00"
 
 _RECV_MAX = 65535
 
@@ -121,10 +130,21 @@ EPOCH_TAKEOVER_IDLE_S = 5.0
 # of work between ticks against a 250 ms reorder deadline.
 RECV_BATCH = 32
 
+# How many ordinary packets _fetch_local takes ahead of the loop. The most ever seen
+# waiting at home was 350 kB, about 250 packets. Beyond this the rest stays in the
+# socket, whose own size still bounds it.
+WAITING_MAX = 1024
+
+_IP_RECVTOS = 13  # linux/in.h; the socket module names it from Python 3.10 on
+
 # The most missing sequences one received datagram may enumerate. Tied to the
 # NACK tracker's own ceiling, because scanning further than it will accept is
 # definitionally wasted work. See Transport._note_gaps.
 MAX_GAP_SCAN = NackTracker.MAX_PENDING
+
+# How long a gap waits while one leg carries (#757). It forgives the small
+# reordering inside one leg. Go: QuickNackDelay.
+QUICK_NACK_DELAY_MS = 2
 
 # HOW LONG A GAP MAY BE HELD WAITING FOR A LEG TO PROVE IT MOVED PAST, as a
 # fraction of the reorder deadline (#108).
@@ -152,8 +172,8 @@ NACK_MAX_DELAY_FRACTION = 0.6
 # router). Starlink can produce latency spikes and loss bursts well past
 # those - the issue's own motivating case - and a deadline too short for the
 # spike means packets expire before a NACK/retransmit cycle can complete:
-# `too_late_dropped` and `gaps_abandoned` climb, and the application sees a
-# stall it should not have had to.
+# `too_late_dropped` climbs, and the application sees a stall it should not
+# have had to.
 #
 # WHY ONE ADAPTIVE QUANTITY, NOT THREE. reorder_deadline_ms, retransmit
 # hold_ms and the NACK ceiling are already a derivation, not three
@@ -165,12 +185,13 @@ NACK_MAX_DELAY_FRACTION = 0.6
 # the reorder deadline - and re-derives the other two from it on every
 # change, the same way construction does.
 #
-# THE SIGNALS ARE WHAT TRANSPORT ALREADY PUBLISHES. `nacks.stats.capped`
-# (a gap hit the ceiling despite no leg proving progress - direct evidence the
-# deadline was too short) and `reassembler.stats.too_late_dropped` +
-# `gaps_abandoned` (frames arriving after the deadline gave up, or gaps force-
-# abandoned) are exactly "the deadline was too short, empirically" - no new
-# instrumentation. `_link_rtt` (the last answered keepalive per leg) adds the
+# THE SIGNALS ARE WHAT TRANSPORT ALREADY PUBLISHES. `too_late_dropped` counts
+# frames, resent ones too, that arrived after the deadline gave up: exactly "the
+# deadline was too short". `gaps_abandoned` and `nacks.stats.capped` are NOT
+# used, because they also climb when a frame is lost for good, and no deadline
+# brings that one back. They once were: a leg that dropped half its packets
+# drove the deadline to its ceiling, so each loss stalled the stream for a
+# second, and requests went out after the far end's hold had ended. `_link_rtt` (the last answered keepalive per leg) adds the
 # RTT/tail evidence the issue's "What" section also asks for, restricted to
 # legs `_heard_recently` still trusts - a leg's last reading before it goes
 # silent must not pin a stale, possibly-bad RTT in the decision forever.
@@ -188,6 +209,13 @@ NACK_MAX_DELAY_FRACTION = 0.6
 # conditions. Gated to once per ADAPT_EVAL_INTERVAL_S, the same
 # rate-limiting shape as every other periodic decision in this codebase.
 ADAPT_EVAL_INTERVAL_S = 1.0
+
+# How long the widest spread between the legs still counts after it was last
+# seen. Home probes every HOME_PROBE_INTERVAL_S (2 s), so it spans two fresh
+# readings. A spread is a measurement, so it ends when the readings stop showing
+# it; only what late packets earned falls in the slow steps below. If both fell that
+# way, one reading with 550 ms of spread would take 70 seconds to wear off.
+ADAPT_SKEW_HOLD_S = 5.0
 
 # How far one evaluation may move the deadline, in either direction. Bounded
 # so a single bad second cannot jump straight to the ceiling - the point of
@@ -298,9 +326,12 @@ class AdaptiveRecovery:
         self._sustained_healthy_evals = sustained_healthy_evals
         self._rtt_headroom = rtt_headroom
         self._clock = _clock
+        # deadline_ms is this floor plus what late packets and round trips earned.
+        self._skew_floor_ms = baseline_deadline_ms
+        self._skew_seen = 0.0
+        self._next_floor_ms = 0  # the widest floor since _skew_seen
         self._last_eval: float | None = None
-        self._last_capped = 0
-        self._last_abandoned = 0
+        self._last_late = 0
         self._healthy_streak = 0
         self.stats = AdaptiveRecoveryStats(reorder_deadline_ms=baseline_deadline_ms)
 
@@ -310,8 +341,7 @@ class AdaptiveRecovery:
     def maybe_adapt(
         self,
         *,
-        capped_total: int,
-        abandoned_total: int,
+        late_total: int,
         worst_rtt_ms: float | None,
         peer_skew_ms: float | None = None,
         now: float | None = None,
@@ -321,9 +351,8 @@ class AdaptiveRecovery:
         caller's signal to push the new derived values into the reassembler,
         retransmit buffer and nack tracker.
 
-        `capped_total`/`abandoned_total` are CUMULATIVE counters (the stats
-        objects Transport already owns); deltas are tracked here so the
-        caller does not have to.
+        `late_total` is a CUMULATIVE counter (from the stats Transport already
+        owns); the delta is tracked here so the caller does not have to.
         """
         now = self._clock() if now is None else now
         skew_floor_ms = self.baseline_ms
@@ -331,49 +360,65 @@ class AdaptiveRecovery:
             # Leave the same 40% of the reorder window for a NACK round trip.
             # The extra 20 ms covers scheduling and probe rounding.
             needed = int((peer_skew_ms + 20) / NACK_MAX_DELAY_FRACTION + 0.999)
-            target = min(self.max_deadline_ms, max(self.baseline_ms, needed))
-            skew_floor_ms = target
-            if target > self.deadline_ms:
-                self.deadline_ms = target
-                self.stats.increases += 1
-                self.stats.reorder_deadline_ms = target
-                self._healthy_streak = 0
-                return True
+            skew_floor_ms = min(self.max_deadline_ms, max(self.baseline_ms, needed))
+        if skew_floor_ms > self.deadline_ms:
+            self.deadline_ms = self._skew_floor_ms = skew_floor_ms
+            self._skew_seen = now
+            self._next_floor_ms = 0
+            self.stats.increases += 1
+            self.stats.reorder_deadline_ms = skew_floor_ms
+            self._healthy_streak = 0
+            return True
+        lapsed = self._track_skew(now, skew_floor_ms)
         if not self.eval_due(now):
-            return False
+            return lapsed
         first_eval = self._last_eval is None
         self._last_eval = now
-        capped_delta = capped_total - self._last_capped
-        abandoned_delta = abandoned_total - self._last_abandoned
-        self._last_capped = capped_total
-        self._last_abandoned = abandoned_total
+        late_delta = late_total - self._last_late
+        self._last_late = late_total
         if first_eval:
             # Nothing to compare the first delta against; wait for the next
             # window rather than reading process-start counters as a burst.
-            return False
+            return lapsed
 
         rtt_pressure = (
             worst_rtt_ms is not None and worst_rtt_ms > self.deadline_ms * self._rtt_headroom
         )
-        impaired = capped_delta > 0 or abandoned_delta > 0 or rtt_pressure
+        impaired = late_delta > 0 or rtt_pressure
 
-        changed = False
+        changed = lapsed
         if impaired:
             self._healthy_streak = 0
             if self.deadline_ms < self.max_deadline_ms:
                 self.deadline_ms = min(self.max_deadline_ms, self.deadline_ms + self._step_ms)
                 self.stats.increases += 1
                 changed = True
-        elif self.deadline_ms > skew_floor_ms:
+        elif self.deadline_ms > self._skew_floor_ms:
             self._healthy_streak += 1
             if self._healthy_streak >= self._sustained_healthy_evals:
-                self.deadline_ms = max(skew_floor_ms, self.deadline_ms - self._step_ms)
+                self.deadline_ms = max(self._skew_floor_ms, self.deadline_ms - self._step_ms)
                 self.stats.decreases += 1
                 self._healthy_streak = 0
                 changed = True
 
         self.stats.reorder_deadline_ms = self.deadline_ms
         return changed
+
+    def _track_skew(self, now: float, floor_ms: int) -> bool:
+        """Follow a floor that is not above the deadline. True when an old,
+        wider one lapsed and took the deadline down with it."""
+        if floor_ms >= self._skew_floor_ms:
+            self._skew_floor_ms, self._skew_seen, self._next_floor_ms = floor_ms, now, 0
+            return False
+        self._next_floor_ms = max(self._next_floor_ms, floor_ms)
+        if now - self._skew_seen < ADAPT_SKEW_HOLD_S:
+            return False
+        self.deadline_ms -= self._skew_floor_ms - self._next_floor_ms
+        self._skew_floor_ms, self._skew_seen = self._next_floor_ms, now
+        self._next_floor_ms = 0
+        self.stats.decreases += 1
+        self.stats.reorder_deadline_ms = self.deadline_ms
+        return True
 
     def hold_ms(self) -> int:
         return self.deadline_ms + self._hold_margin_ms
@@ -443,8 +488,20 @@ PEER_SILENT_S = 30.0
 # Home tests the return direction independently. Three unanswered probes over
 # six seconds stand a path down even if it still sends frames upstream.
 HOME_PROBE_INTERVAL_S = 2.0
+# How often the leg for small packets is judged again, so that a silent leg is noticed
+# long before its next probe is due.
+QUICKEST_JUDGE_S = 0.1
+# A leg's longest pause is kept for one to two of these.
+GAP_WINDOW_S = 2.0
 HOME_STANDDOWN_S = 6.0
 HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
+# The router's quick takeover (takeover.go). A probe with this payload says that the
+# leg rests. A leg that comes into use while others have been silent for this long
+# replaces them, until they are heard again.
+_REST = struct.Struct("!BQ")  # zero, then the number of the router's next packet
+REPLACED_SILENT_S = 0.4
+# The way down can die just before the way up, so home looks again for this long.
+REPLACE_FOR_S = 1.0
 
 # WireGuard's public wire format leaves its message type and total length
 # visible. That is enough to separate its own handshakes and empty transport
@@ -557,6 +614,36 @@ class LinkEndpoint:
     listen: tuple[str, int] | None = None
 
 
+class _FirstLane:
+    """Bounds what may go first, in step with first.go.
+
+    A device that sends more than the rate is treated like any other until it is
+    clearly under the rate again. Letting part of one stream go first would only put
+    that stream out of order.
+    """
+
+    __slots__ = ("_per_s", "_burst", "_level", "_open", "_last", "_clock")
+
+    def __init__(self, kbps: int, clock=time.monotonic) -> None:
+        self._per_s = kbps * 1000 / 8
+        self._burst = self._level = self._per_s / 2
+        self._open = True
+        self._clock = clock
+        self._last = clock()
+
+    def admit(self, n: int) -> bool:
+        now = self._clock()
+        self._level = min(self._burst, self._level + (now - self._last) * self._per_s)
+        self._last = now
+        # Below zero too, so that the rate counts while the lane is shut.
+        self._level = max(-self._burst, self._level - n)
+        if self._level < 0:
+            self._open = False
+        elif self._level >= self._burst / 2:
+            self._open = True
+        return self._open
+
+
 @dataclass
 class TransportStats:
     sent: int = 0
@@ -590,6 +677,12 @@ class TransportStats:
     mac_verified: int = 0
     mac_legacy: int = 0
     mac_rejected: int = 0
+    # Packets lost inside this machine, which every counter above reads as loss
+    # on the link (#750). `send_buffer_full` is also in `send_errors`.
+    send_buffer_full: int = 0
+    local_send_errors: int = 0
+    # Packets of the named devices that went first (_fetch_local).
+    sent_first: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -610,7 +703,80 @@ class TransportStats:
             # epoch gate runs at EVERY rung, so this one is never not the
             # answer to "is something spraying this port".
             "unauthenticated": self.unauthenticated,
+            "send_buffer_full": self.send_buffer_full,
+            "local_send_errors": self.local_send_errors,
+            "sent_first": self.sent_first,
         }
+
+
+# How much each of the bond's sockets may hold (#750). The kernel's own default,
+# 212992 bytes, is about 90 full frames, which a satellite link fills in 20 ms.
+# DECISIONS.md D41 says how these were chosen. The Go engine has the same two
+# numbers in travel/datapath-go/zippie/sockbuf.go.
+RECEIVE_BUFFER_BYTES = 2 << 20
+SEND_BUFFER_BYTES = 512 << 10
+
+# Linux only, from asm-generic/socket.h; the socket module does not name them.
+_SO_SNDBUFFORCE = 32
+_SO_RCVBUFFORCE = 33
+
+
+def size_socket_buffers(sock: socket.socket, name: str) -> None:
+    """Ask for the buffers above, and log what the kernel really gave.
+
+    The forced option passes the kernel's limit and needs CAP_NET_ADMIN, which
+    the agent and the home end have. Without it the plain option gives as much
+    as the limit allows.
+    """
+    got = []
+    short = False
+    for forced, plain, asked in (
+        (_SO_RCVBUFFORCE, socket.SO_RCVBUF, RECEIVE_BUFFER_BYTES),
+        (_SO_SNDBUFFORCE, socket.SO_SNDBUF, SEND_BUFFER_BYTES),
+    ):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, forced, asked)
+        except PermissionError:
+            sock.setsockopt(socket.SOL_SOCKET, plain, asked)
+        size = sock.getsockopt(socket.SOL_SOCKET, plain)
+        got.append(size)
+        # The kernel doubles what it is given, to pay for its own bookkeeping.
+        short = short or size < 2 * asked
+    log.log(
+        logging.WARNING if short else logging.INFO,
+        "socket buffers on %s: receive %d, send %d bytes%s",
+        name,
+        *got,
+        ", smaller than asked: raise net.core.rmem_max and wmem_max" if short else "",
+    )
+
+
+# Linux only, from asm-generic/socket.h and linux/sock_diag.h: nine counters of
+# four bytes, of which the last is the datagrams dropped for a full buffer.
+_SO_MEMINFO = 55
+_MEMINFO = struct.Struct("9I")
+
+
+def receive_drops(sock: socket.socket) -> int:
+    """How many datagrams the kernel dropped because this socket was full."""
+    return _meminfo(sock)[-1]
+
+
+def bytes_waiting(sock: socket.socket) -> int:
+    """What the unread datagrams take in the kernel, its bookkeeping included."""
+    return _meminfo(sock)[0]
+
+
+def _meminfo(sock: socket.socket) -> tuple[int, ...]:
+    if sys.platform != "linux" or not isinstance(sock, socket.socket):
+        return (0,) * 9  # Only Linux keeps the counts, and a test's stand-in has none.
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_MEMINFO, _MEMINFO.size)
+    except OSError as exc:
+        if exc.errno != errno.EBADF:
+            raise
+        return (0,) * 9  # The packet thread closed it while the agent was asking.
+    return _MEMINFO.unpack(raw)
 
 
 def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
@@ -627,6 +793,8 @@ def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
         if not hasattr(socket, "SO_BINDTODEVICE"):
             raise TransportError("SO_BINDTODEVICE unavailable; cannot pin a link")
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b"\0")
+    if sys.platform == "linux":
+        size_socket_buffers(sock, device or "any interface")
     if bind:
         sock.bind(bind)
     return sock
@@ -658,6 +826,13 @@ class Transport:
         # deadline to (#62). None computes the default from
         # reorder_deadline_ms itself - see ADAPT_MAX_DEADLINE_MULTIPLIER.
         max_reorder_deadline_ms: int | None = None,
+        overtake_max_bytes: int = 0,
+        # #648. Hand every packet up as it arrives while exactly one leg
+        # carries, instead of holding it behind a gap until the deadline.
+        deliver_at_once_on_one_leg: bool = False,
+        # How much of what WireGuard marks ECT(1) may go first (_fetch_local).
+        # Zero ignores the mark.
+        first_max_kbps: int = 0,
         roam: bool = False,
         home_downstream: bool = False,
         wg_peer: tuple[str, int] | None = None,
@@ -721,6 +896,11 @@ class Transport:
         # a separate return target for each path id. Off by default: travel
         # dials fixed remotes and must not roam to a spoofed source.
         self._roam = roam
+        if deliver_at_once_on_one_leg and home_downstream:
+            raise ValueError(
+                "deliver_at_once_on_one_leg: the home end cannot tell how many legs "
+                "the far end has, so it cannot use this setting"
+            )
         self._home_downstream = home_downstream
         self._last_home_probe_at = self._clock()
         # Has the far end answered any home probe since this process started?
@@ -731,7 +911,12 @@ class Transport:
         self.scheduler = Scheduler(duplicate_fanout=duplicate_fanout)
         self._adaptive_duplicate_loss_pct = adaptive_duplicate_loss_pct
         self._last_duplicate_loss_sample = self._clock()
-        self.reassembler = Reassembler(reorder_deadline_ms=reorder_deadline_ms, _clock=_clock)
+        self.reassembler = Reassembler(
+            reorder_deadline_ms=reorder_deadline_ms,
+            overtake_max_bytes=overtake_max_bytes,
+            _clock=_clock,
+        )
+        self._deliver_at_once_on_one_leg = bool(deliver_at_once_on_one_leg)
         self.retransmit = RetransmitBuffer(retransmit, _clock=_clock)
         self.nacks = NackTracker(
             nack_delay_ms,
@@ -741,6 +926,7 @@ class Transport:
             # being asked a question it cannot answer, which is the whole shape
             # of #108.
             max_delay_ms=max(nack_delay_ms, int(reorder_deadline_ms * NACK_MAX_DELAY_FRACTION)),
+            quick_delay_ms=QUICK_NACK_DELAY_MS,
             _clock=_clock,
         )
         # THE MARGIN retransmit hold_ms KEEPS ABOVE THE REORDER DEADLINE,
@@ -772,6 +958,9 @@ class Transport:
 
         self._links: dict[int, LinkEndpoint] = {}
         self._socks: dict[int, socket.socket] = {}
+        # Receive drops of leg sockets that are closed. A leg that flaps gets a
+        # new socket, whose own count starts at zero.
+        self._closed_leg_drops = 0
         # One token bucket per capped link. Absent means uncapped, which is
         # most links - so the send path pays one dict lookup and no arithmetic.
         self._buckets: dict[int, _TokenBucket] = {}
@@ -807,13 +996,23 @@ class Transport:
         # datapath regression shows up as a number instead of a field trip.
         self._loop_us = 0.0
         self._link_rx: dict[int, float] = {}
+        # Per leg: when this window began, its longest pause, and that of the one before.
+        self._rx_gaps: dict[int, tuple[float, float, float | None]] = {}
         # peer_silent_s counts from here until the first frame arrives, so a
         # transport that has never heard its peer reports how long it has been
         # waiting rather than nothing at all.
         self._started_at = self._clock()
         self._link_rtt: dict[int, float] = {}
+        self._smooth_rtt: dict[int, float] = {}
+        self._quickest_judged_at = self._clock()
+        # path_id -> (the router's next packet, its probe) at the last rest notice
+        self._resting: dict[int, tuple[int, int]] = {}
+        # The leg that came into use last, new or from rest, and when. A leg that is
+        # only heard again does not count: quiet legs would drop each other in turn.
+        self._came_in: tuple[int, float] | None = None
         self._link_reply_id: dict[int, int] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
+        self._peer_probe_seq: dict[int, int] = {}
         self._peer_rtt_dirty = False
         # path_id -> {probe_id: sent_at}. Per PROBE, not per leg: a reply has
         # to be matched to the probe that caused it, or a DROPPED probe is
@@ -838,6 +1037,13 @@ class Transport:
 
         # The port WireGuard is pointed at. Its datagrams arrive here.
         self._local = socket_factory(None, local_bind)
+        self._first: _FirstLane | None = None
+        # Ordinary packets taken off that socket and not sent yet.
+        self._waiting: deque[bytes] = deque()
+        self.waiting_bytes = 0
+        if first_max_kbps > 0 and sys.platform == "linux":
+            self._local.setsockopt(socket.IPPROTO_IP, _IP_RECVTOS, 1)
+            self._first = _FirstLane(first_max_kbps, self._clock)
         self._sel.register(self._local, selectors.EVENT_READ, ("local", None))
         # Travel side LEARNS this from the wg client's first datagram (it dials
         # an ephemeral loopback port and talks first). The home side must have
@@ -898,13 +1104,19 @@ class Transport:
                 self._sel.unregister(sock)
             except (KeyError, ValueError):
                 pass
+            self._closed_leg_drops += receive_drops(sock)
             sock.close()
         self._links.pop(path_id, None)
         # Dropped with the link. A surviving bucket would silently re-apply an
         # old cap if the same path id came back with a different config.
         self._buckets.pop(path_id, None)
         self._link_rx.pop(path_id, None)
+        self._rx_gaps.pop(path_id, None)
+        self._resting.pop(path_id, None)
         self._link_rtt.pop(path_id, None)
+        self._smooth_rtt.pop(path_id, None)
+        self._peer_rtt.pop(path_id, None)
+        self._peer_probe_seq.pop(path_id, None)
         with self._adaptive_lock:
             self._ka_sent.pop(path_id, None)
             self._link_reply_id.pop(path_id, None)
@@ -994,7 +1206,9 @@ class Transport:
 
     def _should_skip_home_probe(self, path_id: int) -> bool:
         return self._home_downstream and (
-            path_id not in self._link_rx_bytes or not self._heard_recently(path_id)
+            path_id not in self._link_rx_bytes
+            or path_id in self._resting
+            or not self._heard_recently(path_id)
         )
 
     def send_keepalives(self) -> None:
@@ -1006,6 +1220,8 @@ class Transport:
         a bond that cannot recover a recovered link is not a bond.
         """
         paths = self._links if self._home_downstream else self._socks
+        # With no leg carrying there is nothing to tell apart, so nothing is marked.
+        carrying = None if self._home_downstream else set(self._carrying_path_ids())
         for path_id in list(paths):
             # Home's path 0 starts with the listen address as a placeholder.
             # Probe only paths that have recently sent a frame upstream.
@@ -1021,15 +1237,16 @@ class Transport:
             # the wire and an old peer on either end still interoperates. A
             # keepalive returns before the reassembler, so a non-zero seq here
             # never touches the data stream.
+            payload = b""
+            if carrying and path_id not in carrying:
+                payload = _PROBE_ONLY
+            elif (rtt := self._link_rtt.get(path_id)) is not None:
+                payload = struct.pack("!H", min(65535, max(0, round(rtt))))
             wire = self._pack(
                 Frame(
                     seq=probe,
                     path_id=path_id,
-                    payload=(
-                        struct.pack("!H", min(65535, max(0, round(self._link_rtt[path_id]))))
-                        if path_id in self._link_rtt
-                        else b""
-                    ),
+                    payload=payload,
                     flags=FLAG_KEEPALIVE,
                     epoch=self._epoch,
                 )
@@ -1208,11 +1425,15 @@ class Transport:
             # the scheduler stops choosing it, and carry on -- one dead link is
             # the situation this whole system exists to survive.
             self.stats.send_errors += 1
+            if exc.errno in (errno.EAGAIN, errno.ENOBUFS):
+                self.stats.send_buffer_full += 1
             self.set_link_health(path_id, False)
             log.debug("send failed on %s: %s", link.name, exc)
             return False
 
-    def _send_backup(self, seq: int, payload: bytes, attempted: set[int]) -> int | None:
+    def _send_backup(
+        self, seq: int, payload: bytes, attempted: set[int], flags: int = 0
+    ) -> int | None:
         for backup_id in self._carrying_path_ids():
             if backup_id in attempted:
                 continue
@@ -1221,7 +1442,7 @@ class Transport:
                     seq=seq,
                     path_id=backup_id,
                     payload=payload,
-                    flags=0,
+                    flags=flags,
                     epoch=self._epoch,
                 )
             )
@@ -1229,7 +1450,35 @@ class Transport:
                 return backup_id
         return None
 
-    def send_payload(self, payload: bytes) -> int:
+    def _fetch_local(self) -> None:
+        """Empty WireGuard's socket: marked packets leave now, the others wait here.
+
+        A download fills this socket with hundreds of packets in front of the loop,
+        and the kernel hands them out in order only.
+        """
+        while len(self._waiting) < WAITING_MAX:
+            try:
+                raw, notes, _flags, addr = self._local.recvmsg(_RECV_MAX, 64)
+            except OSError:
+                return
+            self._wg_peer = addr
+            marked = any(
+                level == socket.IPPROTO_IP and kind == socket.IP_TOS and data[0] & 0x03 == 0x01
+                for level, kind, data in notes
+            )
+            if marked and self._first.admit(len(raw)):
+                self.send_payload(raw, first=True)
+            else:
+                self._waiting.append(raw)
+                self.waiting_bytes += len(raw)
+
+    def _send_waiting(self) -> None:
+        for _ in range(min(RECV_BATCH, len(self._waiting))):
+            raw = self._waiting.popleft()
+            self.waiting_bytes -= len(raw)
+            self.send_payload(raw)
+
+    def send_payload(self, payload: bytes, *, first: bool = False) -> int:
         """Frame a WireGuard datagram and put it on the wire. Returns copies sent."""
         client_bytes = _wireguard_client_bytes_estimate(payload)
         overhead = client_bytes is None and not self._home_downstream
@@ -1237,7 +1486,11 @@ class Transport:
             self._last_client_payload_at = self._clock()
         with self._adaptive_lock:
             mode = self.classifier.mode_for(
-                len(payload), paths_available=self.scheduler.healthy_path_count, overhead=overhead
+                # Whatever its size, like the smallest: on the quickest leg.
+                0 if first else len(payload),
+                paths_available=self.scheduler.healthy_path_count,
+                overhead=overhead,
+                quickest_known=self.scheduler.quickest is not None,
             )
             targets = self.scheduler.select(mode)
             if not targets:
@@ -1245,7 +1498,10 @@ class Transport:
                 return 0
             seq = self.scheduler.next_seq()
 
-        flags = FLAG_DUPLICATE if len(targets) > 1 else 0
+        flags = FLAG_FIRST if first else 0
+        self.stats.sent_first += first
+        if len(targets) > 1:
+            flags |= FLAG_DUPLICATE
         sent = 0
         first_sent_path: int | None = None
         for path_id in targets:
@@ -1263,7 +1519,7 @@ class Transport:
                 if first_sent_path is None:
                     first_sent_path = path_id
         if sent == 0:
-            first_sent_path = self._send_backup(seq, payload, set(targets))
+            first_sent_path = self._send_backup(seq, payload, set(targets), flags & FLAG_FIRST)
             if first_sent_path is not None:
                 sent = 1
         if sent and client_bytes is not None:
@@ -1359,7 +1615,7 @@ class Transport:
         if self._roam and addr is not None and path_id is not None:
             self._roam_link(path_id, addr)
         if path_id is not None:
-            self._credit_leg(path_id, len(raw))
+            self._credit_leg(path_id, len(raw), resting=self._note_rest(path_id, frame))
         if self._answer_control(frame, path_id):
             return []
 
@@ -1375,6 +1631,7 @@ class Transport:
         # FLAG_RETRANSMIT.
         reanchors_before = self.reassembler.stats.reanchors
         implausible_before = self.reassembler.stats.implausible_seq
+        self.reassembler.deliver_at_once = self._deliver_at_once()
         delivered = self.reassembler.push(frame)
         if self.reassembler.stats.reanchors != reanchors_before:
             self._reset_gap_tracking()
@@ -1529,10 +1786,16 @@ class Transport:
             )
             self.reassembler.reset_stream()
             self._reset_gap_tracking()
+            self._resting.clear()  # its numbers start over
             self._peer_rtt.clear()
+            self._peer_probe_seq.clear()
             self._peer_rtt_dirty = False
             keep_probe = (path_id, frame.seq) if answered and path_id is not None else None
             self._reset_probe_state_for_epoch(keep_probe)
+            if self._home_downstream and path_id is not None:
+                # The other legs still have the addresses of sockets that died
+                # with the old stream: send nothing there until they are heard.
+                self._came_in = path_id, self._clock()
         self._peer_epoch = frame.epoch
         return True
 
@@ -1560,7 +1823,7 @@ class Transport:
             if keep_probe is not None and preserved is not None:
                 self._ka_sent[keep_probe[0]] = {keep_probe[1]: preserved}
 
-    def _credit_leg(self, path_id: int, wire_len: int) -> None:
+    def _credit_leg(self, path_id: int, wire_len: int, *, resting: bool = False) -> None:
         """Owns the decision "this leg round-trips". Sits after the gate
         because a stranger's datagram must not keep a dead leg looking alive,
         and BEFORE the frame type is inspected: any well-formed frame proves
@@ -1569,13 +1832,20 @@ class Transport:
         liveness on keepalives alone would call a leg dead while it was
         carrying traffic.
         """
-        self._link_rx[path_id] = self._clock()
+        fresh = path_id not in self._link_rx
+        now = self._clock()
+        self._note_gap(path_id, now)
+        self._link_rx[path_id] = now
         # Estimated bytes the metered IP link carried. The socket exposes
         # UDP payload only, so add its fixed IPv4+UDP headers; the payload
         # after reassembly would also miss every zippie header and duplicate.
         self._link_rx_bytes[path_id] = (
             self._link_rx_bytes.get(path_id, 0) + wire_len + _IPV4_UDP_HEADER_BYTES
         )
+        if resting:
+            self._rest_leg(path_id)
+            return
+        self._replace_silent_legs()
         # RECEIVING IS PROOF, so it must be able to UNDO a demotion.
         #
         # `_send_on` marks a link unhealthy on any send error, and nothing
@@ -1593,10 +1863,86 @@ class Transport:
         # nothing.
         with self._adaptive_lock:
             path = self.scheduler._paths.get(path_id)
-            if path is None or path.healthy or path.weight <= 0:
+            if (
+                path is None
+                or (path.weight <= 0 and not self._home_downstream)
+                or (path.healthy and not fresh)
+            ):
                 return
-        if not self._home_downstream or not self._home_probe_overdue(path_id):
+        if not self._home_downstream:
             self.set_link_health(path_id, True)
+        elif not self._home_probe_overdue(path_id):
+            self.set_link_health(path_id, True)
+            if fresh:
+                self._came_in = path_id, self._clock()
+                self._replace_silent_legs()
+
+    def _note_gap(self, path_id: int, now: float) -> None:
+        gap = now - self._link_rx.get(path_id, now)
+        began, longest, before = self._rx_gaps.get(path_id, (now, 0.0, None))
+        if now - began >= GAP_WINDOW_S:
+            began, longest, before = now, 0.0, max(longest, gap)
+        self._rx_gaps[path_id] = began, max(longest, gap), before
+
+    def _usual_gap_s(self, path_id: int) -> float | None:
+        """The longest pause between two frames of this leg in the last seconds."""
+        _began, longest, before = self._rx_gaps.get(path_id, (0.0, 0.0, None))
+        return None if before is None else max(longest, before)
+
+    def _note_rest(self, path_id: int, frame: Frame) -> bool:
+        """Does the router leave this leg out, as far as this frame can say?
+
+        A frame that left before the last notice may arrive after it. Taken for a new
+        use, it would keep home sending on a reserve with a data limit, and the router
+        has no notice left to send. Answers and requests say nothing about use.
+        """
+        if not self._home_downstream:
+            return False
+        if frame.is_keepalive and len(frame.payload) == _REST.size and frame.payload[0] == 0:
+            self._resting[path_id] = (_REST.unpack(frame.payload)[1], frame.seq)
+            return True
+        if path_id not in self._resting:
+            return False
+        next_seq, probe = self._resting[path_id]
+        if frame.is_keepalive:
+            late = frame.is_keepalive_reply or frame.seq <= probe
+        else:
+            late = bool(frame.flags & FLAG_NACK) or frame.seq < next_seq
+        if late:
+            return True
+        del self._resting[path_id]
+        self._came_in = path_id, self._clock()
+        return False
+
+    def _rest_leg(self, path_id: int) -> None:
+        """The router keeps this leg in reserve: send nothing on it, not even a probe.
+
+        A probe would stay unanswered, and that would hold the leg down at the
+        moment it is needed again.
+        """
+        if self._came_in is not None and self._came_in[0] == path_id:
+            self._came_in = None
+        self.set_link_health(path_id, False)
+        with self._adaptive_lock:
+            self._ka_sent.pop(path_id, None)
+
+    def _replace_silent_legs(self) -> None:
+        """Stop sending into legs that went silent before the newest one came into use.
+
+        The router brings a reserve in when the other legs stop answering, and home
+        would otherwise share its downstream with them for seconds more. Any frame
+        on such a leg puts it back.
+        """
+        if self._came_in is None:
+            return
+        path_id, since = self._came_in
+        now = self._clock()
+        if now - since > REPLACE_FOR_S:
+            self._came_in = None
+            return
+        for other, heard in list(self._link_rx.items()):
+            if other != path_id and heard <= since and now - heard > REPLACED_SILENT_S:
+                self.set_link_health(other, False)
 
     def _home_probe_overdue(self, path_id: int) -> bool:
         """True when this path's probes have gone unanswered long enough to
@@ -1621,6 +1967,36 @@ class Transport:
                 and self._clock() - next(iter(outstanding.values())) >= HOME_STANDDOWN_S
             )
 
+    def _note_peer_probe(self, frame: Frame, path_id: int) -> None:
+        """What the other end says about this leg on its own probe.
+
+        A probe that arrives out of order is still answered, but an older word must
+        not undo a newer one. Old peers number every probe zero, so equal counts.
+        """
+        if frame.seq < self._peer_probe_seq.get(path_id, 0):
+            return
+        self._peer_probe_seq[path_id] = frame.seq
+        if len(frame.payload) == 2:
+            rtt_ms = struct.unpack("!H", frame.payload)[0]
+            self._peer_rtt[path_id] = (rtt_ms, self._clock())
+            self._peer_rtt_dirty = True
+            if self._home_downstream:
+                # Travel measured this path's round trip. Give slow paths
+                # a smaller share while retaining a positive recovery
+                # share for every path still sending frames upstream.
+                self.set_link_weight(path_id, max(1, 5000 // max(50, rtt_ms)))
+        elif not self._home_downstream:
+            return
+        elif frame.payload == _PROBE_ONLY:
+            # It stays healthy: probed, and the scheduler's last resort.
+            self._peer_rtt.pop(path_id, None)
+            self.set_link_weight(path_id, 0)
+        elif not frame.payload and path_id in self._links:
+            # Back in use, with no round trip known yet.
+            path = self.scheduler._paths.get(path_id)
+            if path is not None and path.weight <= 0:
+                self.set_link_weight(path_id, self._links[path_id].weight)
+
     def _answer_control(self, frame: Frame, path_id: int | None) -> bool:
         """CONTROL-FRAME REPLIES: NACK answers and keepalives. Owns the
         decision "is this a control frame, and what does it get back".
@@ -1643,15 +2019,7 @@ class Transport:
             if path_id is not None:
                 self._note_keepalive_reply(frame.seq, path_id)
         elif path_id is not None:
-            if len(frame.payload) == 2:
-                rtt_ms = struct.unpack("!H", frame.payload)[0]
-                self._peer_rtt[frame.path_id] = (rtt_ms, self._clock())
-                self._peer_rtt_dirty = True
-                if self._home_downstream:
-                    # Travel measured this path's round trip. Give slow paths
-                    # a smaller share while retaining a positive recovery
-                    # share for every path still sending frames upstream.
-                    self.set_link_weight(path_id, max(1, 5000 // max(50, rtt_ms)))
+            self._note_peer_probe(frame, path_id)
             # Answer on the SAME leg it arrived on. Replying over whichever
             # link the scheduler happens to like would measure that link
             # instead, and the answer would prove nothing about the leg
@@ -1681,7 +2049,9 @@ class Transport:
             sent = outstanding.pop(probe, None) if outstanding else None
             if sent is None:
                 return
-            self._link_rtt[path_id] = (self._clock() - sent) * 1000.0
+            rtt = self._link_rtt[path_id] = (self._clock() - sent) * 1000.0
+            smooth = self._smooth_rtt.get(path_id, rtt)
+            self._smooth_rtt[path_id] = smooth + (rtt - smooth) / 4
             self._link_reply_id[path_id] = probe
             self._note_ka_outcome(path_id, lost=False, probe=probe)
             if self._home_downstream:
@@ -1836,6 +2206,7 @@ class Transport:
                     self.stats.client_payload_rx_bytes += client_bytes
                     self._last_client_payload_at = self._clock()
             except OSError as exc:
+                self.stats.local_send_errors += 1
                 log.debug("local delivery failed: %s", exc)
 
     def client_idle_for_s(self) -> float:
@@ -1858,7 +2229,6 @@ class Transport:
             ):
                 self.remove_link(path_id)
                 self.forget_link(path_id)
-                self._peer_rtt.pop(path_id, None)
                 continue
             if not self._heard_recently(path_id) or self._home_probe_overdue(path_id):
                 self.set_link_health(path_id, False)
@@ -1868,6 +2238,9 @@ class Transport:
         if self._home_downstream:
             self._tick_home_downstream()
         now = self._clock()
+        if now - self._quickest_judged_at >= QUICKEST_JUDGE_S:
+            self._quickest_judged_at = now
+            self._choose_quickest()
         if now - self._last_duplicate_loss_sample >= 2.0:
             self._last_duplicate_loss_sample = now
             with self._adaptive_lock:
@@ -1876,6 +2249,7 @@ class Transport:
                     for path in self.scheduler.healthy_paths
                 }
                 self.scheduler.update_duplicate_loss(losses, self._adaptive_duplicate_loss_pct)
+        self.reassembler.deliver_at_once = self._deliver_at_once()
         self._deliver_to_wireguard(self.reassembler.tick())
         due = self.nacks.due()
         if due:
@@ -1883,6 +2257,29 @@ class Transport:
             for seq in due:
                 self._send_nack(seq, healthy_paths)
         self._maybe_adapt_recovery(now)
+
+    def _deliver_at_once(self) -> bool:
+        """Whether the reassembler hands packets up across a gap: the setting
+        is on and exactly one leg carries, so there is no slower leg a missing
+        packet could still be on (#648)."""
+        return self._deliver_at_once_on_one_leg and len(self.scheduler.carrying_paths) == 1
+
+    def _choose_quickest(self) -> None:
+        """Judge the carrying legs again and tell the scheduler."""
+        with self._adaptive_lock:
+            legs = [
+                LegReading(
+                    p.path_id,
+                    rtt,
+                    self._link_rx[p.path_id],
+                    self.link_loss_pct(p.path_id),
+                    self._usual_gap_s(p.path_id),
+                )
+                for p in self.scheduler.carrying_paths
+                if (rtt := self._smooth_rtt.get(p.path_id)) is not None
+                and p.path_id in self._link_rx
+            ]
+            self.scheduler.set_quickest(quickest_leg(self.scheduler.quickest, legs))
 
     def _adaptive_loss_pct(self, path_id: int, now: float) -> float | None:
         """Use enough recent probe outcomes from the current link episode.
@@ -1904,7 +2301,7 @@ class Transport:
             return 100.0 * sum(recent) / len(recent)
 
     def _worst_known_rtt_ms(self, now: float | None = None) -> float | None:
-        """Max RTT among legs `_heard_recently` still trusts (#62).
+        """Max recent RTT among the paths carrying traffic.
 
         Reuses the SAME recency rule #4's healthy flag does rather than a new
         constant: a leg that has gone silent freezes `_link_rtt` at whatever
@@ -1917,9 +2314,10 @@ class Transport:
         now = self._clock() if now is None else now
         worst = None
         link_rx = self._link_rx
-        for path_id, rtt in self._link_rtt.items():
+        for path_id in self._carrying_path_ids():
+            rtt = self._link_rtt.get(path_id)
             last = link_rx.get(path_id)
-            if last is None or (now - last) >= PEER_SILENT_S:
+            if rtt is None or last is None or (now - last) >= PEER_SILENT_S:
                 continue
             if worst is None or rtt > worst:
                 worst = rtt
@@ -1931,14 +2329,16 @@ class Transport:
         if not self._peer_rtt_dirty and not eval_due:
             return
         self._peer_rtt_dirty = False
-        peer_rtts = [rtt for rtt, seen in self._peer_rtt.values() if now - seen < PEER_SILENT_S]
+        carrying = set(self._carrying_path_ids())
+        peer_rtts = [
+            rtt
+            for pid, (rtt, seen) in self._peer_rtt.items()
+            if pid in carrying and now - seen < PEER_SILENT_S
+        ]
         peer_skew_ms = max(peer_rtts) - min(peer_rtts) if len(peer_rtts) >= 2 else None
         worst_rtt_ms = self._worst_known_rtt_ms(now) if eval_due else None
         changed = self._adaptive.maybe_adapt(
-            capped_total=self.nacks.stats.capped,
-            abandoned_total=(
-                self.reassembler.stats.too_late_dropped + self.reassembler.stats.gaps_abandoned
-            ),
+            late_total=self.reassembler.stats.too_late_dropped,
             worst_rtt_ms=worst_rtt_ms,
             peer_skew_ms=peer_skew_ms,
             now=now,
@@ -1956,7 +2356,7 @@ class Transport:
         )
 
     def run_once(self, timeout: float = 0.05) -> None:
-        events = self._sel.select(timeout)
+        events = self._sel.select(0 if self._waiting else timeout)
         # Start the clock AFTER select. Including the wait would mean an idle
         # transport reported ~50000us of "loop time" and a busy one reported
         # less, which is backwards and exactly the reading that briefly fooled
@@ -1964,6 +2364,9 @@ class Transport:
         _t0 = self._clock()
         for key, _mask in events:
             kind, path_id = key.data
+            if kind == "local" and self._first is not None:
+                self._fetch_local()
+                continue
             recvfrom = key.fileobj.recvfrom
             for _ in range(RECV_BATCH):
                 try:
@@ -1988,6 +2391,7 @@ class Transport:
                     # frame has passed the epoch gate (and, above the off rung,
                     # its MAC).
                     self._deliver_to_wireguard(self._on_link_data(raw, path_id, addr))
+        self._send_waiting()
         self.tick()
         # Rolling mean, cheap and good enough to spot a datapath regression.
         # Weighted so a single slow iteration does not dominate but a sustained
@@ -2028,7 +2432,12 @@ class Transport:
             self.stats.client_payload_tx_bytes + self.stats.client_payload_rx_bytes
         )
         out: dict[str, object] = {
-            "transport": self.stats.as_dict(),
+            "transport": {
+                **self.stats.as_dict(),
+                "leg_receive_drops": self._closed_leg_drops
+                + sum(receive_drops(sock) for sock in list(self._socks.values())),
+                "local_receive_drops": receive_drops(self._local),
+            },
             "reassembly": self.reassembler.stats.as_dict(),
             "retransmit": self.retransmit.stats.as_dict(),
             "nacks": self.nacks.stats.as_dict(),

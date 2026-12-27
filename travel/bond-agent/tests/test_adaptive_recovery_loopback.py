@@ -217,14 +217,17 @@ def test_adaptive_recovery_delivers_what_a_fixed_deadline_would_abandon():
         # PHASE A: warm-up traffic. Sent BEFORE the deadline has widened, so
         # some of it may legitimately be abandoned (evidence the controller
         # needs in order to widen at all) - not asserted on.
-        for i in range(40):
-            client.sendto(_payload(b"warmup-%03d" % i), ("127.0.0.1", travel_local))
-            time.sleep(0.002)
+        # It keeps flowing until then: the impairer hands over a delayed packet
+        # only when the next one is sent, so in a silence none would arrive late.
+        def widened_yet() -> bool:
+            return home.stats_dict()["recovery"]["reorder_deadline_ms"] > _BASELINE_DEADLINE_MS
 
-        widened = _poll(
-            lambda: home.stats_dict()["recovery"]["reorder_deadline_ms"] > _BASELINE_DEADLINE_MS,
-            timeout_s=5.0,
-        )
+        give_up = time.monotonic() + 5.0
+        i = 0
+        while not (widened := widened_yet()) and time.monotonic() < give_up:
+            client.sendto(_payload(b"warmup-%03d" % (i % 1000)), ("127.0.0.1", travel_local))
+            i += 1
+            time.sleep(0.002)
         assert widened, (
             f"reorder deadline never widened past baseline: {home.stats_dict()['recovery']}"
         )

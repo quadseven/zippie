@@ -142,11 +142,48 @@ type clientState struct {
 	// replyAddr is where this client was last heard from. Per client, because
 	// home hears each peer across whichever ISP delivered last and a single
 	// shared target would send every reply to whoever spoke most recently.
-	// Treated as immutable once stored; noteSourceAddr / noteSourceAddrPort
+	// Treated as immutable once stored; noteSourceAddr / noteSourceAddrPortLocked
 	// update replyAddr and replyAddrPort together on first sight or roam.
 	replyAddr     *net.UDPAddr
 	replyAddrPort netip.AddrPort
-	lastSeen      time.Time
+	// replyPath is the leg replyAddr belongs to, and confirmed is when the
+	// client last said of each leg that it hears home there. See takesReplies.
+	replyPath uint8
+	confirmed map[uint8]time.Time
+	lastSeen  time.Time
+}
+
+// confirmedFor is how long a client's word for a leg holds: three of the probes
+// the apps send every two seconds.
+const confirmedFor = 6 * time.Second
+
+// confirmsLeg reports whether the client says with f that it hears home on f's
+// leg. A probe carries the round trip the client measured there, and it has one
+// only after an answer arrived (probePayloadLocked).
+func confirmsLeg(f Frame) bool {
+	return f.IsKeepalive() && !f.IsKeepaliveReply() && len(f.Payload) == 2
+}
+
+// takesReplies reports whether replies may go to the leg f came in on, and makes
+// that leg the current one if so.
+//
+// Hearing a client on a leg says nothing about the way back: a leg can carry
+// packets here and lose every answer. So while the current leg is confirmed, only
+// another confirmed one takes over. With no confirmed leg the last one heard does,
+// which is all a client that confirms nothing can ask for.
+func (cs *clientState) takesReplies(f Frame, now time.Time) bool {
+	if confirmsLeg(f) {
+		cs.confirmed[f.PathID] = now
+	}
+	good := func(id uint8) bool {
+		at, ok := cs.confirmed[id]
+		return ok && now.Sub(at) <= confirmedFor
+	}
+	if f.PathID != cs.replyPath && good(cs.replyPath) && !good(f.PathID) {
+		return false
+	}
+	cs.replyPath = f.PathID
+	return true
 }
 
 // newClientState sizes one client's state the way Transport sizes the travel
@@ -156,7 +193,8 @@ func newClientState(reorder time.Duration, now func() time.Time) *clientState {
 		reassembler: NewReassembler(reorder),
 		nacks: NewNackTracker(DefaultNackDelay,
 			time.Duration(float64(reorder)*NackMaxDelayFraction)),
-		ring: NewRetransmitBuffer(DefaultRetransmitTTL, DefaultRetransmitDepth),
+		ring:      NewRetransmitBuffer(DefaultRetransmitTTL, DefaultRetransmitDepth),
+		confirmed: make(map[uint8]time.Time),
 	}
 	cs.reassembler.now, cs.nacks.now, cs.ring.now = now, now, now
 	return cs
@@ -191,6 +229,7 @@ func (cs *clientState) adoptEpoch(epoch uint32, owned *[]*[]byte) {
 	}
 	cs.reassembler.resetStreamWithOwned(owned)
 	cs.nacks.ResetStream()
+	clear(cs.confirmed) // A new run numbers its legs anew.
 	cs.epoch = epoch
 	cs.resets++
 }
@@ -473,12 +512,36 @@ func cloneUDPAddr(a *net.UDPAddr) *net.UDPAddr {
 	}
 }
 
+// noteReturn and noteReturnAddrPort record addr as where f's client gets its
+// replies, if f's leg may take them (clientState.takesReplies). The question and
+// the note are one step under the lock, so no other leg gets in between.
+func (h *MultiClientHome) noteReturn(f Frame, addr *net.UDPAddr) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stateLocked(f.ClientID).takesReplies(f, h.now()) {
+		h.noteSourceAddrLocked(f.ClientID, addr)
+	}
+}
+
+func (h *MultiClientHome) noteReturnAddrPort(f Frame, addr netip.AddrPort) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stateLocked(f.ClientID).takesReplies(f, h.now()) {
+		h.noteSourceAddrPortLocked(f.ClientID, addr)
+	}
+}
+
 // noteSourceAddr records where a client was last heard from, skipping writes
 // when IP, Port, and Zone match the stored address and cloning IP bytes on
 // first sight or roam so caller mutations cannot corrupt stored state.
 func (h *MultiClientHome) noteSourceAddr(clientID uint32, addr *net.UDPAddr) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.noteSourceAddrLocked(clientID, addr)
+}
+
+// Requires h.mu.
+func (h *MultiClientHome) noteSourceAddrLocked(clientID uint32, addr *net.UDPAddr) {
 	cs := h.stateLocked(clientID)
 	if addr == nil {
 		cs.replyAddr = nil
@@ -492,11 +555,10 @@ func (h *MultiClientHome) noteSourceAddr(clientID uint32, addr *net.UDPAddr) {
 	cs.replyAddrPort = udpAddrToAddrPort(cs.replyAddr)
 }
 
-// noteSourceAddrPort records where a client was last heard from using a value
+// noteSourceAddrPortLocked records where a client was last heard from using a value
 // netip.AddrPort, allocating a *net.UDPAddr only on first contact or roam.
-func (h *MultiClientHome) noteSourceAddrPort(clientID uint32, addr netip.AddrPort) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+// Requires h.mu.
+func (h *MultiClientHome) noteSourceAddrPortLocked(clientID uint32, addr netip.AddrPort) {
 	cs := h.stateLocked(clientID)
 	norm := normalizeAddrPort(addr)
 	if !norm.IsValid() {

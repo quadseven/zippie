@@ -51,6 +51,10 @@ const (
 	// The bit is shared with Python on wire v2 and v3. The separate
 	// FlagEncrypted (0x20 in seal.go) is reserved for sealed client frames.
 	FlagRetransmit = 0x40
+	// FlagFirst, on a data frame, marks a packet of a device that goes first. The
+	// receiver hands it up without waiting for older ones. It shares its bit with
+	// FlagKeepaliveReply, which older ends read only on a keepalive.
+	FlagFirst = FlagKeepaliveReply
 )
 
 var magic = [2]byte{'P', 'B'}

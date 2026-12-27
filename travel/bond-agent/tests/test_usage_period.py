@@ -20,6 +20,7 @@ looks right and never fires:
 
 from __future__ import annotations
 
+import json
 import pathlib
 from datetime import date
 
@@ -27,7 +28,14 @@ import pytest
 
 from zippie import policy
 from zippie.models import PathState
-from zippie.store import CLOCK_SANITY_FLOOR, LegStore, UsageStore, period_start
+from zippie.store import (
+    CLOCK_SANITY_FLOOR,
+    DATE_TRUST_HOLD_S,
+    DATE_TRUST_MIN_CHECKS,
+    LegStore,
+    UsageStore,
+    period_start,
+)
 
 
 class FrozenToday:
@@ -52,6 +60,31 @@ class FakeClock:
 
 def _store(tmp_path, day: date) -> UsageStore:
     return UsageStore(tmp_path, clock=FakeClock(), today=FrozenToday(day))
+
+
+def _trusted(s: UsageStore, usage: dict, billing_days=None) -> dict:
+    """Hold the store's current date across the trust window (#842).
+
+    A boundary decision needs a date that has held: the same date seen over
+    several checks spanning the hold. The helper sights the date once, moves
+    the fake monotonic clock past the window and sights it again, feeding
+    each roll's answer back as the caller's counter, the way the ledger does.
+    """
+    clock = s._clock
+    current = dict(usage)
+    current = s.roll(current, billing_days=billing_days)
+    clock.t += DATE_TRUST_HOLD_S + 1.0
+    for _ in range(DATE_TRUST_MIN_CHECKS):
+        current = s.roll(current, billing_days=billing_days)
+    return current
+
+
+def _trusted_agent(a) -> None:
+    """The same hold, driven through the agent's own roll (#842)."""
+    a.roll_usage_period()
+    a.usage_ledger.store._clock.t += DATE_TRUST_HOLD_S + 1.0
+    for _ in range(DATE_TRUST_MIN_CHECKS):
+        a.roll_usage_period()
 
 
 # ------------------------------------------------------- the period model --
@@ -111,15 +144,16 @@ def test_a_cycle_day_typed_as_a_string_still_works():
 
 def test_the_counter_rolls_at_the_boundary_with_the_clock_frozen(tmp_path):
     """THE BOUNDARY ITSELF. Frozen, never wall-clock: this is the one edge a
-    moving clock makes untestable."""
+    moving clock makes untestable. The date and the running time move together
+    at each step, as the router lives a real boundary (#842)."""
     today = FrozenToday(date(2026, 7, 31))
     s = UsageStore(tmp_path, clock=FakeClock(), today=today)
 
-    assert s.roll({"hotspot": 4.355}) == {"hotspot": 4.355}
+    assert _trusted(s, {"hotspot": 4.355}) == {"hotspot": 4.355}
     assert s.periods["hotspot"].period_start == "2026-07-01"
 
     today.day = date(2026, 8, 1)
-    assert s.roll({"hotspot": 4.355}) == {"hotspot": 0.0}
+    assert _trusted(s, {"hotspot": 4.355}) == {"hotspot": 0.0}
     assert s.periods["hotspot"].period_start == "2026-08-01"
 
 
@@ -132,12 +166,14 @@ def test_the_router_powered_off_across_the_boundary_rolls_on_the_next_start(tmp_
     """
     july = _store(tmp_path, date(2026, 7, 20))
     july.load()
-    july.roll({"hotspot": 4.355})
+    assert _trusted(july, {"hotspot": 4.355}) == {"hotspot": 4.355}
     july.mark_dirty()
     assert july.maybe_flush({"hotspot": 4.355}, force=True)
 
-    # ... router off for two weeks, and started again in August.
+    # ... router off for two weeks, and started again in August. The August
+    # date has to prove itself before the stored boundary rolls on it (#842).
     august = _store(tmp_path, date(2026, 8, 3))
+    _trusted(august, {})
     assert august.load() == {"hotspot": 0.0}, (
         "usage survived a boundary the router was switched off across"
     )
@@ -162,10 +198,10 @@ def test_the_previous_period_total_survives_the_roll(tmp_path):
     moment it fires - which is how an alert gets ignored."""
     today = FrozenToday(date(2026, 7, 20))
     s = UsageStore(tmp_path, clock=FakeClock(), today=today)
-    s.roll({"hotspot": 47.5})
+    _trusted(s, {"hotspot": 47.5})
 
     today.day = date(2026, 8, 1)
-    s.roll({"hotspot": 47.5})
+    assert _trusted(s, {"hotspot": 47.5}) == {"hotspot": 0.0}
     s.mark_dirty()
     s.maybe_flush({"hotspot": 0.0}, force=True)
 
@@ -183,11 +219,12 @@ def test_the_previous_total_names_the_period_it_came_from_after_a_long_gap(tmp_p
     is labelled with the period it was actually measured in - otherwise it
     reads as "last month" and is simply wrong."""
     spring = _store(tmp_path, date(2026, 4, 10))
-    spring.roll({"hotspot": 12.0})
+    _trusted(spring, {"hotspot": 12.0})
     spring.mark_dirty()
     spring.maybe_flush({"hotspot": 12.0}, force=True)
 
     summer = _store(tmp_path, date(2026, 8, 3))
+    _trusted(summer, {})
     assert summer.load() == {"hotspot": 0.0}
     rec = summer.periods["hotspot"]
     assert rec.previous_usage_gb == pytest.approx(12.0)
@@ -199,11 +236,15 @@ def test_the_cycle_day_decides_when_the_roll_happens(tmp_path):
     calendar-month leg has rolled and the 14th-of-the-month leg has not."""
     days = {"hotspot": 14}
     july = _store(tmp_path, date(2026, 7, 20))
-    july.roll({"hotspot": 3.0, "ethernet": 5.793}, billing_days=days)
+    assert _trusted(july, {"hotspot": 3.0, "ethernet": 5.793}, billing_days=days) == {
+        "hotspot": 3.0,
+        "ethernet": 5.793,
+    }
     july.mark_dirty()
     july.maybe_flush({"hotspot": 3.0, "ethernet": 5.793}, force=True)
 
     august = _store(tmp_path, date(2026, 8, 3))
+    _trusted(august, {})
     assert august.load(billing_days=days) == {"hotspot": 3.0, "ethernet": 0.0}
 
 
@@ -222,6 +263,8 @@ def test_an_existing_counter_with_no_period_is_adopted_not_zeroed(tmp_path):
     (tmp_path / "usage.json").write_text('{"version": 1, "legs": {"hotspot": {"usage_gb": 4.355}}}')
     s = _store(tmp_path, date(2026, 8, 7))
     assert s.load() == {"hotspot": 4.355}, "a pre-period counter was thrown away"
+    # The anchor is a boundary decision, so it waits for a trusted date (#842).
+    assert _trusted(s, {"hotspot": 4.355}) == {"hotspot": 4.355}
     assert s.periods["hotspot"].period_start == "2026-08-01"
 
 
@@ -249,7 +292,7 @@ def test_a_clock_that_reads_before_this_agent_existed_does_not_roll(tmp_path):
     new period - that would zero a real month, and the correction afterwards
     would zero it a second time."""
     july = _store(tmp_path, date(2026, 7, 20))
-    july.roll({"hotspot": 4.355})
+    assert _trusted(july, {"hotspot": 4.355}) == {"hotspot": 4.355}
     july.mark_dirty()
     july.maybe_flush({"hotspot": 4.355}, force=True)
 
@@ -275,7 +318,7 @@ def test_a_clock_that_goes_backwards_does_not_roll(tmp_path):
     wrong clock, not a new period."""
     today = FrozenToday(date(2026, 8, 10))
     s = UsageStore(tmp_path, clock=FakeClock(), today=today)
-    s.roll({"hotspot": 6.0})
+    _trusted(s, {"hotspot": 6.0})
 
     today.day = date(2026, 7, 4)
     assert s.roll({"hotspot": 6.0}) == {"hotspot": 6.0}
@@ -289,6 +332,7 @@ def test_a_hand_edited_period_start_is_adopted_rather_than_obeyed(tmp_path):
     )
     s = _store(tmp_path, date(2026, 8, 7))
     assert s.load() == {"hotspot": 4.0}
+    assert _trusted(s, {"hotspot": 4.0}) == {"hotspot": 4.0}
     assert s.periods["hotspot"].period_start == "2026-08-01"
 
 
@@ -329,16 +373,18 @@ def _freeze(agent, day: date) -> FrozenToday:
 
 
 def test_the_agent_rolls_on_start_after_being_powered_off_across_the_boundary(tmp_path):
-    """THE ACCEPTANCE CASE, through the agent's real startup path."""
+    """THE ACCEPTANCE CASE, through the agent's real startup path. The August
+    date the restarted agent sees has to hold before the boundary rolls (#842)."""
     july = _agent(tmp_path)
     _freeze(july, date(2026, 7, 20))
     july.load_usage_state()
     july.paths[0].usage_gb = 4.355
-    july.roll_usage_period()
+    _trusted_agent(july)
     july.save_usage_state(force=True)
 
     august = _agent(tmp_path)
     _freeze(august, date(2026, 8, 3))
+    _trusted_agent(august)
     august.load_usage_state()
     assert august.paths[0].usage_gb == 0.0, (
         "the agent started in a new month still holding last month's usage"
@@ -375,6 +421,7 @@ def test_the_control_loop_rolls_a_boundary_crossed_while_running(tmp_path):
     today = _freeze(a, date(2026, 7, 31))
     a.load_usage_state()
     a.paths[0].usage_gb = 9.5
+    _trusted_agent(a)  # July held; the counter is anchored to it (#842)
     pathlib.Path(a.config.run_dir).mkdir(parents=True, exist_ok=True)
 
     with (
@@ -388,6 +435,12 @@ def test_the_control_loop_rolls_a_boundary_crossed_while_running(tmp_path):
         assert a.paths[0].usage_gb == pytest.approx(9.5), "a tick inside the period reset usage"
 
         today.day = date(2026, 8, 1)
+        # The date and the running time move together, as across a real
+        # boundary (#842): sightings of August spaced past the hold window.
+        a.usage_ledger.store._clock.t += DATE_TRUST_HOLD_S + 1.0
+        a.loop_once()
+        a.usage_ledger.store._clock.t += DATE_TRUST_HOLD_S + 1.0
+        a.loop_once()
         a.loop_once()
 
     assert a.paths[0].usage_gb == 0.0, "the control loop never rolled the period"
@@ -402,7 +455,7 @@ def test_a_billing_day_typed_into_legs_json_reaches_the_usage_store(tmp_path):
     _freeze(a, date(2026, 8, 10))
     a.load_usage_state()
     a.paths[0].usage_gb = 3.0
-    a.roll_usage_period()
+    _trusted_agent(a)
     assert a.paths[0].usage_period_start == "2026-07-14", "the leg's carrier cycle day was ignored"
 
 
@@ -446,13 +499,13 @@ def test_over_soft_limit_clears_when_a_new_period_starts(tmp_path):
     today = _freeze(a, date(2026, 7, 28))
     a.load_usage_state()
     a.paths[0].usage_gb = 4.9  # 5 GB cap, 0.85 soft limit -> 4.25 GB
-    a.roll_usage_period()
+    _trusted_agent(a)
 
     policy.recompute(a.paths, a.config.policy)
     assert a.paths[0].over_soft_limit is True
 
     today.day = date(2026, 8, 1)
-    a.roll_usage_period()
+    _trusted_agent(a)
     policy.recompute(a.paths, a.config.policy)
     assert a.paths[0].over_soft_limit is False, (
         "a leg stayed over its soft limit into a period it had used nothing in"
@@ -474,14 +527,14 @@ def test_a_demoted_leg_is_restored_by_the_roll(tmp_path):
     today = _freeze(a, date(2026, 7, 28))
     a.load_usage_state()
     a.paths[0].usage_gb = 4.9
-    a.roll_usage_period()
+    _trusted_agent(a)
 
     demoted = policy.recompute(a.paths, a.config.policy)
     assert demoted == "backup", "the over-limit leg was still primary"
     assert policy.cost_rank(a.paths[0]) > policy.cost_rank(a.paths[1])
 
     today.day = date(2026, 8, 1)
-    a.roll_usage_period()
+    _trusted_agent(a)
     restored = policy.recompute(a.paths, a.config.policy, current_primary="backup")
     assert restored == "hotspot", "the leg stayed demoted after its billing period ended"
     assert policy.cost_rank(a.paths[0]) == policy.cost_rank(a.paths[1])
@@ -512,10 +565,10 @@ def test_the_period_and_last_total_reach_the_status_payload(tmp_path):
     today = _freeze(a, date(2026, 7, 20))
     a.load_usage_state()
     a.paths[0].usage_gb = 6.25
-    a.roll_usage_period()
+    _trusted_agent(a)
 
     today.day = date(2026, 8, 1)
-    a.roll_usage_period()
+    _trusted_agent(a)
 
     d = a.paths[0].to_dict()
     assert d["usage_gb"] == 0.0
@@ -534,3 +587,53 @@ def test_last_periods_total_is_emitted_as_a_metric():
     )
     by_name = {name: value for name, value, _tags in samples}
     assert by_name["path.usage_prev_period_gb"] == pytest.approx(47.5)
+
+
+# ------------------------------------------------ a link that has left (#843) --
+
+
+def test_a_count_whose_period_ended_more_than_one_period_ago_is_removed(tmp_path):
+    """A link that has left keeps its count until its period and the one after
+    it are over (#843). Past that it goes from memory and from the file, or
+    the bookkeeping of every link ever seen grows for ever."""
+    today = FrozenToday(date(2026, 8, 10))
+    s = UsageStore(tmp_path, clock=FakeClock(), today=today)
+    assert _trusted(s, {"hotspot": 4.0}) == {"hotspot": 4.0}
+    s.mark_dirty()
+    assert s.maybe_flush({"hotspot": 4.0}, force=True)
+    assert json.loads((tmp_path / "usage.json").read_text())["legs"]["hotspot"][
+        "usage_gb"
+    ] == pytest.approx(4.0)
+
+    # Two months later: August's period and September, the one after it, are
+    # both over. The link never came back.
+    today.day = date(2026, 10, 5)
+    assert _trusted(s, {}) == {}
+    assert s.periods == {}, "a count more than one period old stayed in memory"
+    s.mark_dirty()
+    assert s.maybe_flush({}, force=True)
+    assert json.loads((tmp_path / "usage.json").read_text())["legs"] == {}, (
+        "a count more than one period old stayed in the file"
+    )
+
+
+def test_a_departed_count_from_the_last_period_is_still_kept(tmp_path):
+    """The mirror edge: one full period has not passed since the count's own
+    ended, so the answer to "what did that link use" must still exist. The
+    link is not in the paths, so nothing rolls its counter mid-run; the count
+    simply stays where it was measured."""
+    today = FrozenToday(date(2026, 8, 10))
+    s = UsageStore(tmp_path, clock=FakeClock(), today=today)
+    assert _trusted(s, {"hotspot": 4.0}) == {"hotspot": 4.0}
+
+    today.day = date(2026, 9, 20)
+    assert _trusted(s, {}) == {}
+    rec = s.periods["hotspot"]
+    assert rec.usage_gb == pytest.approx(4.0), (
+        "the departed link's August count was dropped one period too early"
+    )
+    assert rec.period_start == "2026-08-01"
+    s.mark_dirty()
+    assert s.maybe_flush({}, force=True)
+    legs = json.loads((tmp_path / "usage.json").read_text())["legs"]
+    assert legs["hotspot"]["usage_gb"] == pytest.approx(4.0)

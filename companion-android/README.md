@@ -211,8 +211,11 @@ bridge and left DOWN with no interface. Announcing is the only route in.
 - The address is re-read on every pass. An announcement is also a RENEWAL of the
   address: a phone that moves on DHCP must not leave the router dialling the
   endpoint it used to have.
-- `POST /api/legs/withdraw` on stop, so the leg goes at once instead of waiting
-  out the lease. It runs on the announce thread, because `onDestroy` is the main
+- A relay that lost its cellular network or its leg holds a wake lock for at most
+  60 seconds to get back, because its retry timers stop while the phone sleeps.
+- `POST /api/legs/withdraw` with a reason (`user_stop`, `self_check`,
+  `network_lost`, `data_cap`, `service_stopped` or `off_by_choice`) on stop, so
+  the leg goes at once instead of waiting out the lease. It runs on the announce thread, because `onDestroy` is the main
   thread and any network call there is `NetworkOnMainThreadException`.
 - The leg name is `<model>-<4 hex>`, minted once and persisted (`LegName`). It
   satisfies the router's `^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$` exactly - a name
@@ -296,7 +299,7 @@ GitHub-hosted runners for every PR touching `companion-android/`.
 |---|---|---|---|
 | `check.android.yml` | every PR | debug (SDK's shared key) | test reports |
 | `check.android-signing.yml` | every PR | **throwaway**, made and destroyed in the job | `zippie-companion-release-apk-THROWAWAY-KEY` (the `.aab` is built and verified too, never uploaded) |
-| `app.companion-android.release.yml` | **a merge to `main`** that changes the app's sources, or by hand from `main` | the real one, from repo secrets | a GitHub release, plus `zippie-companion-release-apk-signed` and `zippie-companion-release-aab` |
+| `app.companion-android.release.yml` | daily at 09:17 UTC for changes since the last delivery, or by hand from `main` | the real one, from repo secrets | a GitHub release, plus `zippie-companion-release-apk-signed` and `zippie-companion-release-aab` |
 
 Both signed builds go through `ci/build-signed-apk.sh`, which is the single
 place the version numbering and the post-build checks live. It refuses to
@@ -305,7 +308,11 @@ reports the exact `versionCode`, `versionName` and package it was asked for -
 reading them back out of the file with `aapt2` rather than trusting that the
 environment reached gradle.
 
-**A merge releases** (operator decision of 2026-12-22; until then it never did).
+A daily check compares `main` with the last published build. An unchanged
+check skips signing and publishing. A failed publication leaves changes for
+the next check. Missing history requests a build. A manual run can build
+even when the inputs match.
+
 The release is tagged `companion-android-<versionCode>` and holds the APK, its
 SHA-256 (`.apk.sha256`), its facts (`.apk.json`: package, version, signer, commit
 and `needs_device_settings`) and the build provenance attestation on the APK and
@@ -334,8 +341,8 @@ signer out of the file, compares the digest with the build's, and refuses a vers
 that is not higher than every release so far. A throwaway-key build is never
 released.
 
-A merge that arrives during a build waits for it, and a newer waiting merge
-replaces an older one, so the last release is always the newest commit.
+A running upload finishes before the next release starts. The newest
+request replaces an older pending request.
 
 Nothing is published to Google Play. The Play internal-testing route is a separate
 decision (a developer account, a review loop) and is not wired here.
@@ -508,7 +515,7 @@ by a human, and backed up before it signs anything.
    done
    ```
 
-5. Build one now, without waiting for a merge:
+5. Build one now, without waiting for the daily check:
 
    ```
    gh workflow run app.companion-android.release.yml -R quadseven/zippie -f keystore=release
