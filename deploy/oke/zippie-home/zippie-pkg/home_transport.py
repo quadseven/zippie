@@ -61,6 +61,12 @@ DEFAULT_LOCAL = ("127.0.0.1", 51831)
 DEFAULT_WG_SERVER = ("127.0.0.1", 51820)
 
 
+# How often the home end pushes its received-packet delta to the hub (#707),
+# and the per-request HTTP timeout so a slow hub never stalls reporting.
+WITNESS_INTERVAL_S = 10.0
+WITNESS_POST_TIMEOUT_S = 2.0
+
+
 @dataclass
 class HomeTransportConfig:
     listen_addr: tuple[str, int] = ("0.0.0.0", DEFAULT_LISTEN_PORT)
@@ -107,7 +113,7 @@ class HomeTransportConfig:
     hub_url: str = ""
     hub_token_file: str = ""
     hub_router: str = "travel-router"
-    witness_interval_s: float = 10.0
+    witness_interval_s: float = WITNESS_INTERVAL_S
 
 
 def build_home_transport(
@@ -211,10 +217,6 @@ class HomeTransport(Transport):
 # debugging session cannot pass between reports, while a healthy idle pod logs
 # only a line a minute.
 STATS_INTERVAL_S = 60.0
-# How often the home end pushes its received-packet delta to the hub (#707),
-# and the per-request HTTP timeout so a slow hub never stalls reporting.
-WITNESS_INTERVAL_S = 10.0
-WITNESS_POST_TIMEOUT_S = 2.0
 
 
 def _accepted_received(stats: dict[str, object]) -> int:
