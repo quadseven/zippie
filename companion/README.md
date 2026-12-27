@@ -28,7 +28,8 @@ Wifi names are optional. The app cannot read the name of the current wifi, becau
 - iOS asks the console itself, with its own certificate trust. A console with a self-signed certificate is trusted only by this app's pin, so iOS asks it over plain HTTP instead: `http://<console address>:8787/api/status`. The router must keep answering that path on that port, with 200 and no credential. The answer only says that something like the router is here. The announce, the token and every console call use the pinned HTTPS connection.
 - **Stop relaying** in the app switches the automatic start off until the next start by hand.
 - Each time the app opens, and now and then in the background, it repairs a VPN profile that is disabled, not armed or has out-of-date rules. It leaves the profile alone after a stop by the owner, in the app or in iOS Settings, and while another VPN is up. iOS keeps the old rules until the new build has run once.
-- If the relay ends itself while the phone stays on the router's network, for example because the router's agent was down for more than 10 minutes, iOS may not ask again until the network changes.
+- If the relay ends itself while the phone stays on the router's network, for example because the router's agent was down for more than 10 minutes, iOS may not ask again until the network changes. The app starts it when it is open, or in a background refresh, and the console answers on its LAN address.
+- A relay that stops tells the router why, in the fixed words of [docs/leg-report/schema.json](../docs/leg-report/schema.json). The app does the same when it finds the relay down at the router and cannot or must not start it. A phone that is not paired, or is refused local network access, cannot send a reason.
 
 ## Building and installing from source
 
