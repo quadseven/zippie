@@ -23,6 +23,7 @@ import pytest
 
 from zippie.models import PathRuntime
 from zippie.store import DATE_TRUST_HOLD_S, DATE_TRUST_MIN_CHECKS, LegStore, UsageStore
+from zippie.usage_ledger import MemoryLinkCounters, UsageLedger
 
 # ------------------------------------------------------------------ helpers --
 
@@ -467,3 +468,59 @@ def test_after_a_thousand_links_come_and_go_the_marks_hold_only_what_is_there(tm
     assert set(ledger._rate_at) == {"att"}
     assert set(ledger._tx_at) == {"att"}
     assert set(ledger._rx_at) == {"att"}
+
+
+@pytest.mark.parametrize("trusted", [True, False], ids=["date held", "date not held yet"])
+def test_a_link_that_leaves_right_after_it_moved_bytes_keeps_all_of_them(tmp_path, trusted):
+    """The agent rolls, then counts, then saves. A link gone before the next roll
+    leaves with bytes that no roll has seen."""
+    clock = _Clock()
+    ledger = _ledger(tmp_path, clock=clock)
+    phone, counters = _leg("phone"), MemoryLinkCounters({"phone": (0, 0)})
+    if trusted:
+        _hold(ledger, clock)
+    ledger.roll([phone], billing_days={})
+    ledger.accumulate([phone], counters, now=1.0)
+    counters.totals = {"phone": (1_500_000_000, 0)}
+    ledger.accumulate([phone], counters, now=2.0)
+
+    ledger.roll([], billing_days={})
+    ledger.accumulate([], counters, now=3.0)
+    assert ledger.save([], force=True) is True
+    assert _file_usage(tmp_path) == {"phone": 1.5}
+
+    back = _leg("phone")
+    ledger.roll([back], billing_days={})
+    assert back.usage_gb == pytest.approx(1.5)
+
+
+def test_a_link_that_is_counted_before_it_is_rolled_still_gets_its_count_back(tmp_path):
+    """A tick that fails before its roll still counts."""
+    clock = _Clock()
+    ledger = _ledger(tmp_path, clock=clock)
+    phone, counters = _leg("phone"), MemoryLinkCounters({"phone": (0, 0)})
+    ledger.accumulate([phone], counters, now=1.0)
+    counters.totals = {"phone": (4_000_000_000, 0)}
+    ledger.accumulate([phone], counters, now=2.0)
+    _hold(ledger, clock)
+    ledger.roll([phone], billing_days={})
+    ledger.roll([], billing_days={})
+
+    back = _leg("phone")
+    ledger.accumulate([back], counters, now=3.0)
+    ledger.roll([back], billing_days={})
+    assert back.usage_gb == pytest.approx(4.0)
+
+
+def test_a_count_left_behind_before_the_date_was_trusted_also_ends(tmp_path):
+    clock, day = _Clock(), _Day(date(2026, 7, 20))
+    ledger = UsageLedger(UsageStore(tmp_path, clock=clock, today=day))
+    phone, counters = _leg("phone"), MemoryLinkCounters({"phone": (0, 0)})
+    ledger.accumulate([phone], counters, now=1.0)
+    counters.totals = {"phone": (1_000_000_000, 0)}
+    ledger.accumulate([phone], counters, now=2.0)
+    _hold(ledger, clock)
+    assert ledger.store.periods["phone"].period_start == "2026-07-01"
+    day.day = date(2026, 9, 5)
+    _hold(ledger, clock)
+    assert ledger.store.periods == {}

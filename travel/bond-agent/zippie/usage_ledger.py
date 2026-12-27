@@ -130,16 +130,24 @@ class UsageLedger:
     def _now(self) -> float:
         return self._clock() if self._clock is not None else time.monotonic()
 
-    def _sync_present(self, present: set[str]) -> None:
-        """Forget the marks of links that are no longer there (#843).
+    def _sync_present(self, paths: list[PathRuntime]) -> None:
+        """Give a link that came back its count, forget the marks of one that left (#843).
+
+        Whichever call sees the link first does this: a tick that fails before
+        its roll still accumulates, and must not start the link from zero.
 
         The COUNT is not forgotten - that is the store's bookkeeping, and it
         keeps a departed link's total until its period and the one after it
         are over. What goes here is the delta and speed state, which is only
         meaningful while the link is being served.
         """
+        for p in paths:
+            rec = self.store.periods.get(p.name)
+            if p.name not in self._seen and rec is not None and rec.usage_gb:
+                p.usage_gb = rec.usage_gb
+        present = {p.name for p in paths}
         departed = self._seen - present
-        self._seen = set(present)
+        self._seen = present
         if not departed:
             return
         for name in departed:
@@ -173,7 +181,7 @@ class UsageLedger:
         on every tick except a real boundary.
 
         A link that comes back gets its count back (#843): the store kept it
-        while the link was gone, and this re-bases the path on it BEFORE the
+        while the link was gone, and the path is re-based on it BEFORE the
         roll reads the paths - after would record the path's empty counter
         over the kept total and lose the month. The next `accumulate` then
         re-baselines the link's byte counter on its first reading, so the
@@ -181,13 +189,7 @@ class UsageLedger:
         time.
         """
         paths = list(paths)
-        for p in paths:
-            if p.name in self._seen:
-                continue
-            rec = self.store.periods.get(p.name)
-            if rec is not None and rec.usage_gb:
-                p.usage_gb = rec.usage_gb
-        self._sync_present({p.name for p in paths})
+        self._sync_present(paths)
         rolled = self.store.roll(
             {p.name: p.usage_gb for p in paths},
             billing_days=dict(billing_days),
@@ -235,7 +237,7 @@ class UsageLedger:
         paths = list(paths)
         # Before anything else, so the marks track the links that are there
         # even on a tick when the counters cannot be read (#843).
-        self._sync_present({p.name for p in paths})
+        self._sync_present(paths)
         totals = counters.read()
         if totals is None:
             return {}
@@ -273,7 +275,7 @@ class UsageLedger:
             delta = now_total - last
             if delta:
                 path.usage_gb += delta / 1_000_000_000.0
-                self.store.mark_dirty()
+                self.store.note(path.name, path.usage_gb)
                 added[path.name] = delta
 
             # THROUGHPUT, from the same deltas. The transport's own per-link

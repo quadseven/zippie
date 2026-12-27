@@ -506,11 +506,14 @@ class UsageStore:
         for name, rec in list(self.periods.items()):
             if name in usage:
                 continue
-            stored = _parse_date(rec.period_start)
-            if stored is None:
-                continue
             day = days.get(name, DEFAULT_BILLING_DAY)
             current = period_start(today, day)
+            stored = _parse_date(rec.period_start)
+            if stored is None:
+                # It came and left before the date was trusted. Dated now, so
+                # that its count can end like every other one.
+                rec.period_start = current.isoformat()
+                continue
             if stored < period_start(current - timedelta(days=1), day):
                 del self.periods[name]
                 log.info(
@@ -520,6 +523,15 @@ class UsageStore:
                     stored.isoformat(),
                 )
         return out
+
+    def note(self, name: str, usage_gb: float) -> None:
+        """Keep a leg's running count here too, as it grows (#843).
+
+        A link can leave at any moment, also before the date is trusted. This
+        record is then all that is left of what it used.
+        """
+        self.periods.setdefault(name, LegUsage()).usage_gb = usage_gb
+        self._dirty = True
 
     def mark_dirty(self) -> None:
         self._dirty = True
