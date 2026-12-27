@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import ZippieCompanionKit
 
@@ -63,6 +64,23 @@ final class LegReportTests: XCTestCase {
         XCTAssertEqual(report(stats(cellular: false)), .init(state: "cellular_not_ready", reason: "cellular_unusable"))
         XCTAssertEqual(report(stats(cellular: false, lastError: "cellular lost; the relay is not carrying")).reason,
                        "cellular_lost")
+    }
+
+    func testARealLossAfterReadyHasADifferentReasonFromAnInitialFailure() async {
+        let relay = CellularRelay(config: .init(listenPort: 0, homeHost: "localhost", homePort: 1))
+        await relay.testListenerState(.ready, at: now)
+        await relay.testCellularState(.failed(.posix(.ENETDOWN)), at: now)
+        let initial = await relay.testCurrentStats(at: now)
+        XCTAssertEqual(report(initial).reason, "cellular_unusable")
+        await relay.testCellularState(.ready, at: now)
+        await relay.testCellularState(.waiting(.posix(.ENETDOWN)), at: now)
+        var lost = await relay.testCurrentStats(at: now)
+        lost.lastError = "another fault"
+        XCTAssertEqual(report(lost).reason, "cellular_lost")
+        await relay.testCellularState(.ready, at: now)
+        let recovered = await relay.testCurrentStats(at: now)
+        XCTAssertNil(report(recovered).reason)
+        await relay.stop()
     }
 
     func testTheRouterSendingWithNothingForwardedIsDroppedUpstream() {

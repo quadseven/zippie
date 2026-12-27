@@ -370,8 +370,11 @@ final class BondModel: ObservableObject {
     /// A credential saved in the app takes effect on the next start.
     func relayVerdict(run: RelayRun, report: RelayStatus?, now: Date = Date()) -> RelayVerdict {
         let checkFailed = decision.unreachableReason != nil && !Settings.consoleCandidates.isEmpty
+        let snapshot = bond.map { WidgetBondSnapshot(status: $0, updatedAt: lastBondFetch) }
+        let noReply = snapshot?.routerSeesNothing(legName: legName, now: now) == true
         return RelayVerdict.evaluate(run: run, report: latestReport(including: report), now: now,
-                                     hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? false,
+                                     hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? true,
+                                     routerSeesNothing: noReply,
                                      routerReachable: !checkFailed)
     }
 

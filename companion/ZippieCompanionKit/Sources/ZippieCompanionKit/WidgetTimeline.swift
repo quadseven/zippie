@@ -3,15 +3,9 @@ import Foundation
 /// Turns whatever `RelayStatusStore` and `WidgetBondStore` hold into a
 /// `WidgetContent`, for a WidgetKit timeline entry.
 ///
-/// THE RULE THIS TYPE EXISTS TO ENFORCE (issue #244, rule 2): a widget
-/// refreshes on the SYSTEM's schedule, not the app's, so the default failure
-/// is a widget that read a good report once and then kept showing "Carrying"
-/// for the twenty minutes until its next refresh happened to land after the
-/// tunnel died. `RelayVerdict.evaluate` already refuses to do that - it reads
-/// `RelayStatus.isStale(asOf:)` and returns `.notReporting` - so the fix is to
-/// go through that function on every build and never cache or shortcut around
-/// it. `WidgetTimelineTests.testStaleReportRendersNotReportingNotLastGoodVerdict`
-/// is the test that fails if a future edit here starts doing that.
+/// Render the snapshot at its entry date. WidgetKit can wait much longer
+/// than a heartbeat to call the provider, so the timeline includes expiration
+/// entries even when the app and its extension never wake again.
 ///
 /// THE SAME RULE APPLIES TO THE BOND, AND THAT IS WHY IT IS A SEPARATE
 /// ARGUMENT. The router's view of the bond is a second, differently-aged piece
@@ -30,6 +24,25 @@ public enum WidgetTimeline {
     /// reasonable ask for a status widget without spending the whole budget
     /// other widgets on the same home screen are also drawing from.
     public static let requestedRefreshInterval: TimeInterval = 15 * 60
+
+    /// WidgetKit may delay a refresh. Schedule the expiration of each snapshot
+    /// from the evidence we already have, without predicting a future heartbeat.
+    public static func entries(report: RelayStatus?, now: Date,
+                               router: String? = nil, bond: WidgetBondSnapshot? = nil)
+        -> [(date: Date, content: WidgetContent)] {
+        var dates = [now]
+        if let report, !report.isStale(asOf: now) {
+            let expires = report.updatedAt.addingTimeInterval(RelayStatus.stalenessThreshold + 1)
+            if let bond, !bond.isStale(asOf: now) {
+                let stale = bond.updatedAt.addingTimeInterval(WidgetBondSnapshot.stalenessThreshold + 1)
+                if stale < expires { dates.append(stale) }
+            }
+            dates.append(expires)
+        }
+        return dates.map { date in
+            (date, build(report: report, now: date, router: router, bond: bond))
+        }
+    }
 
     /// Build from exactly the evidence a widget process can read on its own:
     /// the app-group relay report, the app-group bond snapshot, and (optionally)

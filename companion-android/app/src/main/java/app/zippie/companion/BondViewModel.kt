@@ -432,7 +432,9 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                     valid = valid,
                     loadStored = { RelayConfiguration.load(context) },
                     saveConfig = { RelayConfiguration.save(context, it) },
-                    mirrorForLockedBoot = { RelayConfiguration.mirrorForLockedBoot(context) },
+                    // The receiver reads a separate snapshot. Sync also updates
+                    // the device-protected relay configuration from the saved values.
+                    mirrorForLockedBoot = { BootConfigStore.sync(context) },
                     triggerRefresh = {},
                 )
             }
