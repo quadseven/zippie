@@ -10,8 +10,11 @@ import (
 )
 
 // The judge watches the engine in service and a newcomer that joined it.
-// It judges the newcomer's probe loss and the delay of the same path. Sent
-// and received are the shape of the traffic, not loss. A bad newcomer is
+// It judges the loss gap on the same path and the delay of that path. A
+// weak leg both engines have is an ordinary day. Where the old engine does
+// not know the path, the newcomer's own loss decides. A leg counts only
+// when it is still linked and its loss is known to five percent or better.
+// Sent and received are the shape of the traffic, not loss. A bad newcomer is
 // ended, which is the whole way back: its sockets close and the engine
 // already in service has the packets again. A good one is left running, and
 // the old process is ended only after the long carry. The agent is not
@@ -30,9 +33,10 @@ const (
 // TrialLimits are the stage lengths and the lines a newcomer must stay under.
 // A zero StartGrace judges from the first sample. Hang is how long a frozen
 // newcomer is tolerated while the engine in service still moves. FailLoss is
-// a fraction of the newcomer's own probe loss, so 0.2 is loss_pct of 20.
-// ExtraDelay is how much slower the same path may be. MinPackets is not how
-// loss is judged.
+// a fraction of the gap on one path, newcomer minus old, so 0.2 is twenty
+// points worse. Where the old engine does not know the path, it is the
+// newcomer's own loss. ExtraDelay is how much slower the same path may be.
+// MinPackets is not how loss is judged.
 type TrialLimits struct {
 	Probe      time.Duration
 	Tenth      time.Duration
@@ -64,10 +68,11 @@ func DefaultTrialLimits() TrialLimits {
 
 // EngineSample is one reading of one engine. Sent and Recv count packets
 // that engine moved, not a guess. RTTKnown is false when no reply came back.
-// Loss is the probe loss as a fraction from 0 to 1. LossKnown is false when
-// loss_pct was absent, which is not zero. Legs are one reading per path id.
-// Delay is compared only on a path both engines have. An empty Legs list
-// means the single RTT is that path.
+// Loss is a fraction from 0 to 1. LossKnown is false when that figure was
+// absent, which is not zero. Legs are one reading per path id. Loss and
+// delay are compared on a path both engines know. A leg counts when it is
+// linked and loss_resolution_pct is 5 or less. An empty Legs list means the
+// single loss and the single RTT are that path.
 type EngineSample struct {
 	At        time.Time
 	Alive     bool
@@ -81,13 +86,19 @@ type EngineSample struct {
 }
 
 // LegSample is one path from the engine's legs object. Loss is a fraction.
-// LossKnown is false when loss_pct was nil.
+// LossKnown is false when loss_pct was nil. Resolution is loss_resolution_pct
+// as the engine sends it, so 5 is one lost packet in twenty. Linked is false
+// when the leg was taken off. A taken-off leg keeps its last loss and does
+// not count.
 type LegSample struct {
-	Path      string
-	RTT       time.Duration
-	RTTKnown  bool
-	Loss      float64
-	LossKnown bool
+	Path            string
+	RTT             time.Duration
+	RTTKnown        bool
+	Loss            float64
+	LossKnown       bool
+	Linked          bool
+	Resolution      float64
+	ResolutionKnown bool
 }
 
 // StageNote is one stage of the record. Throughput is the words "not judged"
@@ -328,8 +339,8 @@ func (tr *Trial) failure(dt time.Duration, old, neu EngineSample) string {
 // watchHang keeps the hang clock running while the newcomer is still and the
 // engine in service still moves. A silent household pauses the clock. That
 // pause is safe only because each engine's own probes keep a live newcomer
-// moving, and loss_pct says when those probes go unanswered. Do not turn the
-// probes down. Full share is not a hang by itself: the engine in service is
+// moving, and a counted loss says when those probes go unanswered. Do not
+// turn the probes down. Full share is not a hang by itself: the engine in service is
 // given no household packets then, so its counters stay still on purpose.
 func (tr *Trial) watchHang(old, neu EngineSample) {
 	if !tr.seen {
@@ -384,8 +395,8 @@ func (tr *Trial) home(dt time.Duration, old, neu EngineSample) (string, bool) {
 	return "", tr.homeGone > 0 && tr.Limits.Hang > 0
 }
 
-func (tr *Trial) lost(_, neu EngineSample) string {
-	loss, ok := probeLoss(neu)
+func (tr *Trial) lost(old, neu EngineSample) string {
+	loss, ok := lossGap(old, neu)
 	if !ok {
 		return ""
 	}
@@ -395,28 +406,62 @@ func (tr *Trial) lost(_, neu EngineSample) string {
 	return ""
 }
 
-// probeLoss is the newcomer's own probe loss as a fraction. loss_pct on the
-// wire is a percent. Nil is not known, and is not zero. Several legs use the
-// worst known one. Sent minus received is not loss.
-func probeLoss(neu EngineSample) (float64, bool) {
+// lossGap is the newcomer minus the old engine on one path. A weak leg both
+// engines have is an ordinary day, so only the gap counts. Where the old
+// engine does not know the path, the newcomer's own figure decides. A leg
+// counts only when it is linked and loss_resolution_pct is 5 or less, which
+// is twenty probes. A leg that was taken off keeps its last loss and does
+// not count. With no legs, the single loss figure is that path. A negative
+// gap is zero. Several counted paths use the worst gap.
+func lossGap(old, neu EngineSample) (float64, bool) {
+	if len(old.Legs) > 0 || len(neu.Legs) > 0 {
+		return sharedPathLoss(old.Legs, neu.Legs)
+	}
+	if !neu.LossKnown {
+		return 0, false
+	}
+	gap := neu.Loss
+	if old.LossKnown {
+		gap = neu.Loss - old.Loss
+		if gap < 0 {
+			gap = 0
+		}
+	}
+	return gap, true
+}
+
+func sharedPathLoss(old, neu []LegSample) (float64, bool) {
+	base := make(map[string]float64, len(old))
+	for _, leg := range old {
+		if legCounts(leg) {
+			base[leg.Path] = leg.Loss
+		}
+	}
 	worst := 0.0
-	known := false
-	for _, leg := range neu.Legs {
-		if !leg.LossKnown {
+	found := false
+	for _, leg := range neu {
+		if !legCounts(leg) {
 			continue
 		}
-		known = true
-		if leg.Loss > worst {
-			worst = leg.Loss
+		gap := leg.Loss
+		if was, ok := base[leg.Path]; ok {
+			gap = leg.Loss - was
+			if gap < 0 {
+				gap = 0
+			}
+		}
+		if !found || gap > worst {
+			worst = gap
+			found = true
 		}
 	}
-	if known {
-		return worst, true
-	}
-	if neu.LossKnown {
-		return neu.Loss, true
-	}
-	return 0, false
+	return worst, found
+}
+
+// legCounts is a loss reading the judge may use. A coarse window, a missing
+// resolution, or a leg that is no longer linked is not a reading.
+func legCounts(leg LegSample) bool {
+	return leg.Linked && leg.LossKnown && leg.ResolutionKnown && leg.Resolution <= 5
 }
 
 func (tr *Trial) slow(old, neu EngineSample) string {
@@ -429,8 +474,8 @@ func (tr *Trial) slow(old, neu EngineSample) string {
 
 // extraDelay is how much slower the newcomer is on a path both engines have.
 // A path the other engine does not have is not compared: Wi-Fi against
-// cellular can be 300 ms and still be a different path. With no legs, the
-// single RTT is that one path.
+// cellular can be 300 ms and still be a different path. A leg that is not
+// linked is not a path. With no legs, the single RTT is that one path.
 func extraDelay(old, neu EngineSample) (time.Duration, bool) {
 	if len(old.Legs) > 0 || len(neu.Legs) > 0 {
 		return sharedPathExtra(old.Legs, neu.Legs)
@@ -448,14 +493,14 @@ func extraDelay(old, neu EngineSample) (time.Duration, bool) {
 func sharedPathExtra(old, neu []LegSample) (time.Duration, bool) {
 	base := make(map[string]time.Duration, len(old))
 	for _, leg := range old {
-		if leg.RTTKnown {
+		if leg.Linked && leg.RTTKnown {
 			base[leg.Path] = leg.RTT
 		}
 	}
 	var worst time.Duration
 	found := false
 	for _, leg := range neu {
-		if !leg.RTTKnown {
+		if !leg.Linked || !leg.RTTKnown {
 			continue
 		}
 		was, ok := base[leg.Path]
@@ -489,7 +534,7 @@ func (tr *Trial) measured(old, neu EngineSample) bool {
 	if !ok || extra >= tr.Limits.ExtraDelay {
 		return false
 	}
-	loss, known := probeLoss(neu)
+	loss, known := lossGap(old, neu)
 	if !known || loss >= tr.Limits.FailLoss {
 		return false
 	}
@@ -517,8 +562,8 @@ func (tr *Trial) closeStage(old, neu EngineSample) {
 	tr.stages = append(tr.stages, note)
 }
 
-func (tr *Trial) fillLoss(note *StageNote, _, neu EngineSample) {
-	loss, ok := probeLoss(neu)
+func (tr *Trial) fillLoss(note *StageNote, old, neu EngineSample) {
+	loss, ok := lossGap(old, neu)
 	if !ok {
 		return
 	}
@@ -648,8 +693,10 @@ type controlReply struct {
 }
 
 type controlLeg struct {
-	RTTMS   *float64 `json:"rtt_ms"`
-	LossPct *float64 `json:"loss_pct"`
+	RTTMS             *float64 `json:"rtt_ms"`
+	LossPct           *float64 `json:"loss_pct"`
+	LossResolutionPct *float64 `json:"loss_resolution_pct"`
+	Linked            bool     `json:"linked"`
 }
 
 // SetShare asks an engine for that percent of the tunnel's packets.
@@ -686,11 +733,29 @@ func SampleFromControl(socket string, now time.Time, alive bool) (EngineSample, 
 		sample.RTTKnown = true
 	}
 	sample.Legs = legsFrom(reply.Legs)
-	if loss, ok := probeLoss(sample); ok {
+	if loss, ok := countedLoss(sample.Legs); ok {
 		sample.Loss = loss
 		sample.LossKnown = true
 	}
 	return sample, nil
+}
+
+// countedLoss is this engine's own worst counted leg. It is not a gap.
+// Legs that do not count leave the figure unknown, so a coarse window or a
+// taken-off leg is not stored as zero.
+func countedLoss(legs []LegSample) (float64, bool) {
+	worst := 0.0
+	found := false
+	for _, leg := range legs {
+		if !legCounts(leg) {
+			continue
+		}
+		found = true
+		if leg.Loss > worst {
+			worst = leg.Loss
+		}
+	}
+	return worst, found
 }
 
 func legsFrom(raw map[string]controlLeg) []LegSample {
@@ -699,7 +764,7 @@ func legsFrom(raw map[string]controlLeg) []LegSample {
 	}
 	out := make([]LegSample, 0, len(raw))
 	for path, leg := range raw {
-		one := LegSample{Path: path}
+		one := LegSample{Path: path, Linked: leg.Linked}
 		if leg.RTTMS != nil {
 			one.RTT = time.Duration(*leg.RTTMS * float64(time.Millisecond))
 			one.RTTKnown = true
@@ -707,6 +772,10 @@ func legsFrom(raw map[string]controlLeg) []LegSample {
 		if leg.LossPct != nil {
 			one.Loss = *leg.LossPct / 100
 			one.LossKnown = true
+		}
+		if leg.LossResolutionPct != nil {
+			one.Resolution = *leg.LossResolutionPct
+			one.ResolutionKnown = true
 		}
 		out = append(out, one)
 	}

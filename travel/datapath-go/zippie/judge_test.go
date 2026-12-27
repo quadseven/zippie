@@ -183,13 +183,76 @@ func TestFortyPercentProbeLossEndsAQuietHouseAtFullShare(t *testing.T) {
 	endedWithin(t, d, when, 100*time.Second+100*time.Millisecond, "lost a fifth")
 }
 
+func TestAWeakLegOnBothEnginesStillPasses(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, 700*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		old, neu := splitAt(n, n, n, n)
+		old.Legs = []LegSample{countedLeg("2", 0.30)}
+		neu.Legs = []LegSample{countedLeg("2", 0.30)}
+		return old, neu
+	})
+	passedAtCarry(t, d, when)
+}
+
+func TestOneLostProbeAmongTheFirstFewStillPasses(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, 700*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		old, neu := splitAt(n, n, n, n)
+		old.Legs = []LegSample{countedLeg("1", 0)}
+		if now.Before(epoch(6 * time.Second)) {
+			neu.Legs = []LegSample{{
+				Path: "1", RTT: 20 * time.Millisecond, RTTKnown: true,
+				Loss: 0.25, LossKnown: true, Linked: true,
+				Resolution: 25, ResolutionKnown: true,
+			}}
+		} else {
+			neu.Legs = []LegSample{countedLeg("1", 0)}
+		}
+		return old, neu
+	})
+	passedAtCarry(t, d, when)
+}
+
+func TestALegTakenOffAtFullLossDoesNotEndTheNewcomer(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, 700*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		old, neu := splitAt(n, n, n, n)
+		old.Legs = []LegSample{countedLeg("1", 0)}
+		neu.Legs = []LegSample{
+			countedLeg("1", 0),
+			{
+				Path: "9", RTT: 20 * time.Millisecond, RTTKnown: true,
+				Loss: 1, LossKnown: true, Linked: false,
+				Resolution: 5, ResolutionKnown: true,
+			},
+		}
+		return old, neu
+	})
+	passedAtCarry(t, d, when)
+}
+
+func TestAPathTheOldEngineDoesNotKnowUsesTheNewcomersOwnLoss(t *testing.T) {
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, 30*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		old, neu := splitAt(n, n, n, n)
+		old.Legs = []LegSample{countedLeg("1", 0)}
+		neu.Legs = []LegSample{countedLeg("2", 0.40)}
+		return old, neu
+	})
+	endedWithin(t, d, when, 5*time.Second, "lost a fifth")
+}
+
 func TestTheSamePathAddedThreeHundredMillisecondsIsEnded(t *testing.T) {
 	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
 	d, when := runReal(tr, 30*time.Second, func(now time.Time) (EngineSample, EngineSample) {
 		n := packets(now)
 		old, neu := splitAt(n, n, n, n)
-		old.Legs = []LegSample{{Path: "1", RTT: 20 * time.Millisecond, RTTKnown: true}}
-		neu.Legs = []LegSample{{Path: "1", RTT: 320 * time.Millisecond, RTTKnown: true}}
+		old.Legs = []LegSample{{Path: "1", RTT: 20 * time.Millisecond, RTTKnown: true, Linked: true}}
+		neu.Legs = []LegSample{{Path: "1", RTT: 320 * time.Millisecond, RTTKnown: true, Linked: true}}
 		return old, neu
 	})
 	endedWithin(t, d, when, 5*time.Second, "added 300 milliseconds")
@@ -202,8 +265,8 @@ func TestADifferentPathIsNotCountedAsAddedDelay(t *testing.T) {
 		old, neu := splitAt(n, n, n, n)
 		old.RTT = 20 * time.Millisecond
 		neu.RTT = 400 * time.Millisecond
-		old.Legs = []LegSample{{Path: "1", RTT: 20 * time.Millisecond, RTTKnown: true}}
-		neu.Legs = []LegSample{{Path: "2", RTT: 400 * time.Millisecond, RTTKnown: true}}
+		old.Legs = []LegSample{{Path: "1", RTT: 20 * time.Millisecond, RTTKnown: true, Linked: true}}
+		neu.Legs = []LegSample{{Path: "2", RTT: 400 * time.Millisecond, RTTKnown: true, Linked: true}}
 		return old, neu
 	})
 	if d.Note.Verdict != VerdictInProgress || d.Note.Reason == "added 300 milliseconds" {
@@ -364,7 +427,9 @@ func TestSampleFromControlReadsLossOnEveryPath(t *testing.T) {
 			},
 			"legs": map[string]any{
 				"1": map[string]any{"rtt_ms": 20},
-				"2": map[string]any{"rtt_ms": 400, "loss_pct": 40},
+				"2": map[string]any{"rtt_ms": 400, "loss_pct": 40, "loss_resolution_pct": 5, "linked": true},
+				"3": map[string]any{"loss_pct": 100, "loss_resolution_pct": 5, "linked": false},
+				"4": map[string]any{"loss_pct": 25, "loss_resolution_pct": 25, "linked": true},
 			},
 		})
 	}()
@@ -386,8 +451,15 @@ func TestSampleFromControlReadsLossOnEveryPath(t *testing.T) {
 	if !wifi.RTTKnown || wifi.RTT != 20*time.Millisecond || wifi.LossKnown {
 		t.Fatalf("path 1 %+v", wifi)
 	}
-	if !cell.RTTKnown || cell.RTT != 400*time.Millisecond || !cell.LossKnown || cell.Loss != 0.4 {
+	if !cell.RTTKnown || cell.RTT != 400*time.Millisecond || !cell.LossKnown || cell.Loss != 0.4 || !cell.Linked || !cell.ResolutionKnown || cell.Resolution != 5 {
 		t.Fatalf("path 2 %+v", cell)
+	}
+	off, coarse := got["3"], got["4"]
+	if off.Linked || !off.LossKnown || off.Loss != 1 || !off.ResolutionKnown || off.Resolution != 5 {
+		t.Fatalf("taken off %+v", off)
+	}
+	if !coarse.Linked || !coarse.LossKnown || coarse.Loss != 0.25 || !coarse.ResolutionKnown || coarse.Resolution != 25 {
+		t.Fatalf("coarse %+v", coarse)
 	}
 }
 
@@ -627,6 +699,14 @@ func shaped(n uint64, ratio string) (uint64, uint64) {
 
 func bothAt(sent, recv uint64) (EngineSample, EngineSample) {
 	return splitAt(sent, recv, sent, recv)
+}
+
+func countedLeg(path string, loss float64) LegSample {
+	return LegSample{
+		Path: path, RTT: 20 * time.Millisecond, RTTKnown: true,
+		Loss: loss, LossKnown: true, Linked: true,
+		Resolution: 5, ResolutionKnown: true,
+	}
 }
 
 func splitAt(oldSent, oldRecv, newSent, newRecv uint64) (EngineSample, EngineSample) {
