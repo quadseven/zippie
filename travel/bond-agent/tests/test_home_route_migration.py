@@ -336,14 +336,18 @@ def test_r3_r4_ro_flash_warns_and_still_pins_and_concurrent_down_keeps_new_route
     monkeypatch.setattr(net, "unpin_host_route", lambda ip: kernel.discard(ip))
     _patch_down_stubs(monkeypatch)
 
+    agent._home_ip = "203.0.113.20"
+    tick = threading.Thread(target=agent._pin_packet_endpoint, kwargs={"allow_resolve": False})
+
     def racing_del(dest: str) -> None:
         kernel.discard(dest.removesuffix("/32"))
-        agent._home_ip = "203.0.113.20"
-        agent._pin_packet_endpoint(allow_resolve=False)
+        tick.start()
+        tick.join(0.3)
 
     monkeypatch.setattr(net, "del_host_route", racing_del)
     cli.cmd_down(argparse.Namespace(config=str(_write_cfg(tmp_path, state_dir))))
-    assert kernel <= set(store.load())
+    tick.join(5)
+    assert kernel == {"203.0.113.20"} == set(store.load())
 
 
 # --- Captive-portal private answer on early re-resolve & unremovable route backoff

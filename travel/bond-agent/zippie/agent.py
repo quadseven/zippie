@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -948,28 +949,32 @@ class BondAgent:
         if getattr(self, "_pinned_packet_endpoint", None) == target:
             self._unpin_stale_home_routes(home_ip)
             return
-        was_tracked = home_ip in self._pinned_home_routes
-        if not net.dry_run() and (not was_tracked or not self._pinned_routes_store.path.exists()):
-            try:
-                self._pinned_routes_store.add(home_ip, seed=self._pinned_home_routes)
-            except OSError as exc:
-                log.warning(
-                    "could not persist pinned home route %s (still pinning): %s", home_ip, exc
-                )
-        if net.pin_host_route(home_ip, best.interface, gw):
-            self._pinned_packet_endpoint = target
-            self._unpin_fail_streak.pop(home_ip, None)
-            self._unpin_retry_at.pop(home_ip, None)
-            if not was_tracked:
-                self._pinned_home_routes.append(home_ip)
-            self._unpin_stale_home_routes(home_ip)
-        else:
-            log.warning("could not pin %s via %s", home_ip, best.interface)
-            if not was_tracked and not net.dry_run():
+        dry = net.dry_run()
+        with contextlib.nullcontext() if dry else self._pinned_routes_store.locked():
+            # Written every time, also for an address this agent still remembers:
+            # a `zippie down` in between has emptied the list.
+            if not dry:
                 try:
-                    self._pinned_routes_store.remove([home_ip])
+                    self._pinned_routes_store.add(home_ip, seed=self._pinned_home_routes)
                 except OSError as exc:
-                    log.warning("could not revert pinned home route %s: %s", home_ip, exc)
+                    log.warning(
+                        "could not persist pinned home route %s (still pinning): %s", home_ip, exc
+                    )
+            was_tracked = home_ip in self._pinned_home_routes
+            if net.pin_host_route(home_ip, best.interface, gw):
+                self._pinned_packet_endpoint = target
+                self._unpin_fail_streak.pop(home_ip, None)
+                self._unpin_retry_at.pop(home_ip, None)
+                if not was_tracked:
+                    self._pinned_home_routes.append(home_ip)
+                self._unpin_stale_home_routes(home_ip)
+            else:
+                log.warning("could not pin %s via %s", home_ip, best.interface)
+                if not was_tracked and not dry:
+                    try:
+                        self._pinned_routes_store.remove([home_ip])
+                    except OSError as exc:
+                        log.warning("could not revert pinned home route %s: %s", home_ip, exc)
 
     def _packet_datapath_delivering(self) -> bool:
         """Is the datapath actually handing payloads up, right now?

@@ -53,7 +53,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from zippie.models import CostClass
 from zippie.transport import LINK_BYTES_DEFINITION
@@ -841,11 +841,17 @@ def _is_dotted_ipv4(raw: str) -> bool:
     return True
 
 
+# Two seconds in all. Counted, so no clock can stretch it.
+_LOCK_TRIES = 40
+_LOCK_PAUSE_S = 0.05
+
+
 class PinnedRoutesStore:
     """Host /32 routes pinned by the agent to home endpoints, persisted on disk (#841)."""
 
     def __init__(self, state_dir: str | Path) -> None:
         self.path = Path(state_dir) / "pinned-home-routes"
+        self._holding = False
 
     def load_or_none(self) -> list[str] | None:
         """Return deduplicated IPv4 routes, or None if missing, unreadable, or damaged."""
@@ -896,20 +902,46 @@ class PinnedRoutesStore:
         return True
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
-        """One writer from the read to the write.
+    def locked(self) -> Iterator[None]:
+        """One process at a time changes the list and the routes it names.
 
-        The init script runs `zippie down` while the agent still runs, so two
-        processes change this list at once. Without the lock the later write
-        drops what the earlier one added, and that route stays for ever.
+        The init script runs `zippie down` while the agent still runs. Held only
+        for the write, the lock would still let one side set a route while the
+        other takes its address off the list, and that route stays for ever.
+        With no lock to be had (a full or read-only disk, or two seconds of
+        waiting) the caller goes on: a stop must not hang, and reaching home
+        comes first. The write itself reports a fault of the disk.
         """
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path.with_name(f"{self.path.name}.lock"), "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        if self._holding:
             yield
+            return
+        lock = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lock = open(self.path.with_name(f"{self.path.name}.lock"), "w")
+            self._wait_for(lock)
+        except OSError as exc:
+            log.warning("no lock on the pinned home routes: %s", exc)
+        self._holding = True
+        try:
+            yield
+        finally:
+            self._holding = False
+            if lock is not None:
+                lock.close()
+
+    @staticmethod
+    def _wait_for(lock: IO[str]) -> None:
+        for _ in range(_LOCK_TRIES):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                time.sleep(_LOCK_PAUSE_S)
+        raise TimeoutError("another process holds it")
 
     def add(self, ip: str, *, seed: Iterable[str] = ()) -> bool:
-        with self._locked():
+        with self.locked():
             current = self.load_or_none()
             routes = list(seed) if current is None else list(current)
             if ip not in routes:
@@ -918,7 +950,7 @@ class PinnedRoutesStore:
 
     def remove(self, removed: Iterable[str], *, keep: Iterable[str] = ()) -> bool:
         drop = {r.strip() for r in removed}
-        with self._locked():
+        with self.locked():
             routes = [ip for ip in self.load() if ip not in drop]
             for ip in keep:
                 if ip not in routes:

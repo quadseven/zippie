@@ -49,27 +49,28 @@ def _clear_pinned_home_routes(state_dir: str | None, failures: list[str]) -> Non
     if not state_dir:
         return
     store = PinnedRoutesStore(state_dir)
-    routes = store.load_or_none()
-    if routes is None:
-        legacy_ip = HomeAddressStore(state_dir).load()
-        routes = [legacy_ip] if legacy_ip else []
-    if not routes:
-        return
-    deleted: list[str] = []
-    failed: list[str] = []
-    for ip in routes:
-        try:
-            net.del_host_route(f"{ip}/32")
-        except (net.NetError, OSError) as exc:
-            failures.append(f"host route {ip}/32: {exc}")
-            failed.append(ip)
-        else:
-            deleted.append(ip)
-    if not net.dry_run():
-        try:
-            store.remove(deleted, keep=failed)
-        except OSError as exc:
-            failures.append(f"pinned routes store: {exc}")
+    with store.locked():
+        routes = store.load_or_none()
+        if routes is None:
+            legacy_ip = HomeAddressStore(state_dir).load()
+            routes = [legacy_ip] if legacy_ip else []
+        if not routes:
+            return
+        deleted: list[str] = []
+        failed: list[str] = []
+        for ip in routes:
+            try:
+                net.del_host_route(f"{ip}/32")
+            except (net.NetError, OSError) as exc:
+                failures.append(f"host route {ip}/32: {exc}")
+                failed.append(ip)
+            else:
+                deleted.append(ip)
+        if not net.dry_run():
+            try:
+                store.remove(deleted, keep=failed)
+            except OSError as exc:
+                failures.append(f"pinned routes store: {exc}")
 
 
 def cmd_down(args: argparse.Namespace) -> int:
