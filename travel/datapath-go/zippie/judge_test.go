@@ -1,0 +1,524 @@
+package zippie
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestANewcomerThatDiesIsEndedAndTheOldVersionCarries(t *testing.T) {
+	ended(t, trialFromPackets(t, "die"), "died")
+}
+
+func TestANewcomerThatHangsIsEnded(t *testing.T) {
+	ended(t, trialFromPackets(t, "hang"), "hung")
+}
+
+func TestANewcomerThatLosesAFifthIsEnded(t *testing.T) {
+	ended(t, trialFromPackets(t, "drop"), "lost a fifth")
+}
+
+func TestANewcomerThatAdds300MillisecondsIsEnded(t *testing.T) {
+	ended(t, trialFromPackets(t, "delay"), "added 300 milliseconds")
+}
+
+func TestANewcomerWhoseHomeEndIsGoneIsEnded(t *testing.T) {
+	ended(t, trialFromPackets(t, "nohome"), "home end is gone")
+}
+
+func ended(t *testing.T, note TrialNote, reason string) {
+	t.Helper()
+	if note.Verdict != VerdictFail || note.Reason != reason || note.Service != "old" || note.ElapsedMS <= 0 {
+		t.Fatalf("note %+v", note)
+	}
+}
+
+func TestADeadNewcomerAtFullShareInterruptsForLessThanTwoSeconds(t *testing.T) {
+	gap := fullShareGap(t)
+	if gap >= 2*time.Second {
+		t.Fatalf("gap %s", gap)
+	}
+	lim := shortLimits()
+	tr := NewTrial(time.Now(), lim)
+	tr.stage = "carry"
+	old, neu := healthy(40)
+	if tr.Step(tr.now, old, neu).Share != 100 {
+		t.Fatal("full share was not 100")
+	}
+	neu.Alive = false
+	tr.SetGap(gap)
+	d := tr.Step(tr.now.Add(gap), old, neu)
+	if !d.EndNew || d.Note.Service != "old" || d.Note.GapMS != gap.Milliseconds() {
+		t.Fatalf("decision %+v", d.Note)
+	}
+}
+
+func TestAGoodNewcomerPassesAndTheOldVersionEndsOnlyAfterTenMinutes(t *testing.T) {
+	lim := DefaultTrialLimits()
+	lim.StartGrace = 0
+	t0 := time.Unix(0, 0)
+	tr := NewTrial(t0, lim)
+	stepBoth(tr, t0, 0)
+	stepBoth(tr, t0.Add(lim.Probe), 30)
+	stepBoth(tr, t0.Add(lim.Probe+lim.Tenth), 60)
+	carryStart := t0.Add(lim.Probe + lim.Tenth + lim.Turn)
+	stepBoth(tr, carryStart, 90)
+	early := stepBoth(tr, carryStart.Add(10*time.Minute-time.Millisecond), 120)
+	if early.EndOld || early.Note.Service != "old" {
+		t.Fatalf("old ended at %s", early.Note.Reason)
+	}
+	passed := stepBoth(tr, carryStart.Add(10*time.Minute), 150)
+	if !passed.EndOld || passed.EndNew || passed.Note.Service != "new" || passed.Note.Verdict != VerdictPass {
+		t.Fatalf("pass %+v", passed.Note)
+	}
+}
+
+func TestBothVersionsSilentPauseTheClock(t *testing.T) {
+	lim := DefaultTrialLimits()
+	lim.NoVerdict = 15 * time.Minute
+	t0 := time.Unix(0, 0)
+	tr := NewTrial(t0, lim)
+	quiet := EngineSample{Alive: true, Sent: 3, Recv: 3}
+	tr.Step(t0, quiet, quiet)
+	d := tr.Step(t0.Add(15*time.Minute), quiet, quiet)
+	if d.EndNew || d.Note.Verdict != VerdictInProgress {
+		t.Fatalf("note %+v", d.Note)
+	}
+	if d.Note.PausedMS != (15*time.Minute).Milliseconds() || d.Note.ElapsedMS != 0 {
+		t.Fatalf("clock ran: %+v", d.Note)
+	}
+}
+
+func TestFifteenMinutesWithoutAVerdictEndsInTheOldVersion(t *testing.T) {
+	lim := DefaultTrialLimits()
+	lim.StartGrace = 0
+	lim.Probe = time.Hour
+	lim.NoVerdict = 15 * time.Minute
+	t0 := time.Unix(0, 0)
+	tr := NewTrial(t0, lim)
+	stepMoving(tr, t0, 0)
+	d := stepMoving(tr, t0.Add(15*time.Minute), 1)
+	if d.Note.Verdict != VerdictOld || !d.EndNew || d.Note.Service != "old" {
+		t.Fatalf("note %+v", d.Note)
+	}
+}
+
+func TestARestartInTheMiddleStartsTheOldVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trial.json")
+	open := TrialNote{Verdict: VerdictInProgress, Service: "old"}
+	if err := WriteNote(path, open); err != nil {
+		t.Fatal(err)
+	}
+	note, err := ReadNote(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ServiceAfterRestart(note) != "old" {
+		t.Fatalf("service %s", ServiceAfterRestart(note))
+	}
+	done := TrialNote{Verdict: VerdictPass, Service: "new"}
+	if ServiceAfterRestart(done) != "new" {
+		t.Fatal("a finished pass lost the newcomer")
+	}
+}
+
+func TestTheRecordNamesEveryMeasuredValueAndSaysWhenThroughputWasNotJudged(t *testing.T) {
+	lim := shortLimits()
+	lim.Probe = time.Second
+	lim.NoVerdict = time.Hour
+	t0 := time.Unix(0, 0)
+	tr := NewTrial(t0, lim)
+	old, neu := healthy(0)
+	tr.Step(t0, old, neu)
+	old, neu = healthy(25)
+	d := tr.Step(t0.Add(lim.Probe), old, neu)
+	if d.Note.Verdict != VerdictInProgress {
+		t.Fatalf("verdict %s", d.Note.Verdict)
+	}
+	if len(d.Note.Stages) == 0 {
+		t.Fatal("no stage")
+	}
+	stage := d.Note.Stages[0]
+	if stage.Throughput != throughputNotJudged {
+		t.Fatalf("throughput %q", stage.Throughput)
+	}
+	if stage.OldSent != 25 || stage.NewSent != 25 || stage.OldRecv != 25 || stage.NewRecv != 25 {
+		t.Fatalf("counters %+v", stage)
+	}
+	if !stage.LossKnown || stage.Loss != 0 || !stage.DelayKnown || stage.ExtraDelayMS != 0 {
+		t.Fatalf("measures %+v", stage)
+	}
+	if stage.Name != "probe" || stage.Share != 0 || stage.ElapsedMS <= 0 || stage.GapMS != 0 {
+		t.Fatalf("stage %+v", stage)
+	}
+	path := filepath.Join(t.TempDir(), "trial.json")
+	if err := WriteNote(path, d.Note); err != nil {
+		t.Fatal(err)
+	}
+	back, err := ReadNote(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(back.Stages) != 1 || back.Stages[0] != stage || back.PausedMS != d.Note.PausedMS {
+		t.Fatalf("record %+v", back)
+	}
+}
+
+func TestShareUsesTheControlSocket(t *testing.T) {
+	got := make(chan []byte, 1)
+	path := filepath.Join(t.TempDir(), "c.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go answerShare(ln, got)
+	if err := SetShare(path, 10); err != nil {
+		t.Fatal(err)
+	}
+	var req judgeRequest
+	if err := json.Unmarshal(<-got, &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Cmd != "share" || req.Percent == nil || *req.Percent != 10 {
+		t.Fatalf("request %+v", req)
+	}
+	args := NewcomerArgs(path, "odd")
+	if len(args) != 7 || args[3] != "odd" || args[5] != path {
+		t.Fatalf("args %v", args)
+	}
+}
+
+func answerShare(ln net.Listener, got chan []byte) {
+	conn, err := ln.Accept()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	line, _ := bufio.NewReader(conn).ReadBytes('\n')
+	got <- line
+	_ = json.NewEncoder(conn).Encode(controlReply{OK: true})
+}
+
+func trialFromPackets(t *testing.T, mode string) TrialNote {
+	t.Helper()
+	old, neu, elapsed := packetSamples(t, mode)
+	lim := shortLimits()
+	t0 := time.Unix(0, 0)
+	tr := NewTrial(t0, lim)
+	tr.Step(t0, baseline(old), baseline(neu))
+	d := tr.Step(t0.Add(elapsed), old, neu)
+	if d.Note.Verdict != VerdictInProgress {
+		return d.Note
+	}
+	if mode == "hang" {
+		old.Sent++
+	}
+	if mode == "nohome" {
+		old.Recv++
+		neu.Sent++
+	}
+	return tr.Step(t0.Add(elapsed+lim.Hang), old, neu).Note
+}
+
+func baseline(_ EngineSample) EngineSample {
+	return EngineSample{Alive: true}
+}
+
+func packetSamples(t *testing.T, mode string) (EngineSample, EngineSample, time.Duration) {
+	t.Helper()
+	echo := echoServer(t)
+	oldEng := startLab(t, echo, "ok")
+	newEng := startLab(t, echo, mode)
+	n := 20
+	if mode == "delay" {
+		n = 5
+	}
+	started := time.Now()
+	blast(t, oldEng.conn.LocalAddr().(*net.UDPAddr), n)
+	if mode != "die" {
+		blast(t, newEng.conn.LocalAddr().(*net.UDPAddr), n)
+	}
+	if mode == "die" {
+		newEng.stop()
+	}
+	waitLab(t, oldEng, newEng, mode, n)
+	elapsed := time.Since(started)
+	if elapsed < time.Millisecond {
+		elapsed = time.Millisecond
+	}
+	return oldEng.sample(), newEng.sample(), elapsed
+}
+
+func fullShareGap(t *testing.T) time.Duration {
+	t.Helper()
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sink.Close() })
+	got := make(chan time.Time, 128)
+	go collect(sink, got)
+	dst := sink.LocalAddr().(*net.UDPAddr)
+	first := startForward(t, dst)
+	stop := make(chan struct{})
+	go feed(first, stop)
+	time.Sleep(40 * time.Millisecond)
+	stopped := time.Now()
+	close(stop)
+	second := startForward(t, dst)
+	go feed(second, make(chan struct{}))
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case at := <-got:
+			if at.After(stopped) {
+				return at.Sub(stopped)
+			}
+		case <-deadline:
+			t.Fatal("the old engine carried nothing after the newcomer died")
+			return 0
+		}
+	}
+}
+
+func startForward(t *testing.T, dst *net.UDPAddr) *net.UDPAddr {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buf := make([]byte, 64)
+		out, err := net.DialUDP("udp", nil, dst)
+		if err != nil {
+			return
+		}
+		defer out.Close()
+		for {
+			_ = conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			n, _, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
+				return
+			}
+			_, _ = out.Write(buf[:n])
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr)
+}
+
+func collect(conn *net.UDPConn, arrivals chan time.Time) {
+	buf := make([]byte, 64)
+	for {
+		if _, _, err := conn.ReadFromUDP(buf); err != nil {
+			return
+		}
+		select {
+		case arrivals <- time.Now():
+		default:
+		}
+	}
+}
+
+func feed(dst *net.UDPAddr, stop <-chan struct{}) {
+	conn, err := net.DialUDP("udp", nil, dst)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	body := []byte("gap")
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+			_, _ = conn.Write(body)
+		}
+	}
+}
+
+func stepBoth(tr *Trial, at time.Time, n uint64) Decision {
+	old, neu := healthy(n)
+	return tr.Step(at, old, neu)
+}
+
+func stepMoving(tr *Trial, at time.Time, n uint64) Decision {
+	old, neu := moving(n)
+	return tr.Step(at, old, neu)
+}
+
+func healthy(n uint64) (EngineSample, EngineSample) {
+	s := EngineSample{Alive: true, Sent: n, Recv: n, RTT: 20 * time.Millisecond, RTTKnown: true}
+	return s, s
+}
+
+func moving(n uint64) (EngineSample, EngineSample) {
+	s := EngineSample{Alive: true, Sent: n, Recv: n}
+	return s, s
+}
+
+func shortLimits() TrialLimits {
+	lim := DefaultTrialLimits()
+	lim.StartGrace = 0
+	lim.Hang = 20 * time.Millisecond
+	lim.Probe = time.Hour
+	lim.MinPackets = 5
+	return lim
+}
+
+type labEngine struct {
+	conn  *net.UDPConn
+	echo  *net.UDPAddr
+	mode  string
+	sent  atomic.Uint64
+	recv  atomic.Uint64
+	rtt   atomic.Int64
+	known atomic.Bool
+	alive atomic.Bool
+}
+
+func startLab(t *testing.T, echo *net.UDPAddr, mode string) *labEngine {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &labEngine{conn: conn, echo: echo, mode: mode}
+	eng.alive.Store(true)
+	go eng.loop()
+	t.Cleanup(eng.stop)
+	return eng
+}
+
+func (e *labEngine) stop() {
+	if e.alive.CompareAndSwap(true, false) {
+		_ = e.conn.Close()
+	}
+}
+
+func (e *labEngine) sample() EngineSample {
+	s := EngineSample{Alive: e.alive.Load(), Sent: e.sent.Load(), Recv: e.recv.Load()}
+	if e.known.Load() {
+		s.RTT = time.Duration(e.rtt.Load())
+		s.RTTKnown = true
+	}
+	return s
+}
+
+func (e *labEngine) loop() {
+	buf := make([]byte, 2048)
+	reply := make([]byte, 2048)
+	client, err := net.DialUDP("udp", nil, e.echo)
+	if err != nil {
+		return
+	}
+	defer client.Close()
+	for e.alive.Load() {
+		_ = e.conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		n, _, err := e.conn.ReadFromUDP(buf)
+		if err != nil || !e.alive.Load() {
+			continue
+		}
+		if e.mode == "hang" {
+			continue
+		}
+		sent := e.sent.Add(1)
+		if e.mode == "drop" && sent%5 == 0 {
+			continue
+		}
+		start := time.Now()
+		if e.mode == "delay" {
+			time.Sleep(300 * time.Millisecond)
+		}
+		if e.mode == "nohome" {
+			continue
+		}
+		if _, err := client.Write(buf[:n]); err != nil {
+			continue
+		}
+		_ = client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, err := client.Read(reply); err != nil {
+			continue
+		}
+		e.recv.Add(1)
+		e.rtt.Store(int64(time.Since(start)))
+		e.known.Store(true)
+	}
+}
+
+func echoServer(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = conn.WriteToUDP(buf[:n], addr)
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr)
+}
+
+func blast(t *testing.T, dst *net.UDPAddr, n int) {
+	t.Helper()
+	conn, err := net.DialUDP("udp", nil, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	body := []byte("pkt")
+	for i := 0; i < n; i++ {
+		if _, err := conn.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func waitLab(t *testing.T, old, neu *labEngine, mode string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if labReady(old, neu, mode, n) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("packets did not settle: old %+v new %+v", old.sample(), neu.sample())
+}
+
+func labReady(old, neu *labEngine, mode string, n int) bool {
+	if old.sent.Load() < uint64(n) || old.recv.Load() < uint64(n) {
+		return false
+	}
+	switch mode {
+	case "die":
+		return !neu.alive.Load()
+	case "hang":
+		return true
+	case "drop":
+		return neu.sent.Load() >= uint64(n) && neu.recv.Load()+neu.sent.Load()/5 >= neu.sent.Load()
+	case "delay":
+		return neu.sent.Load() >= uint64(n) && neu.recv.Load() >= neu.sent.Load() && neu.known.Load()
+	case "nohome":
+		return neu.sent.Load() >= uint64(n) && neu.recv.Load() == 0
+	default:
+		return neu.recv.Load() >= uint64(n)
+	}
+}
