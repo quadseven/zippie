@@ -81,4 +81,13 @@ class ConfigSourceWiringTest {
             text.contains("AndroidManagedConfig.effectiveConfig("),
         )
     }
+
+    @Test
+    fun `a changed restriction is checked and its data limit reaches the counter`() {
+        val changed = source("app/src/main/java/app/zippie/companion/RelayService.kt")
+            .substringAfter("RestrictionsChangedReceiver { updated ->")
+            .substringBefore("restrictionsReceiver = r")
+        assertTrue(changed.contains("updated.validated()"))
+        assertTrue(changed.contains("ledger.budget = it.budget"))
+    }
 }

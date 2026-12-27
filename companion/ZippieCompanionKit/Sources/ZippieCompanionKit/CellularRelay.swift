@@ -409,7 +409,9 @@ private final class RelayCore: @unchecked Sendable {
             stats.cellularReady = false
             faults.failed(.cellular, message: "cellular: \(e.localizedDescription)", at: now)
             stats.errors += 1
-            waitingRetry.leftWaiting()
+            // A failed connection never comes back by itself.
+            let generation = waitingRetry.enteredWaiting(now: now)
+            scheduleWaitingRetry(generation: generation)
         case let .waiting(reason):
             stats.cellularReady = false
             faults.failed(.cellular,
@@ -508,10 +510,15 @@ private final class RelayCore: @unchecked Sendable {
                 self.faults.worked(.cellReceive)
                 self.forwardToRouter(data)
             }
-            if let error {
-                self.noteRateLimited(source: .cellReceive,
-                                     error: "home receive: \(error.localizedDescription)")
-            } else {
+            guard let error else {
+                self.receiveFromHome(conn)
+                return
+            }
+            self.noteRateLimited(source: .cellReceive,
+                                 error: "home receive: \(error.localizedDescription)")
+            // Not at once: an error that stays would come back without end.
+            self.queue.asyncAfter(deadline: .now() + CellularRelay.receiveAgainAfter) { [weak self] in
+                guard let self, CellularRelay.canStillReceive(conn.state) else { return }
                 self.receiveFromHome(conn)
             }
         }
@@ -589,10 +596,15 @@ private final class RelayCore: @unchecked Sendable {
                 self.faults.receivedRouterDatagram()
                 self.forwardToHome(data, now: now)
             }
-            if let error {
-                self.noteRateLimited(source: .lanReceive,
-                                     error: "router receive: \(error.localizedDescription)")
-            } else {
+            guard let error else {
+                self.receiveFromRouter(conn)
+                return
+            }
+            self.noteRateLimited(source: .lanReceive,
+                                 error: "router receive: \(error.localizedDescription)")
+            // Not at once: an error that stays would come back without end.
+            self.queue.asyncAfter(deadline: .now() + CellularRelay.receiveAgainAfter) { [weak self] in
+                guard let self, CellularRelay.canStillReceive(conn.state) else { return }
                 self.receiveFromRouter(conn)
             }
         }
@@ -735,6 +747,20 @@ extension CellularRelay {
             return "TLS refused over cellular (\(code))"
         @unknown default:
             return error.localizedDescription
+        }
+    }
+
+    /// How long a side waits after an error on receive before it reads again.
+    static let receiveAgainAfter: TimeInterval = 0.2
+
+    /// One lost datagram is an error too, for example while home restarts, and
+    /// the connection lives on. Only one that has ended is not read again.
+    static func canStillReceive(_ state: NWConnection.State) -> Bool {
+        switch state {
+        case .cancelled, .failed:
+            return false
+        default:
+            return true
         }
     }
 
