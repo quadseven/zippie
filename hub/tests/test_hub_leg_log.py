@@ -320,7 +320,9 @@ def test_a_malformed_document_does_not_stop_the_poll(feed, paths):
         # And when an evicted leg answers again and climbs the ladder back.
         (
             {},
-            {"last_error": "evicted, answering again - climbing the proving ladder (1/8)"},
+            {
+                "last_error": "evicted, answering again - climbing the proving ladder (1/8)"
+            },
             "evicted",
         ),
         (
