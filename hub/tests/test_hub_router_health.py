@@ -731,6 +731,91 @@ def test_declared_relay_verdicts_keep_bypass_distinct_from_silence():
     assert not any(p["contributing"] for p in held)
 
 
+def _opted_out_status():
+    """One carrying path, one phone off by choice, one phone gone for another reason."""
+    return {
+        "declared_relays": ["phone", "other"],
+        "paths": [
+            {
+                "name": "wan",
+                "interface": "eth0",
+                "rtt_ms": 12,
+                "in_bond": True,
+                "contributing": True,
+                "effective_weight": 10,
+                "state": "up",
+            }
+        ],
+        "withdrawn_legs": [
+            {"name": "phone", "reason": "off_by_choice"},
+            {"name": "other", "reason": "network_lost"},
+            None,
+            {"name": 3, "reason": "off_by_choice"},
+        ],
+        "idle_phones": [{"name": "phone", "age_s": 40.0}],
+    }
+
+
+def test_a_declared_relay_off_by_choice_is_not_a_failed_path():
+    """A phone reporting off by choice is not silent and not down (#522)."""
+    legs = {p["name"]: p for p in hub.bond_legs(_opted_out_status())}
+    phone = legs["phone"]
+    assert phone["missing"] is False
+    assert phone["state"] != "down"
+    assert phone["relay_state"] == "off_by_choice"
+    assert phone["last_error"] == "off_by_choice"
+    assert phone["in_bond"] is False
+    assert phone["effective_weight"] == 0
+    assert "idle_on_wifi_s" not in phone
+
+
+def test_another_withdraw_reason_stays_a_failed_path():
+    legs = {p["name"]: p for p in hub.bond_legs(_opted_out_status())}
+    other = legs["other"]
+    assert other["state"] == "down"
+    assert other["relay_state"] == "silent"
+    assert other["missing"] is True
+
+
+def test_a_carrying_sibling_stays_carrying_beside_an_opted_out_phone():
+    assert hub.router_health("r", _opted_out_status(), True)["bond"] == "carrying"
+
+
+def test_the_page_sample_does_not_call_off_by_choice_down():
+    registry = hub.Registry([{"name": "r"}])
+    registry.note_router("r", _opted_out_status())
+    shown = {p["name"]: p for p in registry.snapshot()[0]["legs"]}
+    phone = shown["phone"]
+    assert phone["missing"] is False
+    assert phone["state"] != "down"
+    assert phone["last_error"] == "off_by_choice"
+    assert phone.get("relay_state") == "off_by_choice"
+    assert "idle_on_wifi_s" not in phone
+    assert shown["other"]["missing"] is True
+    assert shown["other"]["state"] == "down"
+
+
+def test_a_live_leg_is_not_rewritten_when_an_old_goodbye_says_off_by_choice():
+    status = {
+        "declared_relays": ["phone"],
+        "paths": [
+            {
+                "name": "phone",
+                "interface": "br-lan",
+                "rtt_ms": 21,
+                "in_bond": True,
+                "contributing": True,
+                "effective_weight": 10,
+                "state": "up",
+            }
+        ],
+        "withdrawn_legs": [{"name": "phone", "reason": "off_by_choice"}],
+    }
+    leg = hub.bond_legs(status)[0]
+    assert leg["relay_state"] == "carrying"
+    assert leg.get("by_choice") is not True
+
+
 # ---------------------------------------------------------------------------
 # Home end traffic as a second witness (#707 part 2).
 # ---------------------------------------------------------------------------

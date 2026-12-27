@@ -392,6 +392,38 @@ def idle_phones(status: dict | None) -> dict[str, float]:
     }
 
 
+def _off_by_choice(status: dict | None) -> set[str]:
+    """Names whose goodbye says relaying was switched off, and nothing else."""
+    rows = status.get("withdrawn_legs") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return set()
+    return {
+        row["name"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and row.get("reason") == "off_by_choice"
+    }
+
+
+def _choice_leg(name: str) -> dict:
+    """A declared phone that is absent because it was switched off.
+
+    Not missing and not down: the page must not count it as a failed path.
+    """
+    return {
+        "name": name,
+        "by_choice": True,
+        "relay_state": "off_by_choice",
+        "state": "absent",
+        "in_bond": False,
+        "contributing": False,
+        "effective_weight": 0,
+        "last_error": "off_by_choice",
+        "missing": False,
+    }
+
+
 def bond_legs(status: dict) -> list[dict]:
     """The legs a router's status document describes, ignoring malformed ones.
 
@@ -429,8 +461,14 @@ def bond_legs(status: dict) -> list[dict]:
             continue
         names.remove(name)
         result.append(_relay_status(leg, held))
+    chosen = _off_by_choice(status)
     reports = withdrawn_reports(status)
     for name in sorted(names):
+        # A live path already consumed its name above. What remains was
+        # declared and is absent. Off by choice is not a failed path.
+        if name in chosen:
+            result.append(_choice_leg(name))
+            continue
         leg = {"name": name, "missing": True}
         if name in reports:
             leg["leg_report"] = reports[name]
