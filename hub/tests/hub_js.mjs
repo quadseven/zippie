@@ -544,6 +544,23 @@ check('missing leg needs attention', document.getElementById('headline').textCon
 check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
 check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
 check('missing leg keeps the reported reason', legRow(missing).querySelector('.note').textContent, 'no signal');
+for (const [reason, words] of [
+  ['off_by_choice', 'Relaying was turned off on the phone.'],
+  ['user_stop', 'Relaying was stopped on the phone.'],
+  ['self_check', 'The app on the phone stopped a relay that had hung.'],
+  ['service_stopped', 'The app on the phone stopped relaying.'],
+  ['network_lost', 'The phone lost its mobile data connection.'],
+  ['data_cap', 'The phone has used up its relay data limit.'],
+  ['cellular_unbound', 'The phone has no mobile data connection to relay over.'],
+  ['budget_exhausted', 'The phone has used up its relay data limit.'],
+  ['constructor', 'constructor'],
+]) {
+  check(`a gone leg says why: ${reason}`,
+        legRow({ ...missing, last_error: reason }).querySelector('.note').textContent, words);
+  check(`a leg still listed says why: ${reason}`,
+        legRow({ ...sibling, in_bond: false, withdraw_reason: reason, last_error: 'leg silent' })
+          .querySelector('.note').textContent, words);
+}
 check('blank reason on a missing leg', legRow({ ...missing, last_error: '' }).querySelector('.note').textContent,
       'awaiting first report');
 check('unknown reason before first report', legRow({ ...missing, last_error: null }).querySelector('.note').textContent,
