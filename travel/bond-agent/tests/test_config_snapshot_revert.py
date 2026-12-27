@@ -26,6 +26,7 @@ Claim & signal hardening:
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -45,6 +46,11 @@ def _write_exec(path: Path, body: str) -> Path:
     path.write_text(body)
     path.chmod(0o755)
     return path
+
+
+def _with_tmp_in(root: Path, script: Path) -> str:
+    """The script with every path of the router's /tmp under the test's own folder."""
+    return re.sub(r"(?<![\w/])/tmp/zippie-", str(root / "tmp" / "zippie-"), script.read_text())
 
 
 class _RevertRig:
@@ -111,7 +117,7 @@ class _RevertRig:
         )
 
         self.snapshot = self.etc_zippie / "config-snapshot.sh"
-        snap_src = SNAPSHOT_SCRIPT.read_text()
+        snap_src = _with_tmp_in(tmp_path, SNAPSHOT_SCRIPT)
         for old, new in (
             ("/etc/zippie/known-good", str(self.snap_dir)),
             ("/etc/zippie/lan-health.sh", str(self.health)),
@@ -119,8 +125,6 @@ class _RevertRig:
             ("/etc/zippie/zippie.toml", str(self.live_files["zippie.toml"])),
             ("/etc/config/", f"{self.etc_config}/"),
             ("/etc/init.d/", f"{self.initd}/"),
-            ("/tmp/zippie-pre-revert", str(self.pre_revert)),
-            ("/tmp/zippie-snapshot-apply.pending", str(self.apply_pending)),
         ):
             snap_src = snap_src.replace(old, new)
         _write_exec(self.snapshot, snap_src)
@@ -129,14 +133,11 @@ class _RevertRig:
             tmp_path / "carrying-shim.sh", use_real=False, state_file=self.carrying_state
         )
         self.guard = self.etc_zippie / "lan-guard.sh"
-        guard_src = GUARD_SCRIPT.read_text()
+        guard_src = _with_tmp_in(tmp_path, GUARD_SCRIPT)
         for old, new in (
             ("/etc/zippie/lan-health.sh", str(self.health)),
             ("/etc/zippie/config-snapshot.sh", str(self.snapshot)),
             ("/etc/zippie/carrying.sh", str(carrying_lib)),
-            ("/tmp/zippie-lan-guard.fails", str(self.fails_file)),
-            ("/tmp/zippie-lan-guard.reverts", str(self.reverts_file)),
-            ("/tmp/zippie-snapshot-apply.pending", str(self.apply_pending)),
         ):
             guard_src = guard_src.replace(old, new)
         _write_exec(self.guard, guard_src)
@@ -321,6 +322,29 @@ def test_dead_pid_pending_claim_reclaimed_and_unioned(tmp_path):
     assert calls.count("network reload") == 1
     assert calls.count("wifi reload") == 1
     assert not dead_claim.exists()
+    assert not rig.apply_pending.exists()
+
+
+def test_a_failed_copy_does_not_hold_back_the_network_file_that_was_restored(tmp_path):
+    """The note names only files that are the known-good ones, compared byte by byte.
+
+    The network file is back, the firewall copy failed: clients still need the network applied.
+    """
+    rig = _RevertRig(tmp_path, corrupt_cp_target="firewall")
+    rig.diverge("network", "firewall")
+    rig.verdict.write_text("fail")
+    rig.run_guard(3)
+    assert rig.live_files["network"].read_text() == "good-network\n"
+    assert rig.service_calls().count("network reload") == 1
+    assert "LAN not verified" in rig.log_text()
+
+
+def test_a_network_file_whose_copy_failed_is_not_applied(tmp_path):
+    """The live file is then still the broken one; loading it again helps nobody."""
+    rig = _RevertRig(tmp_path, corrupt_cp_target="network")
+    rig.diverge("network")
+    assert rig.run_revert().returncode != 0
+    assert rig.live_files["network"].read_text() == "broken-network\n"
     assert not rig.apply_pending.exists()
 
 
