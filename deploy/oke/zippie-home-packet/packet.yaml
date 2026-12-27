@@ -1,0 +1,120 @@
+# Two colours of the home packet process, beside the pod that holds the tunnel (#805).
+# Each colour is its own workload so a code change can roll one and leave the other.
+# Nothing here opens the tunnel, reads its key, or writes address rules.
+# A merge does not install this file. A person starts it by name.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # ha-exempt: node pin, both colours share the node that holds the tunnel and its public address (#805)
+  name: zippie-home-packet-serving
+  labels: {app: zippie-home-packet}
+spec:
+  replicas: 1
+  # This colour replaces only itself. The other colour keeps the port.
+  strategy: {type: Recreate}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: {app: zippie-home-packet, zippie.dev/colour: serving}
+  template:
+    metadata:
+      labels:
+        app: zippie-home-packet
+        zippie.dev/colour: serving
+    spec:
+      priorityClassName: zippie-home
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      nodeSelector:
+        zippie.dev/home-exit: "true"
+      containers:
+        - name: packet
+          image: alpine:3.20
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              apk add --no-cache python3 >/dev/null
+              install -m 0555 /code/packet.py /usr/local/bin/zippie-home-packet
+              exec python3 /usr/local/bin/zippie-home-packet
+          env:
+            - name: ZIPPIE_TRANSPORT_PORT
+              valueFrom:
+                configMapKeyRef: {name: zippie-home-config, key: transport_port}
+            - name: ZIPPIE_PACKET_READY
+              value: /tmp/zippie-packet-ready
+          volumeMounts:
+            - {name: code, mountPath: /code, readOnly: true}
+          # No cpu limit: a limit would pause the process inside a burst.
+          # Memory asked for is the limit.
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "test -s /tmp/zippie-packet-ready"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: code
+          configMap: {name: zippie-home-packet-serving, defaultMode: 0555}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # ha-exempt: node pin, both colours share the node that holds the tunnel and its public address (#805)
+  name: zippie-home-packet-resting
+  labels: {app: zippie-home-packet}
+spec:
+  replicas: 1
+  # This colour replaces only itself. The other colour keeps the port.
+  strategy: {type: Recreate}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: {app: zippie-home-packet, zippie.dev/colour: resting}
+  template:
+    metadata:
+      labels:
+        app: zippie-home-packet
+        zippie.dev/colour: resting
+    spec:
+      priorityClassName: zippie-home
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      nodeSelector:
+        zippie.dev/home-exit: "true"
+      containers:
+        - name: packet
+          image: alpine:3.20
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              apk add --no-cache python3 >/dev/null
+              install -m 0555 /code/packet.py /usr/local/bin/zippie-home-packet
+              exec python3 /usr/local/bin/zippie-home-packet
+          env:
+            - name: ZIPPIE_TRANSPORT_PORT
+              valueFrom:
+                configMapKeyRef: {name: zippie-home-config, key: transport_port}
+            - name: ZIPPIE_PACKET_READY
+              value: /tmp/zippie-packet-ready
+          volumeMounts:
+            - {name: code, mountPath: /code, readOnly: true}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "test -s /tmp/zippie-packet-ready"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: code
+          configMap: {name: zippie-home-packet-resting, defaultMode: 0555}

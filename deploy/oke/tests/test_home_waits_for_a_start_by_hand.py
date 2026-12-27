@@ -121,6 +121,7 @@ def _report(checkout, tmp_path, diff_exit: int):
     assert asked.read_text(encoding="ascii").splitlines() == [
         "diff -k deploy/oke/zippie-home",
         "diff -f deploy/oke/zippie-clienthome/zippie-clienthome.yaml",
+        "diff -k deploy/oke/zippie-home-packet",
     ]
     return condition, done, summary
 

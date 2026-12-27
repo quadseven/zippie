@@ -35,6 +35,7 @@
 zippie-home                 dispatch  -k  deploy/oke/zippie-home
 zippie-hub                  auto      -k  deploy/oke/zippie-hub
 zippie-clienthome           dispatch  -f  deploy/oke/zippie-clienthome/zippie-clienthome.yaml
+zippie-home-packet          dispatch  -k  deploy/oke/zippie-home-packet
 targets.tsv                 none      -   -
 tests                       none      -   -
 unreferenced-configmaps.py  none      -   -
