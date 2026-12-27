@@ -24,31 +24,42 @@ final class RelaySourceGuardTests: XCTestCase {
         XCTAssertFalse(CellularRelay.canAdoptRouter(endpoint("203.0.113.1"), current: live, idle: 6))
     }
 
-    func testOnlyRecoveredRouterErrorsClearOnInboundTraffic() {
-        var stats = CellularRelay.Stats()
-        for message in ["router receive: cancelled", "refused a non-local source"] {
-            stats.lastError = message
-            stats.receivedRouterDatagram(at: Date())
-            XCTAssertNil(stats.lastError)
+    func testOnlyRecoveredRouterErrorsSettleOnInboundTraffic() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let settled = t0.addingTimeInterval(RelayFaults.settleInterval)
+        for (source, message) in [(FaultSource.lanReceive, "router receive: cancelled"),
+                                  (FaultSource.routerSource, "refused a non-local source")] {
+            var faults = RelayFaults()
+            faults.failed(source, message: message, at: t0)
+            faults.receivedRouterDatagram()
+            XCTAssertEqual(RelayFaults.current(faults.snapshot(at: t0.addingTimeInterval(1))), message)
+            XCTAssertNil(RelayFaults.current(faults.snapshot(at: settled)))
         }
-        stats.lastError = "cellular: offline"
-        stats.receivedRouterDatagram(at: Date())
-        XCTAssertEqual(stats.lastError, "cellular: offline")
+        var faults = RelayFaults()
+        faults.failed(.cellular, message: "cellular: offline", at: t0)
+        faults.receivedRouterDatagram()
+        XCTAssertEqual(RelayFaults.current(faults.snapshot(at: settled)), "cellular: offline")
     }
 
-    func testSuccessfulSendsClearOnlyTheirOwnDirection() {
-        var stats = CellularRelay.Stats()
-        stats.lastError = "down: unavailable"
-        stats.sentDatagram(upstream: true)
-        XCTAssertEqual(stats.lastError, "down: unavailable")
-        stats.sentDatagram(upstream: false)
-        XCTAssertNil(stats.lastError)
+    func testSuccessfulSendsSettleOnlyTheirOwnDirection() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let settled = t0.addingTimeInterval(RelayFaults.settleInterval)
+        var downFaults = RelayFaults()
+        downFaults.failed(.lanSend, message: "down: unavailable", at: t0)
+        downFaults.sentDatagram(upstream: true)
+        XCTAssertEqual(RelayFaults.current(downFaults.snapshot(at: settled)), "down: unavailable")
+        downFaults.sentDatagram(upstream: false)
+        XCTAssertEqual(RelayFaults.current(downFaults.snapshot(at: t0.addingTimeInterval(1))), "down: unavailable")
+        XCTAssertNil(RelayFaults.current(downFaults.snapshot(at: settled)))
+
         for message in ["up: unavailable", "dropped upstream: cellular not ready"] {
-            stats.lastError = message
-            stats.sentDatagram(upstream: false)
-            XCTAssertEqual(stats.lastError, message)
-            stats.sentDatagram(upstream: true)
-            XCTAssertNil(stats.lastError)
+            var upFaults = RelayFaults()
+            upFaults.failed(.cellSend, message: message, at: t0)
+            upFaults.sentDatagram(upstream: false)
+            XCTAssertEqual(RelayFaults.current(upFaults.snapshot(at: settled)), message)
+            upFaults.sentDatagram(upstream: true)
+            XCTAssertEqual(RelayFaults.current(upFaults.snapshot(at: t0.addingTimeInterval(1))), message)
+            XCTAssertNil(RelayFaults.current(upFaults.snapshot(at: settled)))
         }
     }
 
