@@ -1,6 +1,10 @@
 package zippie
 
-import "testing"
+import (
+	"net"
+	"testing"
+	"time"
+)
 
 // Both NACK paths in the Go port walked the transport's link MAP directly,
 // ignoring the health the scheduler maintains and iterating in Go's randomised
@@ -84,5 +88,47 @@ func TestResendNeverChoosesAnUnhealthyLeg(t *testing.T) {
 	}
 	if got != 2 {
 		t.Fatalf("resent on path %d, which the scheduler marked unhealthy", got)
+	}
+}
+
+// Home takes the leg's number from the frame: a request numbered 0 made it send
+// half of the downstream to a leg 0 that does not exist, at the address of
+// whichever leg had carried the request.
+func TestARequestLeavesOnACarryingLegAndNamesIt(t *testing.T) {
+	listen := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	held, carrying := listen(), listen()
+	tr, err := NewTravel(TravelConfig{Local: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, Epoch: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tr.Close)
+	if _, err = tr.SyncLinks([]LinkSpec{
+		{PathID: 1, Name: "held", Remote: held.LocalAddr().String(), Weight: 0, Healthy: true},
+		{PathID: 2, Name: "carrying", Remote: carrying.LocalAddr().String(), Weight: 100, Healthy: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tr.sendNack(77)
+
+	buf := make([]byte, 256)
+	_ = carrying.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := carrying.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("the carrying leg got no request: %v", err)
+	}
+	f, err := Unpack(buf[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.IsNack() || f.Seq != 77 || f.PathID != 2 {
+		t.Fatalf("request = flags %#x, seq %d, leg %d; want a NACK for 77 on leg 2", f.Flags, f.Seq, f.PathID)
 	}
 }
