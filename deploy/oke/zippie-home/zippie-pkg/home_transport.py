@@ -270,10 +270,18 @@ class HomeWitnessReporter:
     def _read_token(self) -> str | None:
         try:
             token = self._token_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            log.warning("home witness token unreadable at %s", self._token_file, exc_info=True)
+        except (OSError, UnicodeDecodeError) as exc:
+            # The type only: a decode error's text quotes the file's bytes.
+            log.warning(
+                "home witness token unreadable at %s: %s", self._token_file, type(exc).__name__
+            )
             return None
-        return token or None
+        # A damaged file must cost one push, not the reporting thread: http.client
+        # raises ValueError for a header value it cannot send.
+        if not token or not token.isascii() or not token.isprintable():
+            log.warning("home witness token at %s is empty or damaged", self._token_file)
+            return None
+        return token
 
     def send(self, stats: dict[str, object]) -> bool:
         """Compute the interval delta from `stats` and POST it to the hub."""

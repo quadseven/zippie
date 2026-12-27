@@ -818,6 +818,7 @@ def test_the_bond_is_called_down_only_when_home_is_silent_too(
     stale or missing witness it says neither."""
     now = [1000.0]
     monkeypatch.setattr(hub.time, "time", lambda: now[0])
+    monkeypatch.setattr(hub.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(hub, "ROUTER_POLL_TIMEOUT_S", 0.05)
 
     routers = [router("travel-router", gone_router)]
@@ -931,3 +932,20 @@ def test_home_witness_endpoint_enforces_auth_and_rejects_bad_input(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_a_wall_clock_set_back_does_not_keep_an_old_witness_fresh(monkeypatch):
+    """#707: a witness that stopped must expire even when the clock is corrected."""
+    wall, mono = [1_700_003_600.0], [100.0]
+    monkeypatch.setattr(hub.time, "time", lambda: wall[0])
+    monkeypatch.setattr(hub.time, "monotonic", lambda: mono[0])
+    reg = hub.Registry([router("travel-router", "http://192.0.2.1:8787/api/status")])
+    reg.note_router("travel-router", None, reachable=False)
+    assert reg.note_home_witness("travel-router", received=42) is True
+    assert reg.snapshot()[0]["bond"] == "cannot_see_router"
+
+    wall[0] -= 3600.0
+    mono[0] += hub.HOME_WITNESS_STALE_S + 1.0
+
+    assert reg.home_receiving("travel-router") is None
+    assert reg.snapshot()[0]["bond"] == "unknown"

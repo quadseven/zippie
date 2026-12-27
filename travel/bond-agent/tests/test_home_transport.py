@@ -983,3 +983,22 @@ def test_home_witness_reporter_sends_authenticated_received_deltas_and_handles_f
         )
         is False
     )
+
+
+def test_a_damaged_token_file_costs_one_push_and_never_the_reporting_thread(tmp_path):
+    """#707: send() runs unguarded on the thread that also logs stats and load."""
+    from zippie.home_transport import HomeWitnessReporter
+
+    token_file = tmp_path / "token"
+    reporter = HomeWitnessReporter("http://127.0.0.1:1/api/home-witness", str(token_file))
+    stats = {"transport": {"received": 10, "unauthenticated": 0, "sent": 5}}
+    for damaged in (
+        b"\xff\xfe\x80",
+        b"first\nsecond",
+        "t\u00f6ken".encode(),
+        b"a\x00b",
+        b"",
+        b"\n",
+    ):
+        token_file.write_bytes(damaged)
+        assert reporter.send(stats) is False, damaged

@@ -1640,7 +1640,9 @@ class Registry:
             or not _non_negative_int(sent)
         ):
             return False
-        at = time.time() if now is None else now
+        # MONOTONIC: with the wall clock, a correction backwards would keep a
+        # witness that stopped long ago fresh until the clock caught up.
+        at = time.monotonic() if now is None else now
         with self._lock:
             if (
                 router not in self._home_witness
@@ -1663,7 +1665,7 @@ class Registry:
     def home_receiving(self, router: str, now: float | None = None) -> bool | None:
         """True when a fresh home witness received packets from `router`,
         False when a fresh witness received none, None when missing or stale."""
-        current = time.time() if now is None else now
+        current = time.monotonic() if now is None else now
         with self._lock:
             return self._home_receiving_unlocked(router, current)
 
@@ -1678,7 +1680,9 @@ class Registry:
                     "router",
                     self._router_state.get(name),
                     now,
-                    home_receiving=self._home_receiving_unlocked(name, now),
+                    home_receiving=self._home_receiving_unlocked(
+                        name, time.monotonic()
+                    ),
                 )
                 out.append(self._history["router", name].complete(node))
             for name, seen in self._clients.items():
