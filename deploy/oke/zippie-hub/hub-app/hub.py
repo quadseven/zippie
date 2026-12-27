@@ -1590,7 +1590,6 @@ class FleetHistory:
 
     def __init__(self, config: dict):
         self.last_seen = None
-        self.reason = None
         self.legs = {}
         for name in config.get("expected_legs", []):
             self.legs[name] = {"name": name, "lastSeen": None}
@@ -1628,7 +1627,6 @@ class FleetHistory:
     def observe(self, status: dict, now: float, *, router: bool = True):
         """Advance observation times only for paths in this report."""
         self.last_seen = _iso(now)
-        self.reason = status.get("last_error") or status.get("reason")
         for path in bond_legs(status):
             name = _leg_name(path)
             if path.get("missing"):
@@ -1668,8 +1666,6 @@ class FleetHistory:
     def _down_reason(self, node: dict) -> str:
         if node["configError"]:
             return node["configError"]
-        if self.reason:
-            return self.reason
         if node["kind"] == "client":
             return "stopped reporting"
         if node["reachable"]:

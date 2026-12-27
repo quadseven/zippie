@@ -313,6 +313,24 @@ def test_down_reason_survives_all_router_poll_outcomes(reg):
     assert invalid["lastSeen"] is None
 
 
+def test_a_down_node_names_its_present_state_not_an_old_error(reg, advance):
+    """A report may carry an error of its own at the top level. Once the node
+    is down that error is history: the reason says what the hub sees now."""
+    reg.note_router(
+        "travel-router", {"paths": [path("a")], "last_error": "home unreachable"}
+    )
+    reg.note_router("travel-router", None)
+    (router,) = reg.snapshot()
+    assert router["state"] == "down"
+    assert router["reason"] == "not answering"
+
+    reg.note_client("phone", {"paths": [], "last_error": "cellular not ready"})
+    advance(hub.CLIENT_STALE_S + 1)
+    phone = next(n for n in reg.snapshot() if n["name"] == "phone")
+    assert phone["state"] == "down"
+    assert phone["reason"] == "stopped reporting"
+
+
 def test_client_cap_still_applies_after_a_day(monkeypatch, advance):
     monkeypatch.setattr(hub, "CLIENT_MAX", 2)
     reg = hub.Registry([])
