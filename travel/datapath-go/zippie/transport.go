@@ -1492,17 +1492,16 @@ func (t *Transport) ticker() {
 	}
 }
 
-// sendNack asks the far end for a missing sequence, on any HEALTHY link.
-// It used to walk t.links, which meant asking down legs already known dead
-// while a working one sat idle - and in randomised map order, so which one was
-// tried first varied per run.
+// sendNack asks the far end for a missing sequence, on a leg that carries. A leg
+// held out at weight zero counts as healthy but may lead nowhere. The frame names
+// the leg it leaves on: home answers and accounts by that number.
 func (t *Transport) sendNack(seq uint64) {
-	wire := Frame{Seq: seq, PathID: 0, Flags: FlagNack,
-		Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
 	t.linkMu.RLock()
-	healthy := t.scheduler.HealthyPaths(nil)
+	carrying := t.scheduler.carryingPaths(nil)
 	t.linkMu.RUnlock()
-	for _, id := range healthy {
+	for _, id := range carrying {
+		wire := Frame{Seq: seq, PathID: id, Flags: FlagNack,
+			Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
 		if t.sendOn(id, wire) {
 			return
 		}
