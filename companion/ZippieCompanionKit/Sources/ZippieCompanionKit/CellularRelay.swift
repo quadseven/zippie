@@ -616,6 +616,9 @@ private final class RelayCore: @unchecked Sendable {
     /// which is the only direction we can actually refuse: once home has sent
     /// something down, the bytes are already paid for.
     private func withinBudget(now: Date = Date()) -> Bool {
+        // Kept, not only asked: a used limit records nothing, so a corrected
+        // clock would otherwise never reach the counter.
+        ledger.rollover(now: now)
         let verdict = ledger.verdict(now: now)
         if verdict.isAllowed {
             if stats.budgetExhausted != nil {

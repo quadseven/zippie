@@ -143,14 +143,15 @@ class BudgetLedger private constructor(
     private fun applyRolloverLocked(today: LocalDate, zone: ZoneId) {
         val d = dayIndex(today)
         val m = monthIndex(today)
-        if (d != dayStamp) {
-            dayUsedAtomic.set(0L)
-            dayStamp = d
-        }
-        if (m != monthStamp) {
-            monthUsedAtomic.set(0L)
-            monthStamp = m
-        }
+        // A clock nobody has set yet, right after a start, says nothing.
+        if (d < CLOCK_IS_SET_FROM) return
+        // Only a later day or month starts at zero. A step back, by a journey
+        // west or a corrected clock, keeps what was used: the stamp follows,
+        // so the next midnight counts again.
+        if (d > dayStamp) dayUsedAtomic.set(0L)
+        if (m > monthStamp) monthUsedAtomic.set(0L)
+        dayStamp = d
+        monthStamp = m
         dayStartMs = dayStartMillis(today, zone)
         nextDayBoundaryMs = dayStartMillis(today.plusDays(1), zone)
         monthStartMs = dayStartMillis(today.withDayOfMonth(1), zone)
@@ -254,6 +255,10 @@ class BudgetLedger private constructor(
         )
 
         fun dayIndex(d: LocalDate): Int = d.toEpochDay().toInt()
+
+        /** No phone ran this app before that day, so an earlier one is a clock
+         *  that is not set. */
+        private val CLOCK_IS_SET_FROM = dayIndex(LocalDate.of(2026, 1, 1))
 
         fun monthIndex(d: LocalDate): Int = d.year * 12 + d.monthValue
 
