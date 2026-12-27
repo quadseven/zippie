@@ -143,11 +143,22 @@ PACKET_IFACE_INGRESS = f"ifb4{PACKET_IFACE}"
 # bulk-sized frame without ever fragmenting.
 PACKET_PROVE_INTERVAL_S = 5.0
 PACKET_PROVE_BULK_PAYLOAD = 1184
-# Unanswered large pings in a row that withdraw the route. Three at the 5 s
-# interval is the 15 s a failing tunnel took to lose the route under the old
-# byte-count gate with no client traffic, and one lost ping on a lossy link
+# Unanswered large pings in a row that withdraw the route. When only the
+# large ping dies, a round takes the 5 s interval, so three of them is the
+# 15 s a failing tunnel took to lose the route under the old byte-count gate
+# with no client traffic; when both pings go unanswered a round takes up to
+# 9 s, so the same streak can take up to 27 s. One lost ping on a lossy link
 # costs nothing.
 PACKET_PROVE_BULK_MISS_STREAK = 3
+# An answer only vouches for the tunnel while it is RECENT. The miss ladder
+# above moves only while a prover is alive to record one, so a prover whose
+# thread ended (an error outside the ping's own faults, which the narrowed
+# except lets fail loud) or one that hangs leaves the last answer standing
+# for ever. The gate therefore also wants the last answered large ping to
+# sit inside this window. Sized so it never arrives before the streak does:
+# with a round taking up to 9 s when nothing is answered, three misses take
+# up to 27 s, and 40 s leaves that race a clear margin (review of b6986ea).
+PACKET_PROVE_ANSWER_STALE_S = 40.0
 # While the route is still to be earned and a leg can carry, the rounds follow each
 # other this quickly. The proof takes four rounds, so at the interval above a start
 # spent 15 to 20 seconds without a route over a good leg (#785). Bounded in rounds,
@@ -610,6 +621,10 @@ class BondAgent:
         # gone unanswered since the last answer.
         self._bulk_ping_answered = False
         self._bulk_ping_miss_streak = 0
+        # When that last answer landed. Recency is part of the evidence: the
+        # streak only moves while a prover is alive, so it cannot close the
+        # gate for a prover that ended or hung (review of b6986ea).
+        self._bulk_ping_last_answer_ms: int | None = None
         # One prover per stream (#704): the stop Event and the stream token of
         # the prover now live. stop_transport moves the token, which makes any
         # verdict the old prover still had in flight count for nothing, and
@@ -1013,8 +1028,9 @@ class BondAgent:
         prover used to throw away: an answer means one full-size frame
         round-tripped through leg, home transport and reorder, and nothing
         small can fake it. The route is earned only after a large ping was
-        answered and withdrawn after PACKET_PROVE_BULK_MISS_STREAK in a row go
-        unanswered, so the check no longer has to fill a byte count.
+        answered - recently, see _bulk_route_earned - and withdrawn after
+        PACKET_PROVE_BULK_MISS_STREAK in a row go unanswered, so the check no
+        longer has to fill a byte count.
 
         No deadlock, because the datapath does not need the default route to
         work. Its sockets dial out with SO_BINDTODEVICE, so they can carry
@@ -1041,10 +1057,22 @@ class BondAgent:
 
     def _bulk_route_earned(self) -> bool:
         """The route gate's whole evidence, as one boolean (#704): one large
-        ping answered on this stream, and not three misses in a row since."""
-        return (
-            self._bulk_ping_answered and self._bulk_ping_miss_streak < PACKET_PROVE_BULK_MISS_STREAK
-        )
+        ping answered on this stream, not three misses in a row since, and
+        the answer still recent.
+
+        RECENCY IS THE THIRD LEG. The streak moves only while a prover is
+        alive to record a miss, so a prover whose thread ended or one that
+        hangs would leave the last answer counting for ever - the house
+        would stay on a tunnel nobody is asking anything (review of
+        b6986ea). An answer vouches only for as long as
+        PACKET_PROVE_ANSWER_STALE_S, and the prover's hurry rounds re-ask
+        long before that while anything can still carry."""
+        if not self._bulk_ping_answered:
+            return False
+        if self._bulk_ping_miss_streak >= PACKET_PROVE_BULK_MISS_STREAK:
+            return False
+        elapsed = _elapsed_s(self._bulk_ping_last_answer_ms)
+        return elapsed is not None and elapsed < PACKET_PROVE_ANSWER_STALE_S
 
     def _a_leg_carries(self) -> bool:
         """Can the datapath send a client's packet right now?"""
@@ -3886,6 +3914,10 @@ class BondAgent:
         if answered:
             self._bulk_ping_miss_streak = 0
             self._bulk_ping_answered = True
+            # When it landed: the gate wants this recent, so a prover that
+            # later ends or hangs cannot leave this answer standing for ever
+            # (review of b6986ea).
+            self._bulk_ping_last_answer_ms = _now_ms()
         else:
             self._bulk_ping_miss_streak += 1
         # The verdict IS the gate's input, so the cached answer moves with it
@@ -3910,6 +3942,12 @@ class BondAgent:
         # from zero, the same restart rule the delivered counters used to give.
         self._bulk_ping_answered = False
         self._bulk_ping_miss_streak = 0
+        self._bulk_ping_last_answer_ms = None
+        # The pace cache goes with them. It is read by the next prover's first
+        # wait, before any gate read of the new stream, and left earned it
+        # would open on the 5 s interval instead of the 0.5 s hurry (review of
+        # b6986ea).
+        self._route_earned = False
         waker = getattr(self, "_relay_waker", None)
         if waker is not None:
             waker.stop()

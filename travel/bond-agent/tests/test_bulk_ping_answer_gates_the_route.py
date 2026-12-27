@@ -20,15 +20,29 @@ a stream that starts after stop_transport begins from zero and re-earns the
 route only with its own first answered large ping. One prover proves one
 stream: the prover of a stream that stops ends with it, so a restart leaves
 ONE prover whose miss count moves once per round, and a verdict the old
-stream's prover lands late - answer or miss - counts for nothing.
+stream's prover lands late - answer or miss - counts for nothing. And the
+evidence is only as good as its freshness: a prover whose thread ends, or
+one that hangs, records nothing more, so the gate also wants the last
+answered large ping to sit inside PACKET_PROVE_ANSWER_STALE_S and closes by
+itself when it does not (review of b6986ea).
 """
 
 from __future__ import annotations
 
+import threading
+
 from pathlib import Path
 
+import pytest
+
+import zippie.agent as agent_mod
 import zippie.net as netmod
-from zippie.agent import PACKET_IFACE, BondAgent
+from zippie.agent import (
+    PACKET_IFACE,
+    PACKET_PROVE_ANSWER_STALE_S,
+    PACKET_PROVE_BULK_PAYLOAD,
+    BondAgent,
+)
 from zippie.config import parse_config
 from zippie.models import PathState
 
@@ -423,3 +437,73 @@ def test_the_miss_count_belongs_to_one_prover(tmp_path, monkeypatch):
         "three misses of one prover did not withdraw the route"
     )
     assert a._nexthops() == []
+
+
+def test_a_prover_thread_that_ends_loses_the_route_when_the_answer_goes_stale(
+    tmp_path, monkeypatch
+):
+    """Review of b6986ea, row 1. A ping that raises something outside the
+    ping's own faults - a changed return shape - fails loud now, and the real
+    prover's thread ends there. Nothing records a miss after that, so the
+    miss ladder cannot close the gate; recency does. The route holds while
+    the last answered large ping is inside PACKET_PROVE_ANSWER_STALE_S and is
+    gone once it is not, instead of the last answer counting for ever."""
+    a = _agent(tmp_path)
+    a._transport = _CarryingT()
+    _bind_and_earn(a, monkeypatch)
+    assert a._packet_datapath_delivering() is True
+    base = a._bulk_ping_last_answer_ms
+    assert base is not None
+
+    def changed_return_shape(host, *, interface=None, count=3, timeout_s=2, size=None):
+        if size == PACKET_PROVE_BULK_PAYLOAD:
+            raise RuntimeError("the unpack of a changed return shape fails here")
+        return 40.0, 0.0
+
+    with pytest.raises(RuntimeError):
+        _run_prover_rounds(a, monkeypatch, changed_return_shape, rounds=1)
+
+    monkeypatch.setattr(
+        agent_mod, "_now_ms", lambda: base + int(PACKET_PROVE_ANSWER_STALE_S * 1000) + 1000
+    )
+    assert a._packet_datapath_delivering() is False, (
+        "a prover thread that ended left the last answer counting for ever"
+    )
+    assert a._nexthops() == []
+
+
+def test_a_hung_prover_loses_the_route_when_the_answer_goes_stale(tmp_path, monkeypatch):
+    """Review of b6986ea, row 2. A prover that hangs records nothing, so the
+    miss ladder cannot move and only recency closes the gate. The route holds
+    while the last answer is recent, with the prover genuinely blocked the
+    whole time, and closes by itself once the window has passed."""
+    a = _agent(tmp_path)
+    a._transport = _CarryingT()
+    _bind_and_earn(a, monkeypatch)
+    base = a._bulk_ping_last_answer_ms
+    assert base is not None
+
+    hang = threading.Event()
+
+    def hung(host, *, interface=None, count=3, timeout_s=2, size=None):
+        hang.wait(30)
+        return 40.0, 0.0
+
+    monkeypatch.setattr(netmod, "ping_rtt_ms", hung)
+    stop = threading.Event()
+    prover = threading.Thread(target=a._packet_prover, args=(stop, a._prover_stream), daemon=True)
+    prover.start()
+    try:
+        # No verdict can land while the prover hangs. The route survives on
+        # the freshness of the answer the stream earned...
+        assert a._packet_datapath_delivering() is True
+        monkeypatch.setattr(
+            agent_mod, "_now_ms", lambda: base + int(PACKET_PROVE_ANSWER_STALE_S * 1000) + 1000
+        )
+        # ...and closes on its own once that window has passed.
+        assert a._packet_datapath_delivering() is False
+    finally:
+        stop.set()
+        hang.set()
+        prover.join(timeout=10)
+    assert not prover.is_alive()

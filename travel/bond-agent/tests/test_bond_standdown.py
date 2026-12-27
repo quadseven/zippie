@@ -59,7 +59,7 @@ import subprocess
 import pytest
 
 from zippie import net
-from zippie.agent import BondAgent, BondStanddown
+from zippie.agent import BondAgent, BondStanddown, _now_ms
 from zippie.config import parse_config
 from zippie.models import PathState, PolicyConfig
 
@@ -1133,9 +1133,10 @@ def test_the_112_harness_reproduces_the_incident_through_the_real_control_pass(
     # test_a_control_pass_never_reaches_the_kernel's own pattern.
     ctl.agent._pin_packet_endpoint = lambda *_a, **_kw: None
     # This harness runs no prover thread, so the route gate's evidence - one
-    # answered large ping (#704) - is primed directly, standing for the ping
-    # the real prover would answer over leg1.
+    # answered large ping (#704), fresh - is primed directly, standing for the
+    # ping the real prover would answer over leg1.
     ctl.agent._bulk_ping_answered = True
+    ctl.agent._bulk_ping_last_answer_ms = _now_ms()
 
     installed: list[list] = []
     monkeypatch.setattr(
