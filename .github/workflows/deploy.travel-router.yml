@@ -126,11 +126,21 @@ jobs:
           # it a user@host produces root@root@... and every ssh silently fails.
           # Found by the script's own --dry-run before this ever ran for real.
           HOST="$ROUTER_HOST"
-          if timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 \
-               -o StrictHostKeyChecking=accept-new "root@$HOST" 'exit 0' 2>/dev/null; then
-            echo "::notice::the router answered at $HOST"
+          rc=0
+          said=$(timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 \
+               -o StrictHostKeyChecking=accept-new "root@$HOST" 'exit 0' 2>&1 >/dev/null) || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "::notice::the router answered"
           else
-            echo "::error::the router did not answer at its configured target, so nothing was installed"
+            # WHY, in ssh's own words: no way there, a refused key and a changed host
+            # key need different people. This log is public, so the router's name,
+            # every address and every key fingerprint are taken out first.
+            [ "$rc" -ne 124 ] || said="no answer within 20 seconds"
+            why=$(printf '%s' "${said//"$HOST"/[router]}" | tr '\r\n' '  ' | sed -E \
+              -e 's/(SHA256|MD5):[^ ]+/[key]/g' \
+              -e 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/[address]/g' \
+              -e 's/[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}(%[^ ]+)?/[address]/g')
+            echo "::error::the router did not answer at its configured target, so nothing was installed. ssh ended with $rc: ${why:-no message}"
             exit 1
           fi
 

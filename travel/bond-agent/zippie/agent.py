@@ -608,6 +608,8 @@ class BondAgent:
         # rebuilt.
         self._link_remotes: dict[int, tuple[str, int]] = {}
         self._link_devices: dict[int, str | None] = {}
+        self._link_refused = False  # in this pass
+        self._links_behind_since: float | None = None
         self._started = time.time()
         # Metrics ride the very links being measured, so this is
         # fire-and-forget UDP that can never block or fail the bond.
@@ -2497,6 +2499,7 @@ class BondAgent:
                     # and a reserve whose chains only get built at promotion
                     # time pays it at the worst possible moment.
                     usable = self._masquerade_ifaces()
+                    packet = self.config.policy.datapath is Datapath.PACKET
                     self._fw_pass += 1
                     # Periodic force: self-heal if GL's firewall machinery
                     # flushed our chains; the memo alone would never notice.
@@ -2504,6 +2507,7 @@ class BondAgent:
                         usable,
                         force=self._fw_pass % 30 == 1,
                         first=self.config.policy.first_devices,
+                        split_over=self._packet_mtu() if packet else None,
                     )
                     # ONLY replace the route when the nexthop set actually
                     # changed. This used to run unconditionally on every pass:
@@ -3359,6 +3363,10 @@ class BondAgent:
             "resolver_watchdog_last_failure": rw.last_failure,
         }
 
+    def _links_behind_s(self) -> float | None:
+        since = self._links_behind_since
+        return None if since is None else round(time.monotonic() - since, 1)
+
     def _capture_status_memory(
         self,
     ) -> tuple[dict[str, Any], tuple[tuple[str, str | None, str | None, status_doc.LegFacts], ...]]:
@@ -3387,6 +3395,7 @@ class BondAgent:
                 "datapath": self.config.policy.datapath.value,
                 "transport_stats": stats,
                 "datapath_engine": getattr(transport, "engine", None),
+                "links_behind_s": self._links_behind_s(),
                 "economy": self._economy_facts(stats),
                 "metered_while_free": tuple(self._metered_while_free_last),
                 "primary": self.primary,
@@ -3936,6 +3945,7 @@ class BondAgent:
                 )
             )
             if attached is False:
+                self._link_refused = True
                 return
             self._transport_links.add(pid)
             self._link_remotes[pid] = remote
@@ -4215,6 +4225,7 @@ class BondAgent:
         # BEFORE the links, so that a leg which stops carrying keeps its socket. A phone
         # refuses a new port for five seconds (#734).
         self._sync_reserves(tier, home)
+        self._link_refused = False
 
         for path in self.paths:
             # NOT enumerate(): the index is a seat in a list that shrinks when a
@@ -4239,6 +4250,11 @@ class BondAgent:
                 carrying=path.name in active or path.last_leg,
                 remote=remote,
             )
+
+        if not self._link_refused and getattr(self._transport, "links_applied", True):
+            self._links_behind_since = None
+        elif self._links_behind_since is None:
+            self._links_behind_since = time.monotonic()
 
         # AFTER membership is reconciled, so a leg adopted this pass is probed
         # this pass instead of waiting a full tick to start proving itself.

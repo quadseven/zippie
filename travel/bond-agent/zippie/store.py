@@ -127,15 +127,12 @@ DEFAULT_BILLING_DAY = 1
 #: bringing up. A boot that reads 1970 (or a firmware build date) would compute
 #: "the current period" as something decades before the stored one.
 #:
-#: Two guards, and this is the second one. `roll` moves a boundary only on a
-#: date it trusts (#842: the same date seen over several checks for some
-#: minutes of running time), and it takes a future-recorded period back only
-#: on a trusted date too, so a clock that is merely wrong moves nothing on its
-#: own. This floor covers what the trust gate cannot: a 1970 reading HOLDS -
-#: it can sit there through the whole hold window - so a counter file with no
-#: period recorded yet would still see the broken date ADOPTED as the period
-#: start and would then roll - discarding a real month - the moment the clock
-#: corrected itself.
+#: Two guards beside the trusted date (#842), and this is the second one. `roll`
+#: only ever moves FORWARD, so a backwards clock cannot roll anything on its own.
+#: This floor covers the case the forward-only rule cannot: a counter file with no
+#: period recorded yet, where a 1970 reading would be ADOPTED as the period start
+#: - it can hold for as long as it likes - and would then roll, discarding a real
+#: month, the moment the clock corrected itself.
 #:
 #: Dated to before this code shipped, so it can only ever reject a clock that
 #: is obviously wrong rather than a date that is merely older than expected.
@@ -157,7 +154,7 @@ CLOCK_SANITY_FLOOR = date(2025, 1, 1)
 #: DATE_TRUST_HOLD_S of monotonic time. `held_since` is anchored at the first
 #: sighting of the date within this process, which is always at or after the
 #: process start, so a window that spans the hold also spans that much running
-#: time. A real month change pays this window once, in delayed accounting;
+#: time. A real month change begins that much later and loses no bytes by it;
 #: a one-tick glitch pays it never.
 DATE_TRUST_HOLD_S = 180.0
 DATE_TRUST_MIN_CHECKS = 3
@@ -291,6 +288,8 @@ class UsageStore:
         self._held_date: date | None = None
         self._held_since: float | None = None
         self._held_checks = 0
+        # Each leg's count when that date was first seen.
+        self._held_usage: dict[str, float] = {}
         self._untrusted_logged = False
 
     def load(self, billing_days: dict[str, Any] | None = None) -> dict[str, float]:
@@ -305,6 +304,7 @@ class UsageStore:
         trade on a device someone is relying on for connectivity.
         """
         self.periods = {}
+        self._held_usage = {}  # the file's counts replace the ones it was taken from
         try:
             raw = json.loads(self.path.read_text())
         except FileNotFoundError:
@@ -331,7 +331,8 @@ class UsageStore:
                 LINK_BYTES_DEFINITION,
             )
         out: dict[str, float] = {}
-        for name, v in (raw.get("legs") or {}).items():
+        legs = raw.get("legs")
+        for name, v in (legs if isinstance(legs, dict) else {}).items():
             try:
                 gb = float(v.get("usage_gb", 0.0) if isinstance(v, dict) else v)
             except (TypeError, ValueError):
@@ -369,6 +370,10 @@ class UsageStore:
         can hand back that the caller did not already hold is a zero at a real
         boundary.
 
+        FORWARD ONLY. A clock that reads earlier than the recorded period start
+        is a wrong clock, not a new period, and rolling on it would discard a
+        real month.
+
         THE DATE MUST BE TRUSTED (#842). The floor above rejects dates that
         are obviously wrong; a date that is merely AHEAD passes it, and a roll
         on such a date starts a period that has not begun - one the
@@ -378,15 +383,8 @@ class UsageStore:
         Until then this returns the caller's counters untouched, and says once
         in the log that it is doing so.
 
-        AND WHEN A TRUSTED DATE FINDS A PERIOD RECORDED IN ITS FUTURE - the
-        damage a one-tick-ahead clock (or an older build) left on disk - the
-        roll is TAKEN BACK: the previous period's count is folded into the
-        present one and the anchor moves to the period the trusted date
-        actually names, so the month the glitch hid comes back. The bytes that
-        flowed while the false anchor stood are unknowable in period terms;
-        folding them in loses no count, which is the property the ticket asks
-        for. The kept previous total is dropped by the same stroke: it was the
-        lie's record, not a month anyone measured.
+        The bytes counted during that hold are not lost: the count at the first
+        sight of the date is kept, and only that much closes the old period.
         """
         today = self._today()
         if today < CLOCK_SANITY_FLOOR:
@@ -409,9 +407,12 @@ class UsageStore:
             self._held_date = today
             self._held_since = now
             self._held_checks = 1
+            self._held_usage = {}
             self._untrusted_logged = False
         else:
             self._held_checks += 1
+        for name, gb in usage.items():
+            self._held_usage.setdefault(name, gb)
         trusted = (
             self._held_checks >= DATE_TRUST_MIN_CHECKS
             and (now - self._held_since) >= DATE_TRUST_HOLD_S  # type: ignore[operator]
@@ -429,7 +430,7 @@ class UsageStore:
                     log.warning(
                         "wall date %s is not trusted yet (no time server known, the date "
                         "has not held for %d seconds over %d checks) - a stored period "
-                        "would roll, so counting holds until the date proves itself",
+                        "would roll, and that waits until the date proves itself",
                         today.isoformat(),
                         int(DATE_TRUST_HOLD_S),
                         DATE_TRUST_MIN_CHECKS,
@@ -473,43 +474,21 @@ class UsageStore:
                     )
                 rec.period_start = stamp
                 continue
-            if stored > start:
-                # TAKE-BACK (#842). The trusted date names a period earlier
-                # than the one recorded, which only a clock that ran ahead can
-                # have written: move the count the bogus roll set aside back
-                # into the period, and re-anchor where the date actually is.
-                # ASSIGNMENT, NOT ADDITION: the bogus roll moved the old count
-                # into previous_usage_gb while the live counter above kept
-                # counting the very same bytes into usage_gb, so the count of
-                # that one month already sits in both fields. Adding them
-                # would charge the month twice; moving the set-aside total
-                # back is the take-back the situation asks for.
-                # Loud - this is the mending of damage, and the next human to
-                # read the file should know why the number changed under it.
-                recorded = rec.period_start
-                rec.usage_gb = rec.previous_usage_gb
-                rec.previous_usage_gb = 0.0
-                rec.previous_period_start = ""
-                rec.period_start = stamp
-                out[name] = rec.usage_gb
-                log.warning(
-                    "leg %s: recorded period %s lies in the future of the trusted date "
-                    "%s - taking the roll back and restoring %.3f GB into the period "
-                    "starting %s",
-                    name,
-                    recorded,
-                    today.isoformat(),
-                    rec.usage_gb,
-                    stamp,
-                )
-                continue
             if start <= stored:
+                # A period recorded in the FUTURE is left alone too (#842). A clock
+                # that ran ahead once and a clock that is a month behind now leave
+                # the same file, and taking the count back on the second one costs
+                # the whole running month as soon as the clock is right again.
                 continue
-            rec.previous_usage_gb = rec.usage_gb
+            # What was counted while the date proved itself belongs to the new
+            # period, so only the count from before that date closes the old one.
+            before = min(self._held_usage[name], gb)
+            self._held_usage[name] = 0.0
+            rec.previous_usage_gb = before
             rec.previous_period_start = rec.period_start
-            rec.usage_gb = 0.0
+            rec.usage_gb = gb - before
             rec.period_start = stamp
-            out[name] = 0.0
+            out[name] = rec.usage_gb
             log.info(
                 "leg %s: usage period rolled %s -> %s; %.3f GB kept as the previous period",
                 name,

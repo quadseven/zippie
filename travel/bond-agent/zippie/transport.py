@@ -484,8 +484,11 @@ PEER_SILENT_S = 30.0
 # Home tests the return direction independently. Three unanswered probes over
 # six seconds stand a path down even if it still sends frames upstream.
 HOME_PROBE_INTERVAL_S = 2.0
-# How often the leg for small packets is judged again: the agent's probe interval.
-QUICKEST_JUDGE_S = 0.5
+# How often the leg for small packets is judged again, so that a silent leg is noticed
+# long before its next probe is due.
+QUICKEST_JUDGE_S = 0.1
+# A leg's longest pause is kept for one to two of these.
+GAP_WINDOW_S = 2.0
 HOME_STANDDOWN_S = 6.0
 HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
 # The router's quick takeover (takeover.go). A probe with this payload says that the
@@ -493,6 +496,8 @@ HOME_LINK_PRUNE_S = PEER_SILENT_S * 2
 # replaces them, until they are heard again.
 _REST = struct.Struct("!BQ")  # zero, then the number of the router's next packet
 REPLACED_SILENT_S = 0.4
+# The way down can die just before the way up, so home looks again for this long.
+REPLACE_FOR_S = 1.0
 
 # WireGuard's public wire format leaves its message type and total length
 # visible. That is enough to separate its own handshakes and empty transport
@@ -978,6 +983,8 @@ class Transport:
         # datapath regression shows up as a number instead of a field trip.
         self._loop_us = 0.0
         self._link_rx: dict[int, float] = {}
+        # Per leg: when this window began, its longest pause, and that of the one before.
+        self._rx_gaps: dict[int, tuple[float, float, float | None]] = {}
         # peer_silent_s counts from here until the first frame arrives, so a
         # transport that has never heard its peer reports how long it has been
         # waiting rather than nothing at all.
@@ -987,6 +994,9 @@ class Transport:
         self._quickest_judged_at = self._clock()
         # path_id -> (the router's next packet, its probe) at the last rest notice
         self._resting: dict[int, tuple[int, int]] = {}
+        # The leg that came into use last, new or from rest, and when. A leg that is
+        # only heard again does not count: quiet legs would drop each other in turn.
+        self._came_in: tuple[int, float] | None = None
         self._link_reply_id: dict[int, int] = {}
         self._peer_rtt: dict[int, tuple[float, float]] = {}
         self._peer_rtt_dirty = False
@@ -1087,6 +1097,7 @@ class Transport:
         # old cap if the same path id came back with a different config.
         self._buckets.pop(path_id, None)
         self._link_rx.pop(path_id, None)
+        self._rx_gaps.pop(path_id, None)
         self._resting.pop(path_id, None)
         self._link_rtt.pop(path_id, None)
         self._smooth_rtt.pop(path_id, None)
@@ -1797,7 +1808,9 @@ class Transport:
         carrying traffic.
         """
         fresh = path_id not in self._link_rx
-        self._link_rx[path_id] = self._clock()
+        now = self._clock()
+        self._note_gap(path_id, now)
+        self._link_rx[path_id] = now
         # Estimated bytes the metered IP link carried. The socket exposes
         # UDP payload only, so add its fixed IPv4+UDP headers; the payload
         # after reassembly would also miss every zippie header and duplicate.
@@ -1807,6 +1820,7 @@ class Transport:
         if resting:
             self._rest_leg(path_id)
             return
+        self._replace_silent_legs()
         # RECEIVING IS PROOF, so it must be able to UNDO a demotion.
         #
         # `_send_on` marks a link unhealthy on any send error, and nothing
@@ -1830,7 +1844,21 @@ class Transport:
             self.set_link_health(path_id, True)
         elif not self._home_probe_overdue(path_id):
             self.set_link_health(path_id, True)
-            self._replace_silent_legs(path_id)
+            if fresh:
+                self._came_in = path_id, self._clock()
+                self._replace_silent_legs()
+
+    def _note_gap(self, path_id: int, now: float) -> None:
+        gap = now - self._link_rx.get(path_id, now)
+        began, longest, before = self._rx_gaps.get(path_id, (now, 0.0, None))
+        if now - began >= GAP_WINDOW_S:
+            began, longest, before = now, 0.0, max(longest, gap)
+        self._rx_gaps[path_id] = began, max(longest, gap), before
+
+    def _usual_gap_s(self, path_id: int) -> float | None:
+        """The longest pause between two frames of this leg in the last seconds."""
+        _began, longest, before = self._rx_gaps.get(path_id, (0.0, 0.0, None))
+        return None if before is None else max(longest, before)
 
     def _note_rest(self, path_id: int, frame: Frame) -> bool:
         """Does the router leave this leg out, as far as this frame can say?
@@ -1854,6 +1882,7 @@ class Transport:
         if late:
             return True
         del self._resting[path_id]
+        self._came_in = path_id, self._clock()
         return False
 
     def _rest_leg(self, path_id: int) -> None:
@@ -1862,20 +1891,28 @@ class Transport:
         A probe would stay unanswered, and that would hold the leg down at the
         moment it is needed again.
         """
+        if self._came_in is not None and self._came_in[0] == path_id:
+            self._came_in = None
         self.set_link_health(path_id, False)
         with self._adaptive_lock:
             self._ka_sent.pop(path_id, None)
 
-    def _replace_silent_legs(self, path_id: int) -> None:
-        """Stop sending into legs that went silent before this one came into use.
+    def _replace_silent_legs(self) -> None:
+        """Stop sending into legs that went silent before the newest one came into use.
 
         The router brings a reserve in when the other legs stop answering, and home
         would otherwise share its downstream with them for seconds more. Any frame
         on such a leg puts it back.
         """
+        if self._came_in is None:
+            return
+        path_id, since = self._came_in
         now = self._clock()
+        if now - since > REPLACE_FOR_S:
+            self._came_in = None
+            return
         for other, heard in list(self._link_rx.items()):
-            if other != path_id and now - heard > REPLACED_SILENT_S:
+            if other != path_id and heard <= since and now - heard > REPLACED_SILENT_S:
                 self.set_link_health(other, False)
 
     def _home_probe_overdue(self, path_id: int) -> bool:
@@ -2174,7 +2211,13 @@ class Transport:
         """Judge the carrying legs again and tell the scheduler."""
         with self._adaptive_lock:
             legs = [
-                LegReading(p.path_id, rtt, self._link_rx[p.path_id], self.link_loss_pct(p.path_id))
+                LegReading(
+                    p.path_id,
+                    rtt,
+                    self._link_rx[p.path_id],
+                    self.link_loss_pct(p.path_id),
+                    self._usual_gap_s(p.path_id),
+                )
                 for p in self.scheduler.carrying_paths
                 if (rtt := self._smooth_rtt.get(p.path_id)) is not None
                 and p.path_id in self._link_rx
