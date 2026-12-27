@@ -1,7 +1,7 @@
 # Two colours of the home packet process, beside the pod that holds the tunnel (#805).
 # Each colour is its own workload so a code change can roll one and leave the other.
 # Nothing here opens the tunnel, reads its key, or writes address rules.
-# A merge does not install this file. A person starts it by name.
+# A merge does not install this file. targets.tsv has it at mode none, so a start does not apply it.
 ---
 apiVersion: apps/v1
 kind: Deployment
