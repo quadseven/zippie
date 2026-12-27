@@ -10,10 +10,10 @@ from __future__ import annotations
 import pytest
 
 from zippie.datapath import (
-    MAX_MISANCHORED_STREAK,
     DEFAULT_DUPLICATE_FANOUT,
     FLAG_DUPLICATE,
     HEADER_LEN,
+    MAX_MISANCHORED_STREAK,
     DatapathError,
     Frame,
     PathState,
@@ -576,8 +576,7 @@ class TestReassemblerSequenceBounds:
         r.tick()
 
         delivered = sum(
-            len(r.push(Frame(seq=seq, path_id=1, payload=b"p", epoch=1)))
-            for seq in range(100, 200)
+            len(r.push(Frame(seq=seq, path_id=1, payload=b"p", epoch=1))) for seq in range(100, 200)
         )
         assert delivered == 100 - (MAX_MISANCHORED_STREAK - 1)
         assert r.stats.reanchors == 1
