@@ -271,7 +271,9 @@ func fullShareGap(t *testing.T) time.Duration {
 	stopped := time.Now()
 	close(stop)
 	second := startForward(t, dst)
-	go feed(second, make(chan struct{}))
+	stopSecond := make(chan struct{})
+	t.Cleanup(func() { close(stopSecond) })
+	go feed(second, stopSecond)
 	deadline := time.After(2 * time.Second)
 	for {
 		select {
@@ -292,8 +294,9 @@ func startForward(t *testing.T, dst *net.UDPAddr) *net.UDPAddr {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close() })
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		buf := make([]byte, 64)
 		out, err := net.DialUDP("udp", nil, dst)
 		if err != nil {
@@ -312,6 +315,10 @@ func startForward(t *testing.T, dst *net.UDPAddr) *net.UDPAddr {
 			_, _ = out.Write(buf[:n])
 		}
 	}()
+	t.Cleanup(func() {
+		conn.Close()
+		<-done
+	})
 	return conn.LocalAddr().(*net.UDPAddr)
 }
 
@@ -395,8 +402,15 @@ func startLab(t *testing.T, echo *net.UDPAddr, mode string) *labEngine {
 	}
 	eng := &labEngine{conn: conn, echo: echo, mode: mode}
 	eng.alive.Store(true)
-	go eng.loop()
-	t.Cleanup(eng.stop)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		eng.loop()
+	}()
+	t.Cleanup(func() {
+		eng.stop()
+		<-done
+	})
 	return eng
 }
 
@@ -426,8 +440,14 @@ func (e *labEngine) loop() {
 	for e.alive.Load() {
 		_ = e.conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
 		n, _, err := e.conn.ReadFromUDP(buf)
-		if err != nil || !e.alive.Load() {
-			continue
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && e.alive.Load() {
+				continue
+			}
+			return
+		}
+		if !e.alive.Load() {
+			return
 		}
 		if e.mode == "hang" {
 			continue
@@ -462,8 +482,9 @@ func echoServer(t *testing.T) *net.UDPAddr {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close() })
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		buf := make([]byte, 2048)
 		for {
 			n, addr, err := conn.ReadFromUDP(buf)
@@ -473,6 +494,10 @@ func echoServer(t *testing.T) *net.UDPAddr {
 			_, _ = conn.WriteToUDP(buf[:n], addr)
 		}
 	}()
+	t.Cleanup(func() {
+		conn.Close()
+		<-done
+	})
 	return conn.LocalAddr().(*net.UDPAddr)
 }
 
