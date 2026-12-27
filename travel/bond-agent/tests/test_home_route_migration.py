@@ -39,8 +39,8 @@ from zippie.leg_verdict import PACKET_LINK_STALE_S
 from zippie.models import PathState
 from zippie.store import PinnedRoutesStore
 
-# What a login page answers for every name: the factory address of its own router.
-_LOGIN_PAGE = "192.168.1.1"  # leak-guard-allow: a factory default, no address of ours
+# What a login page answers for every name: an address of its own network.
+_LOGIN_PAGE = "10.0.0.1"  # leak-guard-allow: made up, the test needs a private one
 
 
 class _FakeClock:
