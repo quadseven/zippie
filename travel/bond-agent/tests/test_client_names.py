@@ -285,7 +285,7 @@ def test_an_aliased_mac_whose_lease_reads_star_is_drift(router: Router) -> None:
     out = _helper(router, "client_names_drift")
     assert out.returncode == 1
     assert out.stdout.splitlines() == ["client names: lease for aliased mac ending 53:01 reads *"]
-    assert "aa:bb:cc" not in out.stdout
+    assert mac(1) not in out.stdout
 
 
 def test_named_leases_and_unleased_aliases_are_not_drift(router: Router) -> None:

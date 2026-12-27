@@ -67,6 +67,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Before the first connection, so that a refusal leaves the router as it was. Not a
+# fallback: with no profile the resolver client forwards, but no query lands in any
+# profile and no client is named, and nothing says so.
+if [[ "${PHASE}" == "base" && -z "${NEXTDNS_PROFILE:-}" ]]; then
+  die "NEXTDNS_PROFILE is required. The resolver would stay on the package default and report no clients. NOTHING has been changed."
+fi
+
 read -r -a SSH_EXTRA <<< "${ZIPPIE_SSH_OPTS:-}"
 ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTRA[@]}"} "root@${HOST}" "$@"; }
 
@@ -201,17 +208,11 @@ base() {
   echo "  python3 imports: ssl logging urllib email idna nacl"
 
   say "resolver profile"
-  if [[ -n "${NEXTDNS_PROFILE:-}" ]]; then
-    printf '%s\n' "${NEXTDNS_PROFILE}" \
-      | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci commit nextdns"
-    [[ "$(ssh_run "uci -q get nextdns.main.config")" == "${NEXTDNS_PROFILE}" ]] \
-      || die "the resolver profile did not read back"
-    echo "  nextdns.main.config set (applies when the service restarts; not restarted here)"
-  else
-    # Not a fallback: with no profile the resolver client forwards, but no query
-    # lands in any profile and no client is named, and nothing says so.
-    die "NEXTDNS_PROFILE is required. The resolver would stay on the package default and report no clients. NOTHING else has been changed."
-  fi
+  printf '%s\n' "${NEXTDNS_PROFILE}" \
+    | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci commit nextdns"
+  [[ "$(ssh_run "uci -q get nextdns.main.config")" == "${NEXTDNS_PROFILE}" ]] \
+    || die "the resolver profile did not read back"
+  echo "  nextdns.main.config set (applies when the service restarts; not restarted here)"
 
   say "tailnet"
   ssh_run "/etc/init.d/tailscale enable && /etc/init.d/tailscale start" \

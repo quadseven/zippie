@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "travel" / "gl-mt3000" / "guest-deny.sh"
 HOOK = ROOT / "travel" / "gl-mt3000" / "guest-deny.hotplug"
@@ -63,8 +65,9 @@ def test_no_list_touches_nothing(tmp_path: Path) -> None:
     assert calls == []
 
 
-def test_a_list_without_a_valid_mac_touches_nothing(tmp_path: Path) -> None:
-    out, calls = _run(tmp_path, "# none\n\nnot-a-mac\n")
+@pytest.mark.parametrize("listing", ["", "# none\n\nnot-a-mac\n"], ids=["empty", "no valid mac"])
+def test_a_list_without_a_valid_mac_touches_nothing(tmp_path: Path, listing: str) -> None:
+    out, calls = _run(tmp_path, listing)
     assert out.returncode == 0
     assert calls == []
 
