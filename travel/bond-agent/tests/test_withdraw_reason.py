@@ -1,6 +1,7 @@
 """A phone's goodbye may say why it left, and only a known reason is believed (zippie#522)."""
 
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -138,23 +139,22 @@ def test_the_next_announcement_clears_the_reason():
     assert d.withdrawn() == []
 
 
-def test_a_goodbye_that_arrives_during_an_older_announce_keeps_its_reason(monkeypatch):
-    """The announce reads the neighbour table outside the lock, so a goodbye can overtake it."""
+def test_a_goodbye_during_an_announce_still_ends_the_leg(monkeypatch):
+    """Both arrive on threads of their own, and the later one has the last word."""
     from zippie import dynamic
 
     legs = dynamic.DynamicLegs()
+    goodbye = threading.Thread(target=legs.withdraw, args=("phone", "cellular_unbound"))
 
     def goodbye_meanwhile(_host):
-        legs.withdraw("phone", reason="cellular_unbound")
+        goodbye.start()
+        goodbye.join(0.2)
 
     monkeypatch.setattr(dynamic, "lan_neighbor", goodbye_meanwhile)
     legs.announce(name="phone", host=PHONE_HOST, port=51999)
+    goodbye.join(5.0)
+    assert legs.live() == []
     assert legs.withdrawn() == [("phone", "cellular_unbound")]
-
-    # The next announce is newer than the goodbye, so the reason is over.
-    monkeypatch.setattr(dynamic, "lan_neighbor", lambda _host: None)
-    legs.announce(name="phone", host=PHONE_HOST, port=51999)
-    assert legs.withdrawn() == []
 
 
 def test_a_goodbye_under_a_configured_legs_name_does_not_mark_that_leg(tmp_path, monkeypatch):

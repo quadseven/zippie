@@ -317,32 +317,28 @@ class DynamicLegs:
         isp_name = _normalize_isp_name(isp_name)
         lease = max(5.0, min(float(lease_s), 300.0))
 
+        # ONE STEP under the lock, the neighbour table included: a goodbye comes
+        # before this announce or after it, and never in between to be undone.
         with self._lock:
-            said_before = self._withdrawn.get(name)
-        # Slow, and outside the lock: a goodbye can arrive while it runs.
-        neighbor = lan_neighbor(host)
-        now = self._clock()
-        leg = DynamicLeg(
-            name=name,
-            label=(label or name)[:64],
-            host=host,
-            port=int(port),
-            weight=int(weight),
-            tier=(None if tier is None else int(tier)),
-            isp_name=isp_name,
-            relay_stats=_relay_stats(relay_stats),
-            neighbor=neighbor,
-            lease_until=now + lease,
-            expires_at=now + lease,
-            managed=managed,
-            announced_at=now,
-        )
-        with self._lock:
+            now = self._clock()
+            leg = DynamicLeg(
+                name=name,
+                label=(label or name)[:64],
+                host=host,
+                port=int(port),
+                weight=int(weight),
+                tier=(None if tier is None else int(tier)),
+                isp_name=isp_name,
+                relay_stats=_relay_stats(relay_stats),
+                neighbor=lan_neighbor(host),
+                lease_until=now + lease,
+                expires_at=now + lease,
+                managed=managed,
+                announced_at=now,
+            )
             self._legs[name] = leg
-            # The phone is back, so whatever it said BEFORE this announce is over
-            # (#651). A goodbye that arrived meanwhile is newer and is kept.
-            if self._withdrawn.get(name) is said_before:
-                self._withdrawn.pop(name, None)
+            # The phone is back, so whatever it said when it left is over (#651).
+            self._withdrawn.pop(name, None)
         return leg
 
     def confirm_standby(
