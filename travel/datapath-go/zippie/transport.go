@@ -997,7 +997,7 @@ func (t *Transport) readLink(l *link) {
 				reply := Frame{Seq: f.Seq, PathID: l.ep.PathID,
 					Flags: FlagKeepalive | FlagKeepaliveReply,
 					Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
-				t.sendOn(l.ep.PathID, reply)
+				t.sendControlOn(l.ep.PathID, reply)
 			}
 
 		case f.IsParity():
@@ -1047,12 +1047,9 @@ func (t *Transport) readLink(l *link) {
 			if needWake {
 				t.signalWake()
 			}
-			if !t.creditFrame(l, addr, f, n) {
-				t.deliverMu.Unlock()
-				releasePayloads(owned)
-				owned = owned[:0]
-				continue
-			}
+			// Credit the leg only if still registered (#389), but always deliver
+			// payloads the reassembler already drained and advanced nextSeq past.
+			t.creditFrame(l, addr, f, n)
 			if ok {
 				t.deliver(t.wgPeer.Load(), out)
 			}
@@ -1087,12 +1084,7 @@ func (t *Transport) readLink(l *link) {
 			if needWake {
 				t.signalWake()
 			}
-			if !t.creditFrame(l, addr, f, n) {
-				t.deliverMu.Unlock()
-				releasePayloads(owned)
-				owned = owned[:0]
-				continue
-			}
+			t.creditFrame(l, addr, f, n)
 			t.deliver(t.wgPeer.Load(), out)
 			t.deliverMu.Unlock()
 			releasePayloads(owned)
@@ -1121,6 +1113,14 @@ func (t *Transport) deliver(peer *net.UDPAddr, payloads [][]byte) {
 
 // sendOn looks up link id under linkMu.RLock and sends wire unlocked.
 func (t *Transport) sendOn(id uint8, wire []byte) bool {
+	return t.sendOnMode(id, wire, false)
+}
+
+func (t *Transport) sendControlOn(id uint8, wire []byte) bool {
+	return t.sendOnMode(id, wire, true)
+}
+
+func (t *Transport) sendOnMode(id uint8, wire []byte, control bool) bool {
 	// A failed encoding never spends link budget or reaches the socket.
 	if len(wire) == 0 {
 		return false
@@ -1131,12 +1131,20 @@ func (t *Transport) sendOn(id uint8, wire []byte) bool {
 	if !ok {
 		return false
 	}
-	return t.sendOnLink(l, wire)
+	return t.sendOnLinkMode(l, wire, control)
 }
 
 // sendOnLink enforces the link rate limit and writes wire to the link's UDP
 // socket with no Transport lock held.
 func (t *Transport) sendOnLink(l *link, wire []byte) bool {
+	return t.sendOnLinkMode(l, wire, false)
+}
+
+func (t *Transport) sendControlOnLink(l *link, wire []byte) bool {
+	return t.sendOnLinkMode(l, wire, true)
+}
+
+func (t *Transport) sendOnLinkMode(l *link, wire []byte, control bool) bool {
 	if len(wire) == 0 {
 		return false
 	}
@@ -1149,8 +1157,16 @@ func (t *Transport) sendOnLink(l *link, wire []byte) bool {
 	// nothing can route around it. A refused frame is not queued and not
 	// retried on this link: the caller has other legs, and delaying a frame on
 	// a deliberately-tiny link would add latency to a bond whose whole purpose
-	// is to avoid it.
-	if !l.limiter.Load().Allow(len(wire)) {
+	// is to avoid it. Control frames pinned to this leg may borrow briefly from
+	// controlOverdraftBytes while still debiting the link's budget.
+	lim := l.limiter.Load()
+	allowed := false
+	if control {
+		allowed = lim.AllowControl(len(wire))
+	} else {
+		allowed = lim.Allow(len(wire))
+	}
+	if !allowed {
 		t.Stats.RateLimited.Add(1)
 		return false
 	}
@@ -1358,7 +1374,7 @@ func (t *Transport) SendKeepalives() {
 		// never reaches the data stream.
 		wire := Frame{Seq: tgt.probe, PathID: tgt.id, Flags: FlagKeepalive, Payload: tgt.payload,
 			Epoch: t.cfg.Epoch}.PackAuth(ident, t.auth)
-		sent := t.sendOnLink(tgt.l, wire)
+		sent := t.sendControlOnLink(tgt.l, wire)
 		t.linkMu.Lock()
 		if t.links[tgt.id] == tgt.l {
 			if sent {
