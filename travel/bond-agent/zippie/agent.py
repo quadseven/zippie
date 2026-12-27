@@ -65,7 +65,7 @@ from zippie.pairing import PairingRequests
 from zippie.relay_wake import RelayWaker, WakeLeg, wake_settings
 from zippie.route_tunnels import RouteTunnels
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
-from zippie.store import HomeAddressStore, LegStore, UsageStore
+from zippie.store import HomeAddressStore, LegStore, PinnedRoutesStore, UsageStore
 from zippie.leg_roster import DynamicChange, LegRoster
 from zippie.uplink_repair import UplinkRepair
 from zippie.usage_ledger import TransportLinkCounters, UsageLedger
@@ -585,6 +585,14 @@ class BondAgent:
         # broke because some earlier run had already resolved.
         self._home_store = HomeAddressStore(self.config.state_dir)
         self._home_ip: str | None = self._home_store.load()
+        self._pinned_routes_store = PinnedRoutesStore(self.config.state_dir)
+        loaded_routes = self._pinned_routes_store.load_or_none()
+        if loaded_routes is not None:
+            self._pinned_home_routes: list[str] = loaded_routes
+        elif self._home_ip:
+            self._pinned_home_routes = [self._home_ip]
+        else:
+            self._pinned_home_routes = []
         # -inf, NOT 0.0. time.monotonic() reads seconds-since-boot on Linux, so
         # at agent start it is a small number - and `now - 0.0` would land
         # INSIDE _HOME_IP_TTL_S, marking the seeded address fresh and
@@ -595,6 +603,8 @@ class BondAgent:
         self._home_ip_at = float("-inf")
         self._home_ip_retry_at = float("-inf")
         self._home_ip_fail_streak = 0
+        self._unpin_retry_at: dict[str, float] = {}
+        self._unpin_fail_streak: dict[str, int] = {}
         self._delivered_seen = 0
         self._delivered_at = 0.0
         # (monotonic, delivered, delivered_bytes) samples for the route gate's
@@ -875,6 +885,45 @@ class BondAgent:
         _, run = self._state_paths()
         return run / f"{self._wg_iface(path)}.conf"
 
+    def _unpin_stale_home_routes(self, active_ip: str) -> None:
+        now = time.monotonic()
+        due = [
+            ip
+            for ip in self._pinned_home_routes
+            if ip != active_ip and now >= self._unpin_retry_at.get(ip, float("-inf"))
+        ]
+        if not due:
+            return
+        removed: list[str] = []
+        failed: list[str] = []
+        newly_failed = False
+        for old_ip in due:
+            try:
+                net.unpin_host_route(old_ip)
+            except (net.NetError, OSError) as exc:
+                streak = self._unpin_fail_streak.get(old_ip, 0) + 1
+                self._unpin_fail_streak[old_ip] = streak
+                delay = min(
+                    _HOME_IP_FAIL_BACKOFF_INITIAL_S * (2 ** (streak - 1)),
+                    _HOME_IP_FAIL_BACKOFF_MAX_S,
+                )
+                self._unpin_retry_at[old_ip] = now + delay
+                if streak == 1:
+                    log.warning("could not unpin stale home route %s: %s", old_ip, exc)
+                    newly_failed = True
+                failed.append(old_ip)
+                continue
+            self._unpin_fail_streak.pop(old_ip, None)
+            self._unpin_retry_at.pop(old_ip, None)
+            removed.append(old_ip)
+            if old_ip in self._pinned_home_routes:
+                self._pinned_home_routes.remove(old_ip)
+        if not net.dry_run() and (removed or newly_failed):
+            try:
+                self._pinned_routes_store.remove(removed, keep=failed)
+            except OSError as exc:
+                log.warning("could not persist pinned home routes: %s", exc)
+
     def _pin_packet_endpoint(self, allow_resolve: bool = True) -> None:
         """Keep the home address reachable off-tunnel while packet mode runs.
 
@@ -882,6 +931,10 @@ class BondAgent:
         do not depend on this - they are bound with SO_BINDTODEVICE and resolve
         per leg - but everything else on the box uses the main table, and
         without the /32 that table sends the home endpoint into pbz0.
+
+        The address is written to the state directory BEFORE the route is set,
+        so a killed agent and `zippie down` find every route (#841). When that
+        write fails, the route is set all the same: reaching home comes first.
         """
         home_ip = self._resolve_home_ip() if allow_resolve else self._home_ip
         if not home_ip:
@@ -893,11 +946,30 @@ class BondAgent:
         gw = self._default_gw(best.interface)
         target = (home_ip, best.interface, gw)
         if getattr(self, "_pinned_packet_endpoint", None) == target:
+            self._unpin_stale_home_routes(home_ip)
             return
+        was_tracked = home_ip in self._pinned_home_routes
+        if not net.dry_run() and (not was_tracked or not self._pinned_routes_store.path.exists()):
+            try:
+                self._pinned_routes_store.add(home_ip, seed=self._pinned_home_routes)
+            except OSError as exc:
+                log.warning(
+                    "could not persist pinned home route %s (still pinning): %s", home_ip, exc
+                )
         if net.pin_host_route(home_ip, best.interface, gw):
             self._pinned_packet_endpoint = target
+            self._unpin_fail_streak.pop(home_ip, None)
+            self._unpin_retry_at.pop(home_ip, None)
+            if not was_tracked:
+                self._pinned_home_routes.append(home_ip)
+            self._unpin_stale_home_routes(home_ip)
         else:
             log.warning("could not pin %s via %s", home_ip, best.interface)
+            if not was_tracked and not net.dry_run():
+                try:
+                    self._pinned_routes_store.remove([home_ip])
+                except OSError as exc:
+                    log.warning("could not revert pinned home route %s: %s", home_ip, exc)
 
     def _packet_datapath_delivering(self) -> bool:
         """Is the datapath actually handing payloads up, right now?
@@ -3737,6 +3809,24 @@ class BondAgent:
         )
         self._home_ip_retry_at = time.monotonic() + delay
 
+    def _all_direct_links_silent(self) -> bool:
+        """True when at least one direct link is in the transport and none is answering."""
+        transport = getattr(self, "_transport", None)
+        if transport is None:
+            return False
+        direct_pids = [
+            pid
+            for path in self.paths
+            if not (path.config.relay_endpoint or "").strip()
+            for pid in (self._transport_ids.get(path.name),)
+            if pid is not None and pid in self._transport_links
+        ]
+        if not direct_pids:
+            return False
+        return all(
+            not leg_verdict.bytes_arriving(transport.link_rx_age_s(pid)) for pid in direct_pids
+        )
+
     def _resolve_home_ip(self) -> str | None:
         """The home endpoint as an ADDRESS, resolved here and cached.
 
@@ -3759,10 +3849,20 @@ class BondAgent:
         endpoint is dynamic DNS, so a stale address is worth retrying against,
         while a hostname is a per-packet tax with no upside. Failed lookups
         back off exponentially so a hanging resolver cannot stall every tick.
+        When every direct link is silent, the question comes early, under the
+        same backoff (#841). A private answer to that early question is a login
+        page's, and never replaces a public address.
         """
         now = time.monotonic()
-        if self._home_ip and (now - self._home_ip_at) < _HOME_IP_TTL_S:
-            return self._home_ip
+        all_silent = self._all_direct_links_silent()
+        early = bool(self._home_ip and (now - self._home_ip_at) < _HOME_IP_TTL_S)
+        if early:
+            if not all_silent:
+                self._home_ip_fail_streak = 0
+                self._home_ip_retry_at = float("-inf")
+                return self._home_ip
+            if (now - self._home_ip_at) < _HOME_IP_FAIL_BACKOFF_INITIAL_S:
+                return self._home_ip
         if now < self._home_ip_retry_at:
             return self._home_ip
         host = self.config.home.endpoint
@@ -3775,13 +3875,31 @@ class BondAgent:
             self._record_home_ip_failure()
             return self._home_ip
         if ip:
-            if ip != self._home_ip:
+            if (
+                early
+                and self._home_ip
+                and not net.is_private_v4(self._home_ip)
+                and net.is_private_v4(ip)
+            ):
+                log.warning(
+                    "home endpoint %s resolved to private %s during early re-resolve - keeping %s",
+                    host,
+                    ip,
+                    self._home_ip,
+                )
+                self._record_home_ip_failure()
+                return self._home_ip
+            changed = ip != self._home_ip
+            if changed:
                 log.info("home endpoint %s -> %s", host, ip)
             self._persist_home_ip(ip)
             self._home_ip = ip
             self._home_ip_at = now
-            self._home_ip_fail_streak = 0
-            self._home_ip_retry_at = float("-inf")
+            if all_silent and not changed:
+                self._record_home_ip_failure()
+            else:
+                self._home_ip_fail_streak = 0
+                self._home_ip_retry_at = float("-inf")
         else:
             log.debug("home endpoint %s resolved to empty address", host)
             self._record_home_ip_failure()

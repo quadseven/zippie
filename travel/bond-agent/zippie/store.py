@@ -47,6 +47,7 @@ import socket
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -795,10 +796,10 @@ class HomeAddressStore:
         addresses) is policy and lives with the rest of the home-endpoint policy.
         """
         try:
-            raw = self.path.read_text()
+            raw = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             log.warning("home-ip unreadable (%s); cold start will need DNS", exc)
             return None
         addr = raw.strip()
@@ -827,3 +828,82 @@ class HomeAddressStore:
             return False
         _atomic_write(self.path, addr + "\n")
         return True
+
+
+def _is_dotted_ipv4(raw: str) -> bool:
+    addr = raw.strip()
+    try:
+        socket.inet_pton(socket.AF_INET, addr)
+    except OSError:
+        return False
+    return True
+
+
+class PinnedRoutesStore:
+    """Host /32 routes pinned by the agent to home endpoints, persisted on disk (#841)."""
+
+    def __init__(self, state_dir: str | Path) -> None:
+        self.path = Path(state_dir) / "pinned-home-routes"
+
+    def load_or_none(self) -> list[str] | None:
+        """Return deduplicated IPv4 routes, or None if missing, unreadable, or damaged."""
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError) as exc:
+            log.warning("pinned-home-routes unreadable (%s)", exc)
+            return None
+        seen: set[str] = set()
+        out: list[str] = []
+        invalid = 0
+        for line in raw.splitlines():
+            addr = line.strip()
+            if not addr:
+                continue
+            if not _is_dotted_ipv4(addr):
+                invalid += 1
+                log.warning("pinned-home-routes holds %r, not a dotted quad - ignoring", addr)
+                continue
+            if addr not in seen:
+                seen.add(addr)
+                out.append(addr)
+        if not out and invalid:
+            return None
+        return out
+
+    def load(self) -> list[str]:
+        return self.load_or_none() or []
+
+    def save(self, routes: Iterable[str]) -> bool:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in routes:
+            addr = raw.strip()
+            if _is_dotted_ipv4(addr) and addr not in seen:
+                seen.add(addr)
+                cleaned.append(addr)
+        payload = ("\n".join(cleaned) + "\n") if cleaned else ""
+        try:
+            existing: str | None = self.path.read_text(encoding="utf-8")
+        except (FileNotFoundError, OSError, UnicodeDecodeError):
+            existing = None
+        if existing == payload:
+            return False
+        _atomic_write(self.path, payload)
+        return True
+
+    def add(self, ip: str, *, seed: Iterable[str] = ()) -> bool:
+        current = self.load_or_none()
+        routes = list(seed) if current is None else list(current)
+        if ip not in routes:
+            routes.append(ip)
+        return self.save(routes)
+
+    def remove(self, removed: Iterable[str], *, keep: Iterable[str] = ()) -> bool:
+        drop = {r.strip() for r in removed}
+        routes = [ip for ip in self.load() if ip not in drop]
+        for ip in keep:
+            if ip not in routes:
+                routes.append(ip)
+        return self.save(routes)
