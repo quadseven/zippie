@@ -26,6 +26,7 @@ final class BondModel: ObservableObject {
     @Published private(set) var report: RelayStatus?
     // The in-app diagnostic has no extension heartbeat. Sample it on the
     // same foreground tick as the mailbox, even while Diagnostics is open.
+    @Published var foregroundChanging = false
     var foregroundRelay: CellularRelay? {
         didSet { foregroundStats = CellularRelay.Stats() }
     }

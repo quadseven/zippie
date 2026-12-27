@@ -468,11 +468,11 @@ struct RelayScreen: View {
                     ActionButton(title: foregroundRunning
                                  ? "Stop foreground relay" : "Start foreground relay",
                                  role: .quiet,
-                                 enabled: !running) {
+                                 enabled: !running && !bond.foregroundChanging) {
                         Observability.relayControlTapped(
                             control: "foreground",
                             action: foregroundRunning ? "stop" : "start")
-                        toggleForeground()
+                        Task { await toggleForeground() }
                     }
                     Note(text: "Runs the relay inside the app, as it did before the "
                        + "Network Extension existed. Only useful on a build whose "
@@ -566,12 +566,15 @@ struct RelayScreen: View {
         Settings.routerSSIDs = config.routerSSIDs
     }
 
-    private func toggleForeground() {
+    @MainActor
+    private func toggleForeground() async {
+        // A second tap can arrive while the actor is starting or stopping.
+        guard !bond.foregroundChanging else { return }
+        bond.foregroundChanging = true
+        defer { bond.foregroundChanging = false }
         if let relay = bond.foregroundRelay {
-            Task {
-                await relay.stop()
-                if bond.foregroundRelay === relay { bond.foregroundRelay = nil }
-            }
+            await relay.stop()
+            bond.foregroundRelay = nil
             return
         }
         guard let config = configFromForm() else {
@@ -583,18 +586,15 @@ struct RelayScreen: View {
         Task { await bond.refresh(forceBond: true) }
         startError = nil
 
-        let r = CellularRelay(config: config.relayConfig)
-        bond.foregroundRelay = r
-        Task {
-            do {
-                // The shared foreground poll reads counters and settles faults.
-                try await r.start { _ in }
-            } catch {
-                await MainActor.run {
-                    startError = "Start failed: \(error.localizedDescription)"
-                    if bond.foregroundRelay === r { bond.foregroundRelay = nil }
-                }
-            }
+        let relay = CellularRelay(config: config.relayConfig)
+        bond.foregroundRelay = relay
+        do {
+            // The shared foreground poll reads counters and settles faults.
+            try await relay.start { _ in }
+        } catch {
+            await relay.stop()
+            bond.foregroundRelay = nil
+            startError = "Start failed: \(error.localizedDescription)"
         }
     }
 }

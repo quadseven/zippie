@@ -270,9 +270,9 @@ final class DiagnosticsTests: XCTestCase {
     func testWithRelayPreservesOtherMeasurementsAndIgnoresBlankLegName() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let measured = Diagnostics(
-            ssid: "Guest",
             mdm: .ok(detail: nil),
             tailnet: .direct(nodeName: "iphone"),
+            ssid: "Guest",
             measuredAt: now
         )
         let applied = measured.withRelay(verdict: .carrying, legName: "relay-3f9a")
