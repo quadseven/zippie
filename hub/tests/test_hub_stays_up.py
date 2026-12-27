@@ -71,11 +71,12 @@ def test_a_slow_router_does_not_take_every_connection(running, monkeypatch):
     answers = []
     readers = [
         threading.Thread(target=lambda: answers.append(_get(port, "/api/series")[0]))
-        for _ in range(hub._MAX_CONNECTIONS)
+        for _ in range(32)
     ]
     for reader in readers:
         reader.start()
-    refused = hub._MAX_CONNECTIONS - hub.SERIES_WAITING_MAX
+    # 32 connections, 8 of them for the history.
+    refused = 24
     deadline = time.monotonic() + 4
     while len(answers) < refused and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -87,7 +88,7 @@ def test_a_slow_router_does_not_take_every_connection(running, monkeypatch):
         release.set()
         for reader in readers:
             reader.join(5)
-    assert sorted(answers) == [200] * hub.SERIES_WAITING_MAX + [503] * refused
+    assert sorted(answers) == [200] * 8 + [503] * refused
     assert len(fetches) == 1
     # Nobody waits any more, so the next reader is served.
     assert _get(port, "/api/series")[0] == 200
@@ -97,18 +98,20 @@ def test_a_slow_router_does_not_take_every_connection(running, monkeypatch):
 def test_a_number_that_json_does_not_know_reaches_no_reader(running, number):
     _reg, port = running
     leg = '{"name":"cell","interface":"rmnet0","effective_weight":%s,"rtt_ms":%s}'
-    body = '{"name":"phone","paths":[' + leg % (number, number) + "]}"
-    assert _post(port, "/api/report", body.encode()) == 200
+    for name, value in (("bad", number), ("good", "1.5")):
+        body = '{"name":"%s","paths":[%s]}' % (name, leg % (value, value))
+        assert _post(port, "/api/report", body.encode()) == 200
 
     def refuse(word):
         raise AssertionError(f"{word} is not JSON, a browser refuses the page")
 
     status, page = _get(port, "/api/nodes")
-    nodes = json.loads(page, parse_constant=refuse)
+    nodes = {n["name"]: n for n in json.loads(page, parse_constant=refuse)["nodes"]}
     assert status == 200
-    # The phone stays on the page; only the number is gone.
-    assert "phone" in page.decode()
-    assert nodes
+    # The phone stays on the page; only the number is gone, and only its own.
+    for name, value in (("bad", None), ("good", 1.5)):
+        (cell,) = nodes[name]["legs"]
+        assert (cell["effective_weight"], cell["rtt_ms"]) == (value, value)
 
 
 def test_a_router_status_is_read_the_same_way():
