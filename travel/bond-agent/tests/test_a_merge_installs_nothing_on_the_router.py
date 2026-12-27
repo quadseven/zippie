@@ -125,20 +125,63 @@ def test_the_install_refuses_anything_but_a_full_commit_of_main(history, case, t
     assert not ran.exists()
 
 
-def test_a_router_that_does_not_answer_fails_an_install_somebody_asked_for(tmp_path):
+def _reach(tmp_path, ssh_script: str, host: str = "router.example.com"):
     programs = tmp_path / "bin"
     programs.mkdir()
     ssh = programs / "ssh"
-    ssh.write_text("#!/bin/sh\nexit 255\n", encoding="ascii")
+    ssh.write_text(f"#!/bin/sh\n{ssh_script}\n", encoding="utf-8")
     ssh.chmod(0o755)
-    done = subprocess.run(
+    return subprocess.run(
         ["bash", "-c", _step(DEPLOY.read_text(encoding="utf-8"), "Is the router even there?")],
-        env={**os.environ, "PATH": f"{programs}:{os.environ['PATH']}", "ROUTER_HOST": "router"},
+        env={**os.environ, "PATH": f"{programs}:{os.environ['PATH']}", "ROUTER_HOST": host},
         capture_output=True,
         text=True,
     )
+
+
+# ssh's own messages, from its manual and source, with documentation addresses.
+@pytest.mark.parametrize(
+    ("said", "code", "why"),
+    [
+        (
+            "ssh: connect to host router.example.com port 22: Connection timed out",
+            255,
+            "ssh ended with 255: ssh: connect to host [router] port 22: Connection timed out",
+        ),
+        (
+            "root@192.0.2.7: Permission denied (publickey).",
+            255,
+            "ssh ended with 255: root@[address]: Permission denied (publickey).",
+        ),
+        (
+            "Connection closed by 2001:db8::7 port 22",
+            255,
+            "ssh ended with 255: Connection closed by [address] port 22",
+        ),
+        (
+            "The fingerprint sent by the remote host is\nSHA256:abc/DEF+123.\nHost key verification failed.",
+            255,
+            "remote host is [key] Host key verification failed.",
+        ),
+        ("", 124, "ssh ended with 124: no answer within 20 seconds"),
+        ("", 1, "ssh ended with 1: no message"),
+    ],
+)
+def test_an_install_that_finds_no_router_fails_and_says_why(tmp_path, said, code, why):
+    done = _reach(tmp_path, f"cat >&2 <<'E'\n{said}\nE\nexit {code}" if said else f"exit {code}")
     assert done.returncode == 1
     assert "nothing was installed" in done.stdout
+    assert why in done.stdout
+    # One annotation on one line: what a router says cannot start another command.
+    assert done.stdout.count("\n") == 1
+    for private in ("router.example.com", "192.0.2.7", "2001:db8", "abc/DEF"):
+        assert private not in done.stdout + done.stderr
+
+
+def test_a_router_that_answers_goes_on_and_is_not_named(tmp_path):
+    done = _reach(tmp_path, "echo 'Warning: Permanently added 192.0.2.7' >&2; exit 0")
+    assert (done.returncode, done.stderr) == (0, "")
+    assert done.stdout == "::notice::the router answered\n"
 
 
 def _check(monkeypatch, tmp_path, repo: Path, commit, *args: str) -> tuple[int, str, str]:

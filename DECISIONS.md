@@ -1767,6 +1767,11 @@ than 2.5 s behind the leg heard last, or loses over 10% of its probes. The
 silence is relative because an idle bond probes less often. With no round trip
 known, everything is chosen as before.
 
+The home end sends its small packets once, so a quickest leg that falls silent takes
+a call with it. Home therefore waits only 2.5 times the longest pause that leg showed
+in the last two to four seconds, from 0.4 s up to the 2.5 s above. The router sends
+two copies and keeps the fixed limit.
+
 ### D45. The engine lets a reserve carry after half a second of silence
 
 **What:** The agent hands the Go engine the next tier in advance. The engine keeps
@@ -1811,6 +1816,23 @@ again. Judged packet by packet, half of one stream would pass the other half.
 
 The flag shares its bit with the answer to a probe, which older ends read only on a
 probe. So an older end treats the packet like any other.
+
+### D47. The router splits large UDP packets that forbid it
+
+**What:** The agent keeps an nftables rule that takes "do not fragment" off UDP packets
+larger than the tunnel, before routing. HTTP/3 and what comes out of the bond keep it.
+
+**Why:** A VPN app with a tunnel of 1280 sends packets of 1340 bytes, and the bond
+carries 1263. The kernel drops them with an ICMP message that such an app may ignore,
+so small packets pass and its handshake stalls. A larger tunnel is no way out: its
+frames would not fit the smallest leg. TCP has its MSS clamp for the same reason.
+Splitting costs a second packet, and the loss of either half loses both. HTTP/3 finds
+its own size, so it is better off without. iptables cannot change the mark, so this one
+rule needs `nft`. Without it the router works as before and logs one warning.
+
+**Limit:** Kernel 7.0 loads the rule but stops it at the write, so it does nothing there.
+The router's kernel 5.4 makes the change: a second counter behind the rule saw no large
+packet with the mark. Count behind such a statement, since a match proves nothing.
 
 ## Two rules that generalize
 

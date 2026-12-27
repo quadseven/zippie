@@ -38,6 +38,8 @@ struct BondScreen: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         NavigationLink {
                             DiagnosticsScreen(
+                                bond: model,
+                                tunnel: model.tunnel,
                                 consoleHost: Settings.consoleCandidates
                                     .compactMap { URL(string: $0.url)?.host }
                                     .first)
