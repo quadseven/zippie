@@ -731,6 +731,74 @@ def test_declared_relay_verdicts_keep_bypass_distinct_from_silence():
     assert not any(p["contributing"] for p in held)
 
 
+def test_a_declared_relay_off_by_choice_is_not_a_failed_path():
+    """A phone reporting off by choice is not silent, not down, and not an alert (#522)."""
+    status = {
+        "declared_relays": ["phone", "other"],
+        "paths": [
+            {
+                "name": "wan",
+                "interface": "eth0",
+                "rtt_ms": 12,
+                "in_bond": True,
+                "contributing": True,
+                "effective_weight": 10,
+                "state": "up",
+            }
+        ],
+        "withdrawn_legs": [
+            {"name": "phone", "reason": "off_by_choice"},
+            {"name": "other", "reason": "network_lost"},
+            None,
+            {"name": 3, "reason": "off_by_choice"},
+        ],
+        "idle_phones": [{"name": "phone", "age_s": 40.0}],
+    }
+    legs = {p["name"]: p for p in hub.bond_legs(status)}
+    assert legs["phone"]["missing"] is False
+    assert legs["phone"]["state"] != "down"
+    assert legs["phone"]["relay_state"] == "off_by_choice"
+    assert legs["phone"]["last_error"] == "off_by_choice"
+    assert legs["phone"]["in_bond"] is False
+    assert legs["phone"]["effective_weight"] == 0
+    assert "idle_on_wifi_s" not in legs["phone"]
+    assert legs["other"]["state"] == "down"
+    assert legs["other"]["relay_state"] == "silent"
+    assert legs["other"]["missing"] is True
+    assert hub.router_health("r", status, True)["bond"] == "carrying"
+    registry = hub.Registry([{"name": "r"}])
+    registry.note_router("r", status)
+    shown = {p["name"]: p for p in registry.snapshot()[0]["legs"]}
+    assert shown["phone"]["missing"] is False
+    assert shown["phone"]["state"] != "down"
+    assert shown["phone"]["last_error"] == "off_by_choice"
+    assert shown["phone"].get("relay_state") == "off_by_choice"
+    assert "idle_on_wifi_s" not in shown["phone"]
+    assert shown["other"]["missing"] is True
+    assert shown["other"]["state"] == "down"
+
+
+def test_a_live_leg_is_not_rewritten_when_an_old_goodbye_says_off_by_choice():
+    status = {
+        "declared_relays": ["phone"],
+        "paths": [
+            {
+                "name": "phone",
+                "interface": "br-lan",
+                "rtt_ms": 21,
+                "in_bond": True,
+                "contributing": True,
+                "effective_weight": 10,
+                "state": "up",
+            }
+        ],
+        "withdrawn_legs": [{"name": "phone", "reason": "off_by_choice"}],
+    }
+    leg = hub.bond_legs(status)[0]
+    assert leg["relay_state"] == "carrying"
+    assert leg.get("by_choice") is not True
+
+
 # ---------------------------------------------------------------------------
 # Home end traffic as a second witness (#707 part 2).
 # ---------------------------------------------------------------------------

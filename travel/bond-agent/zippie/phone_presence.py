@@ -120,8 +120,13 @@ class PhonePresence:
         self._next_check = 0.0
         self._worker: threading.Thread | None = None
 
-    def observe(self, live: Iterable[DynamicLeg]) -> None:
-        """Take note of the current legs. Never blocks: the control loop calls it."""
+    def observe(self, live: Iterable[DynamicLeg], *, by_choice: Iterable[str] = ()) -> None:
+        """Take note of the current legs. Never blocks: the control loop calls it.
+
+        `by_choice` names phones that left with reason off_by_choice. A phone
+        that left by choice is not a failed path, so it is forgotten here and
+        nothing probes it.
+        """
         with self._lock:
             names = set()
             for leg in live:
@@ -138,6 +143,13 @@ class PhonePresence:
                 # Re-inserted, so the phone seen longest ago is first out.
                 self._known[leg.name] = known
                 self._idle.pop(leg.name, None)
+            for name in by_choice:
+                # A live leg wins: a goodbye that arrived and was then renewed
+                # is over, and this phone is a leg again.
+                if not isinstance(name, str) or name in names:
+                    continue
+                self._known.pop(name, None)
+                self._idle.pop(name, None)
             while len(self._known) > MAX_KNOWN_PHONES:
                 dropped = next(iter(self._known))
                 del self._known[dropped]

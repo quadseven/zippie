@@ -116,6 +116,15 @@ function createAnnouncer() {
 
 const announceStatus = createAnnouncer();
 
+/** A phone that reported relaying was switched off. Not a failed path (#522). */
+function absentByChoice(leg) {
+  return !!(leg && (
+    leg.by_choice === true
+    || leg.last_error === 'off_by_choice'
+    || leg.relay_state === 'off_by_choice'
+  ));
+}
+
 /** Worry, high first. The whole design is this function.
  *
  * DEGRADED-BUT-CARRYING IS NOT WORRY. Legs on this bond read degraded
@@ -132,7 +141,7 @@ function worry(node) {
   if (node.configError) return 0;               // the hub never asked - its own bug
   if (node.unreachable) return 0;               // cannot be seen at all
   if (node.staleMs > STALE_AFTER_MS) return 1;  // reporting stopped
-  if ((node.legs || []).some((leg) => leg.missing)) return 2;
+  if ((node.legs || []).some((leg) => leg.missing && !absentByChoice(leg))) return 2;
   if (node.carrying === 0) return 2;            // present and carrying nothing
   if (node.degraded) return 8;                  // holding on - notable, not urgent
   return 9;                                     // fine, and quiet about it
@@ -164,6 +173,7 @@ function silentLegs(nodes) {
   const out = [];
   for (const node of nodes) {
     for (const leg of node.legs || []) {
+      if (absentByChoice(leg)) continue;
       const s = legSilentS(leg);
       if (s != null) out.push({ node, leg, s });
     }
@@ -183,7 +193,7 @@ function stateWord(node) {
     if (node.bond === 'down') return 'the bond is down';
   }
   if (node.state === 'down') return 'DOWN · ' + (node.reason || 'not answering');
-  const missing = (node.legs || []).filter((leg) => leg.missing).length;
+  const missing = (node.legs || []).filter((leg) => leg.missing && !absentByChoice(leg)).length;
   if (missing) return (node.carrying ? 'carrying' : 'carrying nothing') + ' · ' + missing + ' DOWN';
   // #17: a bad hub config and a genuinely dead router used to read as the
   // identical "not answering" banner. This is a claim about THE HUB, not the
@@ -203,6 +213,8 @@ function stateWord(node) {
 /** A leg's tick class. Weight alone is NOT membership - a tier-gated leg keeps
  *  whatever weight it last had and carries nothing. */
 function legClass(leg) {
+  // Switched off on purpose is not a down tick.
+  if (absentByChoice(leg)) return '';
   // A silent leg is drawn as down: dashed reads as "idle by choice", and a leg
   // that has not answered for minutes did not choose anything.
   if (legSilentS(leg) != null) return 'down';
@@ -259,7 +271,7 @@ function render(nodes) {
   const nodesWord = `${carryingNodes} node${carryingNodes === 1 ? '' : 's'} carrying`;
   let subhead;
   if (needing > 0) {
-    const missing = ordered.flatMap((n) => (n.legs || []).filter((leg) => leg.missing));
+    const missing = ordered.flatMap((n) => (n.legs || []).filter((leg) => leg.missing && !absentByChoice(leg)));
     subhead = missing.length ? 'DOWN · ' + missing.map((leg) => leg.label || leg.name).join(', ')
       : 'Sorted by how much attention each one needs.';
   } else if (silent.length === 1) {
@@ -486,6 +498,11 @@ function legRow(leg) {
   const carrying = (leg.effective_weight || 0) > 0 && (leg.in_bond !== false);
   row.innerHTML = `<span class="name"></span><span class="word"></span><span class="age"></span>`;
   row.querySelector('.name').textContent = leg.label || leg.name;
+  if (absentByChoice(leg)) {
+    row.querySelector('.word').textContent = inWords('off_by_choice');
+    row.querySelector('.age').textContent = leg.missing ? lastSeen(leg.lastSeen) : '';
+    return row;
+  }
   if (leg.missing) {
     // A HELD PHONE SAYS WHY IT IS ABSENT. With no bound cellular it does not
     // announce, so there is no leg, but its withdraw carries its own reason.

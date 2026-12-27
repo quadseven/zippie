@@ -2208,7 +2208,15 @@ class BondAgent:
         change = self.leg_roster.reconcile_dynamic(self.paths)
         for name in change.released:
             self._drop_transport_path(name)
-        self.phone_presence.observe(self.dynamic.live())
+        # absent() and live() each take the lease lock and release it. Do not
+        # hold that lock across the presence update.
+        live = self.dynamic.live()
+        reasons, _reports, _leased = self.dynamic.absent()
+        live_names = {leg.name for leg in live}
+        by_choice = {
+            name for name, reason in reasons if reason == "off_by_choice" and name not in live_names
+        }
+        self.phone_presence.observe(live, by_choice=by_choice)
         if not net.dry_run():
             self.phone_presence.start_check_if_due()
         self.invalidate_status_cache()

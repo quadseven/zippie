@@ -74,6 +74,19 @@ def test_a_phone_that_refuses_its_relay_port_is_here_with_no_relay(lan):
     assert lan.presence.idle() == {"phone": CHECK_INTERVAL_S}
 
 
+def test_a_phone_that_left_by_choice_is_not_probed(lan):
+    """Off by choice is not a failed path, and nothing here wakes it (#522)."""
+    lan.was_a_leg()
+    lan.closed = {HERE}
+    lan.presence.check()
+    assert lan.presence.idle() == {"phone": 0.0}
+    lan.asked.clear()
+    lan.presence.observe([], by_choice={"phone"})
+    lan.presence.check()
+    assert lan.asked == []
+    assert lan.presence.idle() == {}
+
+
 def test_no_answer_proves_nothing(lan):
     """Gone, asleep, or running a relay that ignores strangers."""
     lan.was_a_leg()
@@ -351,3 +364,23 @@ def test_the_agent_publishes_the_finding_and_builds_nothing_from_it(tmp_path, la
     assert HARDWARE not in str(status)
     assert [p.name for p in agent.paths] == before
     assert agent.dynamic.live() == [] and "phone" not in agent._transport_ids
+
+
+def test_a_phone_that_left_by_choice_is_not_published_as_idle(tmp_path, lan):
+    """The router does not probe or publish a phone that said off by choice (#522)."""
+    agent = _agent(tmp_path)
+    agent.__dict__["_phone_presence"] = lan.presence
+    lan.table = {PHONE_HOST: HARDWARE}
+    agent.dynamic.announce(name="phone", host=PHONE_HOST, port=51999)
+    agent.reconcile_dynamic_legs()
+    lan.presence.check()
+    agent.dynamic.withdraw("phone", reason="off_by_choice")
+    agent.reconcile_dynamic_legs()
+    lan.closed = {PHONE_HOST}
+    lan.asked.clear()
+    lan.presence.check()
+    status = agent.status_dict()
+    assert status["idle_phones"] == []
+    assert lan.asked == []
+    reasons = {row["name"]: row["reason"] for row in status["withdrawn_legs"]}
+    assert reasons.get("phone") == "off_by_choice"

@@ -634,6 +634,25 @@ check('missing leg needs attention', document.getElementById('headline').textCon
 check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
 check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
 check('missing leg keeps the reported reason', legRow(missing).querySelector('.note').textContent, 'no signal');
+const optedOut = {
+  name: 'phone', missing: true, state: 'down', last_error: 'off_by_choice',
+  relay_state: 'off_by_choice',
+};
+render([node('choice', { legs: [sibling, optedOut], carrying: 1 })]);
+check('off by choice does not need attention',
+  document.getElementById('headline').textContent, 'All quiet');
+check('off by choice is not counted down',
+  summaryFor('choice').querySelector('.word').textContent, 'carrying');
+const classified = {
+  name: 'phone', missing: false, state: 'absent', by_choice: true,
+  relay_state: 'off_by_choice', last_error: 'off_by_choice',
+  in_bond: false, effective_weight: 0,
+};
+check('classified off by choice names the choice',
+  legRow(classified).querySelector('.word').textContent,
+  'Relaying was turned off on the phone.');
+check('classified off by choice is not a bad note',
+  legRow(classified).querySelector('.note.bad'), null);
 for (const [reason, words] of [
   ['off_by_choice', 'Relaying was turned off on the phone.'],
   ['user_stop', 'Relaying was stopped on the phone.'],
@@ -645,8 +664,13 @@ for (const [reason, words] of [
   ['budget_exhausted', 'The phone has used up its relay data limit.'],
   ['constructor', 'constructor'],
 ]) {
-  check(`a gone leg says why: ${reason}`,
-        legRow({ ...missing, last_error: reason }).querySelector('.note').textContent, words);
+  const gone = legRow({ ...missing, last_error: reason });
+  if (reason === 'off_by_choice') {
+    check('a gone leg off by choice is not DOWN', gone.querySelector('.word').textContent, words);
+    check('a gone leg off by choice is not a bad note', gone.querySelector('.note.bad'), null);
+  } else {
+    check(`a gone leg says why: ${reason}`, gone.querySelector('.note').textContent, words);
+  }
   check(`a leg still listed says why: ${reason}`,
         legRow({ ...sibling, in_bond: false, withdraw_reason: reason, last_error: 'leg silent' })
           .querySelector('.note').textContent, words);
