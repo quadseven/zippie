@@ -162,6 +162,16 @@ def test_a_clock_a_month_behind_does_not_cost_the_running_month(tmp_path):
     assert router.book() == ("2026-08-01", 2.0, 3.0)
 
 
+def test_a_link_first_seen_after_the_date_was_trusted_rolls_too(tmp_path):
+    clock, today = FakeClock(), FrozenToday(date(2026, 7, 31))
+    s = UsageStore(tmp_path, clock=clock, today=today)
+    _trusted(s, today, clock, {"hotspot": 4.0})
+    today.day = date(2026, 8, 5)
+    _trusted(s, today, clock, {})
+    assert s.roll({"hotspot": 4.0, "new": 1.0}) == {"hotspot": 0.0, "new": 1.0}
+    assert s.periods["hotspot"].previous_usage_gb == pytest.approx(4.0)
+
+
 def test_a_legs_field_that_is_no_table_starts_from_zero(tmp_path):
     (tmp_path / "usage.json").write_text(json.dumps({"version": 2, "legs": ["damaged"]}))
     assert UsageStore(tmp_path).load() == {}
