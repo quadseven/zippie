@@ -510,15 +510,39 @@ def test_a_network_reload_that_keeps_failing_is_named_and_not_repeated_for_ever(
     rig.run_guard(3)
     assert "revert worked" not in rig.log_text()
     assert "the reload failed" in rig.log_text()
-    rig.run_guard(5)
+    # The second revert of the boot loads it again, though the file is in place
+    # by now. After that the guard is out of reverts and lets it rest.
+    for _ in range(4):
+        rig.verdict.write_text("fail")
+        rig.run_guard(3)
+    assert rig.service_calls().count("network reload") == 6
+    assert rig.service_calls().count("zippie restart") == 2
+
+
+def test_a_queued_reload_that_fails_is_named_and_the_next_revert_loads_it(tmp_path):
+    """A revert by hand leaves the note, and the guard applies it later."""
+    rig = _RevertRig(tmp_path)
+    rig.diverge("network")
+    assert rig.run_revert().returncode == 0
+    _failing_reload(rig, 3)
+    # The old network still answers the check, so the LAN alone looks healthy.
+    assert rig.run_guard().returncode != 0
+    assert "the reload failed" in rig.log_text()
+    assert rig.run_guard(2).returncode == 0
     assert rig.service_calls().count("network reload") == 3
-    assert rig.service_calls().count("zippie restart") == 1
+
+    assert rig.run_revert().returncode == 0
+    assert rig.run_guard().returncode == 0
+    assert rig.service_calls().count("network reload") == 4
+    rig.run_revert()
+    assert not rig.apply_pending.exists()
 
 
 def test_a_revert_says_when_it_could_not_keep_the_old_config(tmp_path):
     rig = _RevertRig(tmp_path)
     rig.diverge("network")
     rig.pre_revert.write_text("a file where the folder should be")
-    rig.run_revert()
+    result = rig.run_revert()
     assert rig.live_files["network"].read_text() == "good-network\n"
     assert "no copy kept of" in rig.log_text()
+    assert "NOT fully kept" in result.stdout

@@ -19,6 +19,7 @@ set -u
 SNAP=/etc/zippie/known-good
 HEALTH=/etc/zippie/lan-health.sh
 APPLY_PENDING=/tmp/zippie-snapshot-apply.pending
+APPLY_FAILED=/tmp/zippie-snapshot-apply.failed
 FILES="/etc/config/network /etc/config/firewall /etc/config/dhcp
        /etc/config/wireless /etc/zippie/zippie.toml"
 ACTIVE_TMP=""
@@ -124,12 +125,16 @@ revert)
     # The CURRENT config is kept before overwriting it. A revert that destroys
     # the evidence makes the next diagnosis impossible.
     mkdir -p /tmp/zippie-pre-revert
+    kept="previous config kept at /tmp/zippie-pre-revert"
     for f in $FILES; do
         b=$(basename "$f")
         if [ -f "$f" ]; then
             rm -f "/tmp/zippie-pre-revert/$b"
             # A full /tmp must not keep clients offline, so the revert goes on.
-            cp -p "$f" "/tmp/zippie-pre-revert/$b" 2>/dev/null || log_msg "no copy kept of $f, /tmp/zippie-pre-revert cannot take it"
+            cp -p "$f" "/tmp/zippie-pre-revert/$b" 2>/dev/null || {
+                log_msg "no copy kept of $f, /tmp/zippie-pre-revert cannot take it"
+                kept="previous config NOT fully kept, /tmp/zippie-pre-revert cannot take it"
+            }
         fi
     done
     n=0
@@ -163,19 +168,19 @@ revert)
         fi
     done
     if [ "$failed" -gt 0 ]; then
-        echo "restored $n files ($failed failed); previous config kept at /tmp/zippie-pre-revert"
+        echo "restored $n files ($failed failed); $kept"
     else
-        echo "restored $n files; previous config kept at /tmp/zippie-pre-revert"
+        echo "restored $n files; $kept"
     fi
-    # Union with any pending network/wireless apply from an earlier revert.
-    if [ -f "$APPLY_PENDING" ]; then
-        for _pending in $(cat "$APPLY_PENDING" 2>/dev/null || true); do
-            case "$_pending" in
-                network)  network_changed=1 ;;
-                wireless) wireless_changed=1 ;;
-            esac
-        done
-    fi
+    # Union with an apply that still waits from an earlier revert, and with one
+    # whose reload failed: that file is in place already, so it compares as
+    # unchanged, and the settings that run are still the old ones.
+    for _pending in $(cat "$APPLY_PENDING" "$APPLY_FAILED" 2>/dev/null || true); do
+        case "$_pending" in
+            network)  network_changed=1 ;;
+            wireless) wireless_changed=1 ;;
+        esac
+    done
     apply_args=""
     [ "$network_changed" -eq 1 ] && apply_args="network"
     if [ "$wireless_changed" -eq 1 ]; then
@@ -189,6 +194,7 @@ revert)
             log_msg "FAILED to record pending apply state at $APPLY_PENDING"
             exit 1
         fi
+        rm -f "$APPLY_FAILED"
         echo "queued router apply for lan-guard: $apply_args"
         log_msg "queued router apply for lan-guard: $apply_args"
         [ "$failed" -eq 0 ] || exit 1

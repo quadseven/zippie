@@ -22,6 +22,7 @@ SNAP=/etc/zippie/config-snapshot.sh
 STATE=/tmp/zippie-lan-guard.fails
 COUNT=/tmp/zippie-lan-guard.reverts
 APPLY_PENDING=/tmp/zippie-snapshot-apply.pending
+APPLY_FAILED=/tmp/zippie-snapshot-apply.failed
 FAILS_NEEDED=3
 MAX_REVERTS=2
 ACTIVE_TMP=""
@@ -111,10 +112,15 @@ apply_pending_if_any() {
         # shellcheck disable=SC2086
         "$SNAP" apply-net $_args >/dev/null 2>&1 || _rc=$?
     fi
-    # 3 = finished, but a reload failed three times. Anything else but 0 is an
-    # apply that was cut off: keep the claim, the next run finishes it.
-    case "$_rc" in 0|3) ;; *) return 2 ;; esac
-    rm -f "$_claimed"
+    # 3 = finished, but a reload failed three times. The next revert reads the
+    # failed note and loads it again; no other run does, or the agent would be
+    # restarted every two minutes. Anything else but 0 is an apply that was cut
+    # off: keep the claim, the next run finishes it.
+    case "$_rc" in
+        0) rm -f "$_claimed" ;;
+        3) mv "$_claimed" "$APPLY_FAILED" 2>/dev/null || rm -f "$_claimed" ;;
+        *) return 2 ;;
+    esac
     return "$_rc"
 }
 
@@ -147,6 +153,8 @@ apply_pending_if_any || apply_rc=$?
 if [ "$apply_rc" -eq 2 ]; then
     log "apply-net interrupted or failed; keeping claim for next run"
     exit 1
+elif [ "$apply_rc" -eq 3 ]; then
+    log "a queued revert is on disk, but the reload failed; the old settings may still run"
 elif [ "$apply_rc" -ne 0 ] && has_live_apply; then
     log "network/wireless apply already in progress; deferring LAN check"
     exit 0
@@ -156,7 +164,9 @@ if out=$("$HEALTH" 2>&1); then
     prev=$(read_state_int)
     [ "$prev" -gt 0 ] && log "recovered after $prev failed check(s): $out"
     write_int_atomic "$STATE" 0 || true
-    exit 0
+    # Healthy, but not with the settings that were restored.
+    [ "$apply_rc" -ne 3 ]
+    exit
 fi
 
 # REVERTING ONLY HELPS IF THE CONFIG IS IN THE PATH (#183).
