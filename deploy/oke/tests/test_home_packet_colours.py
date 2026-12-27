@@ -150,6 +150,17 @@ def test_the_packet_workload_has_no_tunnel_key_or_address_rules():
     assert "zippie-home-packet" not in tunnel
 
 
+def test_the_packet_target_is_not_a_start():
+    """Mode none keeps the directory registered and leaves nothing to start."""
+    rows = [
+        line.split()
+        for line in (OKE / "targets.tsv").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    packet = [row for row in rows if row[0] == "zippie-home-packet"]
+    assert packet == [["zippie-home-packet", "none", "-", "-"]]
+
+
 def test_the_node_pin_carries_a_ticketed_ha_exempt_comment():
     """The comment sits on the workload name and names the ticket."""
     text = (PACKET / "packet.yaml").read_text(encoding="utf-8")
