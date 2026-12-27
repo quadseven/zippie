@@ -26,7 +26,10 @@ from datetime import date
 import pytest
 
 from tests.test_usage_period import FakeClock, FrozenToday
+from zippie.config import PathConfig, PathMatch
+from zippie.models import PathRuntime
 from zippie.store import DATE_TRUST_HOLD_S, DATE_TRUST_MIN_CHECKS, UsageStore
+from zippie.usage_ledger import MemoryLinkCounters, UsageLedger
 
 
 def _trusted(s: UsageStore, today: FrozenToday, clock: FakeClock, usage: dict) -> dict:
@@ -129,38 +132,51 @@ def test_a_stored_period_in_the_future_is_mended_with_no_loss_of_count(tmp_path)
     assert rec.previous_usage_gb == 0.0, "the mend kept a previous total it had folded in"
 
 
-def test_the_take_back_does_not_count_one_month_twice(tmp_path):
-    """A bogus roll made while the counter was live leaves the month's count
-    in both fields: the roll moved it into "previous" while the counter never
-    stopped counting the very same bytes. The take-back moves the set-aside
-    total back into the period - it must not add the two together."""
-    (tmp_path / "usage.json").write_text(
-        json.dumps(
-            {
-                "version": 2,
-                "legs": {
-                    "hotspot": {
-                        "usage_gb": 4.355,
-                        "period_start": "2026-09-01",
-                        "previous_usage_gb": 4.355,
-                        "previous_period_start": "2026-08-01",
-                    }
-                },
-            }
-        )
-    )
-    today = FrozenToday(date(2026, 8, 10))
+def _false_period_on_disk(tmp_path, previous_start: str) -> tuple[UsageLedger, PathRuntime]:
+    """What an older build left behind: a September anchor while it is August."""
+    leg = {
+        "usage_gb": 0.0,
+        "period_start": "2026-09-01",
+        "previous_usage_gb": 4.0,
+        "previous_period_start": previous_start,
+    }
+    (tmp_path / "usage.json").write_text(json.dumps({"version": 2, "legs": {"hotspot": leg}}))
     clock = FakeClock()
-    s = UsageStore(tmp_path, clock=clock, today=today)
-    assert s.load() == {"hotspot": 4.355}
-    # The caller's counter kept counting the same bytes - one month of them.
-    assert _trusted(s, today, clock, {"hotspot": 4.355}) == {"hotspot": 4.355}, (
-        "the take-back did not restore the month's count intact"
+    store = UsageStore(tmp_path, clock=clock, today=FrozenToday(date(2026, 8, 10)))
+    ledger = UsageLedger(store, clock=clock)
+    path = PathRuntime(
+        name="hotspot",
+        config=PathConfig(
+            name="hotspot", tier=1, match=PathMatch(type="interface", interface="eth0")
+        ),
     )
-    rec = s.periods["hotspot"]
-    assert rec.usage_gb == pytest.approx(4.355), "the month was counted twice"
-    assert rec.period_start == "2026-08-01"
-    assert rec.previous_usage_gb == 0.0, "the mend kept a previous total it had folded in"
+    ledger.load([path], {})
+    # Traffic after the false roll, counted by the real ledger: 1.5 GB.
+    ledger.accumulate([path], MemoryLinkCounters({"hotspot": (0, 0)}))
+    ledger.accumulate([path], MemoryLinkCounters({"hotspot": (500_000_000, 1_000_000_000)}))
+    assert path.usage_gb == pytest.approx(1.5)
+    for _ in range(DATE_TRUST_MIN_CHECKS + 1):
+        clock.t += DATE_TRUST_HOLD_S / DATE_TRUST_MIN_CHECKS + 0.1
+        ledger.roll([path], {})
+    return ledger, path
+
+
+def test_the_take_back_keeps_what_was_counted_since_the_false_roll(tmp_path):
+    """The false roll set the counter to zero, so both numbers are real traffic.
+    Dropping either one lets a paid plan be overspent without a trace."""
+    ledger, path = _false_period_on_disk(tmp_path, "2026-08-01")
+    assert path.usage_gb == pytest.approx(5.5)
+    assert path.usage_period_start == "2026-08-01"
+    assert ledger.store.periods["hotspot"].previous_usage_gb == 0.0
+
+
+def test_the_take_back_does_not_charge_an_older_month_to_this_one(tmp_path):
+    """The router was off over the end of July and woke with a September date."""
+    ledger, path = _false_period_on_disk(tmp_path, "2026-07-01")
+    assert path.usage_gb == pytest.approx(1.5)
+    assert path.usage_period_start == "2026-08-01"
+    rec = ledger.store.periods["hotspot"]
+    assert (rec.previous_usage_gb, rec.previous_period_start) == (4.0, "2026-07-01")
 
 
 def test_the_log_says_once_that_a_date_was_not_trusted(tmp_path, caplog):

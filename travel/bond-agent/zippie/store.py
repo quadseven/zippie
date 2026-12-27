@@ -380,13 +380,10 @@ class UsageStore:
 
         AND WHEN A TRUSTED DATE FINDS A PERIOD RECORDED IN ITS FUTURE - the
         damage a one-tick-ahead clock (or an older build) left on disk - the
-        roll is TAKEN BACK: the previous period's count is folded into the
-        present one and the anchor moves to the period the trusted date
-        actually names, so the month the glitch hid comes back. The bytes that
-        flowed while the false anchor stood are unknowable in period terms;
-        folding them in loses no count, which is the property the ticket asks
-        for. The kept previous total is dropped by the same stroke: it was the
-        lie's record, not a month anyone measured.
+        roll is TAKEN BACK: the count set aside is added to what was counted
+        since, and the anchor moves to the period the trusted date names, so
+        the month the glitch hid comes back. A total set aside for an OLDER
+        period than that is left as the previous one.
         """
         today = self._today()
         if today < CLOCK_SANITY_FLOOR:
@@ -475,26 +472,25 @@ class UsageStore:
                 continue
             if stored > start:
                 # TAKE-BACK (#842). The trusted date names a period earlier
-                # than the one recorded, which only a clock that ran ahead can
-                # have written: move the count the bogus roll set aside back
-                # into the period, and re-anchor where the date actually is.
-                # ASSIGNMENT, NOT ADDITION: the bogus roll moved the old count
-                # into previous_usage_gb while the live counter above kept
-                # counting the very same bytes into usage_gb, so the count of
-                # that one month already sits in both fields. Adding them
-                # would charge the month twice; moving the set-aside total
-                # back is the take-back the situation asks for.
+                # than the one recorded. ADDED, NOT ASSIGNED: the roll set the
+                # caller's counter to zero, so what it holds now was counted
+                # after the roll and is not in the total that was set aside.
+                # Only when that total belongs to the present period: a roll
+                # that skipped a month, or a changed billing day, leaves an
+                # older period there, and that one stays where it is.
                 # Loud - this is the mending of damage, and the next human to
                 # read the file should know why the number changed under it.
                 recorded = rec.period_start
-                rec.usage_gb = rec.previous_usage_gb
-                rec.previous_usage_gb = 0.0
-                rec.previous_period_start = ""
+                set_aside = _parse_date(rec.previous_period_start)
+                if set_aside is None or set_aside >= start:
+                    rec.usage_gb += rec.previous_usage_gb
+                    rec.previous_usage_gb = 0.0
+                    rec.previous_period_start = ""
                 rec.period_start = stamp
                 out[name] = rec.usage_gb
                 log.warning(
                     "leg %s: recorded period %s lies in the future of the trusted date "
-                    "%s - taking the roll back and restoring %.3f GB into the period "
+                    "%s - taking the roll back, %.3f GB now count in the period "
                     "starting %s",
                     name,
                     recorded,
