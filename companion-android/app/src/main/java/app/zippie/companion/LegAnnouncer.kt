@@ -133,6 +133,12 @@ class LegAnnouncer(
         const val WITHDRAW_DATA_CAP = "data_cap"
 
         private const val MIN_SLEEP_MS = 1_000L
+
+        /** Floored so a run of slow requests cannot turn the renewal into a
+         *  spin, and never above the interval itself, which is what a test
+         *  drives down. */
+        internal fun nextSleepMs(renewIntervalMs: Long, elapsedMs: Long): Long =
+            (renewIntervalMs - elapsedMs).coerceIn(minOf(MIN_SLEEP_MS, renewIntervalMs), renewIntervalMs)
     }
 
     @Volatile private var running = false
@@ -339,7 +345,7 @@ class LegAnnouncer(
         var announced = inherited
         try {
             while (running) {
-                val startedAtMs = System.currentTimeMillis()
+                val startedAtNs = System.nanoTime()
                 val closed = gate.closedBecause()
                 if (closed == null) {
                     announced = true
@@ -366,12 +372,9 @@ class LegAnnouncer(
                 // request that spent its whole timeout does not push the next
                 // renewal out to 19s. The lease is wall-clock; the router does
                 // not care why we were late.
-                val elapsed = System.currentTimeMillis() - startedAtMs
-                // Floored so a run of slow requests cannot turn the renewal into
-                // a spin, and never above the interval itself, which is what a
-                // test drives down.
-                val floor = minOf(MIN_SLEEP_MS, renewIntervalMs)
-                waitForNextPass((renewIntervalMs - elapsed).coerceAtLeast(floor))
+                // Not the wall clock: that one steps back when it is corrected.
+                val elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+                waitForNextPass(nextSleepMs(renewIntervalMs, elapsedMs))
             }
         } catch (e: InterruptedException) {
             // The stop signal. Fall through to the withdraw below rather than

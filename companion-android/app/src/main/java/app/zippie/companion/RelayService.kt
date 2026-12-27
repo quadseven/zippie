@@ -1296,8 +1296,13 @@ class RelayService : Service() {
                 BootReceiver.cancelRetry(this)
                 stopSelf()
             } else {
-                config = updated
-                startAnnouncing()
+                updated.validated()
+                    .onSuccess {
+                        config = it
+                        if (::ledger.isInitialized) ledger.budget = it.budget
+                        startAnnouncing()
+                    }
+                    .onFailure { Log.w(TAG, "restrictions changed: kept the old configuration: ${it.message}") }
             }
         }
         restrictionsReceiver = r

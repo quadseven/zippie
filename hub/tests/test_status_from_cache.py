@@ -392,14 +392,9 @@ def test_a_status_that_is_not_an_object_is_a_failed_poll(router, hub_at, monkeyp
     into the request path (where it is a stack trace per client).
     """
 
-    class _NotAnObject:
-        @staticmethod
-        def load(_fp):
-            return ["not", "a", "status"]
-
     hostport, reg = hub_at([router.config])
     reg.note_router("travel-router", ROUTER_STATUS)
-    monkeypatch.setattr(hub.json, "load", _NotAnObject.load)
+    monkeypatch.setattr(hub, "read_json", lambda _body: ["not", "a", "status"])
     stop = threading.Event()
     poller = threading.Thread(
         target=hub.poll_routers, args=(reg, [router.config], stop), daemon=True

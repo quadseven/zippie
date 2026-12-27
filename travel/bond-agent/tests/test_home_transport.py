@@ -16,7 +16,7 @@ import time
 
 from zippie.home_transport import HomeTransportConfig, build_home_transport
 from zippie.datapath import FLAG_KEEPALIVE, FLAG_KEEPALIVE_REPLY, Frame
-from zippie.transport import LinkEndpoint, Transport
+from zippie.transport import EPOCH_TAKEOVER_IDLE_S, LinkEndpoint, Transport
 
 
 def _free_port() -> int:
@@ -755,6 +755,34 @@ def test_home_epoch_adoption_clears_stale_probe_state():
     new_addr = ("203.0.113.20", 41003)
     _verify_epoch_adoption_recovery(same_addr, same_addr)
     _verify_epoch_adoption_recovery(same_addr, new_addr)
+
+
+def test_a_restarted_router_gets_nothing_on_a_leg_it_has_not_used_yet():
+    """The router's old sockets died with it. A leg it has not spoken on since still
+    has the address of one, so home sends nothing there until the leg is heard."""
+    home, sockets = _fake_home()
+    sent = sockets[1].sent
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    old_leg, new_leg = ("198.51.100.10", 40001), ("198.51.100.10", 51001)
+    old_other, new_other = ("203.0.113.20", 40002), ("203.0.113.20", 51002)
+    try:
+        _establish_answered_home_leg(home, sent, 1, old_leg, epoch=10)
+        _establish_answered_home_leg(home, sent, 2, old_other, epoch=10)
+        _assert_downstream_targets(home, sent, {old_leg, old_other})
+
+        # The earliest moment at which home follows a restart.
+        now[0] += EPOCH_TAKEOVER_IDLE_S + 0.1
+        home.tick()
+        back = Frame(seq=0, path_id=1, payload=b"wg-handshake", epoch=11)
+        home._on_link_data(back.pack(), path_id=0, addr=new_leg)
+        _assert_downstream_targets(home, sent, {new_leg})
+
+        other = Frame(seq=1, path_id=2, payload=b"wg-data", epoch=11)
+        home._on_link_data(other.pack(), path_id=0, addr=new_other)
+        _assert_downstream_targets(home, sent, {new_leg, new_other})
+    finally:
+        home.close()
 
 
 def _assert_path_pruned(home, path_id):
