@@ -151,6 +151,7 @@ final class DataBudgetTests: XCTestCase {
                              now: date(2026, 8, 5), calendar: cal)
         l.record(bytes: 1_000, now: date(2026, 8, 5), calendar: cal)
 
+        l.rollover(now: date(2026, 8, 4), calendar: cal)
         XCTAssertFalse(l.verdict(now: date(2026, 8, 4), calendar: cal).isAllowed)
         XCTAssertTrue(l.verdict(now: date(2026, 8, 5), calendar: cal).isAllowed)
     }
@@ -160,6 +161,7 @@ final class DataBudgetTests: XCTestCase {
                              now: date(2099, 1, 1), calendar: cal)
         l.record(bytes: 1_000, now: date(2099, 1, 1), calendar: cal)
 
+        l.rollover(now: date(2026, 8, 5), calendar: cal)
         XCTAssertFalse(l.verdict(now: date(2026, 8, 5), calendar: cal).isAllowed)
         XCTAssertTrue(l.verdict(now: date(2026, 9, 5), calendar: cal).isAllowed)
     }
