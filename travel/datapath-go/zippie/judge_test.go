@@ -93,6 +93,72 @@ func TestBothVersionsSilentPauseTheClock(t *testing.T) {
 	}
 }
 
+// The rows are the real trial, one sample every 100 ms, both engines at a
+// 20 ms delay. Loss is the shape of the traffic when it is reckoned as sent
+// minus received, so a pair that matches the engine in service has to pass.
+func TestRealLimitsJudgeAMatchingShapeAsHealthy(t *testing.T) {
+	for _, ratio := range []string{"even", "upload", "download"} {
+		t.Run(ratio, func(t *testing.T) {
+			tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+			d, when := runReal(tr, 700*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+				return bothAt(shaped(packets(now), ratio))
+			})
+			passedAtCarry(t, d, when)
+		})
+	}
+}
+
+func TestAHangAtFullShareEndsWithinTwoSecondsWhenTheOldEngineIsSilent(t *testing.T) {
+	fault := 200 * time.Second
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, fault+3*time.Second, func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		oldN := n
+		if !now.Before(epoch(100 * time.Second)) {
+			oldN = packets(epoch(100 * time.Second))
+		}
+		if now.Before(epoch(fault)) {
+			return splitAt(oldN, oldN, n, n)
+		}
+		frozen := packets(epoch(fault)) - 1
+		return splitAt(oldN, oldN, frozen, frozen)
+	})
+	endedWithin(t, d, when, fault, "hung")
+	if d.Note.PausedMS > 1000 {
+		t.Fatalf("paused %d ms", d.Note.PausedMS)
+	}
+}
+
+func TestAHangEndsWithinTwoSecondsWhenTheOldEngineKeepsOnePacketASecond(t *testing.T) {
+	// During the turn the share is 50, so the old engine is the only sign
+	// that packets are moving. A keepalive once a second must not stretch
+	// the two second hang out to twenty.
+	fault := 92 * time.Second
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, fault+3*time.Second, keepaliveAfter(fault))
+	endedWithin(t, d, when, fault, "hung")
+	if d.Note.Stages[len(d.Note.Stages)-1].Share == 100 {
+		t.Fatalf("hang was judged at full share: %+v", d.Note.Stages)
+	}
+}
+
+func TestTheSameKeepaliveAtFullShareAlsoEndsWithinTwoSeconds(t *testing.T) {
+	fault := 200 * time.Second
+	tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+	d, when := runReal(tr, fault+3*time.Second, keepaliveAfter(fault))
+	endedWithin(t, d, when, fault, "hung")
+}
+
+func TestAHomeEndThatStopsEndsWithinTwoSeconds(t *testing.T) {
+	for _, fault := range []time.Duration{200 * time.Second, 600 * time.Second} {
+		t.Run(fault.String(), func(t *testing.T) {
+			tr := NewTrial(time.Unix(0, 0), DefaultTrialLimits())
+			d, when := runReal(tr, 710*time.Second, homeGoneAfter(fault))
+			endedWithin(t, d, when, fault, "home end is gone")
+		})
+	}
+}
+
 func TestFifteenMinutesWithoutAVerdictEndsInTheOldVersion(t *testing.T) {
 	lim := DefaultTrialLimits()
 	lim.StartGrace = 0
@@ -372,6 +438,97 @@ func healthy(n uint64) (EngineSample, EngineSample) {
 func moving(n uint64) (EngineSample, EngineSample) {
 	s := EngineSample{Alive: true, Sent: n, Recv: n}
 	return s, s
+}
+
+func passedAtCarry(t *testing.T, d Decision, when time.Time) {
+	t.Helper()
+	want := time.Unix(0, 0).Add(700 * time.Second)
+	if !when.Equal(want) || d.Note.Verdict != VerdictPass || d.Note.Service != "new" || !d.EndOld || d.EndNew {
+		t.Fatalf("when %s note %+v endNew %v endOld %v", when.Sub(time.Unix(0, 0)), d.Note, d.EndNew, d.EndOld)
+	}
+}
+
+func endedWithin(t *testing.T, d Decision, when time.Time, fault time.Duration, reason string) {
+	t.Helper()
+	if d.Note.Verdict != VerdictFail || d.Note.Reason != reason || d.Note.Service != "old" || !d.EndNew || d.EndOld {
+		t.Fatalf("at %s note %+v endNew %v endOld %v", when.Sub(time.Unix(0, 0)), d.Note, d.EndNew, d.EndOld)
+	}
+	if when.Sub(time.Unix(0, 0)) > fault+2*time.Second {
+		t.Fatalf("ended %s after the fault", when.Sub(time.Unix(0, 0))-fault)
+	}
+}
+
+func epoch(d time.Duration) time.Time {
+	return time.Unix(0, 0).Add(d)
+}
+
+func runReal(tr *Trial, limit time.Duration, sample func(time.Time) (EngineSample, EngineSample)) (Decision, time.Time) {
+	t0 := time.Unix(0, 0)
+	step := 100 * time.Millisecond
+	var d Decision
+	var when time.Time
+	for now := t0; !now.After(t0.Add(limit)); now = now.Add(step) {
+		old, neu := sample(now)
+		d = tr.Step(now, old, neu)
+		when = now
+		if d.Note.Verdict != VerdictInProgress {
+			return d, when
+		}
+	}
+	return d, when
+}
+
+func packets(now time.Time) uint64 {
+	return uint64(now.Sub(time.Unix(0, 0)) / (100 * time.Millisecond))
+}
+
+func shaped(n uint64, ratio string) (uint64, uint64) {
+	switch ratio {
+	case "upload":
+		return 2 * n, n
+	case "download":
+		return n, 2 * n
+	default:
+		return n, n
+	}
+}
+
+func bothAt(sent, recv uint64) (EngineSample, EngineSample) {
+	return splitAt(sent, recv, sent, recv)
+}
+
+func splitAt(oldSent, oldRecv, newSent, newRecv uint64) (EngineSample, EngineSample) {
+	rtt := 20 * time.Millisecond
+	old := EngineSample{Alive: true, Sent: oldSent, Recv: oldRecv, RTT: rtt, RTTKnown: true}
+	neu := EngineSample{Alive: true, Sent: newSent, Recv: newRecv, RTT: rtt, RTTKnown: true}
+	return old, neu
+}
+
+func keepaliveAfter(fault time.Duration) func(time.Time) (EngineSample, EngineSample) {
+	return func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		if now.Before(epoch(fault)) {
+			return bothAt(n, n)
+		}
+		frozen := packets(epoch(fault)) - 1
+		extra := uint64(now.Sub(epoch(fault)) / time.Second)
+		return splitAt(frozen+1+extra, frozen, frozen, frozen)
+	}
+}
+
+func homeGoneAfter(fault time.Duration) func(time.Time) (EngineSample, EngineSample) {
+	return func(now time.Time) (EngineSample, EngineSample) {
+		n := packets(now)
+		oldN := n
+		if !now.Before(epoch(100 * time.Second)) {
+			oldN = packets(epoch(100 * time.Second))
+		}
+		if now.Before(epoch(fault)) {
+			return splitAt(oldN, oldN, n, n)
+		}
+		stuck := packets(epoch(fault)) - 1
+		return splitAt(oldN, oldN, n, stuck)
+	}
 }
 
 func shortLimits() TrialLimits {

@@ -28,7 +28,10 @@ const (
 
 // TrialLimits are the stage lengths and the lines a newcomer must stay under.
 // A zero StartGrace judges from the first sample. Hang is how long a frozen
-// newcomer is tolerated while the old engine still moves.
+// newcomer is tolerated. A moving old engine is the sign that packets are
+// still flowing, and the gaps between those packets still count. At full
+// share that engine is given none, so a newcomer that has already moved and
+// then freezes is the sign.
 type TrialLimits struct {
 	Probe      time.Duration
 	Tenth      time.Duration
@@ -122,26 +125,30 @@ func ServiceAfterRestart(note TrialNote) string {
 type Trial struct {
 	Limits TrialLimits
 
-	now      time.Time
-	stage    string
-	counted  time.Duration
-	running  time.Duration
-	paused   time.Duration
-	lastOld  EngineSample
-	lastNew  EngineSample
-	seen     bool
-	frozen   time.Duration
-	homeGone time.Duration
-	baseSent uint64
-	baseRecv uint64
-	held     bool
-	judgedOK bool
-	done     bool
-	verdict  string
-	reason   string
-	service  string
-	gap      time.Duration
-	stages   []StageNote
+	now         time.Time
+	stage       string
+	counted     time.Duration
+	running     time.Duration
+	paused      time.Duration
+	lastOld     EngineSample
+	lastNew     EngineSample
+	seen        bool
+	frozen      time.Duration
+	homeGone    time.Duration
+	baseSent    uint64
+	baseRecv    uint64
+	oldBaseSent uint64
+	oldBaseRecv uint64
+	movedNew    bool
+	hangWatch   bool
+	held        bool
+	judgedOK    bool
+	done        bool
+	verdict     string
+	reason      string
+	service     string
+	gap         time.Duration
+	stages      []StageNote
 }
 
 // NewTrial starts in the probe stage at start. The service is the old engine.
@@ -170,7 +177,8 @@ func (tr *Trial) Step(now time.Time, old, neu EngineSample) Decision {
 		return tr.decision(false, false)
 	}
 	dt := tr.advanceClock(now)
-	if tr.seen && bothQuiet(tr.lastOld, tr.lastNew, old, neu) {
+	tr.watchHang(old, neu)
+	if tr.seen && !tr.hangWatch && bothQuiet(tr.lastOld, tr.lastNew, old, neu) {
 		tr.paused += dt
 		tr.remember(old, neu)
 		return tr.decision(false, false)
@@ -219,10 +227,10 @@ func (tr *Trial) rollStage(now time.Time, old, neu EngineSample) {
 		tr.held = true
 		return
 	}
-	tr.advance(now, neu)
+	tr.advance(now, old, neu)
 }
 
-func (tr *Trial) advance(now time.Time, neu EngineSample) {
+func (tr *Trial) advance(now time.Time, old, neu EngineSample) {
 	switch tr.stage {
 	case "probe":
 		tr.stage = "tenth"
@@ -234,6 +242,8 @@ func (tr *Trial) advance(now time.Time, neu EngineSample) {
 	tr.counted = 0
 	tr.baseSent = neu.Sent
 	tr.baseRecv = neu.Recv
+	tr.oldBaseSent = old.Sent
+	tr.oldBaseRecv = old.Recv
 	tr.now = now
 }
 
@@ -280,17 +290,37 @@ func (tr *Trial) failure(dt time.Duration, old, neu EngineSample) string {
 	if tr.running < tr.Limits.StartGrace {
 		return ""
 	}
-	if reason := tr.hung(dt, old, neu); reason != "" {
+	if reason := tr.hung(dt); reason != "" {
 		return reason
 	}
 	reason, watching := tr.home(dt, old, neu)
 	if reason != "" || watching {
 		return reason
 	}
-	if reason := tr.lost(neu); reason != "" {
+	if reason := tr.lost(old, neu); reason != "" {
 		return reason
 	}
 	return tr.slow(old, neu)
+}
+
+// watchHang keeps the hang clock running across samples where the old
+// engine does not move. One keepalive a second used to reset it, so a two
+// second hang took twenty. At full share the old engine has no packets.
+func (tr *Trial) watchHang(old, neu EngineSample) {
+	if !tr.seen {
+		return
+	}
+	newMoved := neu.Sent != tr.lastNew.Sent || neu.Recv != tr.lastNew.Recv
+	if newMoved {
+		if neu.Sent > tr.lastNew.Sent || neu.Recv > tr.lastNew.Recv {
+			tr.movedNew = true
+		}
+		tr.hangWatch = false
+		tr.frozen = 0
+		return
+	}
+	oldMoved := old.Sent != tr.lastOld.Sent || old.Recv != tr.lastOld.Recv
+	tr.hangWatch = oldMoved || tr.hangWatch || (tr.share() == 100 && tr.movedNew)
 }
 
 func died(neu EngineSample) string {
@@ -300,9 +330,8 @@ func died(neu EngineSample) string {
 	return "died"
 }
 
-func (tr *Trial) hung(dt time.Duration, old, neu EngineSample) string {
-	frozen := tr.seen && neu.Sent == tr.lastNew.Sent && neu.Recv == tr.lastNew.Recv && old.Sent > tr.lastOld.Sent
-	if frozen {
+func (tr *Trial) hung(dt time.Duration) string {
+	if tr.hangWatch {
 		tr.frozen += dt
 	} else {
 		tr.frozen = 0
@@ -314,7 +343,14 @@ func (tr *Trial) hung(dt time.Duration, old, neu EngineSample) string {
 }
 
 func (tr *Trial) home(dt time.Duration, old, neu EngineSample) (string, bool) {
-	gone := tr.seen && neu.Sent > tr.lastNew.Sent && neu.Recv == tr.lastNew.Recv && old.Recv > tr.lastOld.Recv
+	// A send that gets nothing back is the home end gone. The old engine's
+	// receive count cannot say so at full share, because that engine is
+	// given no packets. The hang window is the short window: a long stage
+	// average would hide an end that has only just stopped answering.
+	if tr.seen && old.Recv < tr.lastOld.Recv {
+		return "", false
+	}
+	gone := tr.seen && neu.Sent > tr.lastNew.Sent && neu.Recv == tr.lastNew.Recv
 	if gone {
 		tr.homeGone += dt
 	} else if neu.Recv > tr.lastNew.Recv {
@@ -323,31 +359,64 @@ func (tr *Trial) home(dt time.Duration, old, neu EngineSample) (string, bool) {
 	if tr.Limits.Hang > 0 && tr.homeGone >= tr.Limits.Hang {
 		return "home end is gone", false
 	}
-	// A missing home end looks like total loss. Wait out the hang window
-	// before calling it a lost fifth.
-	return "", gone && tr.Limits.Hang > 0
+	return "", tr.homeGone > 0 && tr.Limits.Hang > 0
 }
 
-func (tr *Trial) lost(neu EngineSample) string {
-	if neu.Sent < tr.baseSent {
+func (tr *Trial) lost(old, neu EngineSample) string {
+	worse, ok := tr.worse(old, neu)
+	if !ok {
 		return ""
 	}
-	sent := neu.Sent - tr.baseSent
-	if sent < tr.Limits.MinPackets || tr.Limits.MinPackets == 0 {
-		return ""
-	}
-	recv := uint64(0)
-	if neu.Recv > tr.baseRecv {
-		recv = neu.Recv - tr.baseRecv
-	}
-	if recv > sent {
-		recv = sent
-	}
-	loss := float64(sent-recv) / float64(sent)
-	if loss >= tr.Limits.FailLoss {
+	if worse >= tr.Limits.FailLoss {
 		return "lost a fifth"
 	}
 	return ""
+}
+
+// worse is how much more of the newcomer's traffic is missing than the old
+// engine's, over this stage. Sent minus received on one engine is the shape
+// of the traffic, not loss. A pair with the same shape is even. More packets
+// in than out is a full receive, not a wrapped subtraction.
+func (tr *Trial) worse(old, neu EngineSample) (float64, bool) {
+	if neu.Sent < tr.baseSent || tr.Limits.MinPackets == 0 {
+		return 0, false
+	}
+	sent := neu.Sent - tr.baseSent
+	if sent < tr.Limits.MinPackets {
+		return 0, false
+	}
+	newLoss := ratioLoss(sent, clampedDelta(neu.Recv, tr.baseRecv, sent))
+	if old.Sent < tr.oldBaseSent {
+		return newLoss, true
+	}
+	oldSent := old.Sent - tr.oldBaseSent
+	if oldSent < tr.Limits.MinPackets {
+		return newLoss, true
+	}
+	oldLoss := ratioLoss(oldSent, clampedDelta(old.Recv, tr.oldBaseRecv, oldSent))
+	gap := newLoss - oldLoss
+	if gap < 0 {
+		return 0, true
+	}
+	return gap, true
+}
+
+func clampedDelta(recv, base, sent uint64) uint64 {
+	if recv <= base {
+		return 0
+	}
+	delta := recv - base
+	if delta > sent {
+		return sent
+	}
+	return delta
+}
+
+func ratioLoss(sent, recv uint64) float64 {
+	if sent == 0 {
+		return 0
+	}
+	return float64(sent-recv) / float64(sent)
 }
 
 func (tr *Trial) slow(old, neu EngineSample) string {
@@ -371,23 +440,18 @@ func (tr *Trial) markJudged(old, neu EngineSample) {
 }
 
 func (tr *Trial) measured(old, neu EngineSample) bool {
-	if neu.Sent < tr.baseSent || !neu.RTTKnown || !old.RTTKnown {
+	if !neu.RTTKnown || !old.RTTKnown {
 		return false
 	}
-	sent := neu.Sent - tr.baseSent
-	if sent < tr.Limits.MinPackets {
+	worse, ok := tr.worse(old, neu)
+	if !ok || worse >= tr.Limits.FailLoss {
 		return false
 	}
-	recv := uint64(0)
-	if neu.Recv > tr.baseRecv {
-		recv = neu.Recv - tr.baseRecv
-	}
-	loss := float64(sent-recv) / float64(sent)
 	extra := neu.RTT - old.RTT
 	if extra < 0 {
 		extra = 0
 	}
-	return loss < tr.Limits.FailLoss && extra < tr.Limits.ExtraDelay
+	return extra < tr.Limits.ExtraDelay
 }
 
 func (tr *Trial) closeStage(old, neu EngineSample) {
@@ -406,27 +470,17 @@ func (tr *Trial) closeStage(old, neu EngineSample) {
 		Throughput: throughputLabel(tr.stage, sent, tr.counted),
 		GapMS:      tr.gap.Milliseconds(),
 	}
-	tr.fillLoss(&note, neu)
+	tr.fillLoss(&note, old, neu)
 	tr.fillDelay(&note, old, neu)
 	tr.stages = append(tr.stages, note)
 }
 
-func (tr *Trial) fillLoss(note *StageNote, neu EngineSample) {
-	if neu.Sent < tr.baseSent {
+func (tr *Trial) fillLoss(note *StageNote, old, neu EngineSample) {
+	worse, ok := tr.worse(old, neu)
+	if !ok {
 		return
 	}
-	sent := neu.Sent - tr.baseSent
-	if sent < tr.Limits.MinPackets || sent == 0 {
-		return
-	}
-	recv := uint64(0)
-	if neu.Recv > tr.baseRecv {
-		recv = neu.Recv - tr.baseRecv
-	}
-	if recv > sent {
-		recv = sent
-	}
-	note.Loss = float64(sent-recv) / float64(sent)
+	note.Loss = worse
 	note.LossKnown = true
 }
 
