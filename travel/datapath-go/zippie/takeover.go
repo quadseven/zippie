@@ -152,29 +152,33 @@ func (t *Transport) takeoverStep(now time.Time) {
 	if w.active {
 		rest = t.watchReturnLocked(now, reserves)
 	} else {
-		var used []*link
-		for id, left := range w.notices {
-			l, ok := t.links[id]
-			if !ok || left == 0 {
-				delete(w.notices, id)
-				continue
-			}
-			w.notices[id]--
-			if l.reserve.Load() {
-				rest = append(rest, l)
-			} else {
-				used = append(used, l)
-			}
-		}
 		if len(reserves) > 0 {
 			probe, wake = t.watchSilenceLocked(now, reserves)
 		}
-		probe = append(probe, used...)
+		// Not when the reserve has just started to carry: a notice to rest
+		// would send home's traffic away from the one leg that works.
+		if !w.active {
+			var used []*link
+			for id, left := range w.notices {
+				l, ok := t.links[id]
+				if !ok || left == 0 {
+					delete(w.notices, id)
+					continue
+				}
+				w.notices[id]--
+				if l.reserve.Load() {
+					rest = append(rest, l)
+				} else {
+					used = append(used, l)
+				}
+			}
+			probe = append(probe, used...)
+		}
 	}
 	t.linkMu.Unlock()
 
 	for _, l := range wake {
-		t.sendOnLink(l, wakeByte)
+		t.sendControlOnLink(l, wakeByte)
 	}
 	for _, l := range probe {
 		t.sendUncounted(l, nil)
@@ -194,7 +198,8 @@ func (t *Transport) watchSilenceLocked(now time.Time, reserves []*link) (probe, 
 		if at := t.linkRX[id]; at.After(heard) {
 			heard = at
 		}
-		if rtt := t.smoothRTT[id] * takeoverRTTs; limit == 0 || rtt < limit {
+		// A leg that is not measured yet says nothing about how long to wait.
+		if rtt := t.smoothRTT[id] * takeoverRTTs; rtt > 0 && (limit == 0 || rtt < limit) {
 			limit = rtt
 		}
 		if l, ok := t.links[id]; ok {
@@ -227,6 +232,7 @@ func (t *Transport) watchSilenceLocked(now time.Time, reserves []*link) (probe, 
 	w.active, w.since, w.stalled, w.benched = true, now, make(map[uint8]time.Time), nil
 	for id, l := range t.links {
 		if !l.reserve.Load() {
+			delete(w.notices, id)
 			w.stalled[id] = time.Time{}
 			t.setHealthLocked(id, false)
 		}
@@ -324,6 +330,6 @@ func (t *Transport) sendUncounted(l *link, payload []byte) {
 		payload = probeOnly
 	}
 	t.linkMu.Unlock()
-	t.sendOnLink(l, Frame{Seq: probe, PathID: l.ep.PathID, Flags: FlagKeepalive, Payload: payload,
+	t.sendControlOnLink(l, Frame{Seq: probe, PathID: l.ep.PathID, Flags: FlagKeepalive, Payload: payload,
 		Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth))
 }
