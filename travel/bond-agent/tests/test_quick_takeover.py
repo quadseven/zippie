@@ -54,6 +54,48 @@ def test_home_follows_a_takeover_at_once_and_goes_back(home):
     _assert_downstream_targets(transport, sent, {FIRST})
 
 
+def test_home_drops_a_leg_that_falls_silent_just_after_the_reserve_came_in(home):
+    """The way down can die before the way up does. The router then takes over while
+    home has still heard the old leg a moment ago."""
+    transport, sent, arrive, wait = home
+    arrive(3)
+    wait(0.05)
+    arrive(7, seq=1, payload=b"data", flags=0)
+    _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+    wait(0.4)
+    arrive(7, seq=2, payload=b"data", flags=0)
+    _assert_downstream_targets(transport, sent, {RESERVE})
+    arrive(3)
+    _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+
+def test_a_leg_heard_after_the_reserve_came_in_is_kept(home):
+    """An idle leg is heard only twice a second, so silence alone says too little."""
+    transport, sent, arrive, wait = home
+    arrive(3)
+    wait(0.05)
+    arrive(7, seq=1, payload=b"data", flags=0)
+    wait(0.1)
+    arrive(3)
+    wait(0.45)
+    arrive(7, seq=2, payload=b"data", flags=0)
+    _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+
+def test_a_leg_that_is_put_back_replaces_nobody(home):
+    """Two quiet legs would otherwise drop each other in turn."""
+    transport, sent, arrive, wait = home
+    arrive(3)
+    wait(0.6)
+    arrive(7, seq=1, payload=b"data", flags=0)
+    _assert_downstream_targets(transport, sent, {RESERVE})
+    for path_id in (3, 7, 3, 7, 3):
+        wait(0.45)
+        arrive(path_id)
+        _assert_downstream_targets(transport, sent, {FIRST, RESERVE})
+
+
 def test_home_leaves_a_resting_leg_alone_and_takes_it_again(home):
     transport, sent, arrive, wait = home
     arrive(3)
