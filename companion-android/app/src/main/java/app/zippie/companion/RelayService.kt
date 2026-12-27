@@ -169,6 +169,9 @@ class RelayService : Service() {
      *  quadseven/zippie#44). */
     @Volatile private var lastRouterInboundAtMs: Long? = null
 
+    /** When home last answered over cellular. See [RelayStats.lastHomeReplyAtMs]. */
+    @Volatile private var lastHomeReplyAtMs: Long? = null
+
     private val ispResolver = IspResolver()
 
     /**
@@ -390,6 +393,15 @@ class RelayService : Service() {
                     } else {
                         LegAnnouncer.WITHDRAW_DATA_CAP
                     }
+            },
+            // Read at each pass, from the same snapshot the screen draws, so the
+            // router hears what the phone's own screen says. It rides on the
+            // announce, or on the withdraw while the gate above is closed.
+            // The cap comes from the ledger, as in that gate: the snapshot learns
+            // of it only from a packet, and a held phone is sent none.
+            legReport = {
+                val stats = snapshot().copy(budgetExhausted = ledger.verdict().reason)
+                LegReport.from(stats, System.currentTimeMillis())
             },
         ) { outcome -> onAnnounced(name, outcome) }
     }
@@ -918,6 +930,7 @@ class RelayService : Service() {
                 continue
             }
             faults.worked(FaultSource.CELL_RECEIVE)
+            lastHomeReplyAtMs = System.currentTimeMillis()
             // THE TWO SILENT DROPS (#186).
             //
             // These were bare `?: continue`. No counter, no note, nothing - so a
@@ -1087,6 +1100,7 @@ class RelayService : Service() {
             carrier = carrier,
             announce = announceState,
             lastRouterInboundAtMs = lastRouterInboundAtMs,
+            lastHomeReplyAtMs = lastHomeReplyAtMs,
             ignoringBatteryOptimizations = batteryExemptionCache.cachedValue(),
         )
     }
