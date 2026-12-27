@@ -163,6 +163,8 @@ class StatusSnapshot:
     resolver_watchdog_last_result: str | None = None
     resolver_watchdog_last_failure: str | None = None
     bearer_rollback: dict[str, object] = field(default_factory=dict)
+    # (name, reason) for every phone goodbye whose reason is still kept (#651).
+    withdrawn: tuple[tuple[str, str], ...] = ()
 
 
 def path_status(leg: LegFacts) -> dict[str, Any]:
@@ -341,6 +343,13 @@ def economy_status(facts: EconomyFacts | None, legs: tuple[LegFacts, ...]) -> di
 def build(snap: StatusSnapshot) -> dict[str, Any]:
     """The status document for one snapshot. Pure: no I/O, no lock, no net."""
     path_dicts = [path_status(leg) for leg in snap.legs]
+    # WHY A PHONE LEG WENT QUIET (#651). The leg is gone the moment it says goodbye,
+    # so the reason is published twice: on the leg row while that row is still in the
+    # document, and in `withdrawn_legs` for one lease whether or not a row is there.
+    withdrawn = dict(snap.withdrawn)
+    for d in path_dicts:
+        if d.get("name") in withdrawn:
+            d["withdraw_reason"] = withdrawn[d["name"]]
     kbit = snap.shaper_applied_kbit
     return {
         "version": snap.version,
@@ -380,6 +389,9 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "legs_carrying": sum(1 for d in path_dicts if d["contributing"]),
         "legs_in_bond": sum(1 for d in path_dicts if d["in_bond"]),
         "legs_total": len(path_dicts),
+        # The reasons phones gave for legs that are gone, oldest first. A name may
+        # also be in `paths` above while the control pass has not run since the goodbye.
+        "withdrawn_legs": [{"name": name, "reason": reason} for name, reason in snap.withdrawn],
         # Phones on ethernet waiting for the operator to approve them.
         # Never carries the pairing code: this payload is open to the
         # LAN, and the code is what proves the phone is in hand.
