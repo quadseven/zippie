@@ -443,6 +443,62 @@ def test_an_unknown_withdraw_reason_is_dropped_and_the_leg_still_leaves(fake):
     assert seam.dynamic.remaining("phone") is None
 
 
+def test_a_reason_alone_creates_no_leg(fake):
+    """A phone that never announced may say why it is quiet (#651). The router
+    answers with the reason and keeps it, and no leg, lease or route appears."""
+    seam, base = fake
+    status, body = _call(
+        base,
+        "POST",
+        "/api/legs/withdraw",
+        {"name": "phone", "reason": "budget_exhausted"},
+        token=seam.console_token(),
+    )
+    assert (status, body) == (
+        200,
+        {"leg": "phone", "withdrawn": False, "reason": "budget_exhausted"},
+    )
+    assert seam.dynamic.live() == []
+    assert seam.dynamic.remaining("phone") is None
+    assert seam.dynamic.withdrawn() == [("phone", "budget_exhausted")]
+
+
+def test_the_status_document_carries_the_reason_on_the_leg_and_in_withdrawn_legs(served):
+    agent, base = served
+    announce = {"name": "phone", "host": PHONE_HOST, "port": 51999}
+    status, _ = _call(base, "POST", "/api/legs/announce", announce, token=agent.console_token())
+    assert status == 200
+    agent.reconcile_dynamic_legs()
+    status, body = _call(
+        base,
+        "POST",
+        "/api/legs/withdraw",
+        {"name": "phone", "reason": "cellular_unbound"},
+        token=agent.console_token(),
+    )
+    assert (status, body) == (
+        200,
+        {"leg": "phone", "withdrawn": True, "reason": "cellular_unbound"},
+    )
+    # The leg row is in the document until the next control pass, and it carries the reason.
+    status, doc = _call(base, "GET", "/api/status")
+    assert status == 200
+    row = next(p for p in doc["paths"] if p["name"] == "phone")
+    assert row["withdraw_reason"] == "cellular_unbound"
+    assert doc["withdrawn_legs"] == [{"name": "phone", "reason": "cellular_unbound"}]
+    # Once the leg is gone the reason stays in withdrawn_legs for its lease.
+    agent.reconcile_dynamic_legs()
+    status, doc = _call(base, "GET", "/api/status")
+    assert status == 200
+    assert "phone" not in [p["name"] for p in doc["paths"]]
+    assert doc["withdrawn_legs"] == [{"name": "phone", "reason": "cellular_unbound"}]
+    # The next announcement clears it.
+    status, _ = _call(base, "POST", "/api/legs/announce", announce, token=agent.console_token())
+    assert status == 200
+    status, doc = _call(base, "GET", "/api/status")
+    assert doc["withdrawn_legs"] == []
+
+
 def test_encode_body_uses_level_one_gzip_and_zero_mtime():
     import gzip
 
