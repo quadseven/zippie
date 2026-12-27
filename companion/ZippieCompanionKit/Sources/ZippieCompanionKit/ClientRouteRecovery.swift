@@ -25,14 +25,15 @@ public struct ClientRouteRecovery {
     public static let freshReplyAge: TimeInterval = 5
 
     public private(set) var state: State = .capturing
-    private var unreachableSince: Date?
+    private var unreachableSince: TimeInterval?
 
     public init() {}
 
     public var shouldCapture: Bool { state == .capturing }
 
     @discardableResult
-    public mutating func observe(statsJSON: String, at now: Date = Date()) throws -> State {
+    public mutating func observe(statsJSON: String,
+                                 uptime now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> State {
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(statsJSON.utf8))
         if snapshot.paths.values.contains(where: {
             guard let age = $0.rxAge else { return false }
@@ -43,7 +44,7 @@ public struct ClientRouteRecovery {
             return state
         }
         if let since = unreachableSince {
-            if now.timeIntervalSince(since) >= Self.unreachableInterval {
+            if now - since >= Self.unreachableInterval {
                 state = .released
             }
         } else {

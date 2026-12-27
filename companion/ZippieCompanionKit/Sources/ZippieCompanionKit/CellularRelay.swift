@@ -60,6 +60,16 @@ public actor CellularRelay {
         /// "listening": the wifi side can be up while cellular is unusable, and
         /// conflating those hides the failure that matters.
         public var cellularReady = false
+
+        // Readiness belongs to a connection. Its history belongs to the relay
+        // session and must survive retries and unrelated error messages.
+        public private(set) var hadCellular = false
+
+        mutating func markCellularReady() {
+            cellularReady = true
+            hadCellular = true
+        }
+
         /// Datagrams refused because the sender was not a plausible router:
         /// a non-local source, or a second source trying to displace a live
         /// one. A number that climbs on a network you trust is worth looking
@@ -196,6 +206,7 @@ public actor CellularRelay {
             downBytes = try c.decode(Int.self, forKey: .downBytes)
             errors = try c.decode(Int.self, forKey: .errors)
             cellularReady = try c.decode(Bool.self, forKey: .cellularReady)
+            hadCellular = try c.decodeIfPresent(Bool.self, forKey: .hadCellular) ?? cellularReady
             rejectedSources = try c.decode(Int.self, forKey: .rejectedSources)
             budgetExhausted = try c.decodeIfPresent(String.self, forKey: .budgetExhausted)
             budgetBlocked = try c.decode(Int.self, forKey: .budgetBlocked)
@@ -402,7 +413,7 @@ private final class RelayCore: @unchecked Sendable {
     func cellularState(_ state: NWConnection.State, now: Date = Date()) {
         switch state {
         case .ready:
-            stats.cellularReady = true
+            stats.markCellularReady()
             faults.cleared(.cellular)
             waitingRetry.leftWaiting()
         case let .failed(e):
@@ -754,11 +765,11 @@ extension CellularRelay {
     }
 
     /// How long a side waits after an error on receive before it reads again.
-    static let receiveAgainAfter: TimeInterval = 0.2
+    public static let receiveAgainAfter: TimeInterval = 0.2
 
     /// One lost datagram is an error too, for example while home restarts, and
     /// the connection lives on. Only one that has ended is not read again.
-    static func canStillReceive(_ state: NWConnection.State) -> Bool {
+    public static func canStillReceive(_ state: NWConnection.State) -> Bool {
         switch state {
         case .cancelled, .failed:
             return false
