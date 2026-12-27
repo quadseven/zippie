@@ -40,6 +40,7 @@ import errno
 import gzip
 import hashlib
 import http.client
+import io
 import itertools
 import json
 import logging
@@ -104,6 +105,11 @@ SERIES_FETCH_TIMEOUT_S = 45
 # to come back: a slow router must not hold every connection the hub has, or
 # /livez goes unanswered and the pod is restarted (_MAX_CONNECTIONS).
 SERIES_WAITING_MAX = 8
+# The same for reads that go straight to the router (`?live=1`).
+LIVE_READS_MAX = 8
+# The largest answer a router may give, packed or not. An hour of history is
+# about half a megabyte; the pod has 192.
+ROUTER_BODY_MAX = 8 * 1024 * 1024
 # Largest /api/report body the hub will read. A ceiling rather than a guess: a
 # real report is a few hundred bytes, and Content-Length is attacker-controlled,
 # so the bound is what stops one request from tying up a thread and the memory
@@ -249,8 +255,8 @@ def host_answered(exc: BaseException) -> bool:
         # A status line came back: the agent is there and unhappy, which is a
         # different problem from the box being gone.
         return True
-    if isinstance(exc, ValueError):
-        # json.load failed, or the body was not an object. Something served a
+    if isinstance(exc, (ValueError, http.client.HTTPException)):
+        # json.load failed, the answer was cut short, or it was not an object. Something served a
         # body, so something is there.
         return True
     # urllib wraps the real error in URLError.reason; a bare OSError carries it
@@ -732,6 +738,28 @@ def read_json(body: str | bytes) -> Any:
     return json.loads(body, parse_constant=lambda _word: None, parse_float=_finite)
 
 
+def _read_body(resp: http.client.HTTPResponse) -> bytes:
+    """A router's whole answer. ValueError when it is too large or cut short."""
+    body = resp.read(ROUTER_BODY_MAX + 1)
+    if len(body) > ROUTER_BODY_MAX:
+        raise ValueError(f"router answer is over {ROUTER_BODY_MAX} bytes")
+    if resp.length:
+        raise ValueError(f"router answer ended {resp.length} bytes early")
+    return body
+
+
+def _unpack(body: bytes) -> bytes:
+    """The gzip body unpacked. ValueError when it is broken or too large."""
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(body)) as packed:
+            plain = packed.read(ROUTER_BODY_MAX + 1)
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError(f"corrupt gzip body: {exc}") from exc
+    if len(plain) > ROUTER_BODY_MAX:
+        raise ValueError(f"router answer unpacks to over {ROUTER_BODY_MAX} bytes")
+    return plain
+
+
 def _http_get_router(url: str, timeout: float) -> tuple[bytes, str]:
     """Perform a validated HTTP(S) GET to a router, always requesting gzip."""
     parsed = urlsplit(url)
@@ -752,7 +780,7 @@ def _http_get_router(url: str, timeout: float) -> tuple[bytes, str]:
     try:
         conn.request("GET", target, headers={"Accept-Encoding": "gzip"})
         resp = conn.getresponse()
-        body = resp.read()
+        body = _read_body(resp)
         encoding = resp.getheader("Content-Encoding") or ""
         if not 200 <= resp.status < 300:
             raise http.client.HTTPException(f"HTTP {resp.status}")
@@ -766,10 +794,7 @@ def _fetch_router_series(url: str) -> dict[str, Any]:
     body, raw_encoding = _http_get_router(url, SERIES_FETCH_TIMEOUT_S)
     encoding = raw_encoding.strip().lower()
     if encoding == "gzip":
-        try:
-            body = gzip.decompress(body)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise ValueError(f"corrupt gzip series body: {exc}") from exc
+        body = _unpack(body)
     doc = read_json(body)
     if not isinstance(doc, dict):
         raise ValueError(f"series payload was {type(doc).__name__}, not an object")
@@ -1706,6 +1731,7 @@ class Registry:
         started = time.time()
         self._leg_history = {name: LegHistory(started) for name in self._routers}
         self.series_cache = SeriesCache()
+        self.live_reads = threading.BoundedSemaphore(LIVE_READS_MAX)
 
     def live_wait_s(self) -> float:
         """Seconds to wait for a live fetch; 0 means go, and the slot is claimed."""
@@ -1808,9 +1834,11 @@ class Registry:
             history = self._history.get(("client", name)) or FleetHistory({})
             # An authenticated client can rotate names across many small
             # reports. Bound retained identities as well as each HTTP body.
-            names = {_leg_name(path) for path in bond_legs(payload)}
+            legs = bond_legs(payload)
+            names = {_leg_name(path) for path in legs}
             if (
-                any(len(n) > 128 for n in names)
+                len(legs) > CLIENT_LEG_MAX
+                or any(len(n) > 128 for n in names)
                 or len(names | history.legs.keys()) > CLIENT_LEG_MAX
             ):
                 return False
@@ -1851,6 +1879,7 @@ class Registry:
         with self._lock:
             if (
                 router not in self._home_witness
+                and router not in self._routers
                 and len(self._home_witness) >= CLIENT_MAX
             ):
                 return False
@@ -2106,14 +2135,8 @@ def fetch_router_status(name: str, url: str) -> tuple[dict | None, bool]:
         # unflagged since the poller was written.
         with urllib.request.urlopen(req, timeout=ROUTER_POLL_TIMEOUT_S) as resp:  # noqa: S310
             encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
-            if encoding == "gzip":
-                try:
-                    with gzip.GzipFile(fileobj=resp) as gz:
-                        status = read_json(gz.read())
-                except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-                    raise ValueError(f"corrupt gzip status body: {exc}") from exc
-            else:
-                status = read_json(resp.read())
+            body = _read_body(resp)
+            status = read_json(_unpack(body) if encoding == "gzip" else body)
         if not isinstance(status, dict):
             # A JSON array, string or number is not a status document. Both
             # readers of this value call .get() on it, so storing one would
@@ -2121,7 +2144,7 @@ def fetch_router_status(name: str, url: str) -> tuple[dict | None, bool]:
             # is not answering sensibly" it really is.
             raise ValueError(f"status was {type(status).__name__}, not an object")
         return status, True
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         log.debug("router %s: %s", name, exc)
         return None, host_answered(exc)
 
@@ -2153,13 +2176,20 @@ def _run_poll_cycle(
     health: PathHealthLog,
     pool: ThreadPoolExecutor | None,
 ) -> None:
+    def poll(*args: Any) -> None:
+        # The loop is one thread for the life of the pod. If it ended here, the
+        # page would show the last reading of every router for good.
+        try:
+            _poll_one_router(*args)
+        except Exception:
+            log.exception("router %s: poll failed", args[1]["name"])
+
     if pool is None:
         for r in routers:
-            _poll_one_router(reg, r, config_errors[r["name"]], health)
+            poll(reg, r, config_errors[r["name"]], health)
         return
     futures = [
-        pool.submit(_poll_one_router, reg, r, config_errors[r["name"]], health)
-        for r in routers
+        pool.submit(poll, reg, r, config_errors[r["name"]], health) for r in routers
     ]
     for fut in futures:
         fut.result()
@@ -2416,8 +2446,8 @@ def _send_upstream_response(
                 {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
             )
         try:
-            plain = gzip.decompress(body)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            plain = _unpack(body)
+        except ValueError as exc:
             log.debug("proxy corrupt gzip: %s", exc)
             return handler._send(
                 502, b'{"error":"router not answering"}', "application/json"
@@ -2690,7 +2720,14 @@ def serve_primary(
                 "application/json",
                 {"Retry-After": str(int(wait) + 1)},
             )
-    return proxy_to_router(handler, primary, path)
+    if not reg.live_reads.acquire(blocking=False):
+        return handler._send(
+            503, b'{"error":"router is slow, try again"}', "application/json"
+        )
+    try:
+        return proxy_to_router(handler, primary, path)
+    finally:
+        reg.live_reads.release()
 
 
 def serve_static(handler: BaseHTTPRequestHandler, path: str) -> None:
