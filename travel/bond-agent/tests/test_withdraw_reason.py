@@ -4,7 +4,13 @@ import re
 from pathlib import Path
 
 import pytest
-from zippie.dynamic import WITHDRAW_REASONS, withdraw_reason
+from zippie.dynamic import (
+    DEFAULT_LEASE_S,
+    WITHDRAWN_REASON_MAX,
+    WITHDRAW_REASONS,
+    DynamicLegs,
+    withdraw_reason,
+)
 
 
 # The words the phone app may send (#777).
@@ -17,9 +23,24 @@ KNOWN = [
     "data_cap",
 ]
 
+# The two words #651 names. The router accepts them before any app sends them: the
+# phone side builds on #643 and is out of scope there, so the app's own list stands.
+AHEAD_OF_THE_APP = [
+    "cellular_unbound",
+    "budget_exhausted",
+]
+
+# A made-up phone address on the router's LAN, as in test_console_seam.py.
+PHONE_HOST = "10.99.0.2"  # leak-guard-allow
+
 
 @pytest.mark.parametrize("reason", KNOWN)
 def test_a_known_reason_passes_through(reason):
+    assert withdraw_reason(reason) == reason
+
+
+@pytest.mark.parametrize("reason", AHEAD_OF_THE_APP)
+def test_a_reason_the_ticket_names_passes_through(reason):
     assert withdraw_reason(reason) == reason
 
 
@@ -29,7 +50,7 @@ def test_anything_else_is_dropped_not_trusted():
 
 
 def test_the_reasons_are_a_closed_list():
-    assert WITHDRAW_REASONS == frozenset(KNOWN)
+    assert WITHDRAW_REASONS == frozenset(KNOWN + AHEAD_OF_THE_APP)
 
 
 def test_the_app_sends_no_reason_the_router_drops():
@@ -38,3 +59,80 @@ def test_the_app_sends_no_reason_the_router_drops():
         r'const val WITHDRAW_(?!PATH)\w+ = "(\w+)"', (app / "LegAnnouncer.kt").read_text()
     )
     assert sorted(sent) == sorted(KNOWN)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def test_a_reason_alone_creates_no_leg():
+    """A phone that never announced may still say why it is quiet. Saying so makes
+    no leg, no lease and no route, and a name that is no leg name is not kept."""
+    d = DynamicLegs(clock=Clock())
+    assert d.withdraw("phone", reason="cellular_unbound") is False
+    assert d.live() == []
+    assert d.remaining("phone") is None
+    assert d.withdrawn() == [("phone", "cellular_unbound")]
+    d.withdraw("Phone!", reason="cellular_unbound")
+    assert d.withdrawn() == [("phone", "cellular_unbound")]
+
+
+def test_an_unknown_reason_is_not_kept():
+    d = DynamicLegs(clock=Clock())
+    d.announce(name="phone", host=PHONE_HOST, port=51999)
+    assert d.withdraw("phone", reason="failed_radio") is True
+    assert d.withdrawn() == []
+
+
+def test_a_withdraw_keeps_the_reason_for_one_lease():
+    c = Clock()
+    d = DynamicLegs(clock=c)
+    d.announce(name="phone", host=PHONE_HOST, port=51999)
+    assert d.withdraw("phone", reason="cellular_unbound") is True
+    assert d.withdrawn() == [("phone", "cellular_unbound")]
+    c.t += DEFAULT_LEASE_S - 1
+    assert d.withdrawn() == [("phone", "cellular_unbound")]
+    c.t += 2
+    assert d.withdrawn() == []
+
+
+def test_the_latest_reason_replaces_the_earlier_one():
+    c = Clock()
+    d = DynamicLegs(clock=c)
+    d.withdraw("phone", reason="cellular_unbound")
+    c.t += 15
+    d.withdraw("phone", reason="budget_exhausted")
+    assert d.withdrawn() == [("phone", "budget_exhausted")]
+    # One lease from the LATEST goodbye, not from the first, whose lease is over by now.
+    c.t += DEFAULT_LEASE_S - 14
+    assert d.withdrawn() == [("phone", "budget_exhausted")]
+    c.t += 15
+    assert d.withdrawn() == []
+
+
+def test_a_bare_withdraw_keeps_the_reason_the_phone_gave_before():
+    d = DynamicLegs(clock=Clock())
+    d.withdraw("phone", reason="cellular_unbound")
+    d.withdraw("phone")
+    assert d.withdrawn() == [("phone", "cellular_unbound")]
+
+
+def test_the_kept_reasons_are_capped_in_count():
+    d = DynamicLegs(clock=Clock())
+    for i in range(WITHDRAWN_REASON_MAX + 5):
+        d.withdraw(f"phone-{i}", reason="budget_exhausted")
+    kept = d.withdrawn()
+    assert len(kept) == WITHDRAWN_REASON_MAX
+    assert kept[-1] == (f"phone-{WITHDRAWN_REASON_MAX + 4}", "budget_exhausted")
+    assert ("phone-0", "budget_exhausted") not in kept
+
+
+def test_the_next_announcement_clears_the_reason():
+    d = DynamicLegs(clock=Clock())
+    d.withdraw("phone", reason="cellular_unbound")
+    d.announce(name="phone", host=PHONE_HOST, port=51999)
+    assert d.withdrawn() == []

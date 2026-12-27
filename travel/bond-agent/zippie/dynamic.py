@@ -96,10 +96,12 @@ def is_leg_name(name: str) -> bool:
 
 # WHY A LEG LEFT, when the phone says so (zippie#522). A phone switched off by its
 # owner or by muster says goodbye with reason "off_by_choice". This is an allow-list:
-# the reason is only ever logged and echoed back, so an unknown one is dropped rather
-# than trusted. A leg that left by choice is not a failed path, and nothing here wakes it.
+# the reason is only ever logged, echoed back and published in the status document, so
+# an unknown one is dropped rather than trusted. A leg that left by choice is not a
+# failed path, and nothing here wakes it.
 # The rest name what ended a relay nobody switched off (#777); the words are the app's
-# WITHDRAW_ constants in LegAnnouncer.kt.
+# WITHDRAW_ constants in LegAnnouncer.kt. The last two are the reasons #651 names. No
+# app sends them yet, and the router accepts them ahead of the app on purpose.
 WITHDRAW_REASONS = frozenset(
     {
         "off_by_choice",
@@ -108,8 +110,16 @@ WITHDRAW_REASONS = frozenset(
         "service_stopped",
         "network_lost",
         "data_cap",
+        "cellular_unbound",
+        "budget_exhausted",
     }
 )
+
+# How many reasons are kept after the legs they explain are gone (#651), and for how
+# long. One lease is long enough for a reader to see why a leg went quiet and short
+# enough that a stale reason is not mistaken for the present. The count is capped, and
+# the oldest goes when it is full, so a caller cannot grow the store without bound.
+WITHDRAWN_REASON_MAX = 64
 
 
 def withdraw_reason(value: object) -> str | None:
@@ -266,6 +276,8 @@ class DynamicLegs:
         self._clock = clock
         self._waiting: dict[str, float] = {}
         self._retry_after: dict[str, float] = {}
+        # name -> (reason, when it stops being kept). Never a leg, a lease or a route.
+        self._withdrawn: dict[str, tuple[str, float]] = {}
 
     def announce(
         self,
@@ -324,6 +336,8 @@ class DynamicLegs:
         )
         with self._lock:
             self._legs[name] = leg
+            # The phone is back, so whatever it said when it left is over (#651).
+            self._withdrawn.pop(name, None)
         return leg
 
     def confirm_standby(
@@ -377,12 +391,39 @@ class DynamicLegs:
                 self._retry_after[name] = now + 300
             return retry
 
-    def withdraw(self, name: str) -> bool:
+    def withdraw(self, name: str, reason: object = None) -> bool:
         """An explicit goodbye, so a phone that stops relaying on purpose does
-        not linger for a whole lease."""
+        not linger for a whole lease.
+
+        A reason this router knows (#651) is kept for one lease after the goodbye,
+        so the status document can say why the leg went quiet. It is a note only:
+        nothing here makes a leg, a lease or a route of it.
+        """
+        reason = withdraw_reason(reason)
         with self._lock:
             self._waiting.pop(name, None)
+            if reason is not None and isinstance(name, str) and is_leg_name(name):
+                now = self._clock()
+                # Expired first, so a store nobody read cannot push out a live reason.
+                self._withdrawn = {n: v for n, v in self._withdrawn.items() if v[1] > now}
+                # Re-inserted, so "the oldest goes" counts from the LATEST goodbye.
+                self._withdrawn.pop(name, None)
+                self._withdrawn[name] = (reason, now + DEFAULT_LEASE_S)
+                while len(self._withdrawn) > WITHDRAWN_REASON_MAX:
+                    del self._withdrawn[next(iter(self._withdrawn))]
             return self._legs.pop(name, None) is not None
+
+    def withdrawn(self) -> list[tuple[str, str]]:
+        """The reasons phones gave for legs that are gone, oldest first.
+
+        Expiry happens HERE, as it does for legs: a caller never sees a reason
+        the clock has already killed.
+        """
+        with self._lock:
+            now = self._clock()
+            for name in [n for n, (_, until) in self._withdrawn.items() if until <= now]:
+                del self._withdrawn[name]
+            return [(name, reason) for name, (reason, _) in self._withdrawn.items()]
 
     def live(self) -> list[DynamicLeg]:
         """Unexpired legs. Expiry happens HERE rather than on a timer, so there

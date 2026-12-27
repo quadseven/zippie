@@ -3441,6 +3441,7 @@ class BondAgent:
             legs=legs,
             watchdog=watchdog,
             pid=os.getpid(),
+            withdrawn=tuple(self.dynamic.withdrawn()),
             **fields,
         )
 

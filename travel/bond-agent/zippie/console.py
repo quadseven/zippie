@@ -684,9 +684,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         if parsed.path.endswith("withdraw"):
             name = str(body.get("name") or "")
-            # The reason is optional and only ever logged and echoed (zippie#522).
+            # The reason is optional; it is logged, echoed and published (zippie#522, #651).
             reason = withdraw_reason(body.get("reason"))
-            gone = self.seam.dynamic.withdraw(name)
+            gone = self.seam.dynamic.withdraw(name, reason=reason)
             self._invalidate_status_cache()
             log.info(
                 "leg withdrawn name=%r existed=%s reason=%s by=%s",
