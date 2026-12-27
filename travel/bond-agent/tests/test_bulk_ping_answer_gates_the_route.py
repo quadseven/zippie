@@ -326,36 +326,36 @@ def test_a_new_stream_starts_from_zero(tmp_path, monkeypatch):
     assert a._nexthops() == [(PACKET_IFACE, 1)]
 
 
-def test_one_prover_per_stream_and_an_old_verdict_counts_for_nothing(tmp_path, monkeypatch):
+def _bind_and_earn(a, monkeypatch):
+    """Bind a stream the way start_transport does - its own stop Event and
+    its own stream token - and earn it the route with one answered large
+    ping. Returns the (stop, stream) pair."""
+    stop, stream = a._new_prover_binding()
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream)
+    return stop, stream
+
+
+def test_stop_transport_ends_the_old_streams_prover(tmp_path, monkeypatch):
     """The prover thread used to end only at agent shutdown, and
     start_transport started another, so one restart left TWO provers writing
-    the same miss count - three misses reached in half the time - and a late
-    answer for the OLD stream marked the NEW one. One prover proves one
-    stream now: stop_transport ends the old prover, and a verdict it still
-    lands, the round it had in flight, counts for nothing, answer or miss."""
+    the same miss count. One prover proves one stream now: stop_transport
+    sets the old prover's stop, the new stream's prover starts unended, and
+    driven again with the Event stop_transport set, the old prover asks
+    nothing at all."""
     a = _agent(tmp_path)
-    t = _CarryingT()
-    a._transport = t
-
-    # Stream 1, with the binding start_transport makes for its prover: its
-    # own stop Event and its own stream token.
-    stop1, stream1 = a._new_prover_binding()
-    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream1)
+    a._transport = _CarryingT()
+    stop1, stream1 = _bind_and_earn(a, monkeypatch)
     assert a._packet_datapath_delivering() is True
     assert a._nexthops() == [(PACKET_IFACE, 1)]
 
     # The restart: stop_transport ends the stream, the next one begins, and
     # start_transport binds its prover to a fresh pair.
     a.stop_transport()
-    t2 = _CarryingT()
-    a._transport = t2
     stop2, stream2 = a._new_prover_binding()
     assert stream2 != stream1
     assert stop1.is_set(), "stop_transport did not end the old prover"
     assert not stop2.is_set(), "the new stream's prover was ended at birth"
 
-    # THE OLD PROVER IS ENDED. Driven again with the Event stop_transport
-    # set, it asks nothing at all.
     asked = []
 
     def counting_ping(host, *, interface=None, count=3, timeout_s=2, size=None):
@@ -366,11 +366,21 @@ def test_one_prover_per_stream_and_an_old_verdict_counts_for_nothing(tmp_path, m
     a._packet_prover(stop1, stream1)
     assert asked == [], "the ended prover asked again after its stream stopped"
 
-    # A LATE ANSWER FOR THE OLD STREAM COUNTS FOR NOTHING. The round the old
-    # prover had in flight when the stream ended - its large ping already
-    # out - lands its answer now, after the new stream began. On the head
-    # before this fix that answer marked the new stream and handed it the
-    # route without one answered large ping of its own.
+
+def test_a_late_verdict_for_the_ended_stream_counts_for_nothing(tmp_path, monkeypatch):
+    """The round the old prover had in flight when its stream ended - its
+    large ping already out - lands its verdict after the new stream began.
+    On the head before this fix that late answer marked the NEW stream and
+    handed it the route without one answered large ping of its own; now a
+    verdict for an ended stream's token counts for nothing, and the new
+    stream earns its route only with its own answered large ping."""
+    a = _agent(tmp_path)
+    a._transport = _CarryingT()
+    _stop1, stream1 = _bind_and_earn(a, monkeypatch)
+    a.stop_transport()
+    a._transport = _CarryingT()
+    _stop2, stream2 = a._new_prover_binding()
+
     _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream1)
     assert a._bulk_ping_answered is False, "a late answer for the old stream marked the new one"
     assert a._packet_datapath_delivering() is False, (
@@ -378,15 +388,27 @@ def test_one_prover_per_stream_and_an_old_verdict_counts_for_nothing(tmp_path, m
     )
     assert a._nexthops() == []
 
-    # The new stream earns its route only with its own answered large ping.
     _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream2)
     assert a._packet_datapath_delivering() is True
     assert a._nexthops() == [(PACKET_IFACE, 1)]
 
-    # THE MISS COUNT IS ONE PROVER'S. Each round of the new stream's prover
-    # moves it by exactly one, and the old stream's late verdicts, answer or
-    # miss, move it not at all. Two provers used to write it together, so
-    # three misses were reached in half the time.
+
+def test_the_miss_count_belongs_to_one_prover(tmp_path, monkeypatch):
+    """Each round of the new stream's prover moves the miss count by exactly
+    one, and the old stream's late verdicts, answer or miss, move it not at
+    all: two provers used to write the count together, so three misses were
+    reached in half the time."""
+    a = _agent(tmp_path)
+    a._transport = _CarryingT()
+    _stop1, stream1 = _bind_and_earn(a, monkeypatch)
+    a.stop_transport()
+    a._transport = _CarryingT()
+    _stop2, stream2 = a._new_prover_binding()
+    # The new stream earns the route its own way first - the miss count is
+    # being spent against a route that exists.
+    _run_prover_rounds(a, monkeypatch, _ScriptedPing([True]), rounds=1, stream=stream2)
+    assert a._packet_datapath_delivering() is True
+
     for i in (1, 2):
         _run_prover_rounds(a, monkeypatch, _ScriptedPing([False]), rounds=1, stream=stream2)
         assert a._bulk_ping_miss_streak == i

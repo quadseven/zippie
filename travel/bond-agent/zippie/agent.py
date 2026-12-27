@@ -1036,10 +1036,15 @@ class BondAgent:
             return False
         # The gate's last answer, kept for the prover's pace: hurry rounds run
         # only while the route is still to be earned (#785).
-        self._route_earned = (
+        self._route_earned = self._bulk_route_earned()
+        return self._route_earned
+
+    def _bulk_route_earned(self) -> bool:
+        """The route gate's whole evidence, as one boolean (#704): one large
+        ping answered on this stream, and not three misses in a row since."""
+        return (
             self._bulk_ping_answered and self._bulk_ping_miss_streak < PACKET_PROVE_BULK_MISS_STREAK
         )
-        return self._route_earned
 
     def _a_leg_carries(self) -> bool:
         """Can the datapath send a client's packet right now?"""
@@ -3883,6 +3888,10 @@ class BondAgent:
             self._bulk_ping_answered = True
         else:
             self._bulk_ping_miss_streak += 1
+        # The verdict IS the gate's input, so the cached answer moves with it
+        # here and the prover's pace reacts the same instant instead of at the
+        # next control pass's gate read (#704).
+        self._route_earned = self._bulk_route_earned()
 
     def stop_transport(self) -> None:
         self._standby = ()
