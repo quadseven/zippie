@@ -608,6 +608,8 @@ class BondAgent:
         # rebuilt.
         self._link_remotes: dict[int, tuple[str, int]] = {}
         self._link_devices: dict[int, str | None] = {}
+        self._link_refused = False  # in this pass
+        self._links_behind_since: float | None = None
         self._started = time.time()
         # Metrics ride the very links being measured, so this is
         # fire-and-forget UDP that can never block or fail the bond.
@@ -3361,6 +3363,10 @@ class BondAgent:
             "resolver_watchdog_last_failure": rw.last_failure,
         }
 
+    def _links_behind_s(self) -> float | None:
+        since = self._links_behind_since
+        return None if since is None else round(time.monotonic() - since, 1)
+
     def _capture_status_memory(
         self,
     ) -> tuple[dict[str, Any], tuple[tuple[str, str | None, str | None, status_doc.LegFacts], ...]]:
@@ -3389,6 +3395,7 @@ class BondAgent:
                 "datapath": self.config.policy.datapath.value,
                 "transport_stats": stats,
                 "datapath_engine": getattr(transport, "engine", None),
+                "links_behind_s": self._links_behind_s(),
                 "economy": self._economy_facts(stats),
                 "metered_while_free": tuple(self._metered_while_free_last),
                 "primary": self.primary,
@@ -3426,6 +3433,9 @@ class BondAgent:
         watchdog = self._watchdog_facts()
         overrides_by_leg = self._leg_store.load() if captured_legs else {}
         gateways = net.wan_gateways() if any(iface for _, iface, _, _ in captured_legs) else {}
+        configured = {
+            name for name, _, _, _ in captured_legs if not self.leg_roster.is_dynamic(name)
+        }
         wg_ifaces = dict.fromkeys(wg for _, _, wg, _ in captured_legs if wg)
         peer_endpoints = {wg: net.wg_peer_endpoint(wg) for wg in wg_ifaces}
         legs = tuple(
@@ -3443,6 +3453,12 @@ class BondAgent:
             legs=legs,
             watchdog=watchdog,
             pid=os.getpid(),
+            # A goodbye under a configured leg's name says nothing about that leg.
+            withdrawn=tuple(
+                (name, reason)
+                for name, reason in self.dynamic.withdrawn()
+                if name not in configured
+            ),
             **fields,
         )
 
@@ -3938,6 +3954,7 @@ class BondAgent:
                 )
             )
             if attached is False:
+                self._link_refused = True
                 return
             self._transport_links.add(pid)
             self._link_remotes[pid] = remote
@@ -4217,6 +4234,7 @@ class BondAgent:
         # BEFORE the links, so that a leg which stops carrying keeps its socket. A phone
         # refuses a new port for five seconds (#734).
         self._sync_reserves(tier, home)
+        self._link_refused = False
 
         for path in self.paths:
             # NOT enumerate(): the index is a seat in a list that shrinks when a
@@ -4241,6 +4259,11 @@ class BondAgent:
                 carrying=path.name in active or path.last_leg,
                 remote=remote,
             )
+
+        if not self._link_refused and getattr(self._transport, "links_applied", True):
+            self._links_behind_since = None
+        elif self._links_behind_since is None:
+            self._links_behind_since = time.monotonic()
 
         # AFTER membership is reconciled, so a leg adopted this pass is probed
         # this pass instead of waiting a full tick to start proving itself.

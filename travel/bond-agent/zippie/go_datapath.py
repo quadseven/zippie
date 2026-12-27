@@ -17,6 +17,7 @@ killed leaves no second engine holding the port.
 from __future__ import annotations
 
 import collections
+import ipaddress
 import json
 import logging
 import os
@@ -117,6 +118,14 @@ class _Control:
         self._pending = b""
 
 
+def _is_address(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return True
+
+
 class GoDatapath:
     """DatapathPort over the Go engine, or over Python once it has given up."""
 
@@ -162,6 +171,8 @@ class GoDatapath:
         # Legs that wait in the engine for a takeover. The agent does not count
         # them as links, and the entry in _links wins while a leg is in both.
         self._reserves: dict[int, dict[str, Any]] = {}
+        self._reserve_left_out = False
+        self._applied = True  # whether the engine took the last list
         self._proc: subprocess.Popen | None = None
         self._up = False
         self._closed = threading.Event()
@@ -227,6 +238,10 @@ class GoDatapath:
                 return self._python.add_link(link)
             if not self._up:
                 return False  # the agent asks again on its next pass
+            if not _is_address(link.remote[0]):
+                # The engine takes addresses alone. A name would hold up the links
+                # that need none, for as long as the resolver takes (#844).
+                return False
             self._endpoints[link.path_id] = link
             self._links[link.path_id] = self._spec(link)
             # A leg that did not come up is not kept: the agent believes the
@@ -254,7 +269,9 @@ class GoDatapath:
     def set_reserves(self, links: list[LinkEndpoint]) -> None:
         """The legs the engine may bring in by itself, replacing the last set."""
         with self._lock:
-            reserves = {link.path_id: self._spec(link, reserve=True) for link in links}
+            known = [link for link in links if _is_address(link.remote[0])]
+            self._reserve_left_out = len(known) < len(links)
+            reserves = {link.path_id: self._spec(link, reserve=True) for link in known}
             if reserves != self._reserves:
                 self._reserves = reserves
                 if self._python is None:
@@ -324,7 +341,14 @@ class GoDatapath:
             self._up = False
             return None
 
+    @property
+    def links_applied(self) -> bool:
+        """Whether the engine runs the links it was last given."""
+        with self._lock:
+            return self._python is not None or (self._applied and not self._reserve_left_out)
+
     def _sync(self, *, refresh: bool = True) -> bool:
+        self._applied = False
         if not self._up:
             return False
         try:
@@ -334,6 +358,7 @@ class GoDatapath:
             # engine, so the engine stays up and the next pass tries again.
             log.warning("go datapath: %s", exc)
             return False
+        self._applied = True
         return not refresh or self._refresh()
 
     def _refresh(self) -> bool:
