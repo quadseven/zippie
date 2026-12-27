@@ -10,8 +10,7 @@ number that was too small, and the plan could be overspent without a trace.
 
 The rule the ticket asks for: a new period begins only when the date is
 TRUSTED - set by a time server, or the same date seen over several checks for
-some minutes. A stored period in the future of a trusted date is taken back,
-and the count of the previous period is added to the present one.
+some minutes.
 
 Time is frozen in every test here, as in test_usage_period.py: a moving clock
 would flake on the exact edge these tests exist to cover.
@@ -100,83 +99,72 @@ def test_a_real_change_of_month_still_begins_a_period_without_a_time_server(tmp_
     assert s.periods["hotspot"].previous_usage_gb == pytest.approx(4.355)
 
 
-def test_a_stored_period_in_the_future_is_mended_with_no_loss_of_count(tmp_path):
-    """The file the old behaviour leaves behind: August's count sits in
-    "previous" and the anchor claims September. Once the date is trusted
-    again, the take-back restores the count into the present period."""
-    (tmp_path / "usage.json").write_text(
-        json.dumps(
-            {
-                "version": 2,
-                "legs": {
-                    "hotspot": {
-                        "usage_gb": 0.0,
-                        "period_start": "2026-09-01",
-                        "previous_usage_gb": 4.355,
-                        "previous_period_start": "2026-08-01",
-                    }
-                },
-            }
+class _Router:
+    """The real ledger and store over one state directory, one boot at a time."""
+
+    def __init__(self, tmp_path, day: date) -> None:
+        self.clock, self.today = FakeClock(), FrozenToday(day)
+        self.store = UsageStore(tmp_path, clock=self.clock, today=self.today)
+        self.ledger = UsageLedger(self.store, clock=self.clock)
+        match = PathMatch(type="interface", interface="eth0")
+        self.path = PathRuntime(
+            name="hotspot", config=PathConfig(name="hotspot", tier=1, match=match)
         )
-    )
-    today = FrozenToday(date(2026, 8, 10))
-    clock = FakeClock()
-    s = UsageStore(tmp_path, clock=clock, today=today)
-    # The mend is a boundary decision, so it waits for a trusted date like
-    # every other one; loading the file alone keeps the count as it lies.
-    assert s.load() == {"hotspot": 0.0}
-    assert _trusted(s, today, clock, {"hotspot": 0.0}) == {"hotspot": 4.355}
-    rec = s.periods["hotspot"]
-    assert rec.usage_gb == pytest.approx(4.355), "the month's count was not restored"
-    assert rec.period_start == "2026-08-01"
-    assert rec.previous_usage_gb == 0.0, "the mend kept a previous total it had folded in"
+        self.total = 0
+        self.ledger.load([self.path], {})
+        self.count(0.0)
+
+    def count(self, gb: float) -> None:
+        self.total += round(gb * 1e9)
+        self.ledger.accumulate([self.path], MemoryLinkCounters({"hotspot": (self.total, 0)}))
+
+    def hold(self) -> None:
+        for _ in range(DATE_TRUST_MIN_CHECKS + 1):
+            self.ledger.roll([self.path], {})
+            self.clock.t += DATE_TRUST_HOLD_S / DATE_TRUST_MIN_CHECKS + 0.1
+
+    def book(self) -> tuple[str, float, float]:
+        path = self.path
+        return path.usage_period_start, round(path.usage_gb, 3), round(path.previous_usage_gb, 3)
 
 
-def _false_period_on_disk(tmp_path, previous_start: str) -> tuple[UsageLedger, PathRuntime]:
-    """What an older build left behind: a September anchor while it is August."""
-    leg = {
-        "usage_gb": 0.0,
-        "period_start": "2026-09-01",
-        "previous_usage_gb": 4.0,
-        "previous_period_start": previous_start,
-    }
-    (tmp_path / "usage.json").write_text(json.dumps({"version": 2, "legs": {"hotspot": leg}}))
-    clock = FakeClock()
-    store = UsageStore(tmp_path, clock=clock, today=FrozenToday(date(2026, 8, 10)))
-    ledger = UsageLedger(store, clock=clock)
-    path = PathRuntime(
-        name="hotspot",
-        config=PathConfig(
-            name="hotspot", tier=1, match=PathMatch(type="interface", interface="eth0")
-        ),
-    )
-    ledger.load([path], {})
-    # Traffic after the false roll, counted by the real ledger: 1.5 GB.
-    ledger.accumulate([path], MemoryLinkCounters({"hotspot": (0, 0)}))
-    ledger.accumulate([path], MemoryLinkCounters({"hotspot": (500_000_000, 1_000_000_000)}))
-    assert path.usage_gb == pytest.approx(1.5)
-    for _ in range(DATE_TRUST_MIN_CHECKS + 1):
-        clock.t += DATE_TRUST_HOLD_S / DATE_TRUST_MIN_CHECKS + 0.1
-        ledger.roll([path], {})
-    return ledger, path
+@pytest.mark.parametrize("restart", [False, True], ids=["running", "restarted"])
+def test_bytes_counted_while_the_date_proves_itself_open_the_new_month(tmp_path, restart):
+    router = _Router(tmp_path, date(2026, 7, 31))
+    router.hold()
+    router.count(4.0)
+    router.ledger.save([router.path], force=True)
+    if restart:
+        router = _Router(tmp_path, date(2026, 8, 1))
+    router.today.day = date(2026, 8, 1)
+    router.ledger.roll([router.path], {})
+    router.count(1.5)
+    router.hold()
+    assert router.book() == ("2026-08-01", 1.5, 4.0)
 
 
-def test_the_take_back_keeps_what_was_counted_since_the_false_roll(tmp_path):
-    """The false roll set the counter to zero, so both numbers are real traffic.
-    Dropping either one lets a paid plan be overspent without a trace."""
-    ledger, path = _false_period_on_disk(tmp_path, "2026-08-01")
-    assert path.usage_gb == pytest.approx(5.5)
-    assert path.usage_period_start == "2026-08-01"
-    assert ledger.store.periods["hotspot"].previous_usage_gb == 0.0
+def test_a_clock_a_month_behind_does_not_cost_the_running_month(tmp_path):
+    """A router starts with an old date and has no internet for some minutes. That
+    file looks the same as one a clock ahead left behind, so neither is touched."""
+    router = _Router(tmp_path, date(2026, 7, 31))
+    router.hold()
+    router.count(3.0)
+    router.today.day = date(2026, 8, 5)
+    router.hold()
+    router.count(2.0)
+    router.ledger.save([router.path], force=True)
+
+    router = _Router(tmp_path, date(2026, 7, 20))
+    router.hold()
+    assert router.book() == ("2026-08-01", 2.0, 3.0)
+    router.today.day = date(2026, 8, 10)
+    router.hold()
+    assert router.book() == ("2026-08-01", 2.0, 3.0)
 
 
-def test_the_take_back_does_not_charge_an_older_month_to_this_one(tmp_path):
-    """The router was off over the end of July and woke with a September date."""
-    ledger, path = _false_period_on_disk(tmp_path, "2026-07-01")
-    assert path.usage_gb == pytest.approx(1.5)
-    assert path.usage_period_start == "2026-08-01"
-    rec = ledger.store.periods["hotspot"]
-    assert (rec.previous_usage_gb, rec.previous_period_start) == (4.0, "2026-07-01")
+def test_a_legs_field_that_is_no_table_starts_from_zero(tmp_path):
+    (tmp_path / "usage.json").write_text(json.dumps({"version": 2, "legs": ["damaged"]}))
+    assert UsageStore(tmp_path).load() == {}
 
 
 def test_the_log_says_once_that_a_date_was_not_trusted(tmp_path, caplog):
