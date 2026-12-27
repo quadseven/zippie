@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import socket
+from dataclasses import replace
 
 import pytest
 
@@ -234,6 +235,42 @@ def test_a_phone_that_leaves_while_the_table_is_read_does_not_get_the_next_devic
     lan.closed = {MOVED}
     lan.presence.check()
     assert lan.presence.idle() == {}
+
+
+def test_the_next_device_at_the_address_of_a_running_lease_is_not_the_phone():
+    lan = Lan()
+    lan.presence.observe([_leg()])
+    lan.presence.check()
+    lan.table = {HERE: OTHER}
+    lan.presence.check()
+    lan.presence.observe([])
+    lan.table = {MOVED: OTHER}
+    lan.closed = {MOVED}
+    lan.presence.check()
+    assert lan.presence.idle() == {}
+
+
+def test_the_hardware_address_of_the_announcement_counts_before_the_table():
+    lan = Lan()
+    lan.table = {HERE: OTHER}
+    lan.presence.observe([replace(_leg(), neighbor=HARDWARE.upper())])
+    lan.presence.check()
+    lan.presence.observe([])
+    lan.table = {MOVED: HARDWARE}
+    lan.closed = {MOVED}
+    lan.presence.check()
+    assert list(lan.presence.idle()) == ["phone"]
+
+
+def test_a_phone_that_could_not_be_asked_keeps_its_finding():
+    lan = Lan()
+    lan.was_a_leg()
+    lan.closed = {HERE}
+    lan.presence.check()
+    lan.now += CHECK_INTERVAL_S
+    lan.presence._refused = lambda _host, _port: None
+    lan.presence.check()
+    assert lan.presence.idle() == {"phone": CHECK_INTERVAL_S}
 
 
 def test_a_refusal_from_before_the_phone_came_back_is_not_kept():

@@ -62,8 +62,9 @@ def read_neighbours(table: Path = ARP_TABLE) -> dict[str, str]:
     return result
 
 
-def relay_port_refused(host: str, port: int, timeout_s: float = 0.5) -> bool:
+def relay_port_refused(host: str, port: int, timeout_s: float = 0.5) -> bool | None:
     """True only when the phone itself says that nothing listens on the port.
+    None when it could not be asked.
 
     An EMPTY datagram: a relay that is listening forwards what it is sent, and
     this must put nothing on the way to the home end.
@@ -73,7 +74,7 @@ def relay_port_refused(host: str, port: int, timeout_s: float = 0.5) -> bool:
     except OSError as exc:
         # Nobody was asked, so nothing is known, and the next phone gets its turn.
         log.warning("phone check has no socket: %s", exc)
-        return False
+        return None
     with sock:
         sock.settimeout(timeout_s)
         try:
@@ -105,7 +106,7 @@ class PhonePresence:
         self,
         *,
         neighbours: Callable[[], dict[str, str]] = read_neighbours,
-        refused: Callable[[str, int], bool] = relay_port_refused,
+        refused: Callable[[str, int], bool | None] = relay_port_refused,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._neighbours = neighbours
@@ -130,6 +131,10 @@ class PhonePresence:
                     known = _Known(leg.host, leg.port)
                 elif leg.name not in self._live:
                     known = replace(known, returns=known.returns + 1)
+                # The announcement pinned it. The table may name another device
+                # at this address while the lease still runs.
+                if leg.neighbor and known.hardware != leg.neighbor.lower():
+                    known = replace(known, hardware=leg.neighbor.lower())
                 # Re-inserted, so the phone seen longest ago is first out.
                 self._known[leg.name] = known
                 self._idle.pop(leg.name, None)
@@ -175,7 +180,9 @@ class PhonePresence:
             # Without a hardware address, whoever holds the old address now
             # could be another device.
             host = address_of.get(phone.hardware) if phone.hardware else None
-            self._record(name, phone, host is not None and self._refused(host, phone.port))
+            refused = self._refused(host, phone.port) if host is not None else False
+            if refused is not None:
+                self._record(name, phone, refused)
 
     def _learn(self, name: str, phone: _Known, hardware: str | None) -> None:
         if hardware is None:
@@ -183,7 +190,7 @@ class PhonePresence:
         with self._lock:
             # Not when it left while the table was read: the address may be
             # another device's by then.
-            if name in self._live and self._known.get(name) == phone:
+            if name in self._live and phone.hardware is None and self._known.get(name) == phone:
                 self._known[name] = replace(phone, hardware=hardware)
 
     def _record(self, name: str, phone: _Known, idle: bool) -> None:

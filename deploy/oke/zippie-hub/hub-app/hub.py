@@ -1549,7 +1549,7 @@ class FleetHistory:
             }
         if router:
             self._observe_withdrawals(status.get("withdrawn_legs"))
-            self._observe_withdrawals(status.get("idle_phones"))
+            self._observe_withdrawals([{"name": n} for n in idle_phones(status)])
 
     def _observe_withdrawals(self, withdrawn):
         """A withdrawal supplies a reason without advancing lastSeen."""

@@ -342,3 +342,18 @@ def test_an_idle_phone_that_never_said_why_has_no_guessed_reason():
         _hub({"paths": [], "declared_relays": ["phone"], "idle_phones": _idle()})
     )
     assert leg["last_error"] is None
+
+
+@pytest.mark.parametrize(
+    ("rows", "count"),
+    [
+        ([{"name": "ghost", "age_s": -1}], 0),
+        ([{"name": f"phone-{i}", "age_s": 5.0} for i in range(70)], 64),
+    ],
+    ids=["unusable age", "too many"],
+)
+def test_the_history_keeps_only_findings_that_the_page_would_show(rows, count):
+    registry = hub.Registry([{"name": "r"}])
+    registry.note_router("r", {"paths": [], "idle_phones": rows})
+    [node] = registry.snapshot()
+    assert len(node["legs"]) == count
