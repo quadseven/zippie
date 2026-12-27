@@ -258,10 +258,9 @@ class LegUsage:
     period_start: str = ""
     previous_usage_gb: float = 0.0
     previous_period_start: str = ""
-    #: The period that a date not trusted yet would open, and the count when that
-    #: was first seen (#842). In the file too, so that a restart keeps the split.
-    pending_period_start: str = ""
-    pending_usage_gb: float = 0.0
+    #: The count when a date past this period was first seen, while no such date is
+    #: trusted yet (#842). In the file too, so that a restart keeps the split.
+    pending_usage_gb: float | None = None
 
 
 def _stored_gb(raw: Any) -> float:
@@ -289,9 +288,8 @@ def _file_entry(usage_gb: float, rec: LegUsage | None) -> dict[str, Any]:
             # gets ignored.
             entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
             entry["previous_period_start"] = rec.previous_period_start
-        if rec.pending_period_start:
+        if rec.pending_usage_gb is not None:
             entry["pending_usage_gb"] = round(rec.pending_usage_gb, 4)
-            entry["pending_period_start"] = rec.pending_period_start
     return entry
 
 
@@ -374,10 +372,13 @@ class UsageStore:
             if isinstance(v, dict):
                 rec.period_start = str(v.get("period_start") or "")
                 rec.previous_period_start = str(v.get("previous_period_start") or "")
-                rec.pending_period_start = str(v.get("pending_period_start") or "")
+                # A damaged split reads as zero: then all of the count opens the new
+                # period, which errs on the side of the cap.
                 for field in ("previous_usage_gb", "pending_usage_gb"):
+                    if field not in v:
+                        continue
                     try:
-                        setattr(rec, field, _stored_gb(v.get(field) or 0.0))
+                        setattr(rec, field, _stored_gb(v[field]))
                     except (TypeError, ValueError):
                         setattr(rec, field, 0.0)
             self.periods[key] = rec
@@ -418,8 +419,10 @@ class UsageStore:
         in the log that it is doing so.
 
         The bytes counted during that hold are not lost: the count at the first
-        sight of the new period is kept, in the file too, and only that much
-        closes the old one.
+        sight of a date past the old period is kept, in the file too, and only that
+        much closes the old one. If the next boundary comes before any date was
+        trusted, the month between has no record of its own: what it counted opens
+        the new period. That can only count too much against a cap, never too little.
         """
         today = self._today()
         if today < CLOCK_SANITY_FLOOR:
@@ -456,15 +459,15 @@ class UsageStore:
                 continue
             start = period_start(today, days.get(name, DEFAULT_BILLING_DAY))
             if start > stored:
-                if rec.pending_period_start != start.isoformat():
-                    rec.pending_period_start = start.isoformat()
+                # Once, whatever period the date names: every such date lies after the
+                # stored period, and a clock may be corrected from one to another.
+                if rec.pending_usage_gb is None:
                     rec.pending_usage_gb = gb
                     self._dirty = True
-            elif trusted and rec.pending_period_start:
+            elif trusted and rec.pending_usage_gb is not None:
                 # The date that would have opened it was wrong. One step back is not
                 # enough to say so: a clock may cross midnight twice.
-                rec.pending_period_start = ""
-                rec.pending_usage_gb = 0.0
+                rec.pending_usage_gb = None
                 self._dirty = True
         if not trusted:
             if not self._untrusted_logged:
@@ -531,9 +534,8 @@ class UsageStore:
                 continue
             # What was counted while the date proved itself belongs to the new
             # period, so only the count from before that date closes the old one.
-            before = min(rec.pending_usage_gb, gb)
-            rec.pending_period_start = ""
-            rec.pending_usage_gb = 0.0
+            before = gb if rec.pending_usage_gb is None else min(rec.pending_usage_gb, gb)
+            rec.pending_usage_gb = None
             rec.previous_usage_gb = before
             rec.previous_period_start = rec.period_start
             rec.usage_gb = gb - before
