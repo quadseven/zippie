@@ -313,6 +313,16 @@ def test_a_malformed_document_does_not_stop_the_poll(feed, paths):
         ({}, {"last_error": "no matching uplink interface"}, "no_interface"),
         ({}, {"last_error": "healthy, held out of bond until proven (1/8)"}, "proving"),
         ({}, {"on_probation": True, "last_error": "on probation - x"}, "on_probation"),
+        # What the router writes when it evicts a leg at sustained total loss:
+        # `evicted: {loss:.0f}% loss for {s:.0f} s` in agent.py `_evict_if_dead`,
+        # with the policy defaults 100 % and 120 s.
+        ({}, {"last_error": "evicted: 100% loss for 120 s"}, "evicted"),
+        # And when an evicted leg answers again and climbs the ladder back.
+        (
+            {},
+            {"last_error": "evicted, answering again - climbing the proving ladder (1/8)"},
+            "evicted",
+        ),
         (
             {"bond_standdown": True, "declared_relays": ["phone-1"]},
             {},

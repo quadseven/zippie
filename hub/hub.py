@@ -1018,6 +1018,7 @@ LEG_REASON_PHRASES = (
     ("not answering", "no_reply"),
     ("no reply yet", "no_reply"),
     ("probe failed", "probe_failed"),
+    ("evicted", "evicted"),
 )
 
 
