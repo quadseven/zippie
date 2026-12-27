@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"time"
@@ -117,11 +118,13 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 			// and this process disagree about the contract, not a cap.
 			return res, fmt.Errorf("link %q: max_kbps %d is negative", s.Name, s.MaxKbps)
 		}
-		addr, err := net.ResolveUDPAddr("udp4", s.Remote)
-		if err != nil {
-			return res, fmt.Errorf("link %q: bad remote %q: %w", s.Name, s.Remote, err)
+		// An address, never a name: a lookup here would hold syncMu, and with it
+		// every later list, for as long as the resolver takes (#844).
+		addr, err := netip.ParseAddrPort(s.Remote)
+		if err != nil || !addr.Addr().Is4() {
+			return res, fmt.Errorf("link %q: remote %q is not an IPv4 address and port", s.Name, s.Remote)
 		}
-		desired[id] = resolved{spec: s, remote: addr}
+		desired[id] = resolved{spec: s, remote: net.UDPAddrFromAddrPort(addr)}
 	}
 
 	// Snapshot what is live now. Held only long enough to read; AddLink and

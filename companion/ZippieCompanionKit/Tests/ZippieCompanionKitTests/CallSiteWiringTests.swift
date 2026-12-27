@@ -607,4 +607,57 @@ final class CallSiteWiringTests: XCTestCase {
                              "RelayScreen.header is evaluating verdict twice per render again")
     }
 
+    // Replay 710-pass1: a second tap during start or stop must see a busy
+    // model until the first operation completes, including on a failed start.
+    func testForegroundToggleReservesTheRelayBeforeSuspending() throws {
+        let screen = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
+        let toggle = try XCTUnwrap(screen.components(separatedBy: "func toggleForeground()").last)
+        let check = try XCTUnwrap(toggle.range(of: "guard !bond.foregroundChanging else { return }"))
+        let reserve = try XCTUnwrap(toggle.range(of: "bond.foregroundChanging = true"))
+        let release = try XCTUnwrap(toggle.range(of: "defer { bond.foregroundChanging = false }"))
+        let read = try XCTUnwrap(toggle.range(of: "if let relay = bond.foregroundRelay"))
+        let suspend = try XCTUnwrap(toggle.range(of: "await "))
+        XCTAssertLessThan(check.lowerBound, reserve.lowerBound)
+        XCTAssertLessThan(reserve.lowerBound, release.lowerBound)
+        XCTAssertLessThan(release.lowerBound, read.lowerBound)
+        XCTAssertLessThan(read.lowerBound, suspend.lowerBound)
+        XCTAssertEqual(toggle.components(separatedBy: "bond.foregroundChanging = false").count, 2)
+        assertCalls(toggle, "try await relay.start", "The start must finish before another tap can stop it")
+        assertCalls(toggle, "await relay.stop()", "The stop must finish before releasing the relay")
+    }
+
+    /// #710: the Relay screen renders fault history through `RelayFaultLines`,
+    /// and Diagnostics takes carrying and leg name from the same relay verdict
+    /// as the Relay screen.
+    func testRelayScreenUsesRelayFaultLinesAndDiagnosticsSharesTheRelayVerdict() throws {
+        let relay = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
+        assertCalls(relay, "RelayFaultLines.of(shownStats.faults,",
+                    "RelayScreen is not rendering fault history through RelayFaultLines")
+        assertCalls(relay, "line.alarming ? .warning : .plain",
+                    "RelayScreen is not separating current faults from settled history")
+        assertCalls(relay, "let run = bond.screenRelayRun", "Relay must use the shared run state")
+        assertCalls(relay, "return bond.relayVerdict(run: run, report: tunnel.report)",
+                    "RelayScreen is not sharing the relay verdict with Diagnostics")
+
+        let bond = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        assertCalls(bond, "let verdict = relayVerdict(run: screenRelayRun, report: tunnel.report)",
+                    "Diagnostics must use the same run state and report as Relay")
+        assertCalls(bond, "measured.withRelay(verdict: verdict, legName: legName)",
+                    "BondModel.diagnostics is not applying the shared relay verdict and leg name")
+        assertCalls(bond, "LegName.stored(in: defaults)",
+                    "BondModel.legName is not reading the persisted leg name without minting")
+
+        let diag = codeOnly(try source("ZippieCompanionApp/Design/DiagnosticsScreen.swift"), commentPrefix: "//")
+        assertCalls(diag, "bond.diagnostics(from: model.diagnostics)",
+                    "DiagnosticsScreen is not overlaying the live relay verdict")
+
+        let status = codeOnly(try source("ZippieCompanionApp/Design/BondScreen.swift"), commentPrefix: "//")
+        assertCalls(status, "DiagnosticsScreen(\n",
+                    "BondScreen must construct DiagnosticsScreen")
+        assertCalls(status, "bond: model,",
+                    "BondScreen is not passing BondModel into DiagnosticsScreen")
+        assertCalls(status, "tunnel: model.tunnel,",
+                    "BondScreen is not passing TunnelController into DiagnosticsScreen")
+    }
+
 }

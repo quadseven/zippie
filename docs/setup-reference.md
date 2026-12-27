@@ -117,7 +117,8 @@ match = { type = "ssid", ssid = "PHONE-VZ" }
 `[policy] datapath_impl` names the engine that moves the packets in packet
 mode: `python`, the default, or `go`, which runs `zippie-datapath` as a child
 of the agent. If the Go engine keeps failing, Python takes over until the agent
-restarts. `datapath_engine` in `/api/status` says which one runs now.
+restarts. `datapath_engine` in `/api/status` says which one runs now, and
+`links_behind_s` for how many seconds it has not had the links the agent wants.
 `scripts/deploy-openwrt.sh` builds the engine from the commit it deploys and
 installs it in the package at `zippie/bin/zippie-datapath`, whichever engine is
 named. `build.engine_matches_deploy` in the status says whether it is still that

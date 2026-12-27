@@ -14,6 +14,7 @@
   "mode": "aggregate",
   "datapath": "packet",
   "datapath_engine": "go",
+  "links_behind_s": null,
   "transport": {
     "client_payload_bytes": 200,
     "client_idle_s": 120.0
