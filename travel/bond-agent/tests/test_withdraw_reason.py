@@ -136,3 +136,55 @@ def test_the_next_announcement_clears_the_reason():
     d.withdraw("phone", reason="cellular_unbound")
     d.announce(name="phone", host=PHONE_HOST, port=51999)
     assert d.withdrawn() == []
+
+
+def test_a_goodbye_that_arrives_during_an_older_announce_keeps_its_reason(monkeypatch):
+    """The announce reads the neighbour table outside the lock, so a goodbye can overtake it."""
+    from zippie import dynamic
+
+    legs = dynamic.DynamicLegs()
+
+    def goodbye_meanwhile(_host):
+        legs.withdraw("phone", reason="cellular_unbound")
+
+    monkeypatch.setattr(dynamic, "lan_neighbor", goodbye_meanwhile)
+    legs.announce(name="phone", host=PHONE_HOST, port=51999)
+    assert legs.withdrawn() == [("phone", "cellular_unbound")]
+
+    # The next announce is newer than the goodbye, so the reason is over.
+    monkeypatch.setattr(dynamic, "lan_neighbor", lambda _host: None)
+    legs.announce(name="phone", host=PHONE_HOST, port=51999)
+    assert legs.withdrawn() == []
+
+
+def test_a_goodbye_under_a_configured_legs_name_does_not_mark_that_leg(tmp_path, monkeypatch):
+    from zippie import net
+    from zippie.agent import BondAgent
+    from zippie.config import (
+        AgentConfig,
+        Datapath,
+        HomeConfig,
+        PathConfig,
+        PathMatch,
+        PolicyConfig,
+    )
+
+    monkeypatch.setattr(net, "wan_gateways", lambda: {"eth0": "192.0.2.1"})
+    monkeypatch.setattr(net, "wg_peer_endpoint", lambda _iface: None)
+    wired = PathConfig(name="eth", tier=1, match=PathMatch(type="interface", interface="eth0"))
+    agent = BondAgent(
+        AgentConfig(
+            home=HomeConfig(endpoint="home.example.com", server_public_key="SERVERKEY=="),
+            policy=PolicyConfig(datapath=Datapath.PACKET),
+            paths=[wired],
+            state_dir=str(tmp_path / "state"),
+            run_dir=str(tmp_path / "run"),
+        )
+    )
+    agent.dynamic.withdraw("eth", reason="budget_exhausted")
+    agent.dynamic.withdraw("phone", reason="cellular_unbound")
+
+    doc = agent.status_dict()
+
+    assert "withdraw_reason" not in next(p for p in doc["paths"] if p["name"] == "eth")
+    assert doc["withdrawn_legs"] == [{"name": "phone", "reason": "cellular_unbound"}]

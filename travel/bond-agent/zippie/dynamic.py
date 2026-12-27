@@ -317,6 +317,9 @@ class DynamicLegs:
         isp_name = _normalize_isp_name(isp_name)
         lease = max(5.0, min(float(lease_s), 300.0))
 
+        with self._lock:
+            said_before = self._withdrawn.get(name)
+        # Slow, and outside the lock: a goodbye can arrive while it runs.
         neighbor = lan_neighbor(host)
         now = self._clock()
         leg = DynamicLeg(
@@ -336,8 +339,10 @@ class DynamicLegs:
         )
         with self._lock:
             self._legs[name] = leg
-            # The phone is back, so whatever it said when it left is over (#651).
-            self._withdrawn.pop(name, None)
+            # The phone is back, so whatever it said BEFORE this announce is over
+            # (#651). A goodbye that arrived meanwhile is newer and is kept.
+            if self._withdrawn.get(name) is said_before:
+                self._withdrawn.pop(name, None)
         return leg
 
     def confirm_standby(

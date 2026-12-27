@@ -3424,6 +3424,9 @@ class BondAgent:
         watchdog = self._watchdog_facts()
         overrides_by_leg = self._leg_store.load() if captured_legs else {}
         gateways = net.wan_gateways() if any(iface for _, iface, _, _ in captured_legs) else {}
+        configured = {
+            name for name, _, _, _ in captured_legs if not self.leg_roster.is_dynamic(name)
+        }
         wg_ifaces = dict.fromkeys(wg for _, _, wg, _ in captured_legs if wg)
         peer_endpoints = {wg: net.wg_peer_endpoint(wg) for wg in wg_ifaces}
         legs = tuple(
@@ -3441,7 +3444,12 @@ class BondAgent:
             legs=legs,
             watchdog=watchdog,
             pid=os.getpid(),
-            withdrawn=tuple(self.dynamic.withdrawn()),
+            # A goodbye under a configured leg's name says nothing about that leg.
+            withdrawn=tuple(
+                (name, reason)
+                for name, reason in self.dynamic.withdrawn()
+                if name not in configured
+            ),
             **fields,
         )
 
