@@ -47,7 +47,14 @@ from urllib.parse import urlsplit
 from zippie.auth import AuthLevel, build_identity, parse_auth_level
 from zippie.classify import ClassifierConfig
 from zippie.egress import EgressPolicy
-from zippie.transport import LinkEndpoint, Transport, bytes_waiting
+from zippie.transport import (
+    LinkEndpoint,
+    Transport,
+    TransportError,
+    bytes_waiting,
+    make_udp_socket,
+    new_epoch,
+)
 
 log = logging.getLogger("zippie.home_transport")
 
@@ -92,6 +99,10 @@ class HomeTransportConfig:
     # accepted. HOME MOVES FIRST at every step of the rollout, because home is
     # reachable from a keyboard and the travel router may be in a moving car.
     auth_level: AuthLevel = AuthLevel.OFF
+    # "even" or "odd": start beside the home end that holds listen_addr, as its successor
+    # of this colour (transport.join_port). local_addr then has to be a port of its own:
+    # WireGuard answers whichever of the two delivered last.
+    join: str | None = None
     # Path to the shared secret, mode 0600. A FILE and not an environment
     # variable: an env var lands in /proc/<pid>/environ and in any crash dump,
     # and in k8s it is also readable from the pod spec by anyone with `get pod`.
@@ -114,6 +125,16 @@ class HomeTransportConfig:
     hub_token_file: str = ""
     hub_router: str = "travel-router"
     witness_interval_s: float = WITNESS_INTERVAL_S
+
+
+def _joining(cfg: HomeTransportConfig):
+    """Opens the public port beside the other home end, and WireGuard's side alone."""
+
+    def open_socket(device: str | None, bind: tuple[str, int] | None = None):
+        joined = cfg.join if bind == cfg.listen_addr else None
+        return make_udp_socket(device, bind, join=joined)
+
+    return open_socket
 
 
 def build_home_transport(
@@ -144,6 +165,10 @@ def build_home_transport(
         "auth_level": cfg.auth_level,
         "identity": build_identity(cfg.auth_level, cfg.auth_key_file, cfg.auth_peer_id),
     }
+    if cfg.join:
+        kwargs["epoch"] = new_epoch(cfg.join)
+        kwargs["own_colour_only"] = True
+        socket_factory = _joining(cfg)
     if socket_factory is not None:
         kwargs["socket_factory"] = socket_factory
     if selector_factory is not None:
@@ -153,7 +178,7 @@ def build_home_transport(
     # One physical listener; received path ids become logical downstream links.
     # The initial remote is a placeholder. Hold it out of scheduling until an
     # inbound frame proves where the path lives.
-    t.add_link(
+    opened = t.add_link(
         LinkEndpoint(
             path_id=0,
             name="wan",
@@ -163,6 +188,10 @@ def build_home_transport(
             listen=cfg.listen_addr,
         )
     )
+    if cfg.join and not opened:
+        # Without its port it would look alive and hear nobody.
+        t.close()
+        raise TransportError(f"cannot join the home end on port {cfg.listen_addr[1]}")
     t.set_link_health(0, False)
     log.info(
         "home transport built: listen %s -> wg server %s (per-path roaming)",
@@ -491,6 +520,12 @@ def main(argv: list[str] | None = None) -> int:
         help="let packets marked ECT(1) go first, up to this rate; 0 ignores the mark",
     )
     ap.add_argument(
+        "--join",
+        choices=("even", "odd"),
+        help="start beside the home end that holds --listen-port, as its successor of "
+        "this colour; needs a --local-port of its own",
+    )
+    ap.add_argument(
         "--auth-level",
         default="off",
         help="header MAC rung: off, observe, sign or require. "
@@ -539,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
         max_reorder_deadline_ms=args.max_reorder_deadline_ms,
         overtake_max_bytes=args.overtake_max_bytes,
         first_max_kbps=args.first_max_kbps,
+        join=args.join,
         # parse_auth_level refuses an unrecognised value rather than
         # defaulting, because a typo that silently meant "off" would look
         # exactly like a working rollout.
