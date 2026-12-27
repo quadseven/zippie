@@ -4,7 +4,7 @@ Implemented as a full project in a separate repository.
 
 ## What you get
 
-- UniFi DHCP DNS → **VIPs** `10.0.0.53` / `10.0.0.54` (never the Pi)
+- UniFi DHCP DNS → **two virtual IPs** (never the Pi)
 - Two **dnsfront** nodes: keepalived VRRP + **dnsdist** + **homednsctl**
 - Backends: Unraid NextDNS VMs (+ optional rpi4 drain)
 - Public last resort (Quad9 / CF) if every NextDNS dies
