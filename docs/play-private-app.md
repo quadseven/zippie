@@ -20,7 +20,7 @@ CI produces a signed Android App Bundle from the same invocation as the APK
     signer        SHA-256 ecaaf695e2ac5bee845edf075038437ab8ae668890c07012525640c652e477f7
     verified      jarsigner: jar verified, no unsigned entries
 
-Every merge to `main` that changes the app's sources rebuilds it with
+The daily check at 09:17 UTC rebuilds changes on `main` since the last release with
 `app.companion-android.release.yml`, which can also be started by hand with
 `keystore: release`; the bundle uploads as the `zippie-companion-release-aab`
 artifact.

@@ -9,8 +9,8 @@
 Everything here is applied to **k8s-oke** by
 [`.github/workflows/deploy.oke-manifests.yml`](../../.github/workflows/deploy.oke-manifests.yml)
 on push to `main`, **and re-applied every six hours whether anything changed or
-not**. Nothing here is applied by hand, and nothing here is applied by
-`quadseven/infra`'s `sync.k8s-manifests` any more.
+not**. The two home ends are the exception: they wait for a start by hand. Nothing here
+is applied by `quadseven/infra`'s `sync.k8s-manifests` any more.
 
 ## The fortnight this file exists because of
 
@@ -46,9 +46,24 @@ skipped:
 
 | target | mode | shape | applied by |
 |---|---|---|---|
-| `zippie-home` | `auto` | kustomization dir | push to main when it changed, plus every scheduled reconcile (`kubectl apply -k --server-side --force-conflicts`) |
-| `zippie-hub` | `auto` | bare `zippie-hub.yaml` | push to main when it changed, plus every scheduled reconcile (`kubectl apply -f`, client-side, matching how the live object is managed) |
-| `zippie-clienthome` | `auto` | bare `zippie-clienthome.yaml` | push to main when it changed, plus every scheduled reconcile (`kubectl apply -f`) |
+| `zippie-home` | `dispatch` | kustomization dir | a start by hand with `target=zippie-home` (`kubectl apply -k --server-side --force-conflicts`), never a push or the schedule |
+| `zippie-hub` | `auto` | kustomization dir | push to main when it changed, plus every scheduled reconcile (`kubectl apply -k`) |
+| `zippie-clienthome` | `dispatch` | bare `zippie-clienthome.yaml` | a start by hand with `target=zippie-clienthome` (`kubectl apply -f`), never a push or the schedule |
+
+### Installing a home end
+
+A merge does not touch the running home ends (#829). A restart cuts every
+connection that runs through them, so a person picks the moment, and all merged
+changes go in together as one new revision:
+
+1. Start the workflow from `main` with `target=zippie-home`, or
+   `target=zippie-clienthome` for the phones, and `preview=true`. Read the
+   difference.
+2. Start it again without `preview`. It applies what `main` holds at that moment.
+
+Every scheduled run compares both live home ends with `main` and warns when one is
+behind. Nothing mends a difference by itself any more, a change made outside git
+included.
 
 `zippie-clienthome` runs beside `zippie-home` (#361). Its client list is the
 `zippie-clienthome-clients` Secret and its image pull secret is `ghcr`, both
@@ -155,18 +170,18 @@ would stop this reconcile, and point 3 is exactly the state that cannot see it.
 - **Retention policy for generator ConfigMaps.** The `configMapGenerator` in each
   kustomization mints a new hash-suffixed ConfigMap on every content change, and
   `kubectl apply` cannot prune old ones. The safe retention policy is:
-  
+
   1. **Bound the rollback window declaratively** - `revisionHistoryLimit` on the
      Deployment. Kubernetes garbage-collects excess ReplicaSets automatically.
   2. **Their ConfigMaps become genuinely unreferenced** after the limit is
      reached.
   3. **Prune only ConfigMaps not referenced by any live ReplicaSet** (or running
      pod). This preserves rollback targets while removing orphans.
-  
+
   The `deploy/oke/unreferenced-configmaps.py` tool implements this: it reports
   which ConfigMaps nothing references, and with `--prune` actually deletes them.
   A prune step runs after each apply in the deploy workflow to remove orphans.
-  
+
   See `deploy/oke/unreferenced-configmaps.py --help` for usage and
   `deploy/oke/tests/test_unreferenced_configmaps.py` for the tests that prove it
   never removes a ConfigMap still referenced by a ReplicaSet or running pod.

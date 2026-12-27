@@ -123,6 +123,18 @@ final class LegNameTests: XCTestCase {
         XCTAssertTrue(routerAccepts(resolved), resolved)
     }
 
+    func testStoredReadsExistingNameWithoutMintingOne() {
+        let suite = "LegNameTests-\(UUID().uuidString)"
+        let d = UserDefaults(suiteName: suite)!
+        defer { d.removePersistentDomain(forName: suite) }
+
+        XCTAssertNil(LegName.stored(in: d))
+        XCTAssertNil(d.string(forKey: "legName"), "stored(in:) must not mint a name")
+
+        let minted = LegName.resolve(in: d, deviceName: "Relay")
+        XCTAssertEqual(LegName.stored(in: d), minted)
+    }
+
     // MARK: - validator agrees with the router in both directions
 
     func testValidatorRejectsExactlyWhatTheRouterRejects() {

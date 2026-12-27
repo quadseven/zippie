@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "valid": [
+    {"name": "carrying", "report": {"v": 1, "state": "carrying"}},
+    {"name": "ready_idle", "report": {"v": 1, "state": "ready_idle"}},
+    {"name": "cellular_not_ready", "report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}},
+    {"name": "cellular_lost", "report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_lost"}},
+    {"name": "dropped_upstream", "report": {"v": 1, "state": "dropped_upstream", "reason": "dropped_upstream"}},
+    {"name": "listener_not_ready", "report": {"v": 1, "state": "listener_not_ready", "reason": "listener_failed"}},
+    {"name": "paused", "report": {"v": 1, "state": "paused", "reason": "budget_spent"}}
+  ],
+  "invalid": [
+    {"name": "not an object", "report": []},
+    {"name": "unknown version", "report": {"v": 2, "state": "carrying"}},
+    {"name": "missing version", "report": {"state": "carrying"}},
+    {"name": "unknown state", "report": {"v": 1, "state": "on fire"}},
+    {"name": "state held back from version 1", "report": {"v": 1, "state": "stopping"}},
+    {"name": "reason held back from version 1", "report": {"v": 1, "state": "paused", "reason": "missing_setting"}},
+    {"name": "unknown reason", "report": {"v": 1, "state": "paused", "reason": "free text"}},
+    {"name": "reason on a carrying leg", "report": {"v": 1, "state": "carrying", "reason": "other"}},
+    {"name": "extra field", "report": {"v": 1, "state": "carrying", "ssid": "x"}},
+    {"name": "state is not text", "report": {"v": 1, "state": 3}},
+    {"name": "bool version", "report": {"v": true, "state": "carrying"}},
+    {"name": "stop reason on another state", "report": {"v": 1, "state": "paused", "reason": "stopped_by_owner"}},
+    {"name": "fault reason on a stop", "report": {"v": 1, "state": "stopped", "reason": "cellular_lost"}}
+  ],
+  "stopped": [
+    {"name": "stopped_by_owner", "report": {"v": 1, "state": "stopped", "reason": "stopped_by_owner"}},
+    {"name": "other_vpn_active", "report": {"v": 1, "state": "stopped", "reason": "other_vpn_active"}},
+    {"name": "wifi_changed", "report": {"v": 1, "state": "stopped", "reason": "wifi_changed"}},
+    {"name": "configuration_changed", "report": {"v": 1, "state": "stopped", "reason": "configuration_changed"}},
+    {"name": "relay_failed", "report": {"v": 1, "state": "stopped", "reason": "relay_failed"}},
+    {"name": "stopped_by_system", "report": {"v": 1, "state": "stopped", "reason": "stopped_by_system"}}
+  ],
+  "withdraw": [
+    {
+      "name": "held before cellular ever bound",
+      "body": {"name": "phone", "leg_report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}},
+      "published": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_unusable"}
+    },
+    {
+      "name": "held after cellular was lost",
+      "body": {"name": "phone", "leg_report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_lost"}},
+      "published": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_lost"}
+    },
+    {"name": "bare goodbye from an older phone", "body": {"name": "phone"}, "published": null},
+    {
+      "name": "unusable report",
+      "body": {"name": "phone", "leg_report": {"v": 1, "state": "on fire"}},
+      "published": null
+    }
+  ]
+}

@@ -139,3 +139,14 @@ pod restart needs working internet on the node. That is a deliberate shortcut to
 avoid blocking on a custom image build - the right fix is to bake one through
 the existing `build.container` workflow and push it to
 `registry.ts.example-home.invalid`. Tracked as a follow-up, not a permanent design.
+
+## What the bond may reach
+
+The bond is an internet exit. `zippie-home up` installs a chain, `ZIPPIE-PRIVATE`, that drops everything arriving on `pb-home0` for this host, private address ranges, the tailnet or the cluster. A ping to the server's own bond address stays open, because the travel router proves its paths with it. UDP 41641 stays open too, by port alone and to any address: it is the tailnet client's direct path, and the client that listens there decides who may talk to it.
+
+- If the IPv4 chain cannot be installed, `pb-home0` is kept down. A failing IPv6 chain is only logged: every peer is listed with one IPv4 address, so no IPv6 can arrive from the bond.
+- `zippie-home down` removes the chain once `pb-home0` is gone, so going back to an older script leaves nothing behind. After a pod that died without its teardown, remove it on the host with `iptables -t mangle -D PREROUTING -i pb-home0 -j ZIPPIE-PRIVATE`, and the same with `ip6tables`.
+
+## Which answers go first
+
+The travel router marks the packets of the devices in its `first_devices` setting with ECT(1). `zippie-home up` installs a chain, `ZIPPIE-FIRST`, that remembers the mark for the connection, takes it off before the packet leaves the bond, and sets it on the answers. The transport sends those before everything that waits, up to `--first-max-kbps` (2000). If the chain cannot be installed, `up` says so and every answer is treated alike. `sent_first` in the stats line counts the packets that went first. `zippie-home down` removes the chain.

@@ -574,3 +574,38 @@ func TestClientStatePushClearsTrackerOnReanchor(t *testing.T) {
 		t.Fatalf("reanchor collected %d owned buffers, want 9", reanchorOwned)
 	}
 }
+
+func TestARefusedFrameIsNotTheLegsProgress(t *testing.T) {
+	t.Parallel()
+	r, n, advance := reanchorTestPair()
+
+	// Establish a normal two-leg stream: fastLeg at 20, slowLeg at 10.
+	for seq := uint64(0); seq <= 10; seq++ {
+		leg := fastLeg
+		if seq%2 == 1 {
+			leg = slowLeg
+		}
+		pushAndTrack(r, n, Frame{Seq: seq, PathID: leg, Payload: []byte("x")}, nil)
+	}
+	for seq := uint64(12); seq <= 20; seq += 2 {
+		pushAndTrack(r, n, Frame{Seq: seq, PathID: fastLeg, Payload: []byte("x")}, nil)
+	}
+
+	// One frame far ahead of MaxForwardJump arrives claiming
+	// slowLeg; Reassembler drops it as ImplausibleSeq, so it must NOT advance
+	// slowLeg's forward-progress mark in NackTracker.
+	bogusSeq := uint64(1) << 60
+	pushAndTrack(r, n, Frame{Seq: bogusSeq, PathID: slowLeg, Payload: []byte("bad")}, nil)
+	if r.Stats.ImplausibleSeq != 1 {
+		t.Fatalf("ImplausibleSeq = %d, want 1", r.Stats.ImplausibleSeq)
+	}
+
+	// Past the 60ms base delay (inside the 150ms ceiling), gaps 11,13,15,17,19
+	// are still legitimately in flight on slowLeg (whose real mark is 9) and must
+	// be held by the #108 progress gate rather than NACKed immediately.
+	advance(70 * time.Millisecond)
+	if due := n.Due(nil); len(due) != 0 {
+		t.Fatalf("a refused frame moved legSeq[%d] to %d and lost packets are asked for too early: %v",
+			slowLeg, n.legSeq[slowLeg], due)
+	}
+}

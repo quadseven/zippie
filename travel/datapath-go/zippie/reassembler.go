@@ -1,6 +1,7 @@
 package zippie
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -81,11 +82,18 @@ const MaxPlausibleOrigin = 1 << 48
 // enough that a wedge clears in milliseconds on a carrying tunnel.
 const maxMisanchoredStreak = 32
 
+// reanchorDepth is how far below the anchor counts as absurd: twice the reorder
+// buffer, so a stream that lost its place finds it again within a few dozen
+// frames (#877).
+const reanchorDepth = 4096
+
 type ReassemblerStats struct {
 	Delivered        uint64
 	DeliveredBytes   uint64
 	DuplicatesDropped uint64
 	TooLateDropped   uint64
+	// Overtaken counts small packets handed up while an older one was missing.
+	Overtaken uint64
 	GapsAbandoned    uint64
 	LostEstimate     uint64
 	StreamRestarts   uint64
@@ -98,6 +106,7 @@ type ReassemblerStats struct {
 
 type buffered struct {
 	payload []byte
+	early   bool // already handed up; only its place is held
 	bp      *[]byte
 	arrived time.Time
 }
@@ -121,6 +130,20 @@ type Reassembler struct {
 	reorderDeadline time.Duration
 	maxBuffered     int
 	dedupeWindow    int
+	// A packet up to this size is handed up on arrival, whatever is still
+	// missing before it: acknowledgements, pings, name lookups and voice took the
+	// slowest leg's delay behind bulk they had nothing to do with. The tunnel
+	// inside takes packets out of order. Zero holds every packet.
+	overtakeMaxBytes int
+	// #648. Set by the transport on every received frame and every tick: with
+	// exactly one leg carrying, a gap is a loss rather than a slow leg, so every
+	// packet that arrives behind one is handed up at once and leaves a marker
+	// where it was.
+	deliverAtOnce bool
+	// Whether a packet may be sitting in the buffer with its payload still
+	// held. Only then does a tick have anything to release, so the scan below
+	// costs nothing while markers are all that is left.
+	heldMayExist bool
 
 	nextSeq    uint64
 	haveStream bool
@@ -305,7 +328,7 @@ func (r *Reassembler) pushWithOwned(f Frame, out [][]byte, owned *[]*[]byte) [][
 		//
 		// Requiring a sustained streak keeps a single stray packet from moving the
 		// anchor, so this cannot itself be used to drag the stream around.
-		if r.nextSeq-f.Seq > MaxForwardJump {
+		if r.nextSeq-f.Seq > reanchorDepth {
 			r.misanchoredStreak++
 			if r.misanchoredStreak < maxMisanchoredStreak {
 				return out
@@ -346,12 +369,22 @@ func (r *Reassembler) pushWithOwned(f Frame, out [][]byte, owned *[]*[]byte) [][
 		return out
 	}
 
-	// Out-of-order payloads must be copied because f.Payload aliases the
-	// caller's read buffer, which is reused for the next datagram.
-	cp, bp := acquireOOOBuf(f.Payload)
-
 	arrived := r.now()
-	r.buf[f.Seq] = buffered{payload: cp, bp: bp, arrived: arrived}
+	if r.deliverAtOnce || (r.overtakeMaxBytes > 0 && (len(f.Payload) <= r.overtakeMaxBytes || f.Flags&FlagFirst != 0)) {
+		// The place stays filled, so the gap in front is still asked for and
+		// still given up at the deadline.
+		r.buf[f.Seq] = buffered{early: true, arrived: arrived}
+		out = append(out, f.Payload)
+		r.Stats.Overtaken++
+		r.Stats.Delivered++
+		r.Stats.DeliveredBytes += uint64(len(f.Payload))
+	} else {
+		// Copied because f.Payload aliases the caller's read buffer, which is
+		// reused for the next datagram.
+		cp, bp := acquireOOOBuf(f.Payload)
+		r.buf[f.Seq] = buffered{payload: cp, bp: bp, arrived: arrived}
+		r.heldMayExist = true
+	}
 	r.arrivalQueue = append(r.arrivalQueue, arrivalEntry{seq: f.Seq, arrived: arrived})
 	r.seqHeap = heapPushUint64(r.seqHeap, f.Seq)
 	r.maybeCompactIndexes()
@@ -359,6 +392,31 @@ func (r *Reassembler) pushWithOwned(f Frame, out [][]byte, owned *[]*[]byte) [][
 	if len(r.buf) > r.maxBuffered {
 		r.forceSkip()
 		return r.drainWithOwned(out, owned)
+	}
+	return out
+}
+
+// releaseHeld hands up every packet still held behind a gap, in sequence order,
+// and leaves a marker where each one was: the gap in front is still asked for
+// and still given up at the deadline.
+func (r *Reassembler) releaseHeld(out [][]byte, owned *[]*[]byte) [][]byte {
+	seqs := make([]uint64, 0, len(r.buf))
+	for seq, b := range r.buf {
+		if !b.early {
+			seqs = append(seqs, seq)
+		}
+	}
+	slices.Sort(seqs)
+	for _, seq := range seqs {
+		b := r.buf[seq]
+		r.buf[seq] = buffered{early: true, arrived: b.arrived}
+		out = append(out, b.payload)
+		if owned != nil && b.bp != nil {
+			*owned = append(*owned, b.bp)
+		}
+		r.Stats.Overtaken++
+		r.Stats.Delivered++
+		r.Stats.DeliveredBytes += uint64(len(b.payload))
 	}
 	return out
 }
@@ -373,6 +431,10 @@ func (r *Reassembler) drainWithOwned(out [][]byte, owned *[]*[]byte) [][]byte {
 			return out
 		}
 		delete(r.buf, r.nextSeq)
+		if b.early {
+			r.nextSeq++
+			continue
+		}
 		out = append(out, b.payload)
 		if owned != nil && b.bp != nil {
 			*owned = append(*owned, b.bp)
@@ -516,6 +578,11 @@ func (r *Reassembler) Tick(out [][]byte) [][]byte {
 func (r *Reassembler) tickWithOwned(out [][]byte, owned *[]*[]byte) [][]byte {
 	if !r.haveStream || len(r.buf) == 0 {
 		return out
+	}
+	if r.deliverAtOnce && r.heldMayExist {
+		// One leg is carrying now, so nothing held waits for the deadline.
+		r.heldMayExist = false
+		out = r.releaseHeld(out, owned)
 	}
 	maxExpired, hasExpired := r.maxExpiredSeq(r.now())
 	if !hasExpired {

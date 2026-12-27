@@ -186,3 +186,10 @@ def test_clearing_one_override_does_not_disturb_another(tmp_path):
 
     assert a.paths[0].config.monthly_cap_gb == 5.0
     assert a.paths[0].config.tier == 3, "an unrelated override was reverted too"
+
+
+def test_unknown_cost_class_is_refused_before_persisting(tmp_path):
+    agent = _agent(tmp_path)
+    with pytest.raises(ValueError, match="cost_class"):
+        agent.set_leg_fields("att", {"cost_class": "unknown", "tier": 3})
+    assert not agent._leg_store.path.exists()

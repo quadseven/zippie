@@ -40,9 +40,11 @@ import errno
 import gzip
 import hashlib
 import http.client
+import io
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -78,6 +80,9 @@ STATUS_STALE_CYCLES = 3
 # A client that has not pushed in this long is reported stale rather than
 # dropped. Disappearing from the list would read as "not a problem".
 CLIENT_STALE_S = 30.0
+# How old a home-end traffic witness may be before the hub treats it as stale
+# and declines to call a blind router either blind or down (#707).
+HOME_WITNESS_STALE_S = 30.0
 # A report name longer than this is refused, and so is a new name once this many
 # distinct clients are retained. Without both, one token holder could grow the
 # registry by name alone (#392). A household's phones number in single digits.
@@ -96,6 +101,15 @@ LIVE_MIN_INTERVAL_S = 2.0
 SERIES_CACHE_TTL_S = 5.0
 # Upstream fetch timeout for /api/series over a slow bonded WAN link.
 SERIES_FETCH_TIMEOUT_S = 45
+# How many requests may wait for a router's history at once. The rest are told
+# to come back: a slow router must not hold every connection the hub has, or
+# /livez goes unanswered and the pod is restarted (_MAX_CONNECTIONS).
+SERIES_WAITING_MAX = 8
+# The same for reads that go straight to the router (`?live=1`).
+LIVE_READS_MAX = 8
+# The largest answer a router may give, packed or not. An hour of history is
+# about half a megabyte; the pod has 192.
+ROUTER_BODY_MAX = 8 * 1024 * 1024
 # Largest /api/report body the hub will read. A ceiling rather than a guess: a
 # real report is a few hundred bytes, and Content-Length is attacker-controlled,
 # so the bound is what stops one request from tying up a thread and the memory
@@ -140,6 +154,7 @@ _KNOWN_ROUTES = frozenset(
         "/api/status",
         "/api/series",
         "/api/report",
+        "/api/home-witness",
         "/api/leg-after-update",
         "/livez",
         "/readyz",
@@ -240,8 +255,8 @@ def host_answered(exc: BaseException) -> bool:
         # A status line came back: the agent is there and unhappy, which is a
         # different problem from the box being gone.
         return True
-    if isinstance(exc, ValueError):
-        # json.load failed, or the body was not an object. Something served a
+    if isinstance(exc, (ValueError, http.client.HTTPException)):
+        # json.load failed, the answer was cut short, or it was not an object. Something served a
         # body, so something is there.
         return True
     # urllib wraps the real error in URLError.reason; a bare OSError carries it
@@ -249,6 +264,164 @@ def host_answered(exc: BaseException) -> bool:
     reason = getattr(exc, "reason", None)
     err = reason if isinstance(reason, BaseException) else exc
     return isinstance(err, OSError) and err.errno in _HOST_ANSWERED_ERRNOS
+
+
+# THE LEG-REPORT VOCABULARY, version 1, as the hub accepts it. The router has
+# already validated it; the hub checks again because the status document is read
+# off the network and the page renders what comes out of here. The words are
+# defined once in docs/leg-report/schema.json and tests/test_hub_leg_report.py
+# fails if this copy drifts from it.
+LEG_REPORT_VERSION = 1
+LEG_REPORT_STATES = (
+    "carrying",
+    "ready_idle",
+    "cellular_not_ready",
+    "dropped_upstream",
+    "listener_not_ready",
+    "paused",
+    "stopped",
+)
+LEG_REPORT_STOP_REASONS = (
+    "stopped_by_owner",
+    "other_vpn_active",
+    "wifi_changed",
+    "configuration_changed",
+    "relay_failed",
+    "stopped_by_system",
+)
+LEG_REPORT_REASONS = (
+    "cellular_unusable",
+    "cellular_lost",
+    "dropped_upstream",
+    "listener_failed",
+    "budget_spent",
+    "other",
+    *LEG_REPORT_STOP_REASONS,
+)
+# A relay renews every 15 s. Four missed renewals is a stale report: shown with
+# its age, never allowed to override what the router measured.
+LEG_REPORT_FRESH_S = 60.0
+# A relay that stopped says so once and then nothing more, so its report stays
+# true for as long as the router keeps it.
+STOPPED_REPORT_S = 24 * 3600.0
+
+
+def _leg_report(leg: dict) -> dict | None:
+    """The leg's relay report if it is wholly in the vocabulary, else None."""
+    report = leg.get("leg_report")
+    if not isinstance(report, dict) or set(report) - {"v", "state", "reason", "age_s"}:
+        return None
+    if type(report.get("v")) is not int or report["v"] != LEG_REPORT_VERSION:
+        return None
+    state = report.get("state")
+    if not isinstance(state, str) or state not in LEG_REPORT_STATES:
+        return None
+    age = report.get("age_s")
+    if type(age) not in (int, float) or not 0 <= age < float("inf"):
+        return None
+    if "reason" in report:
+        reason = report["reason"]
+        if (
+            not isinstance(reason, str)
+            or reason not in LEG_REPORT_REASONS
+            or state in ("carrying", "ready_idle")
+            or (
+                reason != "other"
+                and (reason in LEG_REPORT_STOP_REASONS) != (state == "stopped")
+            )
+        ):
+            return None
+    return report
+
+
+def _with_clean_report(leg: dict) -> dict:
+    """The leg with an out-of-vocabulary report removed, never the leg itself."""
+    if "leg_report" not in leg or _leg_report(leg) is not None:
+        return leg
+    return {k: v for k, v in leg.items() if k != "leg_report"}
+
+
+def _reported_fault(leg: dict) -> str | None:
+    """The state a relay gives for not carrying, when it said so freshly.
+
+    A report of "carrying" or "ready_idle" explains nothing here: this is asked
+    only about a leg the router cannot hear.
+    """
+    report = _leg_report(leg)
+    if report is None or report["state"] in ("carrying", "ready_idle"):
+        return None
+    limit = STOPPED_REPORT_S if report["state"] == "stopped" else LEG_REPORT_FRESH_S
+    return report["state"] if report["age_s"] <= limit else None
+
+
+def withdrawn_reports(status: dict | None) -> dict[str, dict]:
+    """What phones that are held say about themselves, by name.
+
+    A phone whose cellular is not bound withdraws instead of announcing, so it
+    has no leg and no row in `paths`. This only explains an absence: nothing
+    here is a leg, and nothing here is counted.
+    """
+    rows = status.get("withdrawn_legs") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["name"]: row["leg_report"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and _leg_report(row) is not None
+    }
+
+
+def idle_phones(status: dict | None) -> dict[str, float]:
+    """Phones the router found on its LAN with no relay running, by name.
+
+    The router's own finding, so it covers a phone whose app says nothing when
+    it stops. The value is how many seconds that has been so.
+    """
+    rows = status.get("idle_phones") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["name"]: row["age_s"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and type(row.get("age_s")) in (int, float)
+        and 0 <= row["age_s"] < float("inf")
+    }
+
+
+def _off_by_choice(status: dict | None) -> set[str]:
+    """Names whose goodbye says relaying was switched off, and nothing else."""
+    rows = status.get("withdrawn_legs") if isinstance(status, dict) else None
+    if not isinstance(rows, list):
+        return set()
+    return {
+        row["name"]
+        for row in rows[:64]
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and row.get("reason") == "off_by_choice"
+    }
+
+
+def _choice_leg(name: str) -> dict:
+    """A declared phone that is absent because it was switched off.
+
+    Not missing and not down: the page must not count it as a failed path.
+    """
+    return {
+        "name": name,
+        "by_choice": True,
+        "relay_state": "off_by_choice",
+        "state": "absent",
+        "in_bond": False,
+        "contributing": False,
+        "effective_weight": 0,
+        "last_error": "off_by_choice",
+        "missing": False,
+    }
 
 
 def bond_legs(status: dict) -> list[dict]:
@@ -266,7 +439,7 @@ def bond_legs(status: dict) -> list[dict]:
     if not isinstance(paths, list):
         return []
     legs = [
-        p
+        _with_clean_report(p)
         for p in paths
         if isinstance(p, dict) and (p.get("interface") or p.get("relay_endpoint"))
     ]
@@ -288,8 +461,18 @@ def bond_legs(status: dict) -> list[dict]:
             continue
         names.remove(name)
         result.append(_relay_status(leg, held))
+    chosen = _off_by_choice(status)
+    reports = withdrawn_reports(status)
     for name in sorted(names):
-        result.append(_relay_status({"name": name, "missing": True}, held))
+        # A live path already consumed its name above. What remains was
+        # declared and is absent. Off by choice is not a failed path.
+        if name in chosen:
+            result.append(_choice_leg(name))
+            continue
+        leg = {"name": name, "missing": True}
+        if name in reports:
+            leg["leg_report"] = reports[name]
+        result.append(_relay_status(leg, held))
     return result
 
 
@@ -299,9 +482,13 @@ def _relay_status(leg: dict, held: bool) -> dict:
     if held:
         verdict = "bypassed"
     elif leg.get("missing"):
-        verdict = "silent"
+        verdict = _reported_fault(leg) or "silent"
     elif type(rtt) not in (float, int) or not 0 < rtt < float("inf"):
-        verdict = "heartbeat_only"
+        # THE ROUTER MEASURED NO REPLY. If the relay has said, freshly, why it
+        # is not carrying, say that instead of the bare heartbeat: the phone
+        # knows what the router can only guess. A report of "carrying" is not
+        # believed over a silent link, and a stale one is not believed at all.
+        verdict = _reported_fault(leg) or "heartbeat_only"
     elif leg.get("contributing") is True:
         return dict(leg, relay_state="carrying")
     else:
@@ -360,12 +547,49 @@ def log_value(value: str) -> str:
 UNKNOWN_LEGS = "unknown"
 
 
+def bond_verdict(
+    status: dict | None,
+    reachable: bool,
+    config_error: bool = False,
+    home_receiving: bool | None = None,
+) -> str:
+    """What the hub and the home witness together say about the bond (#707).
+
+    Always an explicit word, never omitted:
+      carrying          router answered with at least one carrying leg
+      down              router answered with 0 carrying legs, or router did not
+                        answer (reachable=0) and a fresh home witness received
+                        nothing from it
+      cannot_see_router router did not answer (reachable=0), but a fresh home
+                        witness is receiving packets from it
+      parked            router refused (reachable=1, answering=0): parked with
+                        the agent stopped, told apart from blind and down
+      unknown           hub misconfigured, or router did not answer with no
+                        fresh home witness
+    """
+    if config_error:
+        return "unknown"
+    if status is not None:
+        return "carrying" if carrying_legs(bond_legs(status)) > 0 else "down"
+    if reachable:
+        return "parked"
+    if home_receiving is True:
+        return "cannot_see_router"
+    if home_receiving is False:
+        return "down"
+    return "unknown"
+
+
 def router_health(
-    name: str, status: dict | None, reachable: bool, config_error: bool = False
+    name: str,
+    status: dict | None,
+    reachable: bool,
+    config_error: bool = False,
+    home_receiving: bool | None = None,
 ) -> dict:
     """One poll cycle's path-health reading for one router.
 
-    ALL FOUR VALUES ARE ALWAYS PRESENT. There is no branch here that
+    ALL FIVE VALUES ARE ALWAYS PRESENT. There is no branch here that
     returns fewer and there must never be: the moment a failure produces
     less data than a success, the failure reads as the hub having stopped,
     and the whole point of taking the reading from outside is lost.
@@ -388,6 +612,7 @@ def router_health(
         # this from a box that is genuinely gone; this value is what lets
         # it.
         "config_error": 1 if config_error else 0,
+        "bond": bond_verdict(status, reachable, config_error, home_receiving),
     }
 
 
@@ -396,16 +621,17 @@ def log_router_health(reading: dict) -> None:
 
     key=value in a fixed order, so the line is greppable by a human and
     parseable by anything that reads the hub's log stream, with no
-    dependency on either side beyond the four names above.
+    dependency on either side beyond the names above.
     """
     log.info(
         "router_health router=%s reachable=%d answering=%d "
-        "carrying_legs=%s config_error=%d",
+        "carrying_legs=%s config_error=%d bond=%s",
         reading["router"],
         reading["reachable"],
         reading["answering"],
         reading["carrying_legs"],
         reading["config_error"],
+        reading["bond"],
     )
 
 
@@ -425,10 +651,13 @@ class PathHealthLog:
         status: dict | None,
         reachable: bool,
         config_error: bool = False,
+        home_receiving: bool | None = None,
     ) -> None:
         """Log one poll cycle's reading for one router. ON THE POLL LOOP."""
         try:
-            log_router_health(router_health(name, status, reachable, config_error))
+            log_router_health(
+                router_health(name, status, reachable, config_error, home_receiving)
+            )
         except Exception:  # noqa: BLE001 - a bug here must not stop the poller
             # A logging call does not raise: the logging module routes a
             # handler failure to Handler.handleError, so no inner guard is needed.
@@ -534,6 +763,41 @@ def _merge_series_increment(
     )
 
 
+def _finite(text: str) -> float | None:
+    number = float(text)
+    return number if math.isfinite(number) else None
+
+
+def read_json(body: str | bytes) -> Any:
+    """Parse JSON from a node. NaN and the infinities become null: Python reads
+    and writes them, but they are not JSON, and one of them in /api/nodes makes
+    a browser refuse the whole page.
+    """
+    return json.loads(body, parse_constant=lambda _word: None, parse_float=_finite)
+
+
+def _read_body(resp: http.client.HTTPResponse) -> bytes:
+    """A router's whole answer. ValueError when it is too large or cut short."""
+    body = resp.read(ROUTER_BODY_MAX + 1)
+    if len(body) > ROUTER_BODY_MAX:
+        raise ValueError(f"router answer is over {ROUTER_BODY_MAX} bytes")
+    if resp.length:
+        raise ValueError(f"router answer ended {resp.length} bytes early")
+    return body
+
+
+def _unpack(body: bytes) -> bytes:
+    """The gzip body unpacked. ValueError when it is broken or too large."""
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(body)) as packed:
+            plain = packed.read(ROUTER_BODY_MAX + 1)
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError(f"corrupt gzip body: {exc}") from exc
+    if len(plain) > ROUTER_BODY_MAX:
+        raise ValueError(f"router answer unpacks to over {ROUTER_BODY_MAX} bytes")
+    return plain
+
+
 def _http_get_router(url: str, timeout: float) -> tuple[bytes, str]:
     """Perform a validated HTTP(S) GET to a router, always requesting gzip."""
     parsed = urlsplit(url)
@@ -554,7 +818,7 @@ def _http_get_router(url: str, timeout: float) -> tuple[bytes, str]:
     try:
         conn.request("GET", target, headers={"Accept-Encoding": "gzip"})
         resp = conn.getresponse()
-        body = resp.read()
+        body = _read_body(resp)
         encoding = resp.getheader("Content-Encoding") or ""
         if not 200 <= resp.status < 300:
             raise http.client.HTTPException(f"HTTP {resp.status}")
@@ -568,11 +832,8 @@ def _fetch_router_series(url: str) -> dict[str, Any]:
     body, raw_encoding = _http_get_router(url, SERIES_FETCH_TIMEOUT_S)
     encoding = raw_encoding.strip().lower()
     if encoding == "gzip":
-        try:
-            body = gzip.decompress(body)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise ValueError(f"corrupt gzip series body: {exc}") from exc
-    doc = json.loads(body)
+        body = _unpack(body)
+    doc = read_json(body)
     if not isinstance(doc, dict):
         raise ValueError(f"series payload was {type(doc).__name__}, not an object")
     return doc
@@ -613,6 +874,7 @@ class SeriesCache:
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
         self._in_flight: dict[str, _SeriesFlight] = {}
+        self._waiting = 0
 
     def _begin_lookup(
         self, router_name: str
@@ -628,6 +890,9 @@ class SeriesCache:
                 time.monotonic() - entry["fetched_at"] < SERIES_CACHE_TTL_S
             ):
                 return entry, None, None, False
+            if self._waiting >= SERIES_WAITING_MAX:
+                return None, None, None, False
+            self._waiting += 1
             existing = self._in_flight.get(router_name)
             if existing is not None:
                 return None, existing, None, False
@@ -660,7 +925,22 @@ class SeriesCache:
         fresh, flight, prior, is_leader = self._begin_lookup(router_name)
         if fresh is not None:
             return 200, fresh, b""
-        assert flight is not None
+        if flight is None:
+            return 503, None, b'{"error":"router is slow, try again"}'
+        try:
+            return self._wait_or_fetch(router_name, base_url, flight, prior, is_leader)
+        finally:
+            with self._lock:
+                self._waiting -= 1
+
+    def _wait_or_fetch(
+        self,
+        router_name: str,
+        base_url: str,
+        flight: _SeriesFlight,
+        prior: dict[str, Any] | None,
+        is_leader: bool,
+    ) -> tuple[int, dict[str, Any] | None, bytes]:
         if not is_leader:
             flight.done.wait()
             return flight.status_code, flight.snapshot, flight.error_body
@@ -1369,6 +1649,7 @@ class FleetHistory:
             }
         if router:
             self._observe_withdrawals(status.get("withdrawn_legs"))
+            self._observe_withdrawals([{"name": n} for n in idle_phones(status)])
 
     def _observe_withdrawals(self, withdrawn):
         """A withdrawal supplies a reason without advancing lastSeen."""
@@ -1391,10 +1672,29 @@ class FleetHistory:
             return self.reason
         if node["kind"] == "client":
             return "stopped reporting"
-        return "agent stopped" if node["reachable"] else "not answering"
+        if node["reachable"]:
+            return "agent stopped"
+        if node.get("bond") == "cannot_see_router":
+            return "cannot see the router"
+        if node.get("bond") == "down":
+            return "the bond is down"
+        return "not answering"
 
-    def complete(self, node: dict) -> dict:
-        """Keep the node's poll age separate from successful observations."""
+    def complete(
+        self,
+        node: dict,
+        reports: dict[str, dict] | None = None,
+        idle: dict[str, float] | None = None,
+    ) -> dict:
+        """Keep the node's poll age separate from successful observations.
+
+        `reports` is what held phones say in the router's current document, so
+        a known leg that is absent can say why. `idle` is what the router found
+        on its LAN with no relay running. Neither is kept here: once the router
+        stops repeating it, the row is a plain absence again.
+        """
+        reports = reports or {}
+        idle = idle or {}
         node["lastSeen"] = self.last_seen
         node["state"] = "down" if node["unreachable"] else "reporting"
         node["reason"] = self._down_reason(node) if node["unreachable"] else None
@@ -1419,16 +1719,36 @@ class FleetHistory:
                 if record["lastSeen"] is None
                 else node["reason"] or "absent from report"
             )
-            node["legs"].append(
-                {
-                    **record,
-                    "state": "down",
-                    "missing": True,
-                    "in_bond": False,
-                    "effective_weight": 0,
-                    "last_error": record.get("last_error") or fallback,
-                }
-            )
+            leg = {
+                **record,
+                "state": "down",
+                "missing": True,
+                "in_bond": False,
+                "effective_weight": 0,
+                "last_error": record.get("last_error") or fallback,
+            }
+            if name in reports:
+                leg["leg_report"] = reports[name]
+                if fault := _reported_fault(leg):
+                    # The phone's own account replaces the guess, not both.
+                    leg.update(relay_state=fault, last_error=None)
+            node["legs"].append(leg)
+        for leg in node["legs"]:
+            name = _leg_name(leg)
+            if (
+                leg.get("missing")
+                and name in idle
+                and leg.get("relay_state") != "bypassed"
+            ):
+                # Where the phone is now outranks what it said when it stopped.
+                # What it said itself stays on the row as the reason: its
+                # report, or the short word of its goodbye. Never our guess.
+                said = (self.legs.get(name) or {}).get("last_error")
+                leg.update(
+                    relay_state="on_wifi_relay_stopped",
+                    idle_on_wifi_s=idle[name],
+                    last_error=None if leg.get("leg_report") else said,
+                )
         return node
 
 
@@ -1442,12 +1762,14 @@ class Registry:
             ("router", name): FleetHistory(cfg) for name, cfg in self._routers.items()
         }
         self._router_state: dict[str, dict] = {}
+        self._home_witness: dict[str, dict[str, Any]] = {}
         self._clients: dict[str, dict] = {}
         self._live_at = float("-inf")
         self._leg_log = LegLog()
         started = time.time()
         self._leg_history = {name: LegHistory(started) for name in self._routers}
         self.series_cache = SeriesCache()
+        self.live_reads = threading.BoundedSemaphore(LIVE_READS_MAX)
 
     def live_wait_s(self) -> float:
         """Seconds to wait for a live fetch; 0 means go, and the slot is claimed."""
@@ -1551,9 +1873,11 @@ class Registry:
             history = self._history.get(("client", name)) or FleetHistory({})
             # An authenticated client can rotate names across many small
             # reports. Bound retained identities as well as each HTTP body.
-            names = {_leg_name(path) for path in bond_legs(payload)}
+            legs = bond_legs(payload)
+            names = {_leg_name(path) for path in legs}
             if (
-                any(len(n) > 128 for n in names)
+                len(legs) > CLIENT_LEG_MAX
+                or any(len(n) > 128 for n in names)
                 or len(names | history.legs.keys()) > CLIENT_LEG_MAX
             ):
                 return False
@@ -1606,6 +1930,56 @@ class Registry:
                 )
         return lines
 
+    def note_home_witness(
+        self,
+        router: str,
+        *,
+        received: int,
+        sent: int = 0,
+        now: float | None = None,
+    ) -> bool:
+        """Record a fresh home-end traffic witness for one router (#707).
+
+        Only `received` decides whether home hears the router; `sent` is kept
+        for diagnostics and never counts as proof the bond carries.
+        """
+        if (
+            not isinstance(router, str)
+            or not 1 <= len(router) <= CLIENT_NAME_MAX
+            or not _non_negative_int(received)
+            or not _non_negative_int(sent)
+        ):
+            return False
+        # MONOTONIC: with the wall clock, a correction backwards would keep a
+        # witness that stopped long ago fresh until the clock caught up.
+        at = time.monotonic() if now is None else now
+        with self._lock:
+            if (
+                router not in self._home_witness
+                and router not in self._routers
+                and len(self._home_witness) >= CLIENT_MAX
+            ):
+                return False
+            self._home_witness[router] = {
+                "received": received,
+                "sent": sent,
+                "at": at,
+            }
+        return True
+
+    def _home_receiving_unlocked(self, router: str, now: float) -> bool | None:
+        seen = self._home_witness.get(router)
+        if seen is None or now - seen["at"] > HOME_WITNESS_STALE_S:
+            return None
+        return seen["received"] > 0
+
+    def home_receiving(self, router: str, now: float | None = None) -> bool | None:
+        """True when a fresh home witness received packets from `router`,
+        False when a fresh witness received none, None when missing or stale."""
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            return self._home_receiving_unlocked(router, current)
+
     def snapshot(self) -> list[dict]:
         out = []
         with self._lock:
@@ -1617,8 +1991,16 @@ class Registry:
                     "router",
                     self._router_state.get(name),
                     now,
+                    home_receiving=self._home_receiving_unlocked(
+                        name, time.monotonic()
+                    ),
                 )
-                out.append(self._history["router", name].complete(node))
+                status = (self._router_state.get(name) or {}).get("status")
+                out.append(
+                    self._history["router", name].complete(
+                        node, withdrawn_reports(status), idle_phones(status)
+                    )
+                )
             for name, seen in self._clients.items():
                 if now - seen["at"] > CLIENT_STALE_S:
                     seen["status"] = None
@@ -1627,7 +2009,15 @@ class Registry:
         return out
 
     @staticmethod
-    def _node(name: str, label: str, kind: str, seen: dict | None, now: float) -> dict:
+    def _node(
+        name: str,
+        label: str,
+        kind: str,
+        seen: dict | None,
+        now: float,
+        *,
+        home_receiving: bool | None = None,
+    ) -> dict:
         if not seen or seen.get("status") is None:
             # UNREACHABLE IS A STATE, not an absence. Omitting the node would
             # make a dead router look like a router nobody added.
@@ -1639,7 +2029,7 @@ class Registry:
             # actually run, `seen` carries WHEN, and that is what a reader
             # should see; "never" is now reserved for the case that is
             # literally true - nothing has been asked yet.
-            return {
+            node = {
                 "name": name,
                 "label": label,
                 "kind": kind,
@@ -1657,6 +2047,18 @@ class Registry:
                 "reachable": bool(seen.get("reachable")) if seen else False,
                 "configError": (seen or {}).get("config_error"),
             }
+            if kind == "router":
+                node["bond"] = (
+                    "unknown"
+                    if not seen
+                    else bond_verdict(
+                        None,
+                        bool(seen.get("reachable")),
+                        bool(seen.get("config_error")),
+                        home_receiving,
+                    )
+                )
+            return node
         status = seen["status"]
         # SHARED WITH THE LOGGED READING, not restated here. What the page
         # calls carrying and what the health line calls carrying_legs have to be the same
@@ -1664,7 +2066,7 @@ class Registry:
         # is online and the graph is the one everybody believes.
         legs = bond_legs(status)
         carrying = carrying_legs(legs)
-        return {
+        node = {
             "name": name,
             "label": label,
             "kind": kind,
@@ -1676,6 +2078,9 @@ class Registry:
             "reachable": bool(seen.get("reachable", True)),
             "configError": seen.get("config_error"),
         }
+        if kind == "router":
+            node["bond"] = "carrying" if carrying > 0 else "down"
+        return node
 
 
 # ---------------------------------------------------------------------------
@@ -1807,14 +2212,8 @@ def fetch_router_status(name: str, url: str) -> tuple[dict | None, bool]:
         # unflagged since the poller was written.
         with urllib.request.urlopen(req, timeout=ROUTER_POLL_TIMEOUT_S) as resp:  # noqa: S310
             encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
-            if encoding == "gzip":
-                try:
-                    with gzip.GzipFile(fileobj=resp) as gz:
-                        status = json.load(gz)
-                except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-                    raise ValueError(f"corrupt gzip status body: {exc}") from exc
-            else:
-                status = json.load(resp)
+            body = _read_body(resp)
+            status = read_json(_unpack(body) if encoding == "gzip" else body)
         if not isinstance(status, dict):
             # A JSON array, string or number is not a status document. Both
             # readers of this value call .get() on it, so storing one would
@@ -1822,7 +2221,7 @@ def fetch_router_status(name: str, url: str) -> tuple[dict | None, bool]:
             # is not answering sensibly" it really is.
             raise ValueError(f"status was {type(status).__name__}, not an object")
         return status, True
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         log.debug("router %s: %s", name, exc)
         return None, host_answered(exc)
 
@@ -1842,7 +2241,9 @@ def _poll_one_router(
     # A failed fetch is recorded as unreachable rather than left at its
     # last good value. See the module docstring.
     reg.note_router(name, status, reachable=reachable)
-    health.observe_router(name, status, reachable)
+    health.observe_router(
+        name, status, reachable, home_receiving=reg.home_receiving(name)
+    )
 
 
 def _run_poll_cycle(
@@ -1852,13 +2253,20 @@ def _run_poll_cycle(
     health: PathHealthLog,
     pool: ThreadPoolExecutor | None,
 ) -> None:
+    def poll(*args: Any) -> None:
+        # The loop is one thread for the life of the pod. If it ended here, the
+        # page would show the last reading of every router for good.
+        try:
+            _poll_one_router(*args)
+        except Exception:
+            log.exception("router %s: poll failed", args[1]["name"])
+
     if pool is None:
         for r in routers:
-            _poll_one_router(reg, r, config_errors[r["name"]], health)
+            poll(reg, r, config_errors[r["name"]], health)
         return
     futures = [
-        pool.submit(_poll_one_router, reg, r, config_errors[r["name"]], health)
-        for r in routers
+        pool.submit(poll, reg, r, config_errors[r["name"]], health) for r in routers
     ]
     for fut in futures:
         fut.result()
@@ -2120,8 +2528,8 @@ def _send_upstream_response(
                 {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
             )
         try:
-            plain = gzip.decompress(body)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            plain = _unpack(body)
+        except ValueError as exc:
             log.debug("proxy corrupt gzip: %s", exc)
             return handler._send(
                 502, b'{"error":"router not answering"}', "application/json"
@@ -2394,7 +2802,14 @@ def serve_primary(
                 "application/json",
                 {"Retry-After": str(int(wait) + 1)},
             )
-    return proxy_to_router(handler, primary, path)
+    if not reg.live_reads.acquire(blocking=False):
+        return handler._send(
+            503, b'{"error":"router is slow, try again"}', "application/json"
+        )
+    try:
+        return proxy_to_router(handler, primary, path)
+    finally:
+        reg.live_reads.release()
 
 
 def serve_static(handler: BaseHTTPRequestHandler, path: str) -> None:
@@ -2458,6 +2873,61 @@ def report_authorised(handler: BaseHTTPRequestHandler) -> bool:
     return bool(token) and secrets.compare_digest(offered, token)
 
 
+def _non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _read_json_post(handler: BaseHTTPRequestHandler) -> dict | None:
+    """Read and validate a bounded JSON object POST body; sends 400 on failure."""
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        handler._send(400, b'{"error":"bad length"}', "application/json")
+        return None
+    if length <= 0 or length > REPORT_MAX_BYTES:
+        handler._send(400, b'{"error":"body 1..262144 bytes"}', "application/json")
+        return None
+    try:
+        payload = read_json(handler.rfile.read(length))
+    except TimeoutError:
+        raise
+    except (ValueError, OSError):
+        handler._send(400, b'{"error":"body must be JSON"}', "application/json")
+        return None
+    if not isinstance(payload, dict):
+        handler._send(
+            400, b'{"error":"body must be a JSON object"}', "application/json"
+        )
+        return None
+    return payload
+
+
+def handle_home_witness(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
+    """POST /api/home-witness - the home end reporting packets received from a router."""
+    if not report_authorised(handler):
+        return handler._send(401, b'{"error":"bad token"}', "application/json")
+    payload = _read_json_post(handler)
+    if payload is None:
+        return None
+    router_name = payload.get("router")
+    received = payload.get("received")
+    sent = payload.get("sent", 0)
+    if (
+        not isinstance(router_name, str)
+        or not 1 <= len(router_name) <= CLIENT_NAME_MAX
+        or not _non_negative_int(received)
+        or not _non_negative_int(sent)
+    ):
+        return handler._send(
+            400,
+            b'{"error":"needs router name and non-negative integer counts"}',
+            "application/json",
+        )
+    if not reg.note_home_witness(router_name, received=received, sent=sent):
+        return handler._send(400, b'{"error":"too many routers"}', "application/json")
+    return handler._send(200, b'{"ok":true}', "application/json")
+
+
 def handle_report(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
     """POST /api/report - a client saying where it is and what it has.
 
@@ -2476,7 +2946,7 @@ def handle_report(handler: BaseHTTPRequestHandler, reg: Registry) -> None:
             400, b'{"error":"body 1..262144 bytes"}', "application/json"
         )
     try:
-        payload = json.loads(handler.rfile.read(length))
+        payload = read_json(handler.rfile.read(length))
         if not isinstance(payload, dict):
             raise ValueError("client report must be a JSON object")
         name = str(payload["name"])
@@ -2604,9 +3074,12 @@ def make_handler(reg: Registry, routers: list[dict]):
             return serve_static(self, path)
 
         def _handle_post(self):
-            if self.path.split("?", 1)[0] != "/api/report":
-                return self._send(404, b"not found", "text/plain")
-            return handle_report(self, reg)
+            path = self.path.split("?", 1)[0]
+            if path == "/api/report":
+                return handle_report(self, reg)
+            if path == "/api/home-witness":
+                return handle_home_witness(self, reg)
+            return self._send(404, b"not found", "text/plain")
 
     return Handler
 

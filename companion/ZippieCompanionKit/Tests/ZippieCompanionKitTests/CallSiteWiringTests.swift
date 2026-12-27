@@ -276,6 +276,48 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(project, "UIBackgroundModes:", "the refresh needs the fetch mode")
     }
 
+    /// #691: the completion handler lets the system end the process, so a
+    /// goodbye that is not awaited before it is a goodbye that may never leave.
+    func testTheGoodbyeSaysWhyAndIsWaitedForBeforeTheStopCompletes() throws {
+        let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
+        let stop = String(ext[try XCTUnwrap(ext.range(of: "override func stopTunnel(")).lowerBound...])
+        let goodbye = try XCTUnwrap(stop.range(of: "await announcer.stop(goodbye, report: .stopped(why))"))
+        let done = try XCTUnwrap(stop.range(of: "completionHandler()"))
+        XCTAssertLessThan(goodbye.lowerBound, done.lowerBound)
+        assertCalls(stop, "ownEnding ?? RelayStopReason(reason)",
+                    "a relay that ended itself reports the system's reason and not its own")
+        XCTAssertEqual(ext.components(separatedBy: "announcer.stop(").count - 1, 1)
+    }
+
+    /// #691: at the router with the relay down, the app starts it or says why.
+    func testTheAppStartsADownRelayAtTheRouterOrReportsWhy() throws {
+        let model = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        let local = try XCTUnwrap(model.range(of: "if let local = await localHit {"))
+        let remote = try XCTUnwrap(model.range(of: "if let remote = await remoteHit {"))
+        assertCalls(String(model[local.lowerBound..<remote.lowerBound]),
+                    "await tunnel.startIfDown(atRouter: true)",
+                    "only an answer on the LAN address shows that the phone is at the router")
+        XCTAssertEqual(model.components(separatedBy: "startIfDown(").count - 1, 1)
+
+        let app = codeOnly(try source("ZippieCompanionApp/ZippieCompanionApp.swift"), commentPrefix: "//")
+        assertCalls(app, "RouterPresence.consoleAnswers(Settings.consoleLANHost)",
+                    "the background refresh never checks whether the phone is at the router")
+        assertCalls(app, "startIfDown(atRouter: atRouter)", "the background refresh never starts the relay")
+
+        let controller = codeOnly(try source("ZippieCompanionApp/TunnelController.swift"), commentPrefix: "//")
+        assertCalls(controller, "RelayStart.decide(", "the app decides on a start where no test reaches it")
+        assertCalls(controller, "withdraw(announce, report: .stopped(why))", "the reason never leaves the phone")
+        assertCalls(controller, "RelayStart.comesUp {", "the wait for a start is out of reach of its tests")
+        let start = try XCTUnwrap(controller.components(separatedBy: "func startIfDown(").last?
+            .components(separatedBy: "private func reportNotRunning(").first)
+        let decided = try XCTUnwrap(start.components(separatedBy: "RelayStart.decide(").first)
+        assertCalls(decided, "guard !restarting", "the app's own restart is reported as an owner's Stop")
+        assertCalls(decided, "RelayConfiguration.stored(in: shared) != nil",
+                    "before the first unlock an owner's Stop reads as absent, and the relay is started")
+        assertCalls(decided, "guard installedRelay != nil", "a client profile is started at the router")
+        assertDoesNotContain(start, "Task.sleep", "a cancelled sleep turns a wait of its own into a spin")
+    }
+
     /// #691: with no Disconnect rule, this is the only thing that ends the
     /// relay on somebody else's network.
     func testTheExtensionEndsItselfAwayFromTheRouterAndLeavesTheRulesAlone() throws {
@@ -283,7 +325,7 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(ext, "RouterPresence.applies(to:", "the relay never checks whether it is away")
         assertCalls(ext, "RouterPresence.consoleAnswers(", "the check does not use the trusted connection")
         assertCalls(ext, "await presence.record(answered:", "the answers are not counted")
-        assertCalls(ext, "endTunnel(.awayFromRouter)", "the check never ends the tunnel")
+        assertCalls(ext, "endTunnel(.awayFromRouter, because: .wifiChanged)", "the check never ends the tunnel")
         assertCalls(ext, "presence.wouldReconnect(", "a stuck relay is cancelled with nothing to bring it back")
         assertDoesNotContain(ext, "NETunnelProviderManager", "the extension can now change the on-demand rules")
     }
@@ -560,7 +602,11 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(model, "ForegroundPollingGate()",
                     "BondModel is not using the tested foreground polling gate")
         assertCalls(model, "LocalAddressCache(",
-                    "BondModel is not caching LocalAddress.localIPv4() off the 1 Hz tick")
+                    "BondModel is not caching the local addresses off the 1 Hz tick")
+        assertCalls(model, "{ LocalAddress.localIPv4s() }",
+                    "BondModel does not ask for every local address")
+        assertCalls(model, "localIPs: localIPs",
+                    "the rows are not judged with every local address")
     }
 
     func testBondModelReusesWinningStatusURLAndGuardsInFlightPolls() throws {
@@ -601,6 +647,59 @@ final class CallSiteWiringTests: XCTestCase {
                     "RelayScreen.header detail should read the bound currentVerdict")
         assertDoesNotContain(headerBlock, "Text(verdict.",
                              "RelayScreen.header is evaluating verdict twice per render again")
+    }
+
+    // Replay 710-pass1: a second tap during start or stop must see a busy
+    // model until the first operation completes, including on a failed start.
+    func testForegroundToggleReservesTheRelayBeforeSuspending() throws {
+        let screen = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
+        let toggle = try XCTUnwrap(screen.components(separatedBy: "func toggleForeground()").last)
+        let check = try XCTUnwrap(toggle.range(of: "guard !bond.foregroundChanging else { return }"))
+        let reserve = try XCTUnwrap(toggle.range(of: "bond.foregroundChanging = true"))
+        let release = try XCTUnwrap(toggle.range(of: "defer { bond.foregroundChanging = false }"))
+        let read = try XCTUnwrap(toggle.range(of: "if let relay = bond.foregroundRelay"))
+        let suspend = try XCTUnwrap(toggle.range(of: "await "))
+        XCTAssertLessThan(check.lowerBound, reserve.lowerBound)
+        XCTAssertLessThan(reserve.lowerBound, release.lowerBound)
+        XCTAssertLessThan(release.lowerBound, read.lowerBound)
+        XCTAssertLessThan(read.lowerBound, suspend.lowerBound)
+        XCTAssertEqual(toggle.components(separatedBy: "bond.foregroundChanging = false").count, 2)
+        assertCalls(toggle, "try await relay.start", "The start must finish before another tap can stop it")
+        assertCalls(toggle, "await relay.stop()", "The stop must finish before releasing the relay")
+    }
+
+    /// #710: the Relay screen renders fault history through `RelayFaultLines`,
+    /// and Diagnostics takes carrying and leg name from the same relay verdict
+    /// as the Relay screen.
+    func testRelayScreenUsesRelayFaultLinesAndDiagnosticsSharesTheRelayVerdict() throws {
+        let relay = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
+        assertCalls(relay, "RelayFaultLines.of(shownStats.faults,",
+                    "RelayScreen is not rendering fault history through RelayFaultLines")
+        assertCalls(relay, "line.alarming ? .warning : .plain",
+                    "RelayScreen is not separating current faults from settled history")
+        assertCalls(relay, "let run = bond.screenRelayRun", "Relay must use the shared run state")
+        assertCalls(relay, "return bond.relayVerdict(run: run, report: tunnel.report)",
+                    "RelayScreen is not sharing the relay verdict with Diagnostics")
+
+        let bond = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        assertCalls(bond, "let verdict = relayVerdict(run: screenRelayRun, report: tunnel.report)",
+                    "Diagnostics must use the same run state and report as Relay")
+        assertCalls(bond, "measured.withRelay(verdict: verdict, legName: legName)",
+                    "BondModel.diagnostics is not applying the shared relay verdict and leg name")
+        assertCalls(bond, "LegName.stored(in: defaults)",
+                    "BondModel.legName is not reading the persisted leg name without minting")
+
+        let diag = codeOnly(try source("ZippieCompanionApp/Design/DiagnosticsScreen.swift"), commentPrefix: "//")
+        assertCalls(diag, "bond.diagnostics(from: model.diagnostics)",
+                    "DiagnosticsScreen is not overlaying the live relay verdict")
+
+        let status = codeOnly(try source("ZippieCompanionApp/Design/BondScreen.swift"), commentPrefix: "//")
+        assertCalls(status, "DiagnosticsScreen(\n",
+                    "BondScreen must construct DiagnosticsScreen")
+        assertCalls(status, "bond: model,",
+                    "BondScreen is not passing BondModel into DiagnosticsScreen")
+        assertCalls(status, "tunnel: model.tunnel,",
+                    "BondScreen is not passing TunnelController into DiagnosticsScreen")
     }
 
 }

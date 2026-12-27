@@ -59,13 +59,31 @@ func NewRateLimiter(kbps int) *RateLimiter {
 	}
 }
 
-// Allow reports whether a frame of n bytes may be sent, and consumes the
+// controlOverdraftBytes lets leg-pinned control frames (keepalives, keepalive
+// replies, NACKs, wake bytes, and reserve rest notices) borrow briefly past zero
+// when bulk data has emptied the bucket. Every byte is still debited from tokens
+// and repaid before further data passes, so MaxKbps remains an absolute ceiling
+// even under a keepalive flood.
+const controlOverdraftBytes = 512
+
+// Allow reports whether a data frame of n bytes may be sent, and consumes the
 // budget when it may.
 //
 // A NIL LIMITER ALLOWS EVERYTHING. Most links have no cap, and making the
 // uncapped case a nil check here rather than an `if limiter != nil` at every
 // call site is what keeps the send path readable.
 func (r *RateLimiter) Allow(n int) bool {
+	return r.allowWithFloor(n, 0)
+}
+
+// AllowControl is Allow for small control frames pinned to a specific leg,
+// permitting up to controlOverdraftBytes of temporary overdraft while still
+// debiting the link's rate budget.
+func (r *RateLimiter) AllowControl(n int) bool {
+	return r.allowWithFloor(n, -controlOverdraftBytes)
+}
+
+func (r *RateLimiter) allowWithFloor(n int, floor float64) bool {
 	if r == nil {
 		return true
 	}
@@ -94,7 +112,7 @@ func (r *RateLimiter) Allow(n int) bool {
 	if need > r.capacity {
 		need = r.capacity
 	}
-	if r.tokens < need {
+	if r.tokens-need < floor {
 		r.Refused++
 		return false
 	}

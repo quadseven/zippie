@@ -15,7 +15,8 @@ symptom that followed came from the mismatch:
     checks that only ask whether an interface exists
   - renaming needing an ssh session, because the name lived in a file
 
-A LEASE, NOT A REGISTRATION. An announcement is a claim that expires. A phone
+A LEASE, NOT A REGISTRATION. A standby answering local echoes from its original
+neighbor gets bounded grace for a late announcement. A phone
 that goes into a tunnel, runs out of battery, or is simply put in a bag stops
 announcing, and its leg then GOES AWAY rather than becoming another permanent
 address nothing answers. That is the entire difference from the config file.
@@ -29,14 +30,34 @@ its phone did not.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field as data_field
+from pathlib import Path
 
 # A phone announces every few seconds; three missed announcements is a leg that
 # has genuinely gone rather than one that missed a tick behind a bad radio.
 DEFAULT_LEASE_S = 45.0
+# Cover a delayed renewal of more than twelve minutes, even across promotion.
+MAX_STANDBY_AGE_S = 15 * 60
+# Five default passes tolerate short radio sleeps and bound silence to about
+# 20 seconds for one reserve (three seconds between passes plus one per timeout).
+STANDBY_MISS_LIMIT = 5
+STANDBY_TIMEOUT_S = 1
+# Admission, neighbor identity and echoes must agree on the local interface.
+RELAY_BRIDGE = "br-lan"
+
+log = logging.getLogger(__name__)
+
+# Phones that are held (no bound cellular) report on a withdraw and hold no
+# lease, so nothing else bounds how many names this can remember.
+MAX_WITHDRAWN_REPORTS = 64
+
+# Why a relay stopped is said once, by a phone that then says nothing more. It
+# is kept until that phone announces again, or for this long.
+STOPPED_REPORT_S = 24 * 3600.0
 
 # Deliberately strict. This name becomes a path name, a metric tag, and a
 # dict key, and it arrives over the network.
@@ -83,14 +104,54 @@ def is_leg_name(name: str) -> bool:
 
 # WHY A LEG LEFT, when the phone says so (zippie#522). A phone switched off by its
 # owner or by muster says goodbye with reason "off_by_choice". This is an allow-list:
-# the reason is only ever logged and echoed back, so an unknown one is dropped rather
-# than trusted. A leg that left by choice is not a failed path, and nothing here wakes it.
-WITHDRAW_REASONS = frozenset({"off_by_choice"})
+# the reason is only ever logged, echoed back and published in the status document, so
+# an unknown one is dropped rather than trusted. A leg that left by choice is not a
+# failed path, and nothing here wakes it.
+# The rest name what ended a relay nobody switched off (#777); the words are the app's
+# WITHDRAW_ constants in LegAnnouncer.kt. The last two are the reasons #651 names. No
+# app sends them yet, and the router accepts them ahead of the app on purpose.
+WITHDRAW_REASONS = frozenset(
+    {
+        "off_by_choice",
+        "user_stop",
+        "self_check",
+        "service_stopped",
+        "network_lost",
+        "data_cap",
+        "cellular_unbound",
+        "budget_exhausted",
+    }
+)
+
+# How many reasons are kept after the legs they explain are gone (#651), and for how
+# long. One lease is long enough for a reader to see why a leg went quiet and short
+# enough that a stale reason is not mistaken for the present. The count is capped, and
+# the oldest goes when it is full, so a caller cannot grow the store without bound.
+WITHDRAWN_REASON_MAX = 64
 
 
 def withdraw_reason(value: object) -> str | None:
     """The reason a phone gave for its goodbye, or None when it gave none this router knows."""
     return value if isinstance(value, str) and value in WITHDRAW_REASONS else None
+
+
+def lan_neighbor(host: str) -> str | None:
+    """Pin the complete local bridge entry at announcement. Never learn it from a probe."""
+    try:
+        lines = Path("/proc/net/arp").read_text().splitlines()
+    except OSError as exc:
+        log.debug("cannot check relay neighbor: %s", exc)
+        return None
+    for line in lines:
+        fields = line.split()
+        if (
+            len(fields) == 6
+            and fields[0] == host
+            and fields[5] == RELAY_BRIDGE
+            and fields[2] == "0x2"
+        ):
+            return fields[3]
+    return None
 
 
 @dataclass
@@ -111,8 +172,23 @@ class DynamicLeg:
     # The router cannot infer this from br-lan without naming its own egress.
     isp_name: str | None = None
     relay_stats: dict | None = None
+    # The relay's own account of its state, validated against the shared
+    # vocabulary in docs/leg-report/. Replaced by every announce, so a renewal
+    # from an older app that sends none leaves none.
+    leg_report: dict | None = None
+    leg_report_at: float = 0.0
     managed: bool = False
     announced_at: float = 0.0
+    neighbor: str | None = data_field(default=None, repr=False)
+    lease_until: float = 0.0
+    standby_misses: int = 0
+
+    def same_neighbor(self) -> bool:
+        return self.neighbor is not None and lan_neighbor(self.host) == self.neighbor
+
+    def available(self, now: float) -> bool:
+        # Recheck at admission: the address may change hands between probes.
+        return now < self.expires_at and (now < self.lease_until or self.same_neighbor())
 
     @property
     def relay_endpoint(self) -> str:
@@ -189,6 +265,77 @@ def _relay_stats(value: object) -> dict | None:
     return result
 
 
+# THE SHARED LEG-REPORT VOCABULARY, version 1. Defined once in
+# docs/leg-report/schema.json; tests/test_leg_report.py loads the fixtures there
+# so a rename fails every layer together. Labels only: nothing free-form may
+# leave this function, because the hub renders what it returns.
+LEG_REPORT_VERSION = 1
+LEG_REPORT_STATES = (
+    "carrying",
+    "ready_idle",
+    "cellular_not_ready",
+    "dropped_upstream",
+    "listener_not_ready",
+    "paused",
+    "stopped",
+)
+# Said only with "stopped", and only on a goodbye: a phone that announces has
+# not stopped.
+LEG_REPORT_STOP_REASONS = (
+    "stopped_by_owner",
+    "other_vpn_active",
+    "wifi_changed",
+    "configuration_changed",
+    "relay_failed",
+    "stopped_by_system",
+)
+LEG_REPORT_REASONS = (
+    "cellular_unusable",
+    "cellular_lost",
+    "dropped_upstream",
+    "listener_failed",
+    "budget_spent",
+    "other",
+    *LEG_REPORT_STOP_REASONS,
+)
+_LEG_REPORT_QUIET_STATES = ("carrying", "ready_idle")
+
+
+def _reason_fits(state: str, reason: str) -> bool:
+    if state in _LEG_REPORT_QUIET_STATES:
+        return False
+    return reason == "other" or (reason in LEG_REPORT_STOP_REASONS) == (state == "stopped")
+
+
+def _leg_report(value: object, *, goodbye: bool = False) -> dict | None:
+    """The report, or None when any part of it is not in the vocabulary.
+
+    Only the REPORT is dropped; the caller keeps the lease, so a newer app
+    cannot cost an older router a leg.
+    """
+    if not isinstance(value, dict) or set(value) - {"v", "state", "reason"}:
+        return None
+    version = value.get("v")
+    if type(version) is not int or version != LEG_REPORT_VERSION:
+        return None
+    state = value.get("state")
+    if not isinstance(state, str) or state not in LEG_REPORT_STATES:
+        return None
+    if state == "stopped" and not goodbye:
+        return None
+    result: dict = {"v": version, "state": state}
+    if "reason" in value:
+        reason = value["reason"]
+        if (
+            not isinstance(reason, str)
+            or reason not in LEG_REPORT_REASONS
+            or not _reason_fits(state, reason)
+        ):
+            return None
+        result["reason"] = reason
+    return result
+
+
 def _normalize_isp_name(value: str | None) -> str | None:
     if value is None:
         return None
@@ -213,6 +360,11 @@ class DynamicLegs:
         self._clock = clock
         self._waiting: dict[str, float] = {}
         self._retry_after: dict[str, float] = {}
+        # name -> (reason, when it stops being kept). Never a leg, a lease or a route.
+        self._withdrawn: dict[str, tuple[str, float]] = {}
+        # name -> (report, arrival) from a withdraw. Words about a phone that is
+        # NOT a leg: nothing that builds a path, a link or a route reads this.
+        self._withdrawn_reports: dict[str, tuple[dict, float]] = {}
 
     def announce(
         self,
@@ -226,6 +378,7 @@ class DynamicLegs:
         isp_name: str | None = None,
         lease_s: float = DEFAULT_LEASE_S,
         relay_stats: object = None,
+        leg_report: object = None,
         managed: bool = False,
     ) -> DynamicLeg:
         """Accept or renew a leg. Raises TypeError for wrong types and ValueError for unusable values.
@@ -252,22 +405,60 @@ class DynamicLegs:
         isp_name = _normalize_isp_name(isp_name)
         lease = max(5.0, min(float(lease_s), 300.0))
 
-        leg = DynamicLeg(
-            name=name,
-            label=(label or name)[:64],
-            host=host,
-            port=int(port),
-            weight=int(weight),
-            tier=(None if tier is None else int(tier)),
-            isp_name=isp_name,
-            relay_stats=_relay_stats(relay_stats),
-            expires_at=self._clock() + lease,
-            managed=managed,
-            announced_at=self._clock(),
-        )
+        # ONE STEP under the lock, the neighbour table included: a goodbye comes
+        # before this announce or after it, and never in between to be undone.
         with self._lock:
+            now = self._clock()
+            leg = DynamicLeg(
+                name=name,
+                label=(label or name)[:64],
+                host=host,
+                port=int(port),
+                weight=int(weight),
+                tier=(None if tier is None else int(tier)),
+                isp_name=isp_name,
+                relay_stats=_relay_stats(relay_stats),
+                leg_report=_leg_report(leg_report),
+                leg_report_at=now,
+                neighbor=lan_neighbor(host),
+                lease_until=now + lease,
+                expires_at=now + lease,
+                managed=managed,
+                announced_at=now,
+            )
             self._legs[name] = leg
+            # The phone is back, so whatever it said when it left is over (#651, #686).
+            self._withdrawn.pop(name, None)
+            self._withdrawn_reports.pop(name, None)
         return leg
+
+    def confirm_standby(
+        self, leg: DynamicLeg, replied: bool, interval: float, *, promoted: bool = False
+    ) -> None:
+        """Only a reply earns grace. Misses spend the existing time budget."""
+        with self._lock:
+            now = self._clock()
+            if self._legs.get(leg.name) is not leg or now >= leg.expires_at:
+                return
+            if not leg.same_neighbor():
+                leg.expires_at = leg.lease_until
+                return
+            if promoted:
+                # A silent handoff may shorten grace, never slide it forward.
+                deadline = now + 2 * interval
+                if not replied:
+                    leg.expires_at = min(leg.expires_at, max(leg.lease_until, deadline))
+                    return
+            elif replied:
+                leg.standby_misses = 0
+                deadline = now + STANDBY_MISS_LIMIT * (interval + STANDBY_TIMEOUT_S)
+            else:
+                leg.standby_misses += 1
+                if leg.standby_misses >= STANDBY_MISS_LIMIT:
+                    leg.expires_at = leg.lease_until
+                return
+            limit = leg.announced_at + MAX_STANDBY_AGE_S
+            leg.expires_at = max(leg.lease_until, min(deadline, limit))
 
     def require_rejoin(self, answered: set[str], *, paused: bool) -> list[str]:
         """Expire only a managed leg renewed through a full unanswered lease.
@@ -292,19 +483,100 @@ class DynamicLegs:
                 self._retry_after[name] = now + 300
             return retry
 
-    def withdraw(self, name: str) -> bool:
+    def withdraw(self, name: str, reason: object = None, *, leg_report: object = None) -> bool:
         """An explicit goodbye, so a phone that stops relaying on purpose does
-        not linger for a whole lease."""
+        not linger for a whole lease.
+
+        A reason this router knows (#651) is kept for one lease after the goodbye,
+        so the status document can say why the leg went quiet. `leg_report` says
+        more, from a phone that is held and so does not announce (#686), or from
+        one whose relay has stopped (#691). It is kept for one lease or, for a
+        stop, until the phone announces again and at most a day. Both are notes
+        only: nothing here makes a leg, a lease or a route of them, and a word
+        that is not in the vocabulary is dropped.
+        """
+        reason = withdraw_reason(reason)
+        known = isinstance(name, str) and is_leg_name(name)
+        report = _leg_report(leg_report, goodbye=True) if known else None
         with self._lock:
             self._waiting.pop(name, None)
+            if reason is not None and known:
+                now = self._clock()
+                # Expired first, so a store nobody read cannot push out a live reason.
+                self._withdrawn = {n: v for n, v in self._withdrawn.items() if v[1] > now}
+                # Re-inserted, so "the oldest goes" counts from the LATEST goodbye.
+                self._withdrawn.pop(name, None)
+                self._withdrawn[name] = (reason, now + DEFAULT_LEASE_S)
+                while len(self._withdrawn) > WITHDRAWN_REASON_MAX:
+                    del self._withdrawn[next(iter(self._withdrawn))]
+            if reason is not None and known:
+                # A newer goodbye that brings no report ends the older report: a
+                # stop kept for a day must not outvote it. The other way round the
+                # reason stays, because a held phone gives it once and then
+                # repeats only the report.
+                self._withdrawn_reports.pop(name, None)
+            if report is not None:
+                # Expired first, so a store nobody read cannot push out a live one.
+                self._drop_old_reports(self._clock())
+                # Re-inserted, so the oldest arrival is always first out.
+                self._withdrawn_reports.pop(name, None)
+                while len(self._withdrawn_reports) >= MAX_WITHDRAWN_REPORTS:
+                    del self._withdrawn_reports[next(iter(self._withdrawn_reports))]
+                self._withdrawn_reports[name] = (report, self._clock())
             return self._legs.pop(name, None) is not None
+
+    def withdrawn(self) -> list[tuple[str, str]]:
+        """The reasons phones gave for legs that are gone, oldest first.
+
+        Expiry happens HERE, as it does for legs: a caller never sees a reason
+        the clock has already killed.
+        """
+        with self._lock:
+            return self._reasons(self._clock())
+
+    def _reasons(self, now: float) -> list[tuple[str, str]]:
+        """The caller holds the lock, here and in `_reports`."""
+        for name in [n for n, (_, until) in self._withdrawn.items() if until <= now]:
+            del self._withdrawn[name]
+        return [(name, reason) for name, (reason, _) in self._withdrawn.items()]
+
+    def absent(self) -> tuple[list[tuple[str, str]], dict[str, dict], frozenset[str]]:
+        """The reasons, the reports and the names that hold a lease, in one step.
+
+        One by one, a phone that announces in between would keep one half of its
+        goodbye.
+        """
+        with self._lock:
+            now = self._clock()
+            live = frozenset(n for n, leg in self._legs.items() if leg.available(now))
+            return self._reasons(now), self._reports(now), live
+
+    def _drop_old_reports(self, now: float) -> None:
+        """Forget reports past their time. The caller holds the lock."""
+        self._withdrawn_reports = {
+            name: (report, at)
+            for name, (report, at) in self._withdrawn_reports.items()
+            if now - at < (STOPPED_REPORT_S if report["state"] == "stopped" else DEFAULT_LEASE_S)
+        }
+
+    def withdrawn_reports(self) -> dict[str, dict]:
+        """Each absent phone's latest report with its age, while it is still kept."""
+        with self._lock:
+            return self._reports(self._clock())
+
+    def _reports(self, now: float) -> dict[str, dict]:
+        self._drop_old_reports(now)
+        return {
+            name: {**report, "age_s": round(max(0.0, now - at), 1)}
+            for name, (report, at) in self._withdrawn_reports.items()
+        }
 
     def live(self) -> list[DynamicLeg]:
         """Unexpired legs. Expiry happens HERE rather than on a timer, so there
         is no window where a caller sees a leg the clock has already killed."""
-        now = self._clock()
         with self._lock:
-            gone = [n for n, leg in self._legs.items() if leg.expires_at <= now]
+            now = self._clock()
+            gone = [n for n, leg in self._legs.items() if not leg.available(now)]
             for n in gone:
                 del self._legs[n]
                 self._waiting.pop(n, None)
@@ -314,7 +586,7 @@ class DynamicLegs:
         """Check a lease and its address together without advancing expiry."""
         with self._lock:
             leg = self._legs.get(name)
-            return bool(leg and leg.expires_at > self._clock() and leg.relay_endpoint == endpoint)
+            return bool(leg and leg.relay_endpoint == endpoint and leg.available(self._clock()))
 
     def remaining(self, name: str) -> float | None:
         return self.lease_snapshot(name)[0]
@@ -325,10 +597,29 @@ class DynamicLegs:
             leg = self._legs.get(name)
             if leg is None:
                 return None, None
-            remaining = max(0.0, leg.expires_at - self._clock())
+            now = self._clock()
+            remaining = leg.expires_at - now if leg.available(now) else 0.0
             if remaining and leg.relay_endpoint == endpoint and leg.relay_stats:
                 return remaining, leg.relay_stats.copy()
             return remaining, None
+
+    def report_snapshot(self, name: str, endpoint: str = "") -> dict | None:
+        """The relay's latest report with its age, for the current lease only.
+
+        None when there is no lease, the lease has moved to another endpoint,
+        or the last announce carried no valid report.
+        """
+        with self._lock:
+            leg = self._legs.get(name)
+            if (
+                leg is None
+                or leg.leg_report is None
+                or leg.expires_at <= self._clock()
+                or (endpoint and leg.relay_endpoint != endpoint)
+            ):
+                return None
+            age = max(0.0, self._clock() - leg.leg_report_at)
+            return {**leg.leg_report, "age_s": round(age, 1)}
 
 
 def is_private_v4(host: str) -> bool:

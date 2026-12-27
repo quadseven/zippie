@@ -26,6 +26,10 @@ import (
 	"github.com/quadseven/zippie-datapath/zippie"
 )
 
+// silentLinkLimit is how long a link may go unanswered and still carry packets:
+// three probes at the two seconds both apps leave between them.
+const silentLinkLimit = 6 * time.Second
+
 // Client is the phone's datapath handle. One per app; not safe to use after
 // Stop.
 type Client struct {
@@ -166,18 +170,17 @@ func (c *Client) RemoveLink(pathID int) {
 	c.transport.RemoveLink(uint8(pathID))
 }
 
-// Start runs the datapath. Blocks, so callers run it on their own thread -
-// which both iOS and Android already do for the tunnel's packet loop.
+// Start runs the datapath and returns. The iPhone's tunnel opens its socket to
+// the datapath in the same function, right after this call. A second Start does
+// nothing.
 func (c *Client) Start() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.started {
-		c.mu.Unlock()
 		return
 	}
 	c.started = true
-	t := c.transport
-	c.mu.Unlock()
-	t.Run()
+	c.transport.Start()
 }
 
 func (c *Client) Stop() {
@@ -195,6 +198,7 @@ func (c *Client) Stop() {
 func (c *Client) SendKeepalives() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.transport.RestSilentLinks(silentLinkLimit)
 	c.transport.SendKeepalives()
 }
 

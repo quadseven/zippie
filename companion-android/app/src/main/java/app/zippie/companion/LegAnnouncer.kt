@@ -1,10 +1,11 @@
 package app.zippie.companion
 
-import org.json.JSONException
-import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONException
+import org.json.JSONObject
 
 /**
  * Tells the router this phone is here, and keeps saying so.
@@ -123,13 +124,30 @@ class LegAnnouncer(
          *  router allow-lists this value; anything else is dropped there. */
         const val WITHDRAW_OFF_BY_CHOICE = "off_by_choice"
 
+        /** The other reasons (#777), so a goodbye in the router's log names
+         *  itself. The router's list is WITHDRAW_REASONS in dynamic.py. */
+        const val WITHDRAW_USER_STOP = "user_stop"
+        const val WITHDRAW_SELF_CHECK = "self_check"
+        const val WITHDRAW_SERVICE_STOPPED = "service_stopped"
+        const val WITHDRAW_NETWORK_LOST = "network_lost"
+        const val WITHDRAW_DATA_CAP = "data_cap"
+
         private const val MIN_SLEEP_MS = 1_000L
+
+        /** Floored so a run of slow requests cannot turn the renewal into a
+         *  spin, and never above the interval itself, which is what a test
+         *  drives down. */
+        internal fun nextSleepMs(renewIntervalMs: Long, elapsedMs: Long): Long =
+            (renewIntervalMs - elapsedMs).coerceIn(minOf(MIN_SLEEP_MS, renewIntervalMs), renewIntervalMs)
     }
 
     @Volatile private var running = false
     /** True while the renewal loop is actively running. */
     val isRunning: Boolean get() = running
     private var worker: Thread? = null
+
+    /** Set when the running worker is replaced by one for the same leg. */
+    private var replaced: AtomicBoolean? = null
 
     /** What the renewal loop is currently announcing. Volatile because
      *  [reconfigure] is called from the connectivity callback's thread and read
@@ -140,7 +158,12 @@ class LegAnnouncer(
      * One announcement. [address] is this phone's own LAN address; null means we
      * are not on a local network and there is nothing to announce.
      */
-    fun announce(config: Config, address: String?): Outcome {
+    fun announce(
+        config: Config,
+        address: String?,
+        ispName: String? = null,
+        legReport: LegReport? = null,
+    ): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         if (address.isNullOrEmpty()) {
             // NOT AN ERROR. Off a local network there is no address the router
@@ -155,18 +178,24 @@ class LegAnnouncer(
             // Asked for explicitly rather than left to the router's default, so
             // the two ends cannot drift apart silently.
             .put("lease_s", LEASE_S)
+        if (!ispName.isNullOrBlank()) body.put("isp_name", ispName)
+        // Sent only when there is one, so an announce without a report is
+        // byte-for-byte what it was and an older router never sees the key.
+        if (legReport != null) body.put("leg_report", legReport.toJson())
         return send(ANNOUNCE_PATH, body, config)
     }
 
     /**
      * An explicit goodbye, so a phone that stops relaying on purpose does not
-     * linger for a whole lease.
+     * linger for a whole lease. [legReport] is sent by a phone that is held: it
+     * is not a leg, and this is the only way it can tell the router why.
      */
-    fun withdraw(config: Config, reason: String? = null): Outcome {
+    fun withdraw(config: Config, reason: String? = null, legReport: LegReport? = null): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         val body = JSONObject().put("name", config.name)
         // Sent only when there is one, so a plain goodbye is byte-for-byte what it was.
         if (reason != null) body.put("reason", reason)
+        if (legReport != null) body.put("leg_report", legReport.toJson())
         return send(WITHDRAW_PATH, body, config)
     }
 
@@ -222,12 +251,22 @@ class LegAnnouncer(
         config: Config,
         address: () -> String?,
         gate: Gate = Gate.OPEN,
+        ispName: () -> String? = { null },
+        legReport: () -> LegReport? = { null },
         report: (Outcome) -> Unit,
     ) {
+        // THE SAME LEG IS NOT WITHDRAWN TO BE ANNOUNCED AGAIN (#777). The old
+        // worker says goodbye on its own thread, so its goodbye could land after
+        // the new worker's announcement and take the leg away.
+        val sameLeg = current.name == config.name && current.consoleHost == config.consoleHost
+        // It hands the duty to say goodbye to the new worker instead.
+        val inherited = sameLeg && running
+        if (inherited) replaced?.set(true)
         stop()
         current = config
         running = true
-        worker = Thread({ loop(address, gate, report) }, "zippie-relay-announce").apply {
+        val superseded = AtomicBoolean(false).also { replaced = it }
+        worker = Thread({ loop(address, gate, ispName, legReport, report, superseded, inherited) }, "zippie-relay-announce").apply {
             isDaemon = true
             start()
         }
@@ -263,6 +302,10 @@ class LegAnnouncer(
         /** Null when the phone may announce; otherwise why it may not. */
         fun closedBecause(): String?
 
+        /** The [WITHDRAW_NETWORK_LOST] kind of word for the router's log, given
+         *  what [closedBecause] just answered. Null sends a plain goodbye. */
+        fun goodbyeReason(closed: String): String? = null
+
         companion object {
             val OPEN = Gate { null }
         }
@@ -288,21 +331,40 @@ class LegAnnouncer(
         wakeSignal.drainPermits()
     }
 
-    private fun loop(address: () -> String?, gate: Gate, report: (Outcome) -> Unit) {
+    private fun loop(
+        address: () -> String?,
+        gate: Gate,
+        ispName: () -> String?,
+        legReport: () -> LegReport?,
+        report: (Outcome) -> Unit,
+        superseded: AtomicBoolean,
+        inherited: Boolean,
+    ) {
         // True from an announce attempt until the withdraw that follows it, so
         // a gate that closes after the leg was announced says goodbye once.
-        var announced = false
+        var announced = inherited
         try {
             while (running) {
-                val startedAtMs = System.currentTimeMillis()
+                val startedAtNs = System.nanoTime()
                 val closed = gate.closedBecause()
                 if (closed == null) {
                     announced = true
-                    report(announce(current, address()))
+                    report(announce(current, address(), ispName(), legReport()))
                 } else {
-                    if (announced) {
+                    // HELD IS NOT SILENT. The withdraw goes out on every pass
+                    // with the phone's own reason, so the router can say why
+                    // there is no leg. It never adds one. With no report to
+                    // give, one goodbye is enough. Not after stop(): a relay
+                    // that is stopped or opted out has nothing to explain.
+                    // A gate that opened in this moment makes the report healthy:
+                    // the next pass announces, and this one explains nothing.
+                    val why = legReport()?.takeUnless { it.healthy }
+                    // Nor after another worker took over: its announce is newer.
+                    if (running && !superseded.get() && (announced || why != null)) {
+                        // The short reason belongs to the goodbye of a leg, once.
+                        val reason = if (announced) gate.goodbyeReason(closed) else null
                         announced = false
-                        withdraw(current)
+                        withdraw(current, reason, why)
                     }
                     report(Outcome.Held(closed))
                 }
@@ -310,12 +372,9 @@ class LegAnnouncer(
                 // request that spent its whole timeout does not push the next
                 // renewal out to 19s. The lease is wall-clock; the router does
                 // not care why we were late.
-                val elapsed = System.currentTimeMillis() - startedAtMs
-                // Floored so a run of slow requests cannot turn the renewal into
-                // a spin, and never above the interval itself, which is what a
-                // test drives down.
-                val floor = minOf(MIN_SLEEP_MS, renewIntervalMs)
-                waitForNextPass((renewIntervalMs - elapsed).coerceAtLeast(floor))
+                // Not the wall clock: that one steps back when it is corrected.
+                val elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+                waitForNextPass(nextSleepMs(renewIntervalMs, elapsedMs))
             }
         } catch (e: InterruptedException) {
             // The stop signal. Fall through to the withdraw below rather than
@@ -327,7 +386,7 @@ class LegAnnouncer(
             // the backstop if the process is killed before this lands.
             val goodbye = current
             // Not when the gate left nothing announced: there is no leg to withdraw.
-            if (goodbye.isUsable && announced) withdraw(goodbye, withdrawReason)
+            if (goodbye.isUsable && announced && !superseded.get()) withdraw(goodbye, withdrawReason)
         }
     }
 

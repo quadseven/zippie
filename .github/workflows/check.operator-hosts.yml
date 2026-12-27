@@ -60,9 +60,9 @@ jobs:
           "$RUNNER_TEMP/asc/bin/python" -m unittest test_asc
       - name: Docs stay consistent with code defaults and build targets
         run: python3 travel/bond-agent/tests/test_doc_consistency.py
-      # A merge to main releases both apps. On every pull request, because the file
+      # Both apps check main daily. On every pull request, because the file
       # that breaks it can be anywhere.
-      - name: The app releases trigger on what the apps are built from
+      - name: Check the daily app release inputs
         run: python3 scripts/test_release_workflows.py
       # Here too, because the Android job does not start for a change to this file.
       - name: The Android job tells no tests from passed tests

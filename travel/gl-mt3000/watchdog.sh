@@ -175,6 +175,19 @@ rearm_budget() {
 
 zippie_running() { pgrep -f "python3 -m zippie up" >/dev/null 2>&1; }
 
+# Spend an attempt before invoking init. If flash won't take the updated budget,
+# do not start a retry that the next invocation could fail to count.
+record_rearm() {
+    _budget_tmp="$REARM_FILE.$$"
+    if ! (printf '%s %s\n' "$1" "$2" > "$_budget_tmp") ||
+        ! mv -f "$_budget_tmp" "$REARM_FILE"; then
+        rm -f "$_budget_tmp"
+        logger -t zippie-watchdog "cannot persist re-arm budget; keeping trip pending"
+        return 1
+    fi
+    return 0
+}
+
 # Is zippie actually in the path? Answered from the agent's OWN console, which
 # is the only thing that knows the transport's link table (#173). The predicate
 # is SHARED with lan-guard.sh - see carrying.sh for why it is not written twice.
@@ -234,13 +247,16 @@ if [ -z "$why" ]; then
         exit 0
     fi
 
-    echo "$((count + 1)) $window" > "$REARM_FILE"
-    rm -f "$TRIPPED_FILE" "$STABLE_FILE" "${REARM_FILE}.capped"
+    record_rearm "$((count + 1))" "$window" || exit 0
+    # Start a fresh wait after an attempt, but the trip is still owed until
+    # the process is seen alive. Clearing it early loses the only retry path.
+    rm -f "$STABLE_FILE" "$SOLE_FILE" "${REARM_FILE}.capped"
     logger -t zippie-watchdog "RE-ARMING after ${stable} stable checks (re-arm $((count + 1))/$MAX_REARMS in window)"
     "$ZIPPIE_INITD" enable 2>/dev/null
     "$ZIPPIE_INITD" start 2>/dev/null
     sleep 8
     if zippie_running; then
+        rm -f "$TRIPPED_FILE"
         logger -t zippie-watchdog "re-armed: zippie is back"
         dd_event "Zippie bond re-armed automatically" \
                  "Internet stable for ${stable} checks after a trip. Re-arm $((count + 1))/$MAX_REARMS in window." \
@@ -297,13 +313,14 @@ if [ -f "$TRIPPED_FILE" ] && ! zippie_running && ! fallback_uplink_exists; then
         fi
         exit 0
     fi
-    echo "$((count + 1)) $window" > "$REARM_FILE"
-    rm -f "$TRIPPED_FILE" "$SOLE_FILE" "${REARM_FILE}.capped"
+    record_rearm "$((count + 1))" "$window" || exit 0
+    rm -f "$STABLE_FILE" "$SOLE_FILE" "${REARM_FILE}.capped"
     logger -t zippie-watchdog "RE-ARMING: zippie is the only uplink and stayed down ${down} checks (re-arm $((count + 1))/$MAX_REARMS in window)"
     "$ZIPPIE_INITD" enable 2>/dev/null
     "$ZIPPIE_INITD" start 2>/dev/null
     sleep 8
     if zippie_running; then
+        rm -f "$TRIPPED_FILE"
         logger -t zippie-watchdog "re-armed: zippie is back (sole uplink)"
         dd_event "Zippie re-armed as sole uplink" \
                  "Restored after ${down} checks down. Reachability could not be used as evidence; nothing else provides the uplink." \
