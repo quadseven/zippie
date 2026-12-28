@@ -38,6 +38,7 @@ NOT_IN_LANE = {
     "app.companion-ios.ci.yml:app": "xcodebuild; open as #421",
     "check.android.yml:unit": "gradle; open as #419",
     "check.android.yml:verdict": "reads the other jobs' results; nothing to run",
+    "check.agent-tests.yml:large-udp": "needs root, network namespaces and WireGuard",
     "check.agent-tests.yml:hubtest": "hub pytest; not yet in the contract",
     "check.agent-tests.yml:hubjs": "hub js; not yet in the contract",
     "check.agent-tests.yml:deploytest": "deploy tooling pytest; not in lane yet",
