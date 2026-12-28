@@ -268,3 +268,42 @@ def test_up_says_the_refresh_lands_at_the_next_bring_up_when_wg_is_live(home, ca
     assert "ListenPort = 51999\n" in _conf(home)
     assert "next bring-up" in out
     assert not [c for c in home.calls if c[:1] == ["wg-quick"]], "must not bounce a live tunnel"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_the_pod_start_restarts_a_live_interface_only_when_its_settings_changed(
+    home, monkeypatch, changed
+):
+    """The pod leaves the interface up when it stops (#802). Its next start must not
+    take the tunnel away for nothing, and must not leave a new port unapplied."""
+    mod = home.mod
+    live = [True]
+    monkeypatch.setattr(mod, "_iface_up", lambda: live[0])
+    real_exists = pathlib.Path.exists
+    monkeypatch.setattr(
+        pathlib.Path,
+        "exists",
+        lambda self: live[0] if str(self).startswith("/sys/class/net/") else real_exists(self),
+    )
+    if changed:
+        meta = _meta(home)
+        meta["ports"] = [51999, 51901]
+        _save_meta(home, meta)
+    ports_at_down = []
+    real_run = mod.run
+
+    def run(args, **kwargs):
+        if args[:2] == ["wg-quick", "down"]:
+            ports_at_down.append("ListenPort = 51999\n" in _conf(home))
+            live[0] = False
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(mod, "run", run)
+
+    assert _cmd(mod, ["up", "--bounce-if-changed"]) == 0
+
+    quick = [c[1] for c in home.calls if c[:1] == ["wg-quick"]]
+    assert quick == (["down", "up"] if changed else [])
+    # The old conf holds the rules that have to go, so it must still be there.
+    assert ports_at_down == ([False] if changed else [])
+    assert ("ListenPort = 51999\n" in _conf(home)) is changed
