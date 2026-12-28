@@ -5,6 +5,7 @@ Read the root `AGENTS.md` first. `README.md` here holds the build steps and when
 - Without a Mac you cannot build this. CI does it on every pull request: `kit tests` (`swift test` in `ZippieCompanionKit/`) and `app builds`.
 - `ZippieCompanion.xcodeproj` and `Frameworks/` are built and not in git. A new file or target goes into `project.yml`.
 - Put logic into `ZippieCompanionKit`, which has tests. The app, the tunnel and the widget have none; `CallSiteWiringTests.swift` reads their source to prove that the kit is called.
+- Code that reads shared state, awaits and then writes it gets a model test in `ModelTests/`, with a planted bug. `scripts/test-models.sh` runs them, in CI too.
 - Source `scripts/setup-gomobile.sh` for the Go tools. A plain `gomobile init` replaces the pinned `gobind` with the newest (#349).
 - The `sparse-checkout` paths in the TestFlight workflow and in `app.companion-ios.ci.yml` change together; `python3 scripts/test_release_workflows.py` from the root checks them.
 

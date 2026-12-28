@@ -748,21 +748,18 @@ final class CallSiteWiringTests: XCTestCase {
 
     // Replay 710-pass1: a second tap during start or stop must see a busy
     // model until the first operation completes, including on a failed start.
+    // ForegroundRelayToggleTests and companion/ModelTests run the switch
+    // itself; this proves that the screen has no second one of its own.
     func testForegroundToggleReservesTheRelayBeforeSuspending() throws {
         let screen = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
         let toggle = try XCTUnwrap(screen.components(separatedBy: "func toggleForeground()").last)
-        let check = try XCTUnwrap(toggle.range(of: "guard !bond.foregroundChanging else { return }"))
-        let reserve = try XCTUnwrap(toggle.range(of: "bond.foregroundChanging = true"))
-        let release = try XCTUnwrap(toggle.range(of: "defer { bond.foregroundChanging = false }"))
-        let read = try XCTUnwrap(toggle.range(of: "if let relay = bond.foregroundRelay"))
-        let suspend = try XCTUnwrap(toggle.range(of: "await "))
-        XCTAssertLessThan(check.lowerBound, reserve.lowerBound)
-        XCTAssertLessThan(reserve.lowerBound, release.lowerBound)
-        XCTAssertLessThan(release.lowerBound, read.lowerBound)
-        XCTAssertLessThan(read.lowerBound, suspend.lowerBound)
-        XCTAssertEqual(toggle.components(separatedBy: "bond.foregroundChanging = false").count, 2)
-        assertCalls(toggle, "try await relay.start", "The start must finish before another tap can stop it")
-        assertCalls(toggle, "await relay.stop()", "The stop must finish before releasing the relay")
+        assertCalls(toggle, "try await bond.toggleForeground { foregroundRelayFromForm() }",
+                    "the button must go through the kit's guarded switch")
+        assertCalls(screen, "!bond.foregroundChanging", "the button must be off while the relay changes")
+        assertDoesNotContain(screen, "bond.foregroundRelay =", "the screen writes the slot past the guard")
+        assertDoesNotContain(screen, "bond.foregroundChanging =", "the screen writes the guard itself")
+        let model = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        assertCalls(model, "ObservableObject, ForegroundRelaySlot", "the shared model must hold the slot")
     }
 
     /// #710: the Relay screen renders fault history through `RelayFaultLines`,

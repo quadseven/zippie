@@ -202,6 +202,8 @@ class DailyInputsMatchTheBuild(unittest.TestCase):
         "companion-android/README.md",
         "companion-android/app/src/test/java/app/zippie/companion/RelayStatsTest.kt",
         "companion/README.md",
+        "companion/ModelTests/Package.swift",
+        "companion/scripts/test-models.sh",
         "companion/ZippieCompanionKit/Tests/ZippieCompanionKitTests/RelayVerdictTests.swift",
         "hub/hub.py",
         "travel/bond-agent/zippie/agent.py",
