@@ -466,11 +466,11 @@ _KA_LOSS_WINDOW = 40
 #
 # WHY RECEIVE AGE AND NOT client_idle_s. client_idle_for_s stops advancing
 # only when real client data stops, and a phone asleep on the router's wifi
-# produces none. But the travel side probes every leg at least every 2 s
-# whether or not anyone is browsing (agent._idle_transport_probe_interval_s
-# floors the idle cadence at PACKET_LINK_STALE_S / 3), so a leg the peer can
-# still reach us on is heard from every couple of seconds, idle or not.
-# Receive age therefore separates "the peer is gone" from "nobody is
+# produces none. But the travel side probes every leg at the active cadence
+# whether or not anyone is browsing (since #701 the probes do not back off
+# while idle any more; only the WireGuard keepalive slows), so a leg the
+# peer can still reach us on is heard from every couple of seconds, idle or
+# not. Receive age therefore separates "the peer is gone" from "nobody is
 # browsing"; idle time does not.
 #
 # 30 s IS FROM DATA, NOT A GUESS. Home stats for 2026-09-03/04, 1,896
@@ -797,7 +797,38 @@ def make_udp_socket(device: str | None, bind: tuple[str, int] | None = None):
         size_socket_buffers(sock, device or "any interface")
     if bind:
         sock.bind(bind)
+        # A leg without a fixed port has none before its first send. Only this engine's
+        # travel end has such legs, and the router runs the Go engine.
+        if sys.platform == "linux":
+            share_port(sock, device or "any interface")
     return sock
+
+
+def share_port(sock: socket.socket, name: str) -> None:
+    """Let a successor of this process open the same UDP port, so that a new
+    version can start beside the one in service (#802).
+
+    AFTER THE BIND, NEVER BEFORE. Set before it, the option would also let this
+    process in beside another one, and a second start by mistake would take packets
+    away unseen. This way such a start still fails with "address already in use",
+    and only a process that asks to join can.
+
+    A socket that cannot be shared still carries the bond, so a failure is only logged.
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    except OSError:
+        log.warning("the port on %s cannot be shared with a successor", name, exc_info=True)
+
+
+def new_epoch() -> int:
+    """A random epoch for one run of a transport. Never zero, and ALWAYS EVEN: the
+    lowest bit is the colour of a version (#801). Even is the one in service, and odd
+    is kept for a successor that runs beside it on the same ports."""
+    while True:
+        epoch = int.from_bytes(os.urandom(4), "big") & ~1
+        if epoch:
+            return epoch
 
 
 class Transport:
@@ -889,7 +920,7 @@ class Transport:
         # counter because there is nowhere durable to keep a counter on a
         # router whose /tmp is wiped, and a repeated epoch after a reboot
         # would look like no restart at all.
-        self._epoch = int.from_bytes(os.urandom(4), "big") if epoch is None else epoch
+        self._epoch = new_epoch() if epoch is None else epoch
         self._peer_epoch: int | None = None
         self._socket_factory = socket_factory
         # ENDPOINT ROAMING. Home hears every travel leg on one socket but keeps

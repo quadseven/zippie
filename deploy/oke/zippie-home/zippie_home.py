@@ -433,6 +433,18 @@ def _peer_section(text: str) -> str:
     return ""
 
 
+def _server_conf(
+    wg_path: Path, meta: dict[str, Any], *, keep_peers: bool
+) -> tuple[str, str]:
+    """pb-home0.conf as it is on disk, and as server.json wants it."""
+    old = wg_path.read_text(encoding="utf-8") if wg_path.is_file() else ""
+    new = _render_interface(meta)
+    peers = _peer_section(old) if keep_peers else ""
+    if peers:
+        new = new.rstrip("\n") + "\n\n" + peers
+    return old, new
+
+
 def _write_server_conf(
     wg_path: Path, meta: dict[str, Any], *, keep_peers: bool
 ) -> bool:
@@ -461,11 +473,7 @@ def _write_server_conf(
     not end in .conf - wg-quick treats every *.conf in /etc/wireguard as an
     interface.
     """
-    old = wg_path.read_text(encoding="utf-8") if wg_path.is_file() else ""
-    new = _render_interface(meta)
-    peers = _peer_section(old) if keep_peers else ""
-    if peers:
-        new = new.rstrip("\n") + "\n\n" + peers
+    old, new = _server_conf(wg_path, meta, keep_peers=keep_peers)
     if new == old:
         return False
 
@@ -1037,7 +1045,7 @@ def _drop_chains() -> None:
     _drop_first_chain()
 
 
-def cmd_up(_args: argparse.Namespace) -> int:
+def cmd_up(args: argparse.Namespace) -> int:
     ensure_root()
     meta_path, meta = _load_meta()
     conf = wg_dir() / "pb-home0.conf"
@@ -1062,6 +1070,15 @@ def cmd_up(_args: argparse.Namespace) -> int:
     # travel device to change a port number. server.json is the source of truth
     # and its keys are read, never regenerated; the conf is derived state.
     missing = _conf_inputs_missing(meta)
+    if already_up and args.bounce_if_changed and not missing:
+        # The pod leaves the interface up when it stops (#802), so its next start is
+        # the one moment at which changed settings can still reach the interface.
+        # Down BEFORE the write: the old conf holds the rules that have to go.
+        on_disk, wanted = _server_conf(conf, meta, keep_peers=True)
+        if on_disk != wanted:
+            print("wg conf: changed, taking pb-home0 down to apply it")
+            run(["wg-quick", "down", str(conf)], check=False)
+            already_up = _iface_up()
     if missing:
         # Leave a working conf alone rather than write a broken one over it.
         print(
@@ -1226,6 +1243,11 @@ def build_parser() -> argparse.ArgumentParser:
     rev.set_defaults(func=cmd_revoke_client)
 
     up = sub.add_parser("up", help="bring up WireGuard exit")
+    up.add_argument(
+        "--bounce-if-changed",
+        action="store_true",
+        help="restart a running interface when its settings differ from server.json",
+    )
     up.set_defaults(func=cmd_up)
     down = sub.add_parser("down", help="tear down WireGuard exit")
     down.set_defaults(func=cmd_down)

@@ -25,7 +25,9 @@ def _startup_until_up() -> str:
     lines = MANIFEST.read_text().splitlines()
     start = next(i for i, line in enumerate(lines) if line.strip() == "set -eu")
     end = next(
-        i for i in range(start, len(lines)) if lines[i].strip() == "zippie-home up"
+        i
+        for i in range(start, len(lines))
+        if lines[i].strip() == "zippie-home up --bounce-if-changed"
     )
     indent = len(lines[start]) - len(lines[start].lstrip())
     return "\n".join(line[indent:] for line in lines[start:end]) + "\n"

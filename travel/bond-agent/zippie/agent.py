@@ -62,7 +62,7 @@ from zippie.models import (
     PolicyConfig,
 )
 from zippie.pairing import PairingRequests
-from zippie.relay_wake import RelayWaker, WakeLeg, wake_settings
+from zippie.relay_wake import ClientActivity, RelayWaker, WakeLeg, wake_settings
 from zippie.route_tunnels import RouteTunnels
 from zippie.status_doc import projected_idle_mb_per_day as projected_idle_mb_per_day
 from zippie.store import HomeAddressStore, LegStore, PinnedRoutesStore, UsageStore
@@ -241,11 +241,11 @@ def _now_ms() -> int:
     """Wall clock in milliseconds, for the anti-flap gate's own bounds.
 
     A NAMED SEAM, not a tidy-up. The probation bound (#61) is measured in
-    wall-clock time - a hold that lasts 30 s must last 30 s whether the probe
-    cadence is the active 500 ms or the idle economy's 2000 ms - and a test
-    that drives six hundred simulated passes cannot wait five real minutes for
-    it. Patching `time.time` itself would move the clock under `logging` too,
-    which timestamps every record this gate emits.
+    wall-clock time - a hold that lasts 30 s must last 30 s at the active
+    probe cadence, idle or not since #701 - and a test that drives six
+    hundred simulated passes cannot wait five real minutes for it. Patching
+    `time.time` itself would move the clock under `logging` too, which
+    timestamps every record this gate emits.
 
     Wall clock rather than monotonic because the values it produces are
     PUBLISHED (`held_out_since_ms`, `no_reply_since_ms`) alongside
@@ -521,6 +521,9 @@ class BondAgent:
         interval = self.config.policy.relay_standby_interval_s
         self._standby_interval = min(10.0, max(1.0, interval)) if interval > 0 else 0.0
         self._prover_rounds = 0
+        # The check-discounted client-activity clock behind _packet_is_idle
+        # (#701): the delivery check's own bytes must not read as client use.
+        self._packet_client_activity = ClientActivity(PACKET_PROVE_ROUND_BYTES)
         # The tunnel is created with this active value. Recording it here
         # avoids one `wg set` on every startup; transitions update it below.
         self._packet_keepalive_s = self.config.home.persistent_keepalive
@@ -3472,7 +3475,6 @@ class BondAgent:
             idle=self._packet_is_idle(),
             probe_interval_s=self._transport_probe_interval_s(),
             persistent_keepalive_s=self._packet_keepalive_s,
-            idle_probe_interval_s=self._idle_transport_probe_interval_s(),
             idle_persistent_keepalive_s=self._idle_persistent_keepalive_s(),
         )
 
@@ -4379,25 +4381,32 @@ class BondAgent:
                 log.info("leg %s completed its first round trip", path.name)
 
     def _packet_is_idle(self) -> bool:
+        """No CLIENT packet for idle_after_s. The agent's own delivery check
+        pings through the tunnel every few seconds and the transport counts
+        those bytes as client data, because it cannot tell them apart - a
+        plain client-idle clock would therefore never pass idle_after_s
+        while the check runs. The clock here discounts what the check can
+        account for, the same arithmetic the relay waker uses (#701)."""
         transport = getattr(self, "_transport", None)
-        idle_for = getattr(transport, "client_idle_for_s", None)
-        if idle_for is None:
+        activity = getattr(self, "_packet_client_activity", None)
+        stats_get = getattr(transport, "stats_dict", None)
+        if transport is None or activity is None or stats_get is None:
             return False
-        return idle_for() >= max(0.0, self.config.policy.idle_after_s)
+        now = time.monotonic()
+        stats = stats_get()
+        activity.sample(
+            now,
+            int(stats.get("client_payload_bytes", 0) or 0),
+            getattr(self, "_prover_rounds", 0),
+        )
+        return activity.idle_for_s(now) >= max(0.0, self.config.policy.idle_after_s)
 
     def _transport_probe_interval_s(self) -> float:
-        active = max(0.2, self.config.policy.probe_interval_ms / 1000.0)
-        if not self._packet_is_idle():
-            return active
-        return self._idle_transport_probe_interval_s()
-
-    def _idle_transport_probe_interval_s(self) -> float:
-        active = max(0.2, self.config.policy.probe_interval_ms / 1000.0)
-        requested = max(active, self.config.policy.idle_probe_interval_ms / 1000.0)
-        # Liveness is still checked every active control tick. Keeping at
-        # two missed probe opportunities inside the six-second stale window
-        # reduces spend without extending the existing failover deadline.
-        return max(active, min(requested, PACKET_LINK_STALE_S / 3))
+        # The active rate, idle or not (#701): a backed-off idle probe made
+        # the route gate judge the tunnel on stale evidence, which is how a
+        # dead route stayed cached on 2026-08-02. Idle spend is saved where
+        # it is cheap, in _idle_persistent_keepalive_s.
+        return max(0.2, self.config.policy.probe_interval_ms / 1000.0)
 
     def _idle_persistent_keepalive_s(self) -> int:
         active = max(0, self.config.home.persistent_keepalive)

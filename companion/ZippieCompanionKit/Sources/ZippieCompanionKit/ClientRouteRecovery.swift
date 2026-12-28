@@ -5,9 +5,11 @@ public struct ClientRouteRecovery {
     private struct Snapshot: Decodable {
         struct Path: Decodable {
             let rxAge: Double?
+            let rtt: Double?
 
             enum CodingKeys: String, CodingKey {
                 case rxAge = "rx_age_s"
+                case rtt = "rtt_ms"
             }
         }
 
@@ -26,6 +28,8 @@ public struct ClientRouteRecovery {
 
     public private(set) var state: State = .capturing
     private var unreachableSince: TimeInterval?
+    private var homeAnswers = false
+    private var lastReport: State?
 
     public init() {}
 
@@ -35,6 +39,12 @@ public struct ClientRouteRecovery {
     public mutating func observe(statsJSON: String,
                                  uptime now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> State {
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(statsJSON.utf8))
+        // `rx_age_s` alone cannot say that home answers: a new leg starts with a
+        // fresh one. A round trip exists only after an answer on that leg.
+        homeAnswers = snapshot.paths.values.contains {
+            guard let age = $0.rxAge, $0.rtt != nil else { return false }
+            return age >= 0 && age <= Self.freshReplyAge
+        }
         if snapshot.paths.values.contains(where: {
             guard let age = $0.rxAge else { return false }
             return age >= 0 && age <= Self.freshReplyAge
@@ -51,6 +61,16 @@ public struct ClientRouteRecovery {
             unreachableSince = now
         }
         return state
+    }
+
+    /// What the last observation changed for a person: home answers, or it has
+    /// been silent for the whole interval. Nil when nothing did, and while a leg
+    /// is too new to tell.
+    public mutating func reportChange() -> State? {
+        let now: State? = homeAnswers ? .capturing : (state == .released ? .released : nil)
+        guard let now, now != lastReport else { return nil }
+        lastReport = now
+        return now
     }
 }
 
