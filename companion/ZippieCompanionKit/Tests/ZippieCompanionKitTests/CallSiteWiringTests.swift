@@ -425,8 +425,8 @@ final class CallSiteWiringTests: XCTestCase {
         let added = try XCTUnwrap(ext.range(
             of: "if let access = config.privateAccess { self.addPrivateAccess(access) }"))
         XCTAssertLessThan(relayUp.lowerBound, added.lowerBound)
-        assertCalls(ext, "if relay != nil, !endingItself { RelayOwnerStop.record(to: shared) }",
-                    "a relay with private pages beside it no longer stores its owner's Stop")
+        assertCalls(ext, "if clientTunnel == nil, ownEnding == nil { RelayOwnerStop.record(to: shared) }",
+                    "a relay with private pages beside it no longer stores its owner's Stop (relay modes are the clientTunnel == nil ones; a supervised app restart is main's newer exception and must not record)")
     }
 
     /// The DNS controller and profile model predated their UI. With no screen
