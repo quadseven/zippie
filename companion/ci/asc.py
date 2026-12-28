@@ -253,9 +253,16 @@ def internal_build_state(build_id: str) -> str:
 
 
 def _build_number(value: object) -> int | None:
-    """A build number, or None for anything else, which is never printed."""
+    """A build number, or None for anything else, which is never printed.
+
+    A device names its version and then its build, as in "1.2.3 (45)": the run of
+    2026-12-28T22:46Z showed that form for all four. A bare number is read too.
+    """
     text = value if isinstance(value, str) else ""
-    return int(text) if re.fullmatch(r"[0-9]{1,9}", text) else None
+    found = re.fullmatch(
+        r"(?:[0-9]+(?:\.[0-9]+){0,3} \(([0-9]{1,9})\)|([0-9]{1,9}))", text
+    )
+    return int(found[1] or found[2]) if found else None
 
 
 def _form(value: object) -> str:
@@ -272,9 +279,7 @@ def _installed() -> tuple[Counter, Counter, int, list[str]]:
     number of devices whose build could not be read, and one masked line of
     evidence per unreadable device.
 
-    The devices ride in the tester's attributes: the red run of 07:01:53Z
-    found four there and could not read one of them, so the form of the
-    values the server sends is unknown until the watch prints it. Asks only
+    The devices ride in the tester's attributes. Asks only
     for the state and the devices, never for a name or an address, and
     returns only numbers, known states, and masked forms: an unreadable
     device leaves the shape of its appBuildVersion (digits as 9, letters as
@@ -333,24 +338,29 @@ def _installed() -> tuple[Counter, Counter, int, list[str]]:
     return builds, states, unread, evidence
 
 
-def _due_build(now: datetime) -> int | None:
-    """The newest usable build that every phone has had INSTALL_LIMIT to install."""
+def _store_builds() -> dict[int, dict]:
+    """The newest 200 builds the store lists, by number, whatever their state."""
     data = _get(
         "/v1/builds",
         **{
             "filter[app]": APP_ID,
-            "filter[processingState]": "VALID",
-            "filter[expired]": "false",
             "sort": "-uploadedDate",
-            "limit": 50,
-            "fields[builds]": "version,uploadedDate",
+            "limit": 200,
+            "fields[builds]": "version,uploadedDate,processingState,expired",
         },
     )["data"]
+    numbered = ((_build_number(b["attributes"]["version"]), b) for b in data)
+    return {n: b["attributes"] for n, b in numbered if n is not None}
+
+
+def _due_build(store: dict[int, dict], now: datetime) -> int | None:
+    """The newest usable build that every phone has had INSTALL_LIMIT to install."""
     old_enough = [
-        int(build["attributes"]["version"])
-        for build in data
-        if datetime.fromisoformat(build["attributes"]["uploadedDate"])
-        <= now - INSTALL_LIMIT
+        number
+        for number, build in store.items()
+        if build["processingState"] == "VALID"
+        and build["expired"] is False
+        and datetime.fromisoformat(build["uploadedDate"]) <= now - INSTALL_LIMIT
     ]
     return max(old_enough, default=None)
 
@@ -363,13 +373,19 @@ def installed_builds(now: datetime | None = None) -> None:
         print(f"testers {state}: {states[state]}")
     for line in evidence:
         print(line)
+    store = _store_builds() if builds else {}
+    # A number the store does not list is no build of ours, whatever it looks like.
+    unknown = sum(builds.pop(number) for number in set(builds) - set(store))
+    if unknown:
+        print(f"build not in the store: {unknown} device(s)")
+        unread += unknown
     for number in sorted(builds, reverse=True):
         print(f"build {number}: installed on {builds[number]} device(s)")
     if unread:
         print(f"build unreadable: {unread} device(s)")
     if not builds:
         sys.exit("installed-builds: no device reports a build")
-    due = _due_build(now or datetime.now(timezone.utc))
+    due = _due_build(store, now or datetime.now(timezone.utc))
     if due is None:
         print("no build is old enough to be due yet")
         return
