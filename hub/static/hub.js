@@ -522,6 +522,8 @@ const GOODBYE = new Map([
   ['data_cap', 'The phone has used up its relay data limit.'],
   ['cellular_unbound', 'The phone has no mobile data connection to relay over.'],
   ['budget_exhausted', 'The phone has used up its relay data limit.'],
+  // The hub's own word for a leg that left without one.
+  ['absent from report', 'The router no longer lists it.'],
 ]);
 const inWords = (reason) => GOODBYE.get(reason) || reason;
 
@@ -571,7 +573,7 @@ function legRow(leg, nodeName = '') {
       const note = document.createElement('p');
       note.className = 'note bad';
       note.textContent = inWords(leg.last_error)
-        || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
+        || (leg.lastSeen == null ? 'awaiting first report' : inWords('absent from report'));
       row.append(note);
     }
     appendIdle(row, leg);

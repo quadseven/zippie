@@ -667,19 +667,19 @@ check('missing leg needs attention', document.getElementById('headline').textCon
 check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
 check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
 check('missing leg keeps the reported reason', legRow(missing).querySelector('.note').textContent, 'no signal');
-// 2026-12-28: a router with one good uplink stood under a red "4 DOWN" for four
-// slots that had never been plugged in on that trip. What was never there is
+// A router with one uplink plugged in stood under a red "4 DOWN" for four
+// slots that had never been plugged in. What was never there is
 // not a fault: it is one closed line. What was there and left stays DOWN.
 const never = (name, label) => ({ name, label, missing: true, never_seen: true, state: 'down', in_bond: false,
   effective_weight: 0, lastSeen: null, last_error: 'awaiting first report' });
 const spares = [never('wan', 'Ethernet'), never('phone-1', 'Android phone')];
 const detailOf = (name) => byId.nodes.children.find((li) => li.dataset.node === name).querySelector('.detail');
-render([node('trip', { legs: [sibling, ...spares], carrying: 1 })]);
+render([node('one-uplink', { legs: [sibling, ...spares], carrying: 1 })]);
 check('a path never seen does not raise the headline', byId.headline.textContent, 'All quiet');
-check('a path never seen is not counted DOWN', summaryFor('trip').querySelector('.word').textContent, 'carrying');
-check('a path never seen has no segment in the bar', summaryFor('trip').querySelector('.legs').children.length, 1);
-check('only the real leg and one closed line are listed', detailOf('trip').children.length, 2);
-const spareLine = () => detailOf('trip').querySelector('.absent');
+check('a path never seen is not counted DOWN', summaryFor('one-uplink').querySelector('.word').textContent, 'carrying');
+check('a path never seen has no segment in the bar', summaryFor('one-uplink').querySelector('.legs').children.length, 1);
+check('only the real leg and one closed line are listed', detailOf('one-uplink').children.length, 2);
+const spareLine = () => detailOf('one-uplink').querySelector('.absent');
 check('the closed line counts what is not connected',
       [spareLine().open, spareLine().querySelector('summary').textContent, spareLine().querySelector('.note').textContent],
       [false, 'Not connected (2)', 'Ethernet, Android phone']);
@@ -687,22 +687,22 @@ check('nothing on that line is drawn as bad', spareLine().querySelector('.bad'),
 spareLine().open = true;
 await settle();
 spareLine().querySelector('summary').focus();
-render([node('trip', { legs: [sibling, ...spares], carrying: 1 })]);
+render([node('one-uplink', { legs: [sibling, ...spares], carrying: 1 })]);
 await settle();
 check('the line stays open and keeps the focus over a poll',
       [spareLine().open, document.activeElement === spareLine().querySelector('summary')], [true, true]);
-render([node('trip', { legs: [sibling, missing, ...spares], carrying: 1 })]);
-check('a leg that left is still DOWN beside them', summaryFor('trip').querySelector('.word').textContent, 'carrying · 1 DOWN');
+render([node('one-uplink', { legs: [sibling, missing, ...spares], carrying: 1 })]);
+check('a leg that left is still DOWN beside them', summaryFor('one-uplink').querySelector('.word').textContent, 'carrying · 1 DOWN');
 check('and it alone is named', byId.subhead.textContent, 'DOWN · backup');
 check('a leg that left is drawn as a fault', legRow(missing).querySelector('.word').className, 'word fault');
 check('a silent leg is a fault, and its note says what the router does',
       [legRow(fiSilent).querySelector('.word').className, legRow(fiSilent).querySelector('.note').textContent],
       ['word fault', 'The router keeps trying.']);
-render([node('trip', { legs: [sibling], carrying: 1 })]);
+render([node('one-uplink', { legs: [sibling], carrying: 1 })]);
 check('no line when nothing is missing', spareLine(), null);
-render([node('trip', { legs: spares, carrying: 0 })]);
+render([node('one-uplink', { legs: spares, carrying: 0 })]);
 check('a router with nothing but empty slots still needs attention', byId.headline.textContent, '1 needing attention');
-check('and its bar says so', summaryFor('trip').querySelector('.legs').getAttribute('aria-label'), 'No legs');
+check('and its bar says so', summaryFor('one-uplink').querySelector('.legs').getAttribute('aria-label'), 'No legs');
 render([node('named', { label: 'Travel router', legs: [sibling] }), node('other', { label: 'Van', legs: [sibling] })]);
 check('the kind is not said twice',
       [summaryFor('named').querySelector('.kind').textContent, summaryFor('other').querySelector('.kind').textContent], ['', 'router']);
@@ -759,9 +759,12 @@ check('blank reason on a missing leg', legRow({ ...missing, last_error: '' }).qu
       'awaiting first report');
 check('unknown reason before first report', legRow({ ...missing, last_error: null }).querySelector('.note').textContent,
       'awaiting first report');
-check('unknown reason on previously reported leg',
+check('a leg the router stopped listing says so in plain words',
       legRow({ ...missing, lastSeen: '2026-01-01T00:00:00Z', last_error: undefined }).querySelector('.note').textContent,
-      'absent from report');
+      'The router no longer lists it.');
+check('the hub\'s own word for that is put in plain words too',
+      legRow({ ...missing, lastSeen: '2026-01-01T00:00:00Z', last_error: 'absent from report' }).querySelector('.note').textContent,
+      'The router no longer lists it.');
 check('lost node is DOWN', stateWord({state: 'down', unreachable: true}), 'DOWN · not answering');
 render([node('cold', { state: 'down', reason: 'not answering', unreachable: true,
   lastSeen: null, staleMs: null, carrying: 0, legs: [missing] })]);
