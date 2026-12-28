@@ -347,3 +347,18 @@ def test_the_deploy_installs_schedules_runs_and_verifies_the_script() -> None:
     assert "/usr/bin/zippie-client-names" in deploy
     assert "*/10 * * * * /usr/bin/zippie-client-names" in deploy
     assert "client_names_drift" in deploy
+
+
+def test_the_deploy_hashes_its_own_files_only_through_the_portable_helper() -> None:
+    """A Mac has no md5sum. A bare call on the machine that runs the deploy
+    gives an empty hash there, and the deploy stops after the rollback is armed.
+    What stands behind ssh_run runs on the router, which has md5sum."""
+    helper, _, rest = DEPLOY.read_text().partition("md5_of() {")
+    body, _, after = rest.partition("\n}\n")
+    assert "md5 -q" in body
+    bare = [
+        line.strip()
+        for line in (helper + after).splitlines()
+        if not line.lstrip().startswith("#") and "md5sum" in line.split("ssh_run", 1)[0]
+    ]
+    assert bare == []

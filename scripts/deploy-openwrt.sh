@@ -1523,8 +1523,9 @@ for pair in "guest-deny.sh:/usr/bin/zippie-guest-deny:755" "guest-deny.hotplug:/
   IFS=: read -r src dst mode <<<"${pair}"
   ssh_run "mkdir -p \"\$(dirname ${dst})\" && cat > ${dst} && chmod ${mode} ${dst}" < "${REPO_ROOT}/travel/gl-mt3000/${src}" \
     || die "could not write ${dst}"
-  [[ "$(md5sum < "${REPO_ROOT}/travel/gl-mt3000/${src}" | cut -d' ' -f1)" == "$(ssh_run "md5sum ${dst} | cut -d' ' -f1")" ]] \
-    || die "${dst} differs after copy"
+  want=$(md5_of "${REPO_ROOT}/travel/gl-mt3000/${src}")
+  got=$(ssh_run "md5sum ${dst} 2>/dev/null | cut -d' ' -f1")
+  [[ "${want}" == "${got}" ]] || die "${dst} differs after copy"
 done
 ssh_run "/usr/bin/zippie-guest-deny" || die "zippie-guest-deny failed on its first run"
 names_drift=""
