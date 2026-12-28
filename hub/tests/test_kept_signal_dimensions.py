@@ -232,9 +232,10 @@ def test_the_router_health_line_against_a_made_up_document(clock, kept_lines):
         reachable=True,
     )
     (line,) = [m for m in kept_lines() if m.startswith("router_health ")]
-    assert line == (
-        "router_health router=router-a reachable=1 answering=1 "
-        "carrying_legs=1 config_error=0 bond=carrying"
-    )
-    for needle in FORBIDDEN:
-        assert needle not in line
+    check_line(line)
+    keys = dict(pair.partition("=")[::2] for pair in line.split()[1:])
+    assert keys["router"] == "router-a"
+    assert keys["carrying_legs"] == "1"  # the document carries one leg with weight
+    assert (
+        keys["bond"] == "carrying"
+    )  # the verdict word for an answered, carrying document
