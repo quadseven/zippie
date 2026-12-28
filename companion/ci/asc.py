@@ -278,8 +278,10 @@ def _installed() -> tuple[Counter, Counter, int, list[str]]:
     for the state and the devices, never for a name or an address, and
     returns only numbers, known states, and masked forms: an unreadable
     device leaves the shape of its appBuildVersion (digits as 9, letters as
-    a, cut at 20 signs) or "missing", beside its key names - never a value,
-    a model, or a state outside the known ones.
+    a, cut at 20 signs) or "missing", beside its key names - a key name
+    itself shows only when it is letters alone, one to thirty of them, and
+    any other key leaves only as a count - never a value, a model, or a
+    state outside the known ones.
     """
     answer = _request(
         "GET",
@@ -309,7 +311,17 @@ def _installed() -> tuple[Counter, Counter, int, list[str]]:
             number = _build_number(value)
             if number is None:
                 unread += 1
-                keys = ",".join(sorted(str(key) for key in shape)) or "none"
+                # A key name shows only when it is letters alone, one to
+                # thirty of them; anything else could name a device or a
+                # person, so it leaves only as a count.
+                names = [
+                    key
+                    for key in sorted(str(key) for key in shape)
+                    if re.fullmatch(r"[A-Za-z]{1,30}", key)
+                ]
+                others = len(shape) - len(names)
+                parts = names + ([f"other keys: {others}"] if others else [])
+                keys = ",".join(parts) or "none"
                 shown = "missing"
                 if value is not None and value != "":
                     shown = _form(value)[:20]

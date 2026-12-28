@@ -266,6 +266,19 @@ class InstalledBuildsTest(unittest.TestCase):
         self.assertIn("keys appBuildVersion,model,platform", printed)
         self.assertNotIn("1.2x", printed)
 
+    def test_a_key_name_that_looks_like_a_device_number_does_not_show(self):
+        # The log is public and nobody knows what the server sends as key
+        # names: only plain letter names show, one to thirty of them, and any
+        # other key only as a count - never the name itself.
+        tester = self.one_tester()
+        tester["attributes"]["appDevices"] = [
+            {"model": "iPhone99,9", "4015293011": "Private iPhone"}
+        ]
+        failed, printed = self.run_command([tester])
+        self.assertIn("no device reports a build", failed)
+        self.assertIn("keys model,other keys: 1", printed)
+        self.assertNotIn("4015293011", printed)
+
     def test_a_device_without_a_value_says_missing(self):
         # A device document without an appBuildVersion says so out loud, with
         # whatever keys it did carry, instead of staying quiet.
