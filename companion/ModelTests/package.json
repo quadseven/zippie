@@ -1,0 +1,8 @@
+{
+  "name": "zippie-companion-model-tests",
+  "private": true,
+  "description": "Pins the command that drives the Swift model tests in this folder.",
+  "devDependencies": {
+    "@anomaly/tear": "0.4.0"
+  }
+}

@@ -81,6 +81,18 @@ jobs:
           # a rename or a broken target silently reducing coverage to nothing.
           grep -qE "Executed [1-9][0-9]* test" /tmp/kit-test.log \
             || { echo "::error::no tests actually executed"; exit 1; }
+      # Generated, overlapping calls against the kit's code, 200 runs. The
+      # second step plants the bug the test was written for: exit 1 is a found
+      # failure, 0 a test that cannot fail, anything else a broken run.
+      - name: model tests
+        run: companion/scripts/test-models.sh
+      - name: the model test finds its planted bug
+        run: |
+          set -uo pipefail
+          code=0
+          companion/scripts/test-models.sh --plant-bug || code=$?
+          [ "$code" = 1 ] \
+            || { echo "::error::expected exit 1 with the planted bug, got $code"; exit 1; }
 
   app:
     name: app builds
@@ -107,6 +119,8 @@ jobs:
             !companion/Local.xcconfig.example
             !companion/ci/test_asc.py
             !companion/ZippieCompanionKit/Tests/**
+            !companion/ModelTests/**
+            !companion/scripts/test-models.sh
             !travel/datapath-go/**/*.md
             !travel/datapath-go/**/*_test.go
             !travel/datapath-go/cmd/**
