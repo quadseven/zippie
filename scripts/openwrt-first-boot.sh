@@ -24,8 +24,9 @@
 #   TS_HOSTNAME        name the router takes on the tailnet (base). Required
 #                      with TS_AUTHKEY, because the tailnet's access rules
 #                      name the device.
-#   NEXTDNS_PROFILE    resolver profile id (base). Unset: the resolver package
-#                      is left on its package default and the script says so.
+#   NEXTDNS_PROFILE    resolver profile id (base). Required: unset, `base` refuses
+#                      rather than leave the package default, which names no
+#                      client and lands no query in any profile.
 #   DD_API_KEY         telemetry key (secrets). Unset: telemetry stays off.
 #   DD_SITE            telemetry site, default datadoghq.com. A site already
 #                      set by hand in /etc/zippie/env is kept when this run
@@ -72,6 +73,13 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+# Before the first connection, so that a refusal leaves the router as it was. Not a
+# fallback: with no profile the resolver client forwards, but no query lands in any
+# profile and no client is named, and nothing says so.
+if [[ "${PHASE}" == "base" && -z "${NEXTDNS_PROFILE:-}" ]]; then
+  die "NEXTDNS_PROFILE is required. The resolver would stay on the package default and report no clients. NOTHING has been changed."
+fi
 
 read -r -a SSH_EXTRA <<< "${ZIPPIE_SSH_OPTS:-}"
 ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTRA[@]}"} "root@${HOST}" "$@"; }
@@ -207,15 +215,11 @@ base() {
   echo "  python3 imports: ssl logging urllib email idna nacl"
 
   say "resolver profile"
-  if [[ -n "${NEXTDNS_PROFILE:-}" ]]; then
-    printf '%s\n' "${NEXTDNS_PROFILE}" \
-      | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci commit nextdns"
-    [[ "$(ssh_run "uci -q get nextdns.main.config")" == "${NEXTDNS_PROFILE}" ]] \
-      || die "the resolver profile did not read back"
-    echo "  nextdns.main.config set (applies when the service restarts; not restarted here)"
-  else
-    echo "  NEXTDNS_PROFILE is not set: the resolver stays on the package default."
-  fi
+  printf '%s\n' "${NEXTDNS_PROFILE}" \
+    | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci commit nextdns"
+  [[ "$(ssh_run "uci -q get nextdns.main.config")" == "${NEXTDNS_PROFILE}" ]] \
+    || die "the resolver profile did not read back"
+  echo "  nextdns.main.config set (applies when the service restarts; not restarted here)"
 
   say "tailnet"
   ssh_run "/etc/init.d/tailscale enable && /etc/init.d/tailscale start" \

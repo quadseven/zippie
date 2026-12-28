@@ -1,0 +1,4 @@
+# Re-apply the guest deny list when a guest radio interface appears.
+case "$ACTION:$INTERFACE" in
+add:rax1|add:ra1) ( sleep 10; /usr/bin/zippie-guest-deny ) >/dev/null 2>&1 & ;;
+esac
