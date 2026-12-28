@@ -1,9 +1,11 @@
-"""The kept signals carry no tag of a connection, a packet, a client or an
-endpoint (#407).
+"""The three kept signals carry no tag of a connection, a packet, a client
+or an endpoint (#407).
 
-The kept set is small on purpose - per-link health, failover read from it,
-and the hub's own pulse (the table in docs/state-of-play.md). Its dimension
-rule: only the router and a bounded leg name, never a connection, packet,
+The kept set is small on purpose: per-link health, failover read from it,
+and the hub's own pulse (the table in docs/state-of-play.md). The hub's log
+carries the three signals in five line kinds - leg_baseline, leg_change,
+leg_flapping, leg_settled and router_health. The dimension rule covers all
+of them: only the router and a bounded leg name, never a connection, packet,
 client or endpoint. A per-connection tag in a log line is unbounded cost and
 a privacy leak at once, and it would arrive quietly: a new key on one line is
 invisible in review.
@@ -11,9 +13,10 @@ invisible in review.
 So this file pins the rule at the seam where the hub writes its log. Status
 documents go in carrying every high-cardinality field the router could ever
 add - relay endpoints, byte counters, raw error text, addresses at document
-level - and the five kept lines come out. The assertion is over what the
+level - and the five line kinds come out. The assertion is over what the
 lines carry: their exact key vocabulary, value shapes, and the absence of
-every hostile field the document offered.
+every hostile field the document offered. Three signals, five line kinds;
+both counts are named where they are used.
 """
 
 from __future__ import annotations
@@ -36,8 +39,8 @@ HOSTILE_ROW = {
 HOSTILE_DOC = {"wan_address": "192.0.2.77", "sessions": 42}
 FORBIDDEN = ("192.0.2.77", "51900", "987654321", "123456789", "refused")
 
-# The exact key vocabulary of each kept line. A key outside these sets is a
-# regression, whatever its name.
+# The exact key vocabulary of each line kind that carries a kept signal.
+# A key outside these sets is a regression, whatever its name.
 KEYS = {
     "leg_baseline": {
         "router",
