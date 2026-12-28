@@ -262,8 +262,12 @@ def _installed() -> tuple[Counter, Counter, int]:
     """What the testers' devices run: devices by build, testers by state, and the
     number of devices whose build could not be read.
 
-    Asks only for the state and the devices, never for a name or an address, and
-    returns only numbers and known states. A device's model is dropped here.
+    Apple puts the devices in the included documents and leaves only
+    references on the tester, so the call must name them (include) or every
+    device comes back unreadable - 13 red runs of the watch, 2026-12-28,
+    before this was read. Asks only for the state and the devices, never for
+    a name or an address, and returns only numbers and known states. A
+    device's model is dropped here.
     """
     answer = _request(
         "GET",
@@ -271,12 +275,21 @@ def _installed() -> tuple[Counter, Counter, int]:
         private=True,
         params={
             "filter[apps]": APP_ID,
-            "fields[betaTesters]": "state,appDevices",
+            "fields[betaTesters]": "state",
+            "include": "appDevices",
+            "fields[appDevices]": "appBuildVersion",
             "limit": TESTER_PAGE,
         },
     ).json()
     if answer.get("links", {}).get("next"):
         sys.exit("installed-builds: more testers than one page, so this is incomplete")
+    # Reference id -> the build that device runs, or None when the document's
+    # shape says nothing about a build. Documents of another type are ignored.
+    installed = {
+        doc.get("id"): _build_number((doc.get("attributes") or {}).get("appBuildVersion"))
+        for doc in answer.get("included", [])
+        if isinstance(doc, dict) and doc.get("type") == "appDevices"
+    }
     builds: Counter = Counter()
     states: Counter = Counter()
     unread = 0
@@ -284,11 +297,12 @@ def _installed() -> tuple[Counter, Counter, int]:
         facts = tester.get("attributes") or {}
         state = facts.get("state")
         states[state if state in TESTER_STATES else "UNKNOWN"] += 1
-        devices = facts.get("appDevices") or []
-        for device in devices if isinstance(devices, list) else [None]:
-            # Anything of another shape is a device whose build cannot be read.
-            shape = device if isinstance(device, dict) else {}
-            number = _build_number(shape.get("appBuildVersion"))
+        refs = (
+            ((tester.get("relationships") or {}).get("appDevices") or {}).get("data")
+            or []
+        )
+        for ref in refs if isinstance(refs, list) else []:
+            number = installed.get(ref.get("id")) if isinstance(ref, dict) else None
             if number is None:
                 unread += 1
             else:
