@@ -67,6 +67,7 @@ type TravelConfig struct {
 	OvertakeMaxBytes   int
 	TakeoverAfter      time.Duration
 	FirstMaxKbps       int
+	Join               Colour
 	// See Config.DeliverAtOnceOnOneLeg. Off unless set.
 	DeliverAtOnceOnOneLeg bool
 }
@@ -111,6 +112,7 @@ func NewTravel(cfg TravelConfig) (*Transport, error) {
 		OvertakeMaxBytes:   cfg.OvertakeMaxBytes,
 		TakeoverAfter:      cfg.TakeoverAfter,
 		FirstMaxKbps:       cfg.FirstMaxKbps,
+		Join:               cfg.Join,
 
 		DeliverAtOnceOnOneLeg: cfg.DeliverAtOnceOnOneLeg,
 	})

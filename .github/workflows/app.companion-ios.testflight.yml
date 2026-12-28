@@ -172,6 +172,8 @@ jobs:
             !companion/Local.xcconfig.example
             !companion/ci/test_asc.py
             !companion/ZippieCompanionKit/Tests/**
+            !companion/ModelTests/**
+            !companion/scripts/test-models.sh
             !travel/datapath-go/**/*.md
             !travel/datapath-go/**/*_test.go
             !travel/datapath-go/cmd/**

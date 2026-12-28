@@ -258,12 +258,30 @@ def _build_number(value: object) -> int | None:
     return int(text) if re.fullmatch(r"[0-9]{1,9}", text) else None
 
 
-def _installed() -> tuple[Counter, Counter, int]:
-    """What the testers' devices run: devices by build, testers by state, and the
-    number of devices whose build could not be read.
+def _form(value: object) -> str:
+    """The shape of a value, every digit shown as 9 and every letter as a:
+    the log can prove what Apple sends without a value, a name, or an
+    address of anyone leaving it."""
+    return "".join(
+        "9" if ch.isdigit() else "a" if ch.isalpha() else ch for ch in str(value)
+    )
 
-    Asks only for the state and the devices, never for a name or an address, and
-    returns only numbers and known states. A device's model is dropped here.
+
+def _installed() -> tuple[Counter, Counter, int, list[str]]:
+    """What the testers' devices run: devices by build, testers by state, the
+    number of devices whose build could not be read, and one masked line of
+    evidence per unreadable device.
+
+    The devices ride in the tester's attributes: the red run of 07:01:53Z
+    found four there and could not read one of them, so the form of the
+    values the server sends is unknown until the watch prints it. Asks only
+    for the state and the devices, never for a name or an address, and
+    returns only numbers, known states, and masked forms: an unreadable
+    device leaves the shape of its appBuildVersion (digits as 9, letters as
+    a, cut at 20 signs) or "missing", beside its key names - a key name
+    itself shows only when it is letters alone, one to thirty of them, and
+    any other key leaves only as a count - never a value, a model, or a
+    state outside the known ones.
     """
     answer = _request(
         "GET",
@@ -280,6 +298,7 @@ def _installed() -> tuple[Counter, Counter, int]:
     builds: Counter = Counter()
     states: Counter = Counter()
     unread = 0
+    evidence: list[str] = []
     for tester in answer["data"]:
         facts = tester.get("attributes") or {}
         state = facts.get("state")
@@ -288,12 +307,30 @@ def _installed() -> tuple[Counter, Counter, int]:
         for device in devices if isinstance(devices, list) else [None]:
             # Anything of another shape is a device whose build cannot be read.
             shape = device if isinstance(device, dict) else {}
-            number = _build_number(shape.get("appBuildVersion"))
+            value = shape.get("appBuildVersion")
+            number = _build_number(value)
             if number is None:
                 unread += 1
+                # A key name shows only when it is letters alone, one to
+                # thirty of them; anything else could name a device or a
+                # person, so it leaves only as a count.
+                names = [
+                    key
+                    for key in sorted(str(key) for key in shape)
+                    if re.fullmatch(r"[A-Za-z]{1,30}", key)
+                ]
+                others = len(shape) - len(names)
+                parts = names + ([f"other keys: {others}"] if others else [])
+                keys = ",".join(parts) or "none"
+                shown = "missing"
+                if value is not None and value != "":
+                    shown = _form(value)[:20]
+                evidence.append(
+                    f"unread device: appBuildVersion form {shown}, keys {keys}"
+                )
             else:
                 builds[number] += 1
-    return builds, states, unread
+    return builds, states, unread, evidence
 
 
 def _due_build(now: datetime) -> int | None:
@@ -319,10 +356,13 @@ def _due_build(now: datetime) -> int | None:
 
 
 def installed_builds(now: datetime | None = None) -> None:
-    """Print the installed builds; exit non-zero when a device is behind."""
-    builds, states, unread = _installed()
+    """Print the installed builds with one masked evidence line per unreadable
+    device; exit non-zero when a device is behind."""
+    builds, states, unread, evidence = _installed()
     for state in sorted(states):
         print(f"testers {state}: {states[state]}")
+    for line in evidence:
+        print(line)
     for number in sorted(builds, reverse=True):
         print(f"build {number}: installed on {builds[number]} device(s)")
     if unread:

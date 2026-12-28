@@ -27,6 +27,7 @@ h1 {
   font-size: var(--t-display-size);
   font-weight: 600;
   letter-spacing: -0.8px;
+  line-height: 1.15;
   margin: 0;
 }
 
@@ -47,7 +48,7 @@ h1 {
 .node > summary {
   display: grid;
   grid-template-columns: auto 1fr auto auto;
-  gap: var(--s-snug);
+  gap: var(--s-hair) var(--s-snug);
   align-items: baseline;
   padding-block: var(--s-base);
   cursor: pointer;
@@ -78,7 +79,9 @@ h1 {
 .kind { color: var(--c-tertiary); font-size: var(--t-caption-size); margin-left: var(--s-tight); }
 .word { font-size: var(--t-caption-size); color: var(--c-secondary); }
 .word.carrying { color: var(--c-live); }
+.word.fault { color: var(--c-down); }
 .age  { font-size: var(--t-caption-size); color: var(--c-tertiary); }
+.leg > .word:has(+ .age:empty) { grid-column: 2 / -1; }
 
 /* Each node's legs as one row of ticks: the shape of the node at a glance,
    without making a five-leg router and a two-leg phone look alike. */
@@ -111,13 +114,19 @@ h1 {
 .leg {
   display: grid;
   grid-template-columns: 1fr auto auto;
-  gap: var(--s-snug);
+  gap: var(--s-hair) var(--s-snug);
   align-items: baseline;
-  padding-block: var(--s-tight);
+  padding-block: var(--s-snug);
 }
-.leg + .leg { border-top: 1px solid var(--c-rule); }
-.note { grid-column: 1 / -1; color: var(--c-secondary); font-size: var(--t-caption-size); }
+.leg + .leg, .leg + .part { border-top: 1px solid var(--c-rule); }
+.note { grid-column: 1 / -1; margin: 0; color: var(--c-secondary); font-size: var(--t-caption-size); }
 .note.bad { color: var(--c-down); }
+
+/* A closed line inside a node: raw figures, and what is not connected. */
+.part { grid-column: 1 / -1; color: var(--c-tertiary); font-size: var(--t-caption-size); }
+.part > summary { cursor: pointer; padding-block: var(--s-hair); }
+.part > summary:focus-visible { outline: 2px solid var(--c-live); outline-offset: 2px; border-radius: 2px; }
+.part.absent { padding-block: var(--s-tight); }
 
 .foot {
   margin-top: var(--s-section);
@@ -147,6 +156,7 @@ h1 {
 @media (max-width: 560px) {
   /* Density is the only thing that changes between surfaces. */
   h1 { font-size: 32px; }
+  .head { padding-top: 0; }
   .node > summary { grid-template-columns: auto 1fr auto; }
-  .age { grid-column: 3; }
+  .node > summary > .age { grid-column: 2 / -1; }
 }

@@ -49,6 +49,7 @@ type HomeConfig struct {
 	Auth     AuthLevel
 	// See Config.
 	OvertakeMaxBytes int
+	Join             Colour
 	// DeliverAtOnceOnOneLeg exists only so that asking for it is refused with
 	// a word that names the setting: a home end has one link whatever the far
 	// end sprays over, so it can never tell that exactly one leg carries.
@@ -86,6 +87,7 @@ func NewHome(cfg HomeConfig) (*Transport, error) {
 		Auth:     cfg.Auth,
 
 		OvertakeMaxBytes: cfg.OvertakeMaxBytes,
+		Join:             cfg.Join,
 
 		DeliverAtOnceOnOneLeg: cfg.DeliverAtOnceOnOneLeg,
 	})

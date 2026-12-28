@@ -20,8 +20,8 @@ concurrency:
 
 jobs:
   docs:
-    uses: quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@c50f06ef6f61837895500aafed225cf2f80a48b7
+    uses: quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@d99e664e9d3a6c0228b9c4c3c78b7932393aab35
     permissions:
       contents: read
     with:
-      script-ref: c50f06ef6f61837895500aafed225cf2f80a48b7
+      script-ref: d99e664e9d3a6c0228b9c4c3c78b7932393aab35
