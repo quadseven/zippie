@@ -1,1 +1,12 @@
-{}
+{
+  "641": {
+    "changes": [
+      {
+        "commit": "e35b3fd4935b35f7675b1965cf71ec4625b0c04e",
+        "file": "companion-android/app/src/main/java/app/zippie/companion/RelayConfiguration.kt"
+      }
+    ],
+    "why": "The app keeps its own on/off switch in the phone's second store too, and copies it over once. No managed setting is new, renamed or read in another way.",
+    "second_reader": "merge-1"
+  }
+}
