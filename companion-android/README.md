@@ -315,7 +315,7 @@ even when the inputs match.
 
 The release is tagged `companion-android-<versionCode>` and holds the APK, its
 SHA-256 (`.apk.sha256`), its facts (`.apk.json`: package, version, signer, commit
-and `needs_device_settings`) and the build provenance attestation on the APK and
+`needs_device_settings` and `settings_read`) and the build provenance attestation on the APK and
 its facts (`.apk.sigstore.json`).
 
 `needs_device_settings` is true when the managed settings changed since the last
@@ -324,6 +324,13 @@ and trusts the console (`SETTINGS_FILES` in `ci/publish-release.py`). A person c
 also set it on a run by hand. The device policy may then have to change before a
 phone takes the build. It compares with the last release, not with the build a phone
 runs, so for a phone that skipped a release, read the field of every release since.
+
+The field looks at whole files, so it can say true where no managed setting changed.
+Whoever has read such a release adds it to `ci/settings-read.json` by pull request:
+its version, every commit with the settings file it touched, the reason, and who read
+it beside the author. An entry that leaves out a commit or a file does not count. The
+release itself keeps its true, and a person installs that APK. The records of later
+releases name it in `settings_read`: a phone may pass over it without a new setting.
 
 To check the attestation:
 

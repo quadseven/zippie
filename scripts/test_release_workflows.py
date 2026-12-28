@@ -20,7 +20,9 @@ without PyYAML: `python3 scripts/test_release_workflows.py`.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -652,6 +654,89 @@ class ANewDeviceSettingIsAnnounced(unittest.TestCase):
         for source in sources.rglob("*.kt"):
             if "applicationRestrictions" in source.read_text(encoding="utf-8"):
                 self.assertIn(str(source.relative_to(REPO)), self.pub.SETTINGS_FILES)
+
+    def read(self, code: int, changes, **words) -> list[int]:
+        entry = {"why": "why", "second_reader": "seat", **words}
+        entry["changes"] = [{"commit": c, "file": f} for c, f in changes]
+        path = self.repo / "read.json"
+        path.write_text(json.dumps({str(code): entry}), encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            return self.pub.settings_read(self.repo, path)
+
+    def test_a_release_that_was_read_in_full_is_named(self):
+        one, two = self.pub.SETTINGS_FILES[:2]
+        changes = [(self.commit(one, "two"), one), (self.commit(two, "two"), two)]
+        self.commit(self.OTHER, "two")
+        self.tag(641)
+        self.assertEqual(self.read(641, changes), [641])
+
+    def test_an_entry_that_leaves_something_out_does_not_count(self):
+        one, two = self.pub.SETTINGS_FILES[:2]
+        first, second = self.commit(one, "two"), self.commit(two, "two")
+        self.tag(641)
+        whole = [(first, one), (second, two)]
+        for why, changes in {
+            "a file": [(first, one)],
+            "the right file": [(first, one), (second, one)],
+            "the full commit": [(first, one), (second[:9], two)],
+            "everything": [],
+        }.items():
+            with self.subTest(why):
+                self.assertEqual(self.read(641, changes), [])
+        for word in ("why", "second_reader"):
+            with self.subTest(word):
+                self.assertEqual(self.read(641, whole, **{word: " "}), [])
+
+    def test_a_version_that_is_not_out_does_not_count(self):
+        path = self.pub.SETTINGS_FILES[0]
+        self.assertEqual(self.read(641, [(self.commit(path, "two"), path)]), [])
+
+    def test_a_release_with_nothing_to_read_does_not_count(self):
+        # It said True because a person set it so. That stays.
+        self.commit(self.OTHER, "two")
+        self.tag(641)
+        self.assertEqual(self.read(641, []), [])
+
+    def test_what_was_read_does_not_answer_for_the_next_build(self):
+        path = self.pub.SETTINGS_FILES[0]
+        changes = [(self.commit(path, "two"), path)]
+        self.tag(641)
+        self.assertEqual(self.read(641, changes), [641])
+        self.assertIs(self.needs(self.commit(path, "three"), 641), True)
+
+    def test_the_list_in_the_repository_is_whole(self):
+        held = json.loads(self.pub.SETTINGS_READ.read_text(encoding="utf-8"))
+        for version, entry in held.items():
+            with self.subTest(version):
+                self.assertRegex(version, r"\A[1-9][0-9]*\Z")
+                self.assertTrue(entry["why"].strip() and entry["second_reader"].strip())
+                self.assertTrue(entry["changes"])
+                for one in entry["changes"]:
+                    self.assertRegex(one["commit"], r"\A[0-9a-f]{40}\Z")
+                    self.assertIn(one["file"], self.pub.SETTINGS_FILES)
+
+    def test_the_record_carries_the_list(self):
+        apk = self.repo / "dist" / "a.apk"
+        apk.parent.mkdir()
+        apk.write_bytes(b"apk")
+        facts = dict.fromkeys(
+            ("package", "versionCode", "versionName", "signerSha256"), 1
+        )
+        fakes = {
+            "newest_release": lambda: 641,
+            "read_facts": lambda _: facts,
+            "judge": lambda *_: None,
+            "needs_device_settings": lambda *_: False,
+            "settings_read": lambda *_: [641],
+        }
+        os.environ["GITHUB_SHA"] = "c" * 40
+        with (
+            unittest.mock.patch.multiple(self.pub, **fakes),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.pub.check(apk.parent)
+        record = json.loads((apk.parent / "a.apk.json").read_text(encoding="ascii"))
+        self.assertEqual(record["settings_read"], [641])
 
     def test_the_attestation_covers_the_file_that_says_so(self):
         attest = job(ANDROID, "publish").split("actions/attest-build-provenance@")[1]
