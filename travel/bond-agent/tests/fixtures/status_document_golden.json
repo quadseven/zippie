@@ -28,7 +28,7 @@
     "metered_amplification": 5.0,
     "probe_interval_ms": 1000,
     "persistent_keepalive_s": 3,
-    "projected_idle_mb_day": 8.21
+    "projected_idle_mb_day": 25.1
   },
   "metered_while_free": [
     "cell"

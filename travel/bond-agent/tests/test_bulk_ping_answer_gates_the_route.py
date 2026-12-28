@@ -42,6 +42,9 @@ from zippie.agent import (
     PACKET_IFACE,
     PACKET_PROVE_ANSWER_STALE_S,
     PACKET_PROVE_BULK_PAYLOAD,
+    PACKET_PROVE_HURRY_S,
+    PACKET_PROVE_IDLE_S,
+    PACKET_PROVE_INTERVAL_S,
     BondAgent,
 )
 from zippie.config import parse_config
@@ -130,6 +133,25 @@ class _StopAfter:
         self._rounds = rounds
 
     def wait(self, timeout):
+        self._rounds -= 1
+        return self._rounds < 0
+
+
+class _RecordingStop:
+    """A stop that reads the prover's own pace back as data: every interval
+    the real loop hands wait() is recorded, and a fake clock moves forward by
+    exactly that long, so the loop's own wait choice is what drives time.
+    `rounds` works like _StopAfter's: the number of rounds allowed before the
+    loop ends (0 records one wait and runs no round)."""
+
+    def __init__(self, rounds, clock):
+        self.intervals = []
+        self._rounds = rounds
+        self._clock = clock
+
+    def wait(self, timeout):
+        self.intervals.append(timeout)
+        self._clock[0] += timeout
         self._rounds -= 1
         return self._rounds < 0
 
@@ -525,3 +547,76 @@ def test_a_wall_clock_jump_does_not_end_the_route(tmp_path, monkeypatch):
         "a wall-clock jump after a cold boot cut the route"
     )
     assert a._nexthops() != []
+
+
+def test_the_bulk_ping_slows_only_while_idle_and_answered(tmp_path, monkeypatch):
+    """The check's idle pace (#704): an idle bond asks the large question
+    every PACKET_PROVE_IDLE_S instead of every PACKET_PROVE_INTERVAL_S, and
+    the very next wait is back at the working interval from the first missed
+    large ping or the first client byte. The idle pace wants two things at
+    once - the bond reading idle AND every large ping so far answered - so a
+    sick tunnel never enjoys the quiet: one miss in the streak, and the
+    working pace returns. The hurry ladder (route still to be earned) keeps
+    its own pace and is not part of this box; the idle predicate itself is
+    #701's tested machinery and stands in here as a flag, because this box
+    is about what the prover does with the verdict, not how the verdict is
+    reached."""
+
+    a = _agent(tmp_path)
+    a._transport = _CarryingT()
+
+    clock = [1000.0]
+    monkeypatch.setattr(agent_mod.time, "monotonic", lambda: clock[0])
+    idle = [False]
+    monkeypatch.setattr(a, "_packet_is_idle", lambda: idle[0])
+
+    # Six rounds on one script: two at the working pace, two idle, one that
+    # loses the large ping, one that answers again. The idle flag moves
+    # between rounds the way client traffic arrives and leaves. A round call
+    # records the wait chosen BEFORE the round and the one chosen after it,
+    # which is exactly the pace the loop will live at next.
+    ping = _ScriptedPing([True, True, True, True, False, True])
+    paced = []
+
+    def one_round():
+        stop = _RecordingStop(1, clock)
+        _run_prover_rounds(a, monkeypatch, ping, rounds=1, stop=stop)
+        paced.extend(stop.intervals)
+
+    one_round()
+    assert a._route_earned is True, "the first answered bulk ping earns the route"
+    one_round()
+    idle[0] = True
+    one_round()
+    one_round()
+    idle[0] = False
+    one_round()
+    assert a._bulk_ping_miss_streak == 1
+    assert a._route_earned is True, "one lost ping must not withdraw the route"
+    one_round()
+    idle[0] = True
+
+    # One more wait, no round: the pace the loop would live at now, with the
+    # large ping answered again and the bond idle.
+    quiet = _RecordingStop(0, clock)
+    _run_prover_rounds(a, monkeypatch, ping, rounds=1, stop=quiet)
+    paced.extend(quiet.intervals)
+
+    assert paced == [
+        PACKET_PROVE_HURRY_S,  # pre: still to be earned - the hurry ladder, untouched
+        PACKET_PROVE_INTERVAL_S,  # post: earned, client traffic moving
+        PACKET_PROVE_INTERVAL_S,  # pre: the idle flag has not moved yet
+        PACKET_PROVE_INTERVAL_S,  # post
+        PACKET_PROVE_IDLE_S,  # pre: idle and every large ping answered
+        PACKET_PROVE_IDLE_S,  # post
+        PACKET_PROVE_IDLE_S,  # pre
+        PACKET_PROVE_IDLE_S,  # post
+        PACKET_PROVE_INTERVAL_S,  # pre: the client byte is back - working pace at once
+        PACKET_PROVE_INTERVAL_S,  # post: this round lost the large ping
+        PACKET_PROVE_INTERVAL_S,  # pre: one miss in the streak - no idle quiet for a sick tunnel
+        PACKET_PROVE_INTERVAL_S,  # post: answered again, idle flag not yet moved
+        PACKET_PROVE_IDLE_S,  # pre: answered and idle again - the quiet returns
+    ]
+    assert paced[0] == 0.5 and paced[4] == 15.0 and paced[-1] == 15.0, (
+        "the hurry ladder keeps 0.5 s and the idle pace is 15 s, as the ticket asks"
+    )
