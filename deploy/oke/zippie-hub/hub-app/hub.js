@@ -192,6 +192,12 @@ function silentLegs(nodes) {
   return out.sort((a, b) => b.s - a.s);
 }
 
+/** Does another leg of this node carry AND answer? Then nobody has to act on the
+ *  silent one now, and it takes no headline. legClass never calls a silent leg
+ *  carrying, so a leg cannot stand in for itself. */
+const stillCarries = (node) => (node.legs || []).some(
+  (leg) => ['carrying', 'degraded'].includes(legClass(leg)));
+
 function lastSeen(value) {
   return value ? 'last seen ' + age(Date.now() - Date.parse(value)) : 'never seen';
 }
@@ -247,13 +253,17 @@ function render(nodes) {
   const ordered = [...nodes].sort((a, b) => worry(a) - worry(b) || a.name.localeCompare(b.name));
   const needing = ordered.filter((n) => worry(n) < NEEDS_ATTENTION).length;
 
-  const silent = silentLegs(ordered);
+  const allSilent = silentLegs(ordered);
+  const silent = allSilent.filter((x) => !stillCarries(x.node));
   const legName = (x) => x.leg.label || x.leg.name;
+  const named = (list) => list.map(
+    (x) => `${legName(x)} (${reportedFault(x.leg) || duration(x.s)})`).join(', ');
 
   // A node that cannot be seen outranks a leg that cannot be heard. Below
-  // that, a silent leg is named in the headline, by name and for how long:
+  // that, a silent leg is named in the headline, by name and for how long, when
+  // no other leg of its node carries. When one does, the line below names it.
   // "All quiet" over a leg that has not answered for two hours is the page
-  // telling the reader the one thing that is not true.
+  // telling the reader the one thing that is not true, so it never says that.
   let headlineText;
   let stateKey;
   if (needing > 0) {
@@ -268,6 +278,9 @@ function render(nodes) {
   } else if (silent.length > 1) {
     headlineText = `${silent.length} legs silent`;
     stateKey = `silent:${silent.map((x) => `${x.node.name}/${x.leg.name}`).join(',')}`;
+  } else if (allSilent.length) {
+    headlineText = 'Carrying';
+    stateKey = `carrying, silent:${allSilent.map((x) => `${x.node.name}/${x.leg.name}`).sort().join(',')}`;
   } else {
     headlineText = 'All quiet';
     stateKey = 'quiet';
@@ -286,11 +299,12 @@ function render(nodes) {
     subhead = missing.length ? 'DOWN · ' + missing.map((leg) => leg.label || leg.name).join(', ')
       : 'Sorted by how much attention each one needs.';
   } else if (silent.length === 1) {
-    subhead = `${nodesWord} on its other legs. The router keeps sending to `
+    subhead = `No other leg carries. The router keeps sending to `
       + `${legName(silent[0])} and nothing comes back.`;
   } else if (silent.length > 1) {
-    subhead = `${nodesWord} on the other legs. Not answering: `
-      + `${silent.map((x) => `${legName(x)} (${duration(x.s)})`).join(', ')}.`;
+    subhead = `No other leg carries. Not answering: ${named(silent)}.`;
+  } else if (allSilent.length) {
+    subhead = `${nodesWord}. Not answering: ${named(allSilent)}.`;
   } else {
     const degraded = ordered.filter((n) => !node_bad(n) && n.degraded).length;
     subhead = degraded > 0

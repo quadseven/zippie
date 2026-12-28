@@ -83,11 +83,11 @@ A pin uses 2 to 32 lowercase ASCII letters or digits with hyphens allowed inside
 
 Three relays report at 100 seconds after the Unix epoch. At 165 seconds only the first reports. The node and first relay advance to `1970-01-01T00:02:45+00:00`. The two omitted relays stay at `1970-01-01T00:01:40+00:00`. If a reporting node gives no reason for an omission and the leg has no recorded error, the leg reads `absent from report`. A leg with no observation reads `awaiting first report`.
 
-## A silent leg is named in the headline (2026-12-20)
+## A silent leg is always named above the list
 
 Degraded-but-carrying still does not raise the headline: a wireless leg that drops a reply or two is normal, and a headline that always alarms stops being read. A leg that has not answered for two minutes is different. On 2026-12-20 the page said "All quiet" for two hours while a phone leg on the travel router had answered nothing, because the headline counted nodes and that router still carried on its other legs. The operator was travelling on that router and reading this page.
 
-So, below "needing attention", the headline names a silent leg by name and for how long ("Phone B silent for 2 h 8 min"), or counts them when there are several. The duration comes from the router's published `no_reply_elapsed_s`, never from parsing its error sentence. The leg's own row says "silent for ...", its bar segment is drawn as down, and its note says that the router keeps trying, not the router's probe counter.
+So the page never says "All quiet" over a silent leg. While another leg of the same router carries and answers, nobody has to act: the headline says "Carrying", and the line under it names the silent leg and for how long ("Not answering: Phone B (2 h 8 min)"). When no other leg does, the headline itself names it ("Phone B silent for 2 h 8 min"), or counts them when there are several. The duration comes from the router's published `no_reply_elapsed_s`, never from parsing its error sentence. The leg's own row says "silent for ...", its bar segment is drawn as down, and its note says that the router keeps trying, not the router's probe counter.
 
 Two more words changed for the same reason. A leg the bond holds out for latency, or on a later tier, reads "standby", because it is the bond's choice and not a fault. A router whose address answers while its agent does not reads "agent stopped", not "not answering", because the router is there.
 
