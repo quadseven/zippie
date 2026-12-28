@@ -195,7 +195,6 @@ public struct Diagnostics: Equatable, Sendable {
     public var ssid: String?
     public var dhcpResolver: ResolverFact
     public var captive: DiagnosticState
-    public var lastCheckIn: Date?
     public var bytesCarried: Int64?
     public var measuredAt: Date?
 
@@ -207,7 +206,6 @@ public struct Diagnostics: Equatable, Sendable {
                 ssid: String? = nil,
                 dhcpResolver: ResolverFact = .unknown,
                 captive: DiagnosticState = .notChecked,
-                lastCheckIn: Date? = nil,
                 bytesCarried: Int64? = nil,
                 measuredAt: Date? = nil) {
         self.legName = legName
@@ -218,7 +216,6 @@ public struct Diagnostics: Equatable, Sendable {
         self.ssid = ssid
         self.dhcpResolver = dhcpResolver
         self.captive = captive
-        self.lastCheckIn = lastCheckIn
         self.bytesCarried = bytesCarried
         self.measuredAt = measuredAt
     }
@@ -234,6 +231,34 @@ public struct Diagnostics: Equatable, Sendable {
         if let name = legName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             copy.legName = name
         }
+        return copy
+    }
+
+    /// Fill last announce and the session total from the relay's report.
+    ///
+    /// A missing report, or one older than the staleness window, is not
+    /// current: the previous values are cleared rather than left on screen
+    /// (zippie#713). Zero bytes draws no row. The outcome is the announcer's
+    /// own result, not a sentence.
+    public func withRelayReport(_ report: RelayStatus?, now: Date = Date()) -> Diagnostics {
+        var copy = self
+        guard let report, !report.isStale(asOf: now) else {
+            copy.lastAnnounce = .notChecked
+            copy.bytesCarried = nil
+            return copy
+        }
+        switch report.announce?.kind {
+        case .accepted:
+            copy.lastAnnounce = .ok(detail: nil)
+        case .refused:
+            copy.lastAnnounce = .failed(.refused(reason: report.announce?.reason ?? ""))
+        case .unreachable, nil:
+            copy.lastAnnounce = .notChecked
+        }
+        let up = Int64(max(0, report.stats.upBytes))
+        let down = Int64(max(0, report.stats.downBytes))
+        let sum = up + down
+        copy.bytesCarried = sum > 0 ? sum : nil
         return copy
     }
 
@@ -280,15 +305,9 @@ public struct Diagnostics: Equatable, Sendable {
 
         out.append(Self.row("Captive check", captive, okDefault: "passes"))
 
-        if let seen = lastCheckIn {
-            let age = Int(now.timeIntervalSince(seen))
-            out.append(DiagnosticRow(label: "Last check-in",
-                                     value: age < 90 ? "just now" : "\(age / 60) min ago",
-                                     tone: age < 600 ? .good : .bad,
-                                     hint: age >= 600 ? "the server has not heard from this phone" : nil))
-        } else {
-            out.append(DiagnosticRow(label: "Last check-in", value: "never", tone: .unknown))
-        }
+        // Last check-in is not drawn. This app does not check in with a
+        // server. A row that can only say "never" is worse than no row
+        // (zippie#713).
 
         if let b = bytesCarried {
             out.append(DiagnosticRow(label: "Carried this session",

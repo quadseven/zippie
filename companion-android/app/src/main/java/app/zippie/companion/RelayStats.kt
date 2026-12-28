@@ -8,6 +8,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
+ * The announcement's outcome, kept beside the sentence so a screen can show
+ * accepted or the router's own words without reading the sentence (zippie#713).
+ */
+sealed interface AnnounceOutcome {
+    data object Accepted : AnnounceOutcome
+    data class Refused(val reason: String) : AnnounceOutcome
+    data class Unreachable(val reason: String) : AnnounceOutcome
+    data class Held(val reason: String) : AnnounceOutcome
+}
+
+/** The outcome itself. The sentence in [RelayStats.announce] stays for the log. */
+fun LegAnnouncer.Outcome.stored(): AnnounceOutcome = when (this) {
+    is LegAnnouncer.Outcome.Announced -> AnnounceOutcome.Accepted
+    is LegAnnouncer.Outcome.Refused -> AnnounceOutcome.Refused(reason)
+    is LegAnnouncer.Outcome.Unreachable -> AnnounceOutcome.Unreachable(reason)
+    is LegAnnouncer.Outcome.Held -> AnnounceOutcome.Held(reason)
+}
+
+/**
  * What the relay has actually done. Every field is a MEASUREMENT, not a
  * configuration echo.
  */
@@ -77,6 +96,13 @@ data class RelayStats(
      * a relay that works.
      */
     val announce: String? = null,
+    /**
+     * The same announcement as [announce], as the outcome itself.
+     *
+     * The sentence is for the log and for readers that already match its
+     * prefix. The diagnostics row must not parse that sentence (zippie#713).
+     */
+    val announceOutcome: AnnounceOutcome? = null,
     /**
      * Whether Android will let this relay keep running with the screen off.
      *

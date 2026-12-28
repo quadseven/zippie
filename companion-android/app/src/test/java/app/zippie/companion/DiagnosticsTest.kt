@@ -245,12 +245,11 @@ class DiagnosticsTest {
     }
 
     @Test
-    fun `a stale check-in is red and says so`() {
+    fun `the check-in row is gone`() {
+        // zippie#713: this app does not check in with a server, so the row
+        // that could only say "never" is not drawn.
         val now = 1_000_000_000L
-        val d = Diagnostics(lastCheckInEpochMs = now - 3_600_000)
-        val row = d.rows(now).first { it.label == "Last check-in" }
-        assertEquals(Tone.BAD, row.tone)
-        assertEquals("60 min ago", row.value)
+        assertNull(Diagnostics().rows(now).firstOrNull { it.label == "Last check-in" })
     }
 
     // ----- the happy path still reads well

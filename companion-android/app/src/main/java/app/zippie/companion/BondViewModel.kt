@@ -95,16 +95,32 @@ data class BondUiState(
     )
 
     /**
-     * [measured] with its Bond row filled in from [relayVerdict], the judgement
-     * the Relay screen shows, so the two screens cannot disagree about whether
-     * this phone is carrying.
+     * [measured] with the rows that come from the relay filled in from this
+     * state, so Diagnostics and Relay cannot disagree.
      *
-     * Taken from this state each time the screen is drawn, not once with the
-     * other measurements: a relay that starts or stops while Diagnostics is open
-     * changes both screens at the same moment.
+     * Taken each time the screen is drawn, not once with the other
+     * measurements: a relay that starts or stops while Diagnostics is open
+     * changes both screens at the same moment. A missing report, or one older
+     * than [RelayReport.STALENESS_MS], contributes no announce and no byte
+     * total. Those are not current (zippie#713).
      */
-    fun diagnostics(measured: Diagnostics, optOut: OptOut?): Diagnostics =
-        measured.copy(carrying = relayVerdict(optOut) is RelayVerdict.Carrying)
+    fun diagnostics(measured: Diagnostics, optOut: OptOut?): Diagnostics {
+        val live = relay?.takeUnless { it.isStale(nowMs) }
+        val carried = live?.stats?.sessionBytes?.takeIf { it > 0 }
+        return measured.copy(
+            carrying = relayVerdict(optOut) is RelayVerdict.Carrying,
+            lastAnnounce = live?.stats?.announceOutcome?.asDiagnostic()
+                ?: DiagnosticState.NotChecked,
+            bytesCarried = carried,
+        )
+    }
+}
+
+/** Accepted, or the router's refusal. Anything else is not an acceptance. */
+private fun AnnounceOutcome.asDiagnostic(): DiagnosticState = when (this) {
+    AnnounceOutcome.Accepted -> DiagnosticState.Ok()
+    is AnnounceOutcome.Refused -> DiagnosticState.Failed(DiagnosticFailure.Refused(reason))
+    is AnnounceOutcome.Unreachable, is AnnounceOutcome.Held -> DiagnosticState.NotChecked
 }
 
 class BondViewModel(app: Application) : AndroidViewModel(app) {

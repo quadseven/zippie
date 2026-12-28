@@ -188,7 +188,43 @@ class RelayReportFile(
                 previous.budgetExhausted != current.budgetExhausted ||
                 previous.ignoringBatteryOptimizations != current.ignoringBatteryOptimizations ||
                 previous.announce != current.announce ||
+                previous.announceOutcome != current.announceOutcome ||
                 previous.lastError != current.lastError
+
+        private fun AnnounceOutcome.toJson(): JSONObject {
+            val obj = JSONObject()
+            when (this) {
+                AnnounceOutcome.Accepted -> obj.put("kind", "accepted")
+                is AnnounceOutcome.Refused -> {
+                    obj.put("kind", "refused")
+                    obj.put("reason", reason)
+                }
+                is AnnounceOutcome.Unreachable -> {
+                    obj.put("kind", "unreachable")
+                    obj.put("reason", reason)
+                }
+                is AnnounceOutcome.Held -> {
+                    obj.put("kind", "held")
+                    obj.put("reason", reason)
+                }
+            }
+            return obj
+        }
+
+        /** Missing, null, or a kind this version does not know. The rest of
+         *  the report still reads. An unknown kind must not blank the counters. */
+        private fun JSONObject.outcomeOrNull(key: String): AnnounceOutcome? {
+            if (!has(key) || isNull(key)) return null
+            val obj = optJSONObject(key) ?: return null
+            val reason = if (obj.isNull("reason")) "" else obj.optString("reason", "")
+            return when (obj.optString("kind")) {
+                "accepted" -> AnnounceOutcome.Accepted
+                "refused" -> AnnounceOutcome.Refused(reason)
+                "unreachable" -> AnnounceOutcome.Unreachable(reason)
+                "held" -> AnnounceOutcome.Held(reason)
+                else -> null
+            }
+        }
 
         private fun encode(report: RelayReport): String {
             val s = report.stats
@@ -217,6 +253,7 @@ class RelayReportFile(
             o.put("carrierServing", s.carrier?.serving ?: JSONObject.NULL)
             o.put("carrierSim", s.carrier?.sim ?: JSONObject.NULL)
             o.put("announce", s.announce ?: JSONObject.NULL)
+            o.put("announceOutcome", s.announceOutcome?.toJson() ?: JSONObject.NULL)
             o.put("lastRouterInboundAtMs", s.lastRouterInboundAtMs ?: JSONObject.NULL)
             return o.toString()
         }
@@ -266,6 +303,7 @@ class RelayReportFile(
                 ),
                 carrier = carrier,
                 announce = o.stringOrNull("announce"),
+                announceOutcome = o.outcomeOrNull("announceOutcome"),
                 lastRouterInboundAtMs = o.longOrNull("lastRouterInboundAtMs"),
             )
             return RelayReport(stats, updatedAtMs)

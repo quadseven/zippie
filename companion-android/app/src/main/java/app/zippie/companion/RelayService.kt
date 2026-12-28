@@ -196,6 +196,7 @@ class RelayService : Service() {
     /** The router's last word on this phone's announcement, in the words the
      *  router used. Null until the first attempt returns. */
     @Volatile private var announceState: String? = null
+    @Volatile private var announceOutcome: AnnounceOutcome? = null
 
     /** The name this phone announces itself under, once resolved. Kept so a
      *  label change can be re-announced under the SAME key - a different name
@@ -356,6 +357,7 @@ class RelayService : Service() {
             // the leg as down for a reason that has nothing to do with the
             // radio. The relay is stopping anyway; it must not leave a leg.
             announceState = "Not announcing: nothing is listening on ${config.listenPort}."
+            announceOutcome = null
             publish()
             return
         }
@@ -372,6 +374,7 @@ class RelayService : Service() {
             // appears in the bond, which reads as a broken relay.
             announceState = "Not announcing: no console write token set, so the " +
                 "router will not see this phone as a leg."
+            announceOutcome = null
             publish()
             return
         }
@@ -498,8 +501,10 @@ class RelayService : Service() {
             is LegAnnouncer.Outcome.Held ->
                 "Not announcing: ${outcome.reason}"
         }
-        if (text == announceState) return
+        val stored = outcome.stored()
+        if (text == announceState && stored == announceOutcome) return
         announceState = text
+        announceOutcome = outcome.stored()
         // Logged without the token, which lives only in the Config and is
         // redacted even in its toString.
         Log.i(TAG, text)
@@ -1108,6 +1113,7 @@ class RelayService : Service() {
             budget = if (ledgerReady) ledger.budget else DataBudget.unlimited,
             carrier = carrier,
             announce = announceState,
+            announceOutcome = announceOutcome,
             lastRouterInboundAtMs = lastRouterInboundAtMs,
             lastHomeReplyAtMs = lastHomeReplyAtMs,
             unansweredSinceMs = unansweredSinceMs,

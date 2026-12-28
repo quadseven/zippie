@@ -327,6 +327,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     if let announce = config.announceConfig {
                         let resolver = self.ispResolver
                         resolver.start()
+                        // The report closure cannot hop to the actor itself.
+                        // The latest task is kept so the note is not dropped.
+                        let announceNotes = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
                         await self.announcer.start(announce,
                                                    address: { LocalAddress.wifiIPv4() },
                                                    ispName: { resolver.name() },
@@ -343,6 +346,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 // worth an error there.
                                 Self.log.debug("console unreachable: \(why, privacy: .public)")
                             }
+                            let recorded = RelayAnnounce(outcome)
+                            let note = Task { await reporter.noteAnnounce(recorded) }
+                            announceNotes.withLock { $0 = note }
                         })
                     } else if let issue = config.announcementIssue {
                         Self.log.notice("\(issue.headline, privacy: .public)")
@@ -543,11 +549,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let stats: CellularRelay.Stats
             if let relay {
                 stats = await relay.currentStats()
-                await reporter.record(stats)
             } else {
                 stats = await reporter.snapshot()
             }
-            let status = RelayStatus(stats: stats, updatedAt: Date())
+            let status = await reporter.status(stats)
             completionHandler?(try? JSONEncoder().encode(status))
         }
     }
@@ -707,6 +712,7 @@ enum TunnelSupervisionError: LocalizedError {
 actor RelayStatusReporter {
     private let defaults: UserDefaults?
     private var latest = CellularRelay.Stats()
+    private var announce: RelayAnnounce?
     private var flushPolicy = RelayStatusFlushPolicy()
     init(defaults: UserDefaults?) {
         self.defaults = defaults
@@ -716,12 +722,28 @@ actor RelayStatusReporter {
 
     func snapshot() -> CellularRelay.Stats { latest }
 
+    /// The report the app reads over the message channel, outcome included.
+    func status(_ stats: CellularRelay.Stats, at now: Date = Date()) -> RelayStatus {
+        latest = stats
+        return RelayStatus(stats: stats, updatedAt: now, announce: announce)
+    }
+
+    /// Store the announcer's outcome and write it now. A later stats flush
+    /// must keep this value, or the next heartbeat would wipe it.
+    func noteAnnounce(_ announce: RelayAnnounce, at now: Date = Date()) {
+        self.announce = announce
+        guard let defaults else { return }
+        RelayStatusStore.write(latest, announce: announce, to: defaults, at: now)
+        flushPolicy.recordFlush(latest, at: now)
+    }
+
     func flush(at now: Date = Date()) {
         guard let defaults else { return }
-        RelayStatusStore.writeIfNeeded(latest, to: defaults, policy: &flushPolicy, at: now)
+        RelayStatusStore.writeIfNeeded(latest, announce: announce, to: defaults, policy: &flushPolicy, at: now)
     }
 
     func clear() {
+        announce = nil
         flushPolicy.reset()
         guard let defaults else { return }
         RelayStatusStore.clear(from: defaults)
