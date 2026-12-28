@@ -30,8 +30,8 @@ public extension ForegroundRelaySlot {
     ///
     /// A second tap can arrive at any `await` in here. The slot is reserved
     /// before the first one and released after the last, so that tap returns
-    /// without a change. Without the reservation two taps start two relays, and
-    /// the first one runs on with nothing left that could stop it.
+    /// without a change. Without the reservation it would stop a relay that is
+    /// still starting, or stop one a second time and then empty the slot.
     func toggleForeground(makeRelay: @MainActor () -> Relay?) async throws {
         guard !foregroundChanging else { return }
         foregroundChanging = true
