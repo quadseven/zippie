@@ -403,9 +403,21 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(screen, "PrivatePagesSection(locked: editingLocked)", "nobody can turn private pages on")
         let section = try source("ZippieCompanionApp/Design/PrivatePagesSection.swift")
         assertCalls(section, "PhoneKey.loadOrCreate().publicCode", "the phone never makes or shows its key")
+        assertCalls(section, ".onAppear { if access != nil { showKey() } }",
+                    "merely opening the page shows the key or the message; it never remakes a key")
+        assertCalls(section, "PhoneKey.loadOrHeal().publicCode",
+                    "only the person's own scan or typed code may heal a damaged key")
+        assertCalls(section, "showKey(healing: true)", "the healing form is reached from use(code) alone")
         let keyFile = try source("ZippieCompanionKit/Sources/ZippieCompanionKit/PhoneKey.swift")
-        assertCalls(keyFile, "catch Failure.corrupt {",
-                    "a damaged key can be healed at all")
+        let plain = try XCTUnwrap(keyFile.range(of: "public static func loadOrCreate()"))
+        let healing = try XCTUnwrap(keyFile.range(of: "public static func loadOrHeal()"))
+        let corrupt = try XCTUnwrap(keyFile.range(of: "catch Failure.corrupt {"))
+        let fresh = try XCTUnwrap(keyFile.range(of: "private static func makeNewKey()"))
+        XCTAssertLessThan(plain.lowerBound, healing.lowerBound, "the two ways both exist")
+        XCTAssertGreaterThan(corrupt.lowerBound, healing.lowerBound,
+                             "the corrupt catch is loadOrHeal's alone, loadOrCreate never remakes a damaged key")
+        XCTAssertLessThan(corrupt.lowerBound, fresh.lowerBound,
+                          "the corrupt catch sits inside loadOrHeal, not in the shared maker")
         let dropped = try XCTUnwrap(keyFile.range(of: "SecItemDelete(item as CFDictionary)"))
         let remade = try XCTUnwrap(keyFile.range(of: "return try makeNewKey()",
                                                  range: dropped.upperBound..<keyFile.endIndex))
@@ -420,6 +432,8 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(ext, "PhoneKey.load().frameKey(for: access)", "the tunnel does not agree the key itself")
         assertDoesNotContain(ext, "loadOrCreate",
                              "the tunnel never makes a key; only the person's own scan heals a damaged one")
+        assertDoesNotContain(ext, "loadOrHeal",
+                             "the tunnel never heals either; nothing remakes a key on its own")
         assertCalls(ext, "startPrivateAccess(access, done: completionHandler)", "private pages never run alone")
         let client = codeOnly(try source("ZippieCompanionTunnel/ClientTunnel.swift"), commentPrefix: "//")
         let kept = try XCTUnwrap(client.range(of: "guard config.releasesRoutesWhenHomeIsSilent else { return }"))

@@ -94,20 +94,28 @@ public struct PhoneKey {
         }
     }
 
-    /// The key this phone has, or a new one when it has none, or a new one in
-    /// place of a damaged one: this is the person's own scan, the only place a
-    /// key may be remade. Any other failure is reported: a second key would
-    /// silently undo the pairing.
+    /// The key this phone has, or a new one when it has none. A damaged one is
+    /// not remade here: that is the person's own scan alone, `loadOrHeal()`.
+    /// Any other failure is reported: a second key would silently undo the
+    /// pairing.
     public static func loadOrCreate() throws -> PhoneKey {
         do {
             return try load()
         } catch Failure.missing {
             return try makeNewKey()
+        }
+    }
+
+    /// The person's own scan or typed code, the only place a key may be remade:
+    /// a damaged handle never mends by waiting, so the dead handle is dropped
+    /// and a new key made for home to hear. The tunnel calls load(), never
+    /// either of these, so nothing remakes a key on its own.
+    public static func loadOrHeal() throws -> PhoneKey {
+        do {
+            return try load()
+        } catch Failure.missing {
+            return try makeNewKey()
         } catch Failure.corrupt {
-            // A damaged handle never mends by waiting, and this scan is the
-            // person being present, so the dead handle may be dropped and a
-            // new key made for home to hear. The tunnel calls load(), never
-            // this, so nothing remakes a key on its own.
             SecItemDelete(item as CFDictionary)
             return try makeNewKey()
         }

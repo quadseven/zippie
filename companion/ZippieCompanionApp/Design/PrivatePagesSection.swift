@@ -80,13 +80,16 @@ struct PrivatePagesSection: View {
         entry = ""
         access = read
         Settings.privateAccess = read
-        showKey()
+        showKey(healing: true)
     }
 
-    /// Makes the phone's key the first time.
-    private func showKey() {
+    /// Makes the phone's key the first time, and after a scan the only place a
+    /// damaged one is remade: merely opening this page shows the key or the
+    /// message, it never throws an old key away.
+    private func showKey(healing: Bool = false) {
         do {
-            keyCode = try PhoneKey.loadOrCreate().publicCode
+            keyCode = try healing ? PhoneKey.loadOrHeal().publicCode
+                                  : PhoneKey.loadOrCreate().publicCode
         } catch {
             keyCode = nil
             problem = error.localizedDescription
