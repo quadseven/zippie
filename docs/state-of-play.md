@@ -33,6 +33,23 @@
   - On-device verification of the packet-mode throughput ceiling (`#22`) and
     shaper boot-order behavior remains tracked separately.
 
+## Kept signals (2026-12-28)
+
+The signals the project keeps while the replacement for the retired Datadog
+path is being chosen (#407), taken from #635's table. They are emitted by the
+hub's own log; delivery to a backend waits for the backend choice, which
+#407's remaining boxes track.
+
+| Signal | Where it is on main | Why it is kept | When to alert |
+| --- | --- | --- | --- |
+| Health of each link | `leg_change`, `leg_flapping` and `leg_settled` in the hub's log | It shows which uplink needs attention while another one still keeps the clients online. | Look into a link that stays degraded. Page only when a router that should be online reports every path down for three polls in a row. Missing data is unknown, not down. |
+| Failover | No line of its own. Read from `leg_change`: one leg goes down or stops carrying while another carries | It explains interruptions that the overall availability hides. | For diagnosis only. A handover that worked needs no page. |
+| The hub itself | `router_health`, logged at every poll, also when the router does not answer | When it stops, the observer has failed, or the way its reports travel. | Watch from outside for its absence over three whole polls, with the router's timeout counted in. Hold back the link pages during such a gap. |
+
+The dimension rule holds for all of them: only the router and a bounded name
+of the link, never a connection, packet, client or endpoint. Pinned by
+`hub/tests/test_kept_signal_dimensions.py`.
+
 The sections below are dated **historical snapshots** kept intact as an audit
 trail of live measurements. Always check each section's date against current
 code and live telemetry before acting on it.
