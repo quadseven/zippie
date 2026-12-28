@@ -327,6 +327,28 @@ class InstalledBuildsTest(unittest.TestCase):
         self.assertEqual(params["include"], "appDevices")
         self.assertEqual(params["fields[appDevices]"], "appBuildVersion")
 
+    def test_the_form_of_the_build_value_is_printed_masked(self):
+        # The proof the lead asked for: one line naming the SHAPE of what
+        # Apple sends, a digit shown as 9 and a letter as a, so the real
+        # answer can speak from the log without a value or a name in it.
+        failed, printed = self.run_command(
+            [self.one_tester("25"), self.one_tester("1.2x")]
+        )
+        self.assertIn(
+            "form of the appBuildVersion Apple sends: 9.9a x1, 99 x1", printed
+        )
+        self.assertNotIn("1.2x", printed)
+
+    def test_the_form_line_says_when_apple_sent_no_value_at_all(self):
+        # A device document without an appBuildVersion: the form line must
+        # say so out loud instead of keeping an empty answer quiet.
+        tester, included = self.one_tester("25")
+        for doc in included:
+            doc["attributes"] = {"model": "Private iPhone"}
+        failed, printed = self.run_command([(tester, included)])
+        self.assertIn("no device reports a build", failed)
+        self.assertIn("form of the appBuildVersion Apple sends: none was sent", printed)
+
     def test_a_refused_call_prints_nothing_the_server_said(self):
         said = {
             "errors": [

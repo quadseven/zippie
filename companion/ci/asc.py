@@ -258,9 +258,19 @@ def _build_number(value: object) -> int | None:
     return int(text) if re.fullmatch(r"[0-9]{1,9}", text) else None
 
 
-def _installed() -> tuple[Counter, Counter, int]:
-    """What the testers' devices run: devices by build, testers by state, and the
-    number of devices whose build could not be read.
+def _form(value: object) -> str:
+    """The shape of a value, every digit shown as 9 and every letter as a:
+    the log can prove what Apple sends without a value, a name, or an
+    address of anyone leaving it."""
+    return "".join(
+        "9" if ch.isdigit() else "a" if ch.isalpha() else ch for ch in str(value)
+    )
+
+
+def _installed() -> tuple[Counter, Counter, int, Counter]:
+    """What the testers' devices run: devices by build, testers by state, the
+    number of devices whose build could not be read, and the forms of the
+    appBuildVersion values as the server sent them.
 
     Apple puts the devices in the included documents and leaves only
     references on the tester, so the call must name them (include) or every
@@ -285,13 +295,15 @@ def _installed() -> tuple[Counter, Counter, int]:
         sys.exit("installed-builds: more testers than one page, so this is incomplete")
     # Reference id -> the build that device runs, or None when the document's
     # shape says nothing about a build. Documents of another type are ignored.
-    installed = {
-        doc.get("id"): _build_number(
-            (doc.get("attributes") or {}).get("appBuildVersion")
-        )
-        for doc in answer.get("included", [])
-        if isinstance(doc, dict) and doc.get("type") == "appDevices"
-    }
+    installed: dict = {}
+    forms: Counter = Counter()
+    for doc in answer.get("included", []):
+        if not (isinstance(doc, dict) and doc.get("type") == "appDevices"):
+            continue
+        value = (doc.get("attributes") or {}).get("appBuildVersion")
+        if value is not None:
+            forms[_form(value)] += 1
+        installed[doc.get("id")] = _build_number(value)
     builds: Counter = Counter()
     states: Counter = Counter()
     unread = 0
@@ -308,7 +320,7 @@ def _installed() -> tuple[Counter, Counter, int]:
                 unread += 1
             else:
                 builds[number] += 1
-    return builds, states, unread
+    return builds, states, unread, forms
 
 
 def _due_build(now: datetime) -> int | None:
@@ -334,10 +346,16 @@ def _due_build(now: datetime) -> int | None:
 
 
 def installed_builds(now: datetime | None = None) -> None:
-    """Print the installed builds; exit non-zero when a device is behind."""
-    builds, states, unread = _installed()
+    """Print the installed builds and one line on the shape of the build
+    values as the server sent them; exit non-zero when a device is behind."""
+    builds, states, unread, forms = _installed()
     for state in sorted(states):
         print(f"testers {state}: {states[state]}")
+    if forms:
+        shapes = ", ".join(f"{shape} x{forms[shape]}" for shape in sorted(forms))
+        print(f"form of the appBuildVersion Apple sends: {shapes}")
+    else:
+        print("form of the appBuildVersion Apple sends: none was sent")
     for number in sorted(builds, reverse=True):
         print(f"build {number}: installed on {builds[number]} device(s)")
     if unread:
