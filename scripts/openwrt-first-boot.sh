@@ -27,7 +27,10 @@
 #   NEXTDNS_PROFILE    resolver profile id (base). Unset: the resolver package
 #                      is left on its package default and the script says so.
 #   DD_API_KEY         telemetry key (secrets). Unset: telemetry stays off.
-#   DD_SITE            telemetry site, default datadoghq.com.
+#   DD_SITE            telemetry site, default datadoghq.com. A site already
+#                      set by hand in /etc/zippie/env is kept when this run
+#                      gives none; the default fills only a file that has
+#                      no site line.
 #   ZIPPIE_TAGS        comma-separated telemetry tags (secrets).
 #   MUSTER_BASE_URL    the muster base URL the router refreshes its secrets
 #                      from (secrets). Written into /etc/zippie/env beside
@@ -282,19 +285,25 @@ secrets() {
   # telemetry exports alone, so a router set up with it never refreshed from
   # muster. The four lines this script owns are replaced when this run gives
   # a value and left exactly as they are when it does not; every other line
-  # survives. The values travel on stdin, one per line, never on a command
-  # line, and the rewrite lands through a same-directory mv, so a half-read
-  # file is never what a boot finds. The router's busybox ash runs this; no
+  # survives. DD_SITE is the one owned line with a default: a site set by
+  # hand on the router is kept, and the default is written only when the
+  # file has no site line at all. The values travel on stdin, one per line,
+  # never on a command line, and the rewrite lands through a same-directory
+  # mv, so a half-read file is never what a boot finds; set -e stands
+  # between the writes and that mv, so a failed write (a full disk) aborts
+  # and leaves the old file in place. The router's busybox ash runs this; no
   # bashisms beyond what it already ships.
   env_merge="umask 077
+set -e
 read -r k; read -r s; read -r t; read -r m
 src=/etc/zippie/env; tmp=\"\$src.new\"
 : > \"\$tmp\"
+seen_site=0
 if [ -f \"\$src\" ]; then
   while IFS= read -r line || [ -n \"\$line\" ]; do
     case \"\$line\" in
       \"export DD_API_KEY=\"*) if [ -n \"\$k\" ]; then continue; fi ;;
-      \"export DD_SITE=\"*) if [ -n \"\$s\" ]; then continue; fi ;;
+      \"export DD_SITE=\"*) if [ -n \"\$s\" ]; then continue; fi; seen_site=1 ;;
       \"export ZIPPIE_TAGS=\"*) if [ -n \"\$t\" ]; then continue; fi ;;
       \"export MUSTER_BASE_URL=\"*) if [ -n \"\$m\" ]; then continue; fi ;;
     esac
@@ -302,12 +311,13 @@ if [ -f \"\$src\" ]; then
   done < \"\$src\" >> \"\$tmp\"
 fi
 if [ -n \"\$k\" ]; then printf 'export DD_API_KEY=%s\n' \"\$k\" >> \"\$tmp\"; fi
-if [ -n \"\$s\" ]; then printf 'export DD_SITE=%s\n' \"\$s\" >> \"\$tmp\"; fi
+if [ -n \"\$s\" ]; then printf 'export DD_SITE=%s\n' \"\$s\" >> \"\$tmp\"
+elif [ \"\$seen_site\" -eq 0 ]; then printf 'export DD_SITE=%s\n' \"datadoghq.com\" >> \"\$tmp\"; fi
 if [ -n \"\$t\" ]; then printf 'export ZIPPIE_TAGS=%s\n' \"\$t\" >> \"\$tmp\"; fi
 if [ -n \"\$m\" ]; then printf 'export MUSTER_BASE_URL=%s\n' \"\$m\" >> \"\$tmp\"; fi
 mv \"\$tmp\" \"\$src\""
   if [[ -n "${DD_API_KEY:-}" || -n "${MUSTER_BASE_URL:-}" ]]; then
-    printf '%s\n%s\n%s\n%s\n' "${DD_API_KEY-}" "${DD_SITE:-datadoghq.com}" "${ZIPPIE_TAGS-}" "${MUSTER_BASE_URL-}" \
+    printf '%s\n%s\n%s\n%s\n' "${DD_API_KEY-}" "${DD_SITE-}" "${ZIPPIE_TAGS-}" "${MUSTER_BASE_URL-}" \
       | ssh_run "$env_merge"
     if [[ -n "${DD_API_KEY:-}" ]]; then
       ssh_run "grep -c '^export DD_API_KEY=' /etc/zippie/env" >/dev/null \

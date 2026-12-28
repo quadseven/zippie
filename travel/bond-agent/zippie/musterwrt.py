@@ -165,6 +165,9 @@ _CONSOLE_TOKEN = re.compile(r"^[_A-Za-z0-9-]{16,128}$")
 # module's caller already targets: muster-refresh.sh passes no state_dir, so
 # refresh lands on keys_path.parent / "state", which is the agent's
 # configured state_dir on the travel router.
+# noqa justified, not waved through: a file NAME, not a secret. The scanner
+# matches the word token; this constant carries no token, only where the
+# console keeps one.
 CONSOLE_TOKEN_FILE = "console_token"
 
 # The whole vocabulary this router will act on. A CLOSED SET, for the same
@@ -176,6 +179,9 @@ PREVIOUS = "key.previous"
 # The console write token rides the same policy file and the same closed set
 # (#650): policy names it, the refresh writes it to the file the console
 # reads, and a typo of it is refused like any other unknown key.
+# noqa justified, not waved through: a policy KEY name, not a secret. It
+# names the app-config key that CARRIES the token; its value is the string
+# "console.token" itself.
 CONSOLE_TOKEN = "console.token"
 _KNOWN_KEYS = (CURRENT, PREVIOUS, CONSOLE_TOKEN)
 

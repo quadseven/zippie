@@ -338,6 +338,42 @@ def test_first_boot_secrets_muster_url_alone_leaves_telemetry_lines(tmp_path: Pa
     assert "export MUSTER_BASE_URL=https://muster.example.net" in merged
 
 
+def test_a_hand_set_site_survives_a_run_that_gives_none(tmp_path: Path) -> None:
+    """Review finding (1) on #897: DD_SITE was the one owned line whose
+    default traveled on every run, so a site set by hand on the router was
+    overwritten with datadoghq.com even when this run gave none. The run
+    sends DD_SITE empty like the other owned values; the default fills only
+    a file that has no site line at all."""
+    bin_dir, _argv_log, fake_env = _write_env_merge_ssh_stub(tmp_path)
+    merged_old = fake_env.read_text()
+    fake_env.write_text(merged_old + "export DD_SITE=https://dd.example/custom\n")
+    res = _run_secrets_with_env(bin_dir, {"MUSTER_BASE_URL": "https://muster.example.net"})
+    assert res.returncode == 0, res.stdout + res.stderr
+    merged = fake_env.read_text()
+    assert "export DD_SITE=https://dd.example/custom" in merged, "a hand-set site was overwritten"
+    assert "datadoghq.com" not in merged, "the default rode a run that gave no site"
+
+
+def test_a_failed_write_never_reaches_the_mv(tmp_path: Path) -> None:
+    """Review finding (4) on #897, merge-1's own: the mv ran even when a
+    write before it failed, so a full disk could leave a short file in
+    place of the whole env. set -e now stands between the writes and the
+    mv: the first failed write aborts, the old file stays, and the boot
+    script dies loudly instead of shipping half an env."""
+    bin_dir, _argv_log, fake_env = _write_env_merge_ssh_stub(tmp_path)
+    before = fake_env.read_text()
+    fake_env.parent.chmod(0o555)
+    try:
+        res = _run_secrets_with_env(
+            bin_dir,
+            {"DD_API_KEY": "newtelemetrykey", "MUSTER_BASE_URL": "https://muster.example.net"},
+        )
+    finally:
+        fake_env.parent.chmod(0o755)
+    assert res.returncode != 0, "a failed write did not stop the boot script"
+    assert fake_env.read_text() == before, "the old env was not left in place"
+
+
 def test_mt3000_readme_documents_identity_flag_for_fresh_routers() -> None:
     body = MT3000_README.read_text()
     deploy_blocks = [b for b in _sh_code_blocks(body) if "scripts/deploy-openwrt.sh" in b]
