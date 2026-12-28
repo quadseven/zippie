@@ -1592,8 +1592,11 @@ class FleetHistory:
     def __init__(self, config: dict):
         self.last_seen = None
         self.legs = {}
+        names = config.get("leg_names")
+        # What a reader calls a path that has not told us its own name.
+        self.plain = names if isinstance(names, dict) else {}
         for name in config.get("expected_legs", []):
-            self.legs[name] = {"name": name, "lastSeen": None}
+            self.legs[name] = self._cold(name)
         # Private names pin a slot to one installation. Otherwise the first
         # announcement with the matching model prefix fills it until restart.
         pins = os.environ.get("HUB_RELAY_NAMES", "").split(",")
@@ -1608,9 +1611,26 @@ class FleetHistory:
                 and name not in self.legs
                 and (name == slot or name not in slots)
             ):
-                self.legs[name] = {"name": name, "lastSeen": None}
+                self.legs[name] = self._cold(name, slot)
             else:
                 self.slots.append(slot)
+
+    def _cold(self, name: str, slot: str | None = None) -> dict:
+        """A path nobody has seen yet, under the plain name of its slot."""
+        plain = self.plain.get(slot or name)
+        label = {"label": plain[:128]} if isinstance(plain, str) and plain else {}
+        return {"name": name, **label, "lastSeen": None}
+
+    def _named(self, leg: dict) -> dict:
+        """The router's own name for a leg is the one the app shows, so it wins.
+        The plain name stands in only where the router has none to give."""
+        name = _leg_name(leg)
+        if leg.get("label") in (None, "", name):
+            known = (self.legs.get(name) or {}).get("label")
+            label = known if known and known != name else self._cold(name).get("label")
+            if label:
+                leg["label"] = label
+        return leg
 
     def bind_relay(self, name: str):
         """Replace one matching cold-start slot with the observed identity."""
@@ -1631,7 +1651,7 @@ class FleetHistory:
         for path in bond_legs(status):
             name = _leg_name(path)
             if path.get("missing"):
-                self.legs.setdefault(name, {"name": name, "lastSeen": None})
+                self.legs.setdefault(name, self._cold(name))
                 continue
             if path.get("relay_endpoint"):
                 self.bind_relay(name)
@@ -1705,7 +1725,7 @@ class FleetHistory:
             for p in node["legs"]
         ]
         present = {_leg_name(p) for p in node["legs"]}
-        records = {slot: {"name": slot, "lastSeen": None} for slot in self.slots}
+        records = {slot: self._cold(slot) for slot in self.slots}
         records.update(self.legs)
         for name, record in records.items():
             if name in present:
@@ -1746,6 +1766,17 @@ class FleetHistory:
                     idle_on_wifi_s=idle[name],
                     last_error=None if leg.get("leg_report") else said,
                 )
+            self._named(leg)
+            # Never there, and nothing said about it: an empty slot, not a fault.
+            # One that was seen and left, or that gave a reason, stays DOWN.
+            if (
+                leg.get("missing")
+                and leg.get("lastSeen") is None
+                and "leg_report" not in leg
+                and "idle_on_wifi_s" not in leg
+                and not (self.legs.get(name) or {}).get("last_error")
+            ):
+                leg["never_seen"] = True
         return node
 
 

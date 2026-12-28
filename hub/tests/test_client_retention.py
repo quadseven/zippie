@@ -207,6 +207,90 @@ def test_deployed_roster(monkeypatch, deployed_routers):
     }
 
 
+def _legs(reg):
+    return {p["name"]: p for p in reg.snapshot()[0]["legs"]}
+
+
+def test_a_path_never_seen_is_marked_and_one_that_left_is_not(advance):
+    reg = hub.Registry(
+        [{"name": "r", "expected_legs": ["spare"], "relay_slots": ["phone-1"]}]
+    )
+    assert all(leg["never_seen"] for leg in _legs(reg).values())
+    reg.note_router("r", {"paths": [path("spare"), path("main")]})
+    advance(5)
+    reg.note_router("r", {"paths": [path("main")]})
+    legs = _legs(reg)
+    assert legs["spare"]["missing"] and legs["spare"]["state"] == "down"
+    assert not legs["spare"].get("never_seen"), "it carried and went away: that is news"
+    assert legs["phone-1"]["never_seen"]
+    assert not legs["main"].get("never_seen")
+
+
+@pytest.mark.parametrize(
+    "told",
+    [
+        {"withdrawn_legs": [{"name": "phone-1", "reason": "network_lost"}]},
+        {"withdrawn_legs": [{"name": "phone-1", "reason": "user_stop"}]},
+    ],
+)
+def test_a_phone_that_told_us_something_is_not_never_seen(told):
+    reg = hub.Registry([{"name": "r", "relay_slots": ["phone-1"]}])
+    reg.note_router("r", {"paths": [path("main")], **told})
+    leg = _legs(reg)["phone-1"]
+    assert leg["missing"] and not leg.get("never_seen")
+
+
+def test_a_declared_relay_nobody_has_seen_is_never_seen():
+    reg = hub.Registry([{"name": "r", "leg_names": {"phone-1": "Android phone"}}])
+    reg.note_router("r", {"paths": [path("main")], "declared_relays": ["phone-1"]})
+    leg = _legs(reg)["phone-1"]
+    assert leg["never_seen"] and leg["label"] == "Android phone"
+
+
+def test_the_routers_own_name_wins_and_the_plain_name_fills_the_gap(monkeypatch):
+    monkeypatch.setenv("HUB_RELAY_NAMES", "private-pin")
+    names = {"wan": "Ethernet", "radio": "Second Wi-Fi", "phone-1": "Android phone"}
+    reg = hub.Registry(
+        [
+            {
+                "name": "r",
+                "expected_legs": ["wan", "radio"],
+                "relay_slots": ["phone-1"],
+                "leg_names": names,
+            }
+        ]
+    )
+    assert _legs(reg)["private-pin"]["label"] == "Android phone", (
+        "a pin never shows its private name"
+    )
+    reg.note_router(
+        "r", {"paths": [path("wan", label="Wi-Fi: Cafe"), path("radio", label="radio")]}
+    )
+    legs = _legs(reg)
+    assert legs["wan"]["label"] == "Wi-Fi: Cafe", (
+        "the app shows this word, so the page does too"
+    )
+    assert legs["radio"]["label"] == "Second Wi-Fi"
+    reg.note_router("r", {"paths": []})
+    assert _legs(reg)["wan"]["label"] == "Wi-Fi: Cafe"
+    assert _legs(reg)["radio"]["label"] == "Second Wi-Fi"
+
+
+@pytest.mark.parametrize("names", [None, [], "x", {"spare": 7}, {"spare": ""}])
+def test_bad_plain_names_never_stop_the_hub(names):
+    reg = hub.Registry([{"name": "r", "expected_legs": ["spare"], "leg_names": names}])
+    assert _legs(reg)["spare"].get("label", "spare") == "spare"
+
+
+def test_every_deployed_path_has_a_plain_name(deployed_routers):
+    (router,) = deployed_routers
+    paths = router["expected_legs"] + router["relay_slots"]
+    labels = [leg["label"] for leg in hub.Registry([router]).snapshot()[0]["legs"]]
+    assert len(set(labels)) == len(paths) == len(labels)
+    assert not set(labels) & set(paths)
+    assert not any("-" in label.replace("Wi-Fi", "") for label in labels)
+
+
 def test_withdrawal_survives_an_empty_report_and_clears_on_return():
     reg = hub.Registry([{"name": "r"}])
     leg = path("mobile", relay_endpoint="relay")
