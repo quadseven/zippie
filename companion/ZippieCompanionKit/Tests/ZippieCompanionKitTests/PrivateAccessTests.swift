@@ -166,7 +166,7 @@ final class PrivateAccessTests: XCTestCase {
 
     func testOnlyALockedKeychainIsWorthWaitingFor() {
         XCTAssertTrue(PhoneKey.Failure.keychain(errSecInteractionNotAllowed).endsWithTheFirstUnlock)
-        for other in [PhoneKey.Failure.missing, .noSecureHardware, .keychain(errSecMissingEntitlement)] {
+        for other in [PhoneKey.Failure.missing, .noSecureHardware, .corrupt, .keychain(errSecMissingEntitlement)] {
             XCTAssertFalse(other.endsWithTheFirstUnlock)
         }
     }

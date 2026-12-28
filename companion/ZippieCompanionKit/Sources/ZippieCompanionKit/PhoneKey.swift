@@ -41,6 +41,7 @@ public struct PhoneKey {
     public enum Failure: LocalizedError, Equatable {
         case noSecureHardware
         case missing
+        case corrupt
         case keychain(OSStatus)
 
         /// The Keychain is closed until the first unlock after a restart. Any
@@ -53,6 +54,7 @@ public struct PhoneKey {
                 return "This phone has to be unlocked once after its restart."
             case .noSecureHardware: return "This device cannot keep a key in secure hardware."
             case .missing: return "This phone has no key yet. Open Zippie and add the setup code again."
+            case .corrupt: return "This phone's key is damaged. Open Zippie and add the setup code again."
             case let .keychain(status): return "The phone's key could not be read or stored (\(status))."
             }
         }
@@ -82,7 +84,14 @@ public struct PhoneKey {
         guard status == errSecSuccess, let handle = found as? Data else {
             throw Failure.keychain(status)
         }
-        return PhoneKey(key: try .init(dataRepresentation: handle))
+        do {
+            return PhoneKey(key: try .init(dataRepresentation: handle))
+        } catch {
+            // A stored handle that will not open is damaged, or came from
+            // other hardware. Waiting never mends it, so it must not speak
+            // the unlock tongue, and CryptoKit's raw error must not escape.
+            throw Failure.corrupt
+        }
     }
 
     /// The key this phone has, or a new one when it has none. Any other failure
