@@ -2,6 +2,7 @@ import CoreTelephony
 import Foundation
 import Network
 import NetworkExtension
+import ZippieCompanionKit
 
 /// What the phone can actually tell us about its own radios.
 ///
@@ -65,10 +66,9 @@ struct NetworkFacts {
         // against the iOS 26 SDK - the error names neither import, so the fix
         // is far from obvious from the message alone.
         let path: Network.NWPath = await withCheckedContinuation { cont in
-            var resumed = false
+            let first = FirstPathUpdate()
             monitor.pathUpdateHandler = { p in
-                guard !resumed else { return }
-                resumed = true
+                guard first.take() else { return }
                 cont.resume(returning: p)
             }
             monitor.start(queue: .global(qos: .userInitiated))

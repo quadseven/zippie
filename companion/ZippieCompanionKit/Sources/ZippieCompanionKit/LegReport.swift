@@ -42,7 +42,8 @@ public struct LegReport: Equatable, Sendable {
             return .init(state: "listener_not_ready", reason: "listener_failed")
         }
         if !stats.cellularReady {
-            let lost = stats.lastError?.hasPrefix("cellular lost") == true
+            // Older reports carried only the error text.
+            let lost = stats.hadCellular || stats.lastError?.hasPrefix("cellular lost") == true
             return .init(state: "cellular_not_ready", reason: lost ? "cellular_lost" : "cellular_unusable")
         }
         func recent(_ at: Date?) -> Bool {

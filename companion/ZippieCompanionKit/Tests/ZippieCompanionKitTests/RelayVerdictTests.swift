@@ -32,6 +32,19 @@ final class RelayVerdictTests: XCTestCase {
         XCTAssertEqual(v.headline, "Router not reachable")
     }
 
+    func testMeasuredForwardingOutweighsAMissingProfileToken() {
+        let live = report {
+            $0.upDatagrams = 10
+            $0.lastRouterInboundAt = self.now
+        }
+        XCTAssertEqual(RelayVerdict.evaluate(run: .running, report: live, now: now,
+                                              hasToken: false), .carrying)
+        XCTAssertEqual(RelayVerdict.evaluate(run: .running, report: live, now: now,
+                                              hasToken: false, routerSeesNothing: true), .routerSeesNothing)
+        XCTAssertEqual(RelayVerdict.evaluate(run: .running, report: live, now: now.addingTimeInterval(60),
+                                              hasToken: false), .noToken)
+    }
+
     func testMissingTokenPrecedesFailedCheckBeforeFirstPacket() {
         let v = RelayVerdict.evaluate(run: .running, report: report { _ in }, now: now,
                                       hasToken: false, routerReachable: false)

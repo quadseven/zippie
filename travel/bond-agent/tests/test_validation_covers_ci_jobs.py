@@ -34,6 +34,7 @@ NOT_IN_LANE = {
     "changes": "path filter job; produces outputs only",
     "cadence": "asserts a schedule is firing; needs the GitHub API",
     "leak-scan": "reusable scan of the pull request text; needs the GitHub API",
+    "check.shared-docs.yml:docs": "reusable check in infra-public; needs its templates",
     "app.companion-ios.ci.yml:app": "xcodebuild; open as #421",
     "check.android.yml:unit": "gradle; open as #419",
     "check.android.yml:verdict": "reads the other jobs' results; nothing to run",

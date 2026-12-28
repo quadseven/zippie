@@ -401,17 +401,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                              completionHandler: @escaping () -> Void) {
         Self.log.log("stopping, reason=\(reason.rawValue, privacy: .public)")
         let ownEnding = endingItselfBecause.withLock { $0 }
-        // A COOLDOWN FROM AN AUTOMATIC RESTART MUST NOT SUPPRESS THE FIRST
-        // SUPERVISION OF A RELAY A PERSON JUST STARTED. Only on a deliberate
-        // stop: `.providerFailed` is how a supervision cancel comes back
-        // through here, and clearing on that would erase the marker written
-        // moments ago and turn the cooldown into nothing.
+        var supervisedRestart = false
         if reason == .userInitiated, let shared = RelayConfiguration.sharedDefaults {
-            RelaySupervisionStore.clear(from: shared)
-            // The switch in the system settings is an owner's Stop too, and
-            // this is the only process that hears about it (#691). Client mode
-            // has no relay to repair.
-            if clientTunnel == nil, ownEnding == nil { RelayOwnerStop.record(to: shared) }
+            supervisedRestart = clientTunnel == nil && ownEnding == nil
+                && RelaySupervisionStore.consumeAppRestart(from: shared)
+            if !supervisedRestart {
+                RelaySupervisionStore.clear(from: shared)
+                if clientTunnel == nil, ownEnding == nil { RelayOwnerStop.record(to: shared) }
+            }
         }
         presenceWatch?.cancel()
         presenceWatch = nil
@@ -432,7 +429,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if case let .contribute(config, _) = resolveInstalledTunnel() {
             goodbye = config.announceConfig
         }
-        let why = ownEnding ?? RelayStopReason(reason)
+        let why = ownEnding ?? (supervisedRestart ? .relayFailed : RelayStopReason(reason))
         // Stopped whatever the mode: a resolver left running would keep
         // querying over the radio for a relay that is gone.
         ispResolver.stop()

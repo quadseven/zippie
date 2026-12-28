@@ -405,6 +405,27 @@ public enum RelayRemedy: Equatable, Sendable {
 /// value, written rarely, that two processes both have to see.
 public enum RelaySupervisionStore {
     static let key = "relaySupervisionLastRemedy"
+    private static let appStopKey = "relaySupervisionPendingAppStop"
+
+    // Both the settings switch and stopVPNTunnel arrive as userInitiated.
+    // Correlate just the next stop, for the duration of the disconnect wait.
+    public static let disconnectTimeout: TimeInterval = 10
+
+    public static func beginAppRestart(at now: Date, to defaults: UserDefaults) {
+        recordRemedy(at: now, to: defaults)
+        defaults.set(now.timeIntervalSince1970, forKey: appStopKey)
+    }
+
+    public static func finishAppRestart(in defaults: UserDefaults) {
+        defaults.removeObject(forKey: appStopKey)
+    }
+
+    public static func consumeAppRestart(from defaults: UserDefaults, at now: Date = Date()) -> Bool {
+        guard let requested = defaults.object(forKey: appStopKey) as? Double else { return false }
+        finishAppRestart(in: defaults)
+        let age = now.timeIntervalSince1970 - requested
+        return (0...disconnectTimeout).contains(age) && !RelayOwnerStop.isRecorded(in: defaults)
+    }
 
     /// STORED AS SECONDS AND READ BACK THROUGH `object(forKey:)`, not through
     /// `double(forKey:)` alone: that returns 0 for a missing key and 0 is a
@@ -428,6 +449,7 @@ public enum RelaySupervisionStore {
     /// left behind from an automatic restart must not suppress the first
     /// supervision of a relay a person just started.
     public static func clear(from defaults: UserDefaults) {
+        finishAppRestart(in: defaults)
         defaults.removeObject(forKey: key)
     }
 }

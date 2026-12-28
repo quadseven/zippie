@@ -1,0 +1,27 @@
+name: check.shared-docs
+
+# Thin caller for the shared documentation check. It fails a pull request when
+# the part of AGENTS.md or CLAUDE.md above the `<!-- repo-specific below -->`
+# marker differs from the canonical copy at the pinned commit. The weekly
+# sync.public-repo-docs run opens the pull request that brings a newer copy;
+# move both SHAs below with it when the canonical text has changed.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shared-docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    uses: quadseven/infra-public/.github/workflows/_reusable.template-drift.yml@c50f06ef6f61837895500aafed225cf2f80a48b7
+    permissions:
+      contents: read
+    with:
+      script-ref: c50f06ef6f61837895500aafed225cf2f80a48b7

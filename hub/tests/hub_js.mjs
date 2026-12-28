@@ -591,6 +591,39 @@ async function checkHubOutageAndRecovery() {
   check('hub recovery clears assertive region', assertiveWrites.slice(), ['']);
 }
 
+// The hub answered, but its list could not be read: a body cut short, or one
+// whose nodes are not a list. The page must not leave "All quiet" standing.
+async function checkUnreadableNodeList() {
+  let seen = 0;
+  for (const [name, answer] of [
+    ['a body cut short', async () => { throw new Error('cut short'); }],
+    ['nodes that are not a list', async () => ({ nodes: {} })],
+  ]) {
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({ nodes: [node('alpha')] }),
+    });
+    await tick();
+    check(`${name}: a readable list renders first`, byId.headline.textContent, 'All quiet');
+
+    politeWrites.length = 0;
+    assertiveWrites.length = 0;
+    globalThis.fetch = async () => ({ ok: true, json: answer });
+    const settled = await tick().then(() => true, () => false);
+    flushFrames();
+    check(`${name} is handled inside the poll`, settled, true);
+    check(`${name} does not leave All quiet standing`,
+          byId.headline.textContent, "Cannot read the hub's list");
+    check(`${name} says nothing below can be trusted`,
+          byId.subhead.textContent,
+          'The hub answered with something this page could not read, so nothing below can be trusted.');
+    // createAnnouncer writes a message it has already used as '' first and
+    // the message one frame later, so a screen reader says it again.
+    const alert = "Cannot read the hub's list";
+    check(`${name} alerts assertively`, assertiveWrites.slice(), seen++ ? ['', alert] : [alert]);
+  }
+}
+
 function checkLegTickAccessibility() {
   render([
     node('router-a', {
@@ -695,6 +728,7 @@ check('first client report has an age', summaryFor('first').querySelector('.age'
 check('first report can have no paths', summaryFor('first').querySelector('.word').textContent, 'carrying nothing');
 await checkHubLiveTransitions();
 await checkHubOutageAndRecovery();
+await checkUnreadableNodeList();
 checkLegTickAccessibility();
 
 for (const r of results) {
