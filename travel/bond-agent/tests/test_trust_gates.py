@@ -51,6 +51,15 @@ ROUTED = ["deploy.oke-manifests.yml"]
 # skip; PUSH_ONLY jobs never run on a PR.
 TRUSTED_ONLY = {"deploy.oke-manifests.yml": {"render", "deploy"}}
 PUSH_ONLY = {"deploy.oke-manifests.yml": {"cadence"}}
+# Only the job that reaches the cluster takes the self-hosted pool. The render
+# reads the checkout and the cadence check reads the GitHub API.
+ROUTED_RUNNERS = {
+    "deploy.oke-manifests.yml": {
+        "cadence": "ubuntu-latest",
+        "render": "ubuntu-latest",
+        "deploy": "arc-zippie",
+    }
+}
 TRUSTED_IF = "needs.route.outputs.trusted == 'true'"
 
 # Check workflows that run every job on a GitHub-hosted runner (#538), with the
@@ -388,6 +397,12 @@ def test_untrusted_pr_never_lands_on_arc_zippie(workflow: str) -> None:
             assert name in TRUSTED_ONLY[workflow] | PUSH_ONLY.get(workflow, set()), (
                 f"{workflow}: {name}"
             )
+
+
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_only_the_cluster_job_takes_the_self_hosted_pool(workflow: str) -> None:
+    jobs = {name: job for name, job in _jobs(workflow).items() if name != "route"}
+    assert {name: _runs_on(job) for name, job in jobs.items()} == ROUTED_RUNNERS[workflow]
 
 
 def test_no_check_workflow_names_a_self_hosted_label() -> None:
