@@ -2,8 +2,12 @@ import Foundation
 import TearHost
 import ZippieCompanionKit
 
+/// One tap, and how the relay behaves that it may start. The turns are part of
+/// the generated input, so a replay token repeats the timing too.
 struct Tap: Codable, Sendable, Equatable {
     let startFails: Bool
+    let startTurns: Int
+    let stopTurns: Int
 }
 
 struct TapReply: Codable, Sendable, Equatable {
@@ -21,31 +25,38 @@ struct RelaySnapshot: Codable, Sendable, Equatable {
 
 struct StartFailed: Error {}
 
-/// Stands in for the network relay. Every call gives way a few times, as the
-/// real start and stop do, so another tap can run in between.
+/// Stands in for the network relay. Every call gives way for the turns its tap
+/// names, as the real start and stop do, so another tap can run in between.
 @MainActor
 final class FakeRelay: ForegroundRelay {
-    private let fails: Bool
+    private let tap: Tap
     private(set) var isRunning = false
     private(set) var isStopping = false
 
-    init(fails: Bool) { self.fails = fails }
+    init(_ tap: Tap) { self.tap = tap }
 
     func start() async throws {
-        await giveWay()
-        if fails { throw StartFailed() }
+        await giveWay(tap.startTurns)
+        if tap.startFails { throw StartFailed() }
         isRunning = true
     }
 
     func stop() async {
         isStopping = true
-        await giveWay()
+        await giveWay(tap.stopTurns)
         isStopping = false
         isRunning = false
     }
 
-    private func giveWay() async {
-        for _ in 0..<3 { await Task.yield() }
+    /// Goes to the back of the main queue, once for each turn. `Task.yield()`
+    /// passes through the shared thread pool, and the order in which two taps
+    /// come back from there differs from run to run.
+    private func giveWay(_ turns: Int) async {
+        for _ in 0..<turns {
+            await withCheckedContinuation { (next: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { next.resume() }
+            }
+        }
     }
 }
 
@@ -84,7 +95,7 @@ final class Phone: ForegroundRelaySlot {
         if stops { stopTaps += 1 }
         do {
             try await toggleForeground {
-                let relay = FakeRelay(fails: tap.startFails)
+                let relay = FakeRelay(tap)
                 made.append(relay)
                 return relay
             }

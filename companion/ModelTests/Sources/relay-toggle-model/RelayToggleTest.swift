@@ -30,7 +30,15 @@ struct RelayToggleTest: TearTest {
     func state() -> TapSteps { TapSteps() }
 
     func choices(_ w: World<TapSteps>) -> [Choice<Tap>] {
-        [.exact(Tap(startFails: false), weight: 3), .exact(Tap(startFails: true), weight: 1)]
+        // A start that outlasts a stop, the other way round, and as long as it.
+        var all: [Choice<Tap>] = []
+        for start in [1, 3] {
+            for stop in [1, 3] {
+                all.append(.exact(Tap(startFails: false, startTurns: start, stopTurns: stop), weight: 3))
+                all.append(.exact(Tap(startFails: true, startTurns: start, stopTurns: stop), weight: 1))
+            }
+        }
+        return all
     }
 
     func act(_ w: inout World<TapSteps>, _ action: Tap) throws {
