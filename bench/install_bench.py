@@ -385,11 +385,6 @@ class Bench:
         print(self.on("router", "sh", "-c", look, check=False))
         raise SystemExit(f"no steady answers within {within} s")
 
-    def lost(self, since, until):
-        """Pings sent in that time without an answer, by the numbers of the answered ones."""
-        got = [n for t, n in self.answers() if since <= t <= until]
-        return 100 * (1 - len(set(got)) / (got[-1] - got[0] + 1)) if got else 100.0
-
     def block(self, leg, kind, on):
         """silent: the packets of this leg are lost on the way, in both directions.
         gone: the router cannot send on it at all, as when an uplink disappears."""

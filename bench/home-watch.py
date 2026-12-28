@@ -25,6 +25,7 @@ It also goes back when the new pod
   has counted no new packet from the router for two minutes.
 The road itself is judged by the router's own watch, not here.
 """
+
 import ast
 import datetime as dt
 import json
@@ -59,7 +60,9 @@ def live() -> tuple[int, str]:
     sets = json.loads(read("get", "rs", "-l", LABEL, "-o", "json"))["items"]
     used = [s["metadata"] for s in sets if s["spec"]["replicas"]]
     if len(used) != 1:
-        raise RuntimeError(f"{len(used)} revisions have a pod; try again when one is left")
+        raise RuntimeError(
+            f"{len(used)} revisions have a pod; try again when one is left"
+        )
     return int(used[0]["annotations"][REVISION]), used[0]["name"]
 
 
@@ -69,9 +72,15 @@ def cores(text: str) -> float:
 
 def free_cores(node: str) -> float:
     """What the scheduler has left to give there."""
-    room = cores(json.loads(read("get", "node", node, "-o", "json"))["status"]["allocatable"]["cpu"])
+    room = cores(
+        json.loads(read("get", "node", node, "-o", "json"))["status"]["allocatable"][
+            "cpu"
+        ]
+    )
     where = f"spec.nodeName={node}"
-    for pod in json.loads(read("get", "pods", "-A", "--field-selector", where, "-o", "json"))["items"]:
+    for pod in json.loads(
+        read("get", "pods", "-A", "--field-selector", where, "-o", "json")
+    )["items"]:
         if pod["status"]["phase"] in ("Succeeded", "Failed"):
             continue
         room -= sum(
@@ -119,8 +128,13 @@ def verdict(pod: dict, log: str, now: float) -> str | None:
     if log.count("[transport] exited") >= 2:
         return "its packet process exited twice"
     counts = [
-        (dt.datetime.fromisoformat(m[1]).replace(tzinfo=dt.timezone.utc).timestamp(), int(m[2]))
-        for m in re.finditer(r"(?m)^(\S+ [\d:]{8})\S* INFO \S+ stats .*?'received': (\d+)", log)
+        (
+            dt.datetime.fromisoformat(m[1]).replace(tzinfo=dt.timezone.utc).timestamp(),
+            int(m[2]),
+        )
+        for m in re.finditer(
+            r"(?m)^(\S+ [\d:]{8})\S* INFO \S+ stats .*?'received': (\d+)", log
+        )
     ]
     if old > 150 and (not counts or now - counts[-1][0] > 150):
         return "no count of packets for two and a half minutes"
@@ -132,7 +146,13 @@ def verdict(pod: dict, log: str, now: float) -> str | None:
 def go_back(why: str, undo: bool) -> int:
     kept = json.loads(KEPT.read_text())
     revision = kept["revision"]
-    command = [*KUBECTL, "rollout", "undo", "deployment/zippie-home", f"--to-revision={revision}"]
+    command = [
+        *KUBECTL,
+        "rollout",
+        "undo",
+        "deployment/zippie-home",
+        f"--to-revision={revision}",
+    ]
     print(f"BAD: {why}")
     if not undo:
         print("GO BACK, with the operator's word:", " ".join(command))
@@ -143,14 +163,18 @@ def go_back(why: str, undo: bool) -> int:
     while time.time() - began < 300:
         try:
             if not asked:
-                print(read(*command[len(KUBECTL):]).strip(), flush=True)
+                print(read(*command[len(KUBECTL) :]).strip(), flush=True)
                 asked = True
             pods = json.loads(read("get", "pods", "-l", LABEL, "-o", "json"))["items"]
             if live()[1] == kept["set"] and len(pods) == 1:
                 states = pods[0]["status"].get("containerStatuses", [])
                 if states and all(s["ready"] for s in states):
-                    print(f"WENT BACK: the old version is ready after {time.time() - began:.0f} s")
-                    print("Mend or revert it on main before anybody starts the home workflow again.")
+                    print(
+                        f"WENT BACK: the old version is ready after {time.time() - began:.0f} s"
+                    )
+                    print(
+                        "Mend or revert it on main before anybody starts the home workflow again."
+                    )
                     return 1
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             print("the cluster did not answer, asking again:", error, flush=True)
@@ -177,7 +201,9 @@ def watch(undo: bool, probe: str | None = None) -> int:
         time.sleep(5)
 
 
-def look(before: dict, waited: float, undo: bool, passed: float | None = None) -> int | None:
+def look(
+    before: dict, waited: float, undo: bool, passed: float | None = None
+) -> int | None:
     """One look at the new pod: an exit code, or None to look again."""
     now = time.time()
     pods = json.loads(read("get", "pods", "-l", LABEL, "-o", "json"))["items"]
@@ -192,7 +218,10 @@ def look(before: dict, waited: float, undo: bool, passed: float | None = None) -
         silent = min(now - passed, age(pod["metadata"]["creationTimestamp"], now))
         if silent > SILENT_S:
             return go_back(f"no packet went through the bond for {silent:.0f} s", undo)
-    started = any(s.get("state", {}).get("running") for s in pod["status"].get("containerStatuses", []))
+    started = any(
+        s.get("state", {}).get("running")
+        for s in pod["status"].get("containerStatuses", [])
+    )
     why = verdict(pod, read("logs", pod["metadata"]["name"]) if started else "", now)
     if why:
         return go_back(f"{pod['metadata']['name']}: {why}", undo)
@@ -207,10 +236,17 @@ def waits(hours: float) -> int:
     log = read("logs", name, f"--since={int(hours * 60)}m")
     loads = [ast.literal_eval(m) for m in re.findall(r"(?m) load (\{.*\})$", log)]
     print(f"{name}: {len(loads)} minutes")
-    for key in ("most_waited_for_core_ms", "most_waiting_wireguard_bytes", "busiest_second_cores"):
+    for key in (
+        "most_waited_for_core_ms",
+        "most_waiting_wireguard_bytes",
+        "busiest_second_cores",
+    ):
         values = sorted(load[key] for load in loads if load.get(key) is not None)
         if values:
-            at = [values[min(len(values) - 1, int(len(values) * q))] for q in (0.5, 0.9, 1)]
+            at = [
+                values[min(len(values) - 1, int(len(values) * q))]
+                for q in (0.5, 0.9, 1)
+            ]
             print(f"  {key}: middle {at[0]}, one in ten over {at[1]}, most {at[2]}")
     return 0
 

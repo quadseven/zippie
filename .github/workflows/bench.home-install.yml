@@ -64,13 +64,15 @@ jobs:
       - name: Bench
         run: |
           set -euo pipefail
-          export BENCH_SUMMARY="$RUNNER_TEMP/bench.md"
           # Ubuntu confines every program at this path, in containers too. The live node
           # has no such profile, and this machine is thrown away after the run.
           for p in /etc/apparmor.d/wg /etc/apparmor.d/wg-quick; do
             if [ -e "$p" ]; then sudo apparmor_parser -R "$p" || true; fi
           done
-          sudo -E python3 bench/install_bench.py "$PART" "$PWD" "$RUNNER_TEMP/old" \
+          # This sudo passes no environment on, so what the bench needs is named here.
+          sudo env PATH="$PATH" BENCH_SUMMARY="$RUNNER_TEMP/bench.md" \
+            HOME_WATCH_FREE_CORES="$HOME_WATCH_FREE_CORES" \
+            python3 bench/install_bench.py "$PART" "$PWD" "$RUNNER_TEMP/old" \
             "$RUNNER_TEMP/new-engine" "$RUNNER_TEMP/old-engine" 2
       - name: Summary
         if: always()
