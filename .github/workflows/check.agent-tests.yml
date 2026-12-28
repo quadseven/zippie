@@ -151,6 +151,25 @@ jobs:
       test-cmd: "uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\""
       timeout-minutes: 6
 
+  # The kernel of ubuntu-latest does not let a rule take the "do not fragment" mark
+  # off a packet, so the job above skips the tests that need it (#851). The router's
+  # kernel does, and so does this older image. ZIPPIE_OLD_KERNEL turns a skip into a
+  # failure here, so a green job means that they ran.
+  large-udp:
+    needs: changes
+    if: ${{ needs.changes.outputs.agent == 'true' }}
+    name: zippie large UDP on an older kernel
+    permissions:
+      contents: read
+    uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
+    with:
+      runner: ubuntu-22.04
+      working-directory: travel/bond-agent
+      install-cmd: "sudo apt-get update -q && sudo apt-get install -qy wireguard-tools"
+      ruff: false
+      test-cmd: "ZIPPIE_OLD_KERNEL=1 uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -v --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\" tests/test_large_udp_is_split.py"
+      timeout-minutes: 6
+
   hubtest:
     needs: changes
     if: ${{ needs.changes.outputs.agent == 'true' }}
