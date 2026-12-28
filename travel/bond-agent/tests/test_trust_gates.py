@@ -73,6 +73,7 @@ HOSTED = {
     "check.agent-tests.yml": {
         "changes": "ubuntu-latest",
         "pytest": "ubuntu-latest",
+        "large-udp": "ubuntu-22.04",
         "hubtest": "ubuntu-latest",
         "hubjs": "ubuntu-latest",
         "deploytest": "ubuntu-latest",
