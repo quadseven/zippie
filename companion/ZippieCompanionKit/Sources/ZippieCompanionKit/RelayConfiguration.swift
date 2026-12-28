@@ -137,6 +137,8 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
     /// what makes a moved phone an update rather than a second leg.
     public var legName: String = ""
     public var legLabel: String = ""
+    /// Set when this phone also opens private pages. The relay does not need it.
+    public var privateAccess: PrivateAccess?
 
     public var hasAnnouncementToken: Bool { !announceToken.trimmed().isEmpty }
 
@@ -196,7 +198,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
     /// into the system VPN preferences, and a non-plist value is dropped
     /// silently rather than rejected loudly.
     public var providerConfiguration: [String: Any] {
-        [
+        var d: [String: Any] = [
             Key.homeHost: homeHost,
             Key.homePort: Int(homePort),
             Key.listenPort: Int(listenPort),
@@ -214,6 +216,8 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
             "legName": legName,
             "legLabel": legLabel,
         ]
+        if let privateAccess { d[PrivateAccess.profileKey] = privateAccess.code }
+        return d
     }
 
     /// Failable ON PURPOSE. A provider that cannot read its configuration must
@@ -237,6 +241,7 @@ public struct RelayConfiguration: Sendable, Equatable, Codable {
         announceToken = (d["announceToken"] as? String) ?? ""
         legName = (d["legName"] as? String) ?? ""
         legLabel = (d["legLabel"] as? String) ?? ""
+        privateAccess = (d[PrivateAccess.profileKey] as? String).flatMap(PrivateAccess.init(code:))
     }
 
     // MARK: - App Group defaults
