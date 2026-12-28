@@ -236,10 +236,10 @@ This file holds what is true for the whole repo. A folder with traps of its own 
 | Folder | Holds | Guide |
 |---|---|---|
 | `travel/bond-agent/` | the router's agent; Python 3.9 is the floor | its own |
-| `travel/datapath-go/` | the Go packet engine, used by the router and both phone apps; `mobile/` is a nested module | `travel/AGENTS.md` |
+| `travel/datapath-go/` | the Go packet engine, used by the router and both phone apps; `mobile/` is a nested module | its own |
 | `travel/gl-mt3000/`, `scripts/` | router config, rescue scripts, deploy, first boot | `travel/AGENTS.md` |
 | `home/bond-server/`, `deploy/oke/` | the home exit, the hub and the phones' home end on Kubernetes | `deploy/AGENTS.md` |
-| `hub/` | the page that shows every node | `deploy/AGENTS.md` |
+| `hub/` | the page that shows every node | its own |
 | `companion/`, `companion-android/` | the iOS and Android relay apps | their own |
 | `design/` | tokens, and `generate.py`, which writes the generated token files | none |
 
@@ -268,7 +268,7 @@ Kustomize cannot read outside its folder, so the cluster runs copies. Change the
 | `home/bond-server/zippie_home.py` | `deploy/oke/zippie-home/zippie_home.py` | `cp`; the make target leaves it out |
 | `hub/hub.py`, `hub/static/*` | `deploy/oke/zippie-hub/hub-app/` | `cp`; the make target leaves them out |
 
-- A merge of a change to those eight modules restarts the home end at once, while the router keeps the old version until somebody installs the new one (#824). Each end must work with the other's old version.
+- A merge of a change to those eight modules installs it at neither end. The home end and the router each keep their old version until somebody installs the new one there (#824, #829). Each end must work with the other's old version.
 - A new module that `home_transport` imports goes into `PKG_MODULES` in `travel/bond-agent/tests/test_manifest_copy_in_sync.py` and into `deploy/oke/zippie-home/kustomization.yaml`.
 
 ## Commands
