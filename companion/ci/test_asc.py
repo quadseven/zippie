@@ -193,10 +193,19 @@ class InstalledBuildsTest(unittest.TestCase):
         response._content = json.dumps(body).encode()
         return response
 
-    def run_command(self, testers, builds=(("25", "2026-12-20T10:00:00-08:00"),)):
+    # Two builds the store lists: 24 is expired there and still a build.
+    listed = (
+        ("25", "2026-12-20T10:00:00-08:00"),
+        ("24", "2026-12-01T00:00:00+00:00", "VALID", True),
+    )
+
+    def run_command(self, testers, builds=listed):
         """The exit message (None for success), and everything that was printed."""
+        names = ("version", "uploadedDate", "processingState", "expired")
+        usual = ("", "", "VALID", False)
         listed = [
-            {"attributes": {"version": v, "uploadedDate": at}} for v, at in builds
+            {"attributes": dict(zip(names, (*b, *usual[len(b) :]), strict=True))}
+            for b in builds
         ]
         answers = [self.answer({"data": testers}), self.answer({"data": listed})]
         failed = None
@@ -222,6 +231,53 @@ class InstalledBuildsTest(unittest.TestCase):
         self.assertIn("testers INSTALLED: 1", printed)
         self.assertIn("build 25: installed on 1 device(s)", printed)
         self.assertIn("build 25 is the newest one that is due", printed)
+
+    def test_the_version_before_the_build_is_read_past(self):
+        # The form all four devices sent on 2026-12-28: version (build).
+        failed, printed = self.run_command(
+            [self.one_tester("1.2.3 (25)", "1.2.3 (24)", "30.0 (25)")]
+        )
+        self.assertIn("1 device(s) behind build 25, 0 device(s) unreadable", failed)
+        self.assertIn("build 25: installed on 2 device(s)", printed)
+        self.assertIn("build 24: installed on 1 device(s)", printed)
+
+    def test_a_number_the_store_does_not_list_is_unread_and_not_shown(self):
+        failed, printed = self.run_command([self.one_tester("25", "1.2.3 (77)")])
+        self.assertIn("0 device(s) behind build 25, 1 device(s) unreadable", failed)
+        self.assertIn("build not in the store: 1 device(s)", printed)
+        self.assertNotIn("77", printed)
+
+        failed, _ = self.run_command([self.one_tester("77")])
+        self.assertIn("no device reports a build", failed)
+
+    def test_a_build_that_is_expired_or_not_ready_is_never_due(self):
+        old = "2026-12-01T00:00:00+00:00"
+        more = (("26", old, "VALID", True), ("27", old, "PROCESSING"))
+        failed, printed = self.run_command(
+            [self.one_tester("25")], (*self.listed, *more)
+        )
+        self.assertIsNone(failed)
+        self.assertIn("build 25 is the newest one that is due", printed)
+
+    def test_an_old_build_with_another_kind_of_number_is_left_out(self):
+        more = (("1.0.3", "2026-12-01T00:00:00+00:00"),)
+        failed, _ = self.run_command([self.one_tester("25")], (*self.listed, *more))
+        self.assertIsNone(failed)
+
+    def test_a_form_that_only_looks_like_it_stays_unread(self):
+        for value in (
+            "1.2.3",
+            "(25)",
+            "1.2.3 (25",
+            "1.2.3 (2a)",
+            "1.2.3 (25) x",
+            "x (25)",
+            "1.2.3 ()",
+            "1.2.3 (25)\n",
+        ):
+            with self.subTest(value):
+                failed, _ = self.run_command([self.one_tester("25", value)])
+                self.assertIn("1 device(s) unreadable", failed)
 
     def test_a_phone_behind_a_build_that_is_a_day_old_fails(self):
         failed, printed = self.run_command(
