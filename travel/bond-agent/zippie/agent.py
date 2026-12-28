@@ -155,7 +155,10 @@ PACKET_PROVE_BULK_MISS_STREAK = 3
 # thread ended (an error outside the ping's own faults, which the narrowed
 # except lets fail loud) or one that hangs leaves the last answer standing
 # for ever. The gate therefore also wants the last answered large ping to
-# sit inside this window. Sized so it never arrives before the streak does:
+# sit inside this window. The age comes from time.monotonic(), not the wall
+# clock: the router has no battery clock, and the time it first gets from
+# the network can jump after a cold boot, which must not end a route.
+# Sized so it never arrives before the streak does:
 # with a round taking up to 9 s when nothing is answered, three misses take
 # up to 27 s, and 40 s leaves that race a clear margin (review of b6986ea).
 PACKET_PROVE_ANSWER_STALE_S = 40.0
@@ -621,10 +624,13 @@ class BondAgent:
         # gone unanswered since the last answer.
         self._bulk_ping_answered = False
         self._bulk_ping_miss_streak = 0
-        # When that last answer landed. Recency is part of the evidence: the
-        # streak only moves while a prover is alive, so it cannot close the
-        # gate for a prover that ended or hung (review of b6986ea).
-        self._bulk_ping_last_answer_ms: int | None = None
+        # When that last answer landed, on time.monotonic() rather than the
+        # wall clock: the router's clock jumps when the network first sets
+        # it after a cold boot, and a jump must not cut the route. Recency
+        # is part of the evidence: the streak only moves while a prover is
+        # alive, so it cannot close the gate for a prover that ended or hung
+        # (review of b6986ea).
+        self._bulk_ping_answered_monotonic: float | None = None
         # One prover per stream (#704): the stop Event and the stream token of
         # the prover now live. stop_transport moves the token, which makes any
         # verdict the old prover still had in flight count for nothing, and
@@ -1071,8 +1077,8 @@ class BondAgent:
             return False
         if self._bulk_ping_miss_streak >= PACKET_PROVE_BULK_MISS_STREAK:
             return False
-        elapsed = _elapsed_s(self._bulk_ping_last_answer_ms)
-        return elapsed is not None and elapsed < PACKET_PROVE_ANSWER_STALE_S
+        stamp = self._bulk_ping_answered_monotonic
+        return stamp is not None and (time.monotonic() - stamp) < PACKET_PROVE_ANSWER_STALE_S
 
     def _a_leg_carries(self) -> bool:
         """Can the datapath send a client's packet right now?"""
@@ -3914,10 +3920,11 @@ class BondAgent:
         if answered:
             self._bulk_ping_miss_streak = 0
             self._bulk_ping_answered = True
-            # When it landed: the gate wants this recent, so a prover that
-            # later ends or hangs cannot leave this answer standing for ever
-            # (review of b6986ea).
-            self._bulk_ping_last_answer_ms = _now_ms()
+            # When it landed, on the monotonic clock (see the field): the
+            # gate wants this recent, so a prover that later ends or hangs
+            # cannot leave this answer standing for ever (review of
+            # b6986ea).
+            self._bulk_ping_answered_monotonic = time.monotonic()
         else:
             self._bulk_ping_miss_streak += 1
         # The verdict IS the gate's input, so the cached answer moves with it
@@ -3942,7 +3949,7 @@ class BondAgent:
         # from zero, the same restart rule the delivered counters used to give.
         self._bulk_ping_answered = False
         self._bulk_ping_miss_streak = 0
-        self._bulk_ping_last_answer_ms = None
+        self._bulk_ping_answered_monotonic = None
         # The pace cache goes with them. It is read by the next prover's first
         # wait, before any gate read of the new stream, and left earned it
         # would open on the 5 s interval instead of the 0.5 s hurry (review of

@@ -30,6 +30,7 @@ itself when it does not (review of b6986ea).
 from __future__ import annotations
 
 import threading
+import time
 
 from pathlib import Path
 
@@ -445,14 +446,16 @@ def test_a_prover_thread_that_ends_loses_the_route_when_the_answer_goes_stale(
     """Review of b6986ea, row 1. A ping that raises something outside the
     ping's own faults - a changed return shape - fails loud now, and the real
     prover's thread ends there. Nothing records a miss after that, so the
-    miss ladder cannot close the gate; recency does. The route holds while
-    the last answered large ping is inside PACKET_PROVE_ANSWER_STALE_S and is
-    gone once it is not, instead of the last answer counting for ever."""
+    miss ladder cannot close the gate; recency does, and the gate reads its
+    age off time.monotonic(), so the test moves that clock. The route holds
+    while the last answered large ping is inside PACKET_PROVE_ANSWER_STALE_S
+    and is gone once it is not, instead of the last answer counting for
+    ever."""
     a = _agent(tmp_path)
     a._transport = _CarryingT()
     _bind_and_earn(a, monkeypatch)
     assert a._packet_datapath_delivering() is True
-    base = a._bulk_ping_last_answer_ms
+    base = a._bulk_ping_answered_monotonic
     assert base is not None
 
     def changed_return_shape(host, *, interface=None, count=3, timeout_s=2, size=None):
@@ -463,9 +466,7 @@ def test_a_prover_thread_that_ends_loses_the_route_when_the_answer_goes_stale(
     with pytest.raises(RuntimeError):
         _run_prover_rounds(a, monkeypatch, changed_return_shape, rounds=1)
 
-    monkeypatch.setattr(
-        agent_mod, "_now_ms", lambda: base + int(PACKET_PROVE_ANSWER_STALE_S * 1000) + 1000
-    )
+    monkeypatch.setattr(time, "monotonic", lambda: base + PACKET_PROVE_ANSWER_STALE_S + 1.0)
     assert a._packet_datapath_delivering() is False, (
         "a prover thread that ended left the last answer counting for ever"
     )
@@ -480,7 +481,7 @@ def test_a_hung_prover_loses_the_route_when_the_answer_goes_stale(tmp_path, monk
     a = _agent(tmp_path)
     a._transport = _CarryingT()
     _bind_and_earn(a, monkeypatch)
-    base = a._bulk_ping_last_answer_ms
+    base = a._bulk_ping_answered_monotonic
     assert base is not None
 
     hang = threading.Event()
@@ -497,9 +498,7 @@ def test_a_hung_prover_loses_the_route_when_the_answer_goes_stale(tmp_path, monk
         # No verdict can land while the prover hangs. The route survives on
         # the freshness of the answer the stream earned...
         assert a._packet_datapath_delivering() is True
-        monkeypatch.setattr(
-            agent_mod, "_now_ms", lambda: base + int(PACKET_PROVE_ANSWER_STALE_S * 1000) + 1000
-        )
+        monkeypatch.setattr(time, "monotonic", lambda: base + PACKET_PROVE_ANSWER_STALE_S + 1.0)
         # ...and closes on its own once that window has passed.
         assert a._packet_datapath_delivering() is False
     finally:
@@ -507,3 +506,22 @@ def test_a_hung_prover_loses_the_route_when_the_answer_goes_stale(tmp_path, monk
         hang.set()
         prover.join(timeout=10)
     assert not prover.is_alive()
+
+
+def test_a_wall_clock_jump_does_not_end_the_route(tmp_path, monkeypatch):
+    """Review of fd51025. The router has no battery clock, so the time it
+    gets from the network can jump when it first arrives after a cold boot.
+    The gate reads its age off time.monotonic(), which never jumps, so a
+    wall-clock jump of an hour right after an answered ping must leave the
+    route standing, nexthops and all."""
+    a = _agent(tmp_path)
+    a._transport = _CarryingT()
+    _bind_and_earn(a, monkeypatch)
+    assert a._bulk_ping_answered_monotonic is not None
+
+    real_now = agent_mod._now_ms
+    monkeypatch.setattr(agent_mod, "_now_ms", lambda: real_now() + 3_600_000)
+    assert a._packet_datapath_delivering() is True, (
+        "a wall-clock jump after a cold boot cut the route"
+    )
+    assert a._nexthops() != []

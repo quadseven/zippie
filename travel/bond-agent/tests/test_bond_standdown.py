@@ -55,11 +55,12 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import time
 
 import pytest
 
 from zippie import net
-from zippie.agent import BondAgent, BondStanddown, _now_ms
+from zippie.agent import BondAgent, BondStanddown
 from zippie.config import parse_config
 from zippie.models import PathState, PolicyConfig
 
@@ -1136,7 +1137,7 @@ def test_the_112_harness_reproduces_the_incident_through_the_real_control_pass(
     # answered large ping (#704), fresh - is primed directly, standing for the
     # ping the real prover would answer over leg1.
     ctl.agent._bulk_ping_answered = True
-    ctl.agent._bulk_ping_last_answer_ms = _now_ms()
+    ctl.agent._bulk_ping_answered_monotonic = time.monotonic()
 
     installed: list[list] = []
     monkeypatch.setattr(
