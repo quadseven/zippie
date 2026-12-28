@@ -119,15 +119,14 @@ spec:
           # CI does not rewrite this line, and should not: a pipeline that
           # edits the manifest it deploys makes "what is running" a question
           # about the pipeline rather than about git. But it is not left on
-          # trust either - `build.clienthome-image.yml` FAILS if this digest is
-          # not the one the commit publishes, and prints the line to paste.
-          # This pin was stale against its own branch for three commits before
-          # that guard existed, which is why it exists.
+          # trust either - `build.clienthome-image.yml` WARNS if this digest is
+          # not the one the commit publishes, and prints the line to paste. It
+          # fails if this line does not pin one image by digest.
           #
           # That check is only possible because the digest is a function of the
           # build context and nothing else - no build timestamp, no commit sha
-          # in the image config. So changing the datapath is a two-push loop:
-          # push the change, read the digest out of the red check, paste, push.
+          # in the image config. To install a new image, read its digest out of
+          # the warning and paste it here in a pull request of its own.
           #
           # The readable twin of this digest is the tag `sha-0089c1b20d23`.
           # More than one tag may point here, and that is information rather
@@ -136,7 +135,7 @@ spec:
           # HELD BEHIND MAIN on purpose (#592): this is the last image that
           # loads the live client list. Newer images need the two files the
           # header describes. Put them in place first, then pin the digest the
-          # guard names.
+          # warning names.
           image: ghcr.io/quadseven/zippie-clienthome@sha256:e1d241ef51bbffb83a7b053126daa50f2848a0dcc9f55757c35d46fc79f6b994
           args:
             - -listen=:51920           # NOT 51901/51902 - those are the live bond

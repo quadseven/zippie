@@ -168,6 +168,15 @@ PACKET_PROVE_ANSWER_STALE_S = 40.0
 # because a tunnel that never answers must not cost a metered leg ten times the data.
 PACKET_PROVE_HURRY_S = 0.5
 PACKET_PROVE_HURRY_ROUNDS = 20
+# While the route is earned, the miss streak is clean and the bond is idle -
+# no client packet for idle_after_s (#701's clock) - the check paces itself
+# at this instead of PACKET_PROVE_INTERVAL_S (#704): an idle bond on a
+# metered leg must not pay the working pace's five times for a question
+# nobody is riding behind. The very next wait goes back to the working
+# interval at the first missed large ping or the first client byte, and the
+# idle pace stays well inside PACKET_PROVE_ANSWER_STALE_S, so no answer
+# goes stale for pace reasons.
+PACKET_PROVE_IDLE_S = 15.0
 # WireGuard sends its first handshake when the tunnel is created and tries again only
 # after 5 seconds. Created before any leg can send, that first one is always lost. So
 # after a start the tunnel waits for a carrying leg, but never longer than this.
@@ -3476,6 +3485,10 @@ class BondAgent:
             probe_interval_s=self._transport_probe_interval_s(),
             persistent_keepalive_s=self._packet_keepalive_s,
             idle_persistent_keepalive_s=self._idle_persistent_keepalive_s(),
+            # The check's own idle pace, so the projection can bill it at
+            # what it costs while the bond is idle, not at the working
+            # pace it leaves behind (#704).
+            delivery_check_idle_interval_s=PACKET_PROVE_IDLE_S,
         )
 
     def _resolver_watchdog_snapshot_fields(self) -> dict[str, Any]:
@@ -3825,6 +3838,24 @@ class BondAgent:
         self._prover_stream = getattr(self, "_prover_stream", 0) + 1
         return self._prover_stop, self._prover_stream
 
+    def _prove_wait_s(self) -> float:
+        """Seconds the prover sleeps before its next round - the loop's whole
+        pace, in one place so a test can read it back.
+
+        The route still to be earned: the hurry interval, untouched (#785).
+        Earned with a clean streak and the bond idle: the check's idle pace
+        (#704) - the ticket's "every 15 s while idle". Anything else - the
+        first missed large ping in the streak, or the first client byte -
+        puts the very next wait back at the working interval. The idle pace
+        asks for both conditions at once, so a tunnel that is losing its
+        large pings never gets the quiet, however idle it looks.
+        """
+        if not self._route_earned:
+            return PACKET_PROVE_HURRY_S
+        if self._bulk_ping_miss_streak == 0 and self._packet_is_idle():
+            return PACKET_PROVE_IDLE_S
+        return PACKET_PROVE_INTERVAL_S
+
     def _packet_prover(self, stop: threading.Event, stream: int) -> None:
         """Ask the bulk question the route gate judges by.
 
@@ -3837,7 +3868,11 @@ class BondAgent:
         whole evidence (see _record_bulk_ping): an answer means a full-size
         frame round-tripped through leg, home transport and reorder, and three
         in a row unanswered withdraw the route (#704). The small ping still
-        rides every round; the check no longer has to fill a byte count.
+        rides every round; the check no longer has to fill a byte count. The
+        pace itself is _prove_wait_s: the working interval, quicker while the
+        route is still to be earned, and - only while idle with a clean
+        streak - the slower idle pace an idle bond on a metered leg is
+        owed (#704).
 
         BOUND TO THE STREAM IT PROVES (#704). The prover runs until the stop
         Event it was handed is set - stop_transport sets it when the stream
@@ -3857,9 +3892,7 @@ class BondAgent:
         """
         hurried = 0
         due = 0.0
-        while not stop.wait(
-            PACKET_PROVE_INTERVAL_S if self._route_earned else PACKET_PROVE_HURRY_S
-        ):
+        while not stop.wait(self._prove_wait_s()):
             if self._route_earned:
                 hurried = 0
             hurry = (
