@@ -101,9 +101,13 @@ jobs:
             found=$(grep -m1 'failed: assert:' /tmp/planted.log)
             token=$(grep -oE -m1 'tpbt1_[A-Za-z0-9_-]+' /tmp/planted.log) || true
             [ -n "$token" ] || { echo "::error::no replay token printed"; exit 1; }
-            must_fail --test "$name" --replay "$token"
-            grep -qF "$found" /tmp/planted.log \
-              || { echo "::error::the replay failed in another way than: $found"; exit 1; }
+            # A token that repeats the taps and not their timing fails in
+            # another way now and then, so one replay is not enough.
+            for _ in 1 2 3 4 5; do
+              must_fail --test "$name" --replay "$token"
+              grep -qF "$found" /tmp/planted.log \
+                || { echo "::error::the replay failed in another way than: $found"; exit 1; }
+            done
           done
 
   app:
