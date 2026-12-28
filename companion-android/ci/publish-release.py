@@ -47,6 +47,9 @@ SETTINGS_FILES = (
     _KOTLIN + "ManagedConfig.kt",
     _KOTLIN + "RelayConfiguration.kt",
 )
+# Past releases that said True and that need no setting after all, each with what was
+# read, why, and who read it beside the author. Their own records stay as signed.
+SETTINGS_READ = CI_DIR / "settings-read.json"
 GH_TIMEOUT_S = 300
 
 
@@ -114,28 +117,34 @@ def newest_release() -> int:
     return max(released_codes(tags.split()), default=0)
 
 
-def settings_changed(base: str, commit: str, repo: Path) -> bool:
-    """Whether a commit after `base`, up to `commit`, touched the managed settings.
-
-    Commits and not the net difference: a change that was taken back again is
-    still one a person should look at.
-    """
+def git_lines(repo: Path, *args: str) -> list[str]:
     done = subprocess.run(
-        # From the root, because the paths are.
-        [
-            "git",
-            "rev-list",
-            f"{base}..{commit}",
-            "--",
-            *(f":/{p}" for p in SETTINGS_FILES),
-        ],
+        ["git", *args],
         check=True,
         stdout=subprocess.PIPE,
         text=True,
         cwd=repo,
         timeout=GH_TIMEOUT_S,
     )
-    return bool(done.stdout.strip())
+    return done.stdout.split()
+
+
+def settings_commits(base: str, commit: str, repo: Path) -> set[tuple[str, str]]:
+    """Each commit after `base`, up to `commit`, with each settings file it touched.
+
+    Commits and not the net difference: a change that was taken back again is
+    still one a person should look at.
+    """
+    return {
+        (found, path)
+        for path in SETTINGS_FILES
+        # From the root, because the paths are.
+        for found in git_lines(repo, "rev-list", f"{base}..{commit}", "--", f":/{path}")
+    }
+
+
+def release_ref(code: int) -> str:
+    return f"refs/tags/{TAG_PREFIX}{code}" if code else LAST_BY_HAND
 
 
 def needs_device_settings(commit: str, newest: int, repo: Path) -> bool:
@@ -146,8 +155,35 @@ def needs_device_settings(commit: str, newest: int, repo: Path) -> bool:
     """
     if os.environ.get("NEEDS_DEVICE_SETTINGS") == "true":
         return True
-    base = f"refs/tags/{TAG_PREFIX}{newest}" if newest else LAST_BY_HAND
-    return settings_changed(base, commit, repo)
+    return bool(settings_commits(release_ref(newest), commit, repo))
+
+
+def settings_read(repo: Path, path: Path = SETTINGS_READ) -> list[int]:
+    """The past releases a phone may pass over without a new device setting.
+
+    An entry counts only when it names every commit and settings file of its
+    release, so one that overlooked a file changes nothing: the phone stops there
+    as before. This never lowers the field of the release being built.
+    """
+    codes = released_codes(git_lines(repo, "tag", "--list", f"{TAG_PREFIX}*"))
+    counted = []
+    for version, entry in json.loads(path.read_text(encoding="utf-8")).items():
+        code = int(version)
+        named = {(one["commit"], one["file"]) for one in entry["changes"]}
+        before = max((c for c in codes if c < code), default=0)
+        if (
+            code in codes
+            and named
+            and named == settings_commits(release_ref(before), release_ref(code), repo)
+            and entry["why"].strip()
+            and entry["second_reader"].strip()
+        ):
+            counted.append(code)
+        else:
+            sys.stderr.write(
+                f"::warning::{path.name}: the entry {code} does not count\n"
+            )
+    return sorted(counted)
 
 
 def check(folder: Path) -> Path:
@@ -170,6 +206,7 @@ def check(folder: Path) -> Path:
         "needs_device_settings": needs_device_settings(
             commit, newest_release(), CI_DIR
         ),
+        "settings_read": settings_read(CI_DIR),
     }
     beside(apk, ".sha256").write_text(f"{sha256}  {apk.name}\n", encoding="ascii")
     beside(apk, ".json").write_text(
