@@ -37,10 +37,8 @@ APPS = [
     "agent-openai-codex[bot]",
 ]
 GEMINI = "agent-google-gemini[bot]"
-# Datadog Bits Code opens PRs as the Datadog App (operator decision
-# 2026-12-07): admitted like Gemini, outside the signing workflows only,
-# and kept off the persistent mac mini.
-DATADOG = "datadog[bot]"
+# Let in on 2026-12-07 and taken out again: no pull request ever came from it.
+RETIRED = "datadog[bot]"
 # The free-model lanes are not trusted: their PRs run on hosted runners.
 FREE = "agent-free-models[bot]"
 
@@ -154,13 +152,9 @@ def test_gemini_passes_on_its_own_pr(workflow: str) -> None:
 
 
 @pytest.mark.parametrize("workflow", ROUTED)
-def test_datadog_passes_only_on_its_own_pr(workflow: str) -> None:
-    assert not _blocks(workflow, DATADOG)
-    # Its own PR only: never from a fork, never pushed or re-run by a stranger.
-    assert _blocks(workflow, DATADOG, head="someone-else/zippie")
-    assert _blocks(workflow, DATADOG, actor="someone-else", triggering=DATADOG)
-    assert _blocks(workflow, DATADOG, triggering="someone-else")
-    # Exact login: a look-alike App is still blocked.
+def test_a_retired_app_is_blocked_on_its_own_pr(workflow: str) -> None:
+    assert _blocks(workflow, RETIRED)
+    # A look-alike too.
     assert _blocks(workflow, "datadog-bits[bot]")
 
 
