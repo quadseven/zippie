@@ -170,9 +170,6 @@ class PolicyConfig:
     # Packet mode's economy state starts after this long without a real
     # WireGuard data packet. Handshakes and empty keepalives do not reset it.
     idle_after_s: float = 60.0
-    # Per-leg zippie probes back off while idle, but the agent clamps this to a
-    # cadence that cannot extend PACKET_LINK_STALE_S.
-    idle_probe_interval_ms: int = 2000
     # WireGuard's own empty keepalive is also slowed while idle. Real traffic
     # still leaves immediately and restores the active value on the next tick.
     idle_persistent_keepalive: int = 25
@@ -524,6 +521,22 @@ class PolicyConfig:
     # for older ones on a slower leg. Same size as duplicate_max_bytes, for the
     # same traffic. 0 holds every packet, as before.
     overtake_max_bytes: int = 250
+    # #648. With exactly one leg carrying, a gap is a loss rather than a slow
+    # leg, so the receiver may hand every packet up as it arrives and keep only
+    # a marker where it was. Off unless written: the tunnel inside takes
+    # packets out of order while this is on.
+    deliver_at_once_on_one_leg: bool = False
+    # When nothing at all has come back for this long, although packets went out and
+    # the legs were asked, the Go engine lets the next reserve tier carry without
+    # waiting for the agent (PACKET_LINK_STALE_S, 6 s). Longer on a slow leg. Until
+    # then the reserve costs no data. 0 leaves the takeover to the agent.
+    takeover_after_ms: int = 500
+    # The MAC addresses of devices whose packets go first inside the bond, in both
+    # directions: on the quickest leg, before what waits at home, and without waiting
+    # for older ones, whatever their size. Together at most first_max_kbps. Above it
+    # they are treated like any other device's.
+    first_devices: list[str] = field(default_factory=list)
+    first_max_kbps: int = 2000
     # Home-side transport roams each link's reply target to the last source it
     # heard from, so replies follow whichever ISP delivered last with zero
     # routing churn. Travel side keeps fixed remotes (it dials out), so this is

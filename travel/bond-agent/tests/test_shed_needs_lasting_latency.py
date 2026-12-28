@@ -298,9 +298,7 @@ def test_the_agent_control_pass_sheds_sustained_bloat_once(tmp_path) -> None:
 
 
 def test_an_idle_bond_rereading_one_slow_answer_sheds_nothing(tmp_path) -> None:
-    """Idle legs are probed every 2 s and judged every 0.5 s (the PolicyConfig
-    defaults), so each answer is read on four passes."""
-    policy = PolicyConfig()
-    reads = policy.idle_probe_interval_ms // policy.probe_interval_ms
-    assert reads == 4
-    assert _sheds(_agent_verdicts(tmp_path, PHONE, passes_per_answer=reads)) == 0
+    """Since #701 idle legs are probed and judged at the active rate (the
+    PolicyConfig defaults), so each answer is read on one pass. One slow
+    answer must still shed nothing."""
+    assert _sheds(_agent_verdicts(tmp_path, PHONE, passes_per_answer=1)) == 0

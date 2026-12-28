@@ -275,3 +275,24 @@ func TestRejectedFramesDoNotEvictTheDedupeRing(t *testing.T) {
 		t.Fatal("real entry was evicted by junk")
 	}
 }
+
+func TestAStreamThatLostItsPlaceGoesOnWithinAFewFrames(t *testing.T) {
+	t.Parallel()
+	r := NewReassembler(150 * time.Millisecond)
+	now := time.Unix(100, 0)
+	r.now = func() time.Time { return now }
+	for seq := uint64(0); seq < 100; seq++ {
+		r.Push(Frame{Seq: seq, PathID: 1, Payload: []byte("p")}, nil)
+	}
+	r.Push(Frame{Seq: 60000, PathID: 1, Payload: []byte("p")}, nil)
+	now = now.Add(time.Second)
+	r.Tick(nil)
+
+	delivered := 0
+	for seq := uint64(100); seq < 200; seq++ {
+		delivered += len(r.Push(Frame{Seq: seq, PathID: 1, Payload: []byte("p")}, nil))
+	}
+	if want := 100 - (maxMisanchoredStreak - 1); delivered != want {
+		t.Fatalf("delivered %d of 100 packets, want %d", delivered, want)
+	}
+}

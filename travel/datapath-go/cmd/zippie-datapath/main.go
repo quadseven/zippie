@@ -59,6 +59,12 @@ func main() {
 		"travel: how far adaptive recovery may widen -reorder-deadline (default: derived from it)")
 	overtake := flag.Int("overtake-max-bytes", 0,
 		"hand a packet up to this size to the tunnel at once, whatever is still missing before it; 0 holds every packet")
+	deliverAtOnce := flag.Bool("deliver-at-once-on-one-leg", false,
+		"travel: while exactly one leg carries, hand every packet up at once and keep only a marker; the home role refuses it")
+	firstKbps := flag.Int("first-max-kbps", 0,
+		"travel: let packets marked ECT(1) go first, up to this rate; 0 ignores the mark")
+	takeover := flag.Duration("takeover-after", 0,
+		"travel: let a reserve leg carry when nothing has come back for this long; 0 leaves it to the agent")
 	duplicate := zippie.DefaultClassifierConfig()
 	flag.BoolVar(&duplicate.DuplicateEnabled, "duplicate", duplicate.DuplicateEnabled, "travel: duplicate small packets")
 	flag.IntVar(&duplicate.DuplicateMaxBytes, "duplicate-max-bytes", duplicate.DuplicateMaxBytes,
@@ -122,6 +128,7 @@ func main() {
 		}
 		cfg.Identity, cfg.Auth = ident, auth
 		cfg.OvertakeMaxBytes = *overtake
+		cfg.DeliverAtOnceOnOneLeg = *deliverAtOnce
 		t, err = zippie.NewHome(cfg)
 	case "travel":
 		if *control == "" {
@@ -136,7 +143,10 @@ func main() {
 		}
 		cfg.Identity, cfg.Auth = ident, auth
 		cfg.Classifier = duplicate
+		cfg.TakeoverAfter = *takeover
+		cfg.FirstMaxKbps = *firstKbps
 		cfg.OvertakeMaxBytes = *overtake
+		cfg.DeliverAtOnceOnOneLeg = *deliverAtOnce
 		cfg.AdaptiveRecovery, cfg.MaxReorderDeadline = true, *maxReorder
 		cfg.DuplicateFanout, cfg.DuplicateLossPct = *fanout, *duplicateLoss
 		t, err = zippie.NewTravel(cfg)

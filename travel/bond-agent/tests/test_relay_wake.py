@@ -540,7 +540,7 @@ def _started(tmp_path, monkeypatch, policy=None, paths=()):
     monkeypatch.setattr("zippie.datapath_port.make_datapath", lambda *_a, **_k: _Datapath())
     bond = BondAgent(_config(tmp_path, policy, paths))
     bond._resolve_home_ip = lambda: "203.0.113.9"
-    monkeypatch.setattr(bond, "_packet_prover", lambda: None)
+    monkeypatch.setattr(bond, "_packet_prover", lambda *_a: None)
     for path in bond.paths:
         path.interface = path.config.match.interface
         path.state = PathState.UP
@@ -593,13 +593,18 @@ def test_the_delivery_check_is_counted_before_its_pings_leave(tmp_path, monkeypa
     bond._transport = _Datapath()
     counted = []
     waits = iter([False, True])
-    monkeypatch.setattr(bond._stop, "wait", lambda _s: next(waits))
+    # The prover is bound to its stream's own stop Event now (#704), so the
+    # bounded wait goes on that Event, and the pair arrives as arguments.
+    stop, stream = bond._new_prover_binding()
+    monkeypatch.setattr(stop, "wait", lambda _s: next(waits))
     monkeypatch.setattr("zippie.agent.Path.exists", lambda _self: True)
-    monkeypatch.setattr(
-        "zippie.agent.net.ping_rtt_ms",
-        lambda *_a, size=None, **_k: counted.append((bond._prover_rounds, size)),
-    )
-    bond._packet_prover()
+
+    def counting_ping(*_a, size=None, **_k):
+        counted.append((bond._prover_rounds, size))
+        return 40.0, 0.0
+
+    monkeypatch.setattr("zippie.agent.net.ping_rtt_ms", counting_ping)
+    bond._packet_prover(stop, stream)
     assert counted == [(1, None), (1, 1184)]
 
 

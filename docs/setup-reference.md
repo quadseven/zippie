@@ -117,7 +117,8 @@ match = { type = "ssid", ssid = "PHONE-VZ" }
 `[policy] datapath_impl` names the engine that moves the packets in packet
 mode: `python`, the default, or `go`, which runs `zippie-datapath` as a child
 of the agent. If the Go engine keeps failing, Python takes over until the agent
-restarts. `datapath_engine` in `/api/status` says which one runs now.
+restarts. `datapath_engine` in `/api/status` says which one runs now, and
+`links_behind_s` for how many seconds it has not had the links the agent wants.
 `scripts/deploy-openwrt.sh` builds the engine from the commit it deploys and
 installs it in the package at `zippie/bin/zippie-datapath`, whichever engine is
 named. `build.engine_matches_deploy` in the status says whether it is still that
@@ -131,6 +132,17 @@ The decision uses recent keepalive outcomes for every carrying leg, requires
 enough samples, and returns to the configured `duplicate_fanout` after
 sustained recovery. Unknown or stale loss keeps fan-out bounded. Widening
 sends extra copies and can increase bandwidth and CPU use.
+
+`[policy] first_devices` lists the MAC addresses of devices whose packets go first
+inside the bond in packet mode, in both directions, for example a voice device:
+`first_devices = ["its MAC address"]`. A phone that changes its
+address on every network cannot be listed. `first_max_kbps` (2000) bounds what they
+send together, and home has the same bound for the answers. A device over it is
+treated like any other. Both ends have to run a version that knows the setting.
+Write the list into the router's own `/etc/zippie/zippie.toml`, not into the file you
+deploy from. A deploy carries a well-formed list over. It stops before it sends
+anything when an entry is no MAC address. `first_max_kbps` is not carried over, so a
+value of your own belongs into the file you deploy from.
 
 ## What you bring
 

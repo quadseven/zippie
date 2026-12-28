@@ -16,7 +16,7 @@ import time
 
 from zippie.home_transport import HomeTransportConfig, build_home_transport
 from zippie.datapath import FLAG_KEEPALIVE, FLAG_KEEPALIVE_REPLY, Frame
-from zippie.transport import LinkEndpoint, Transport
+from zippie.transport import EPOCH_TAKEOVER_IDLE_S, LinkEndpoint, Transport
 
 
 def _free_port() -> int:
@@ -268,6 +268,43 @@ def test_home_splits_downstream_packets_across_learned_legs():
         targets = [addr for _data, addr in sockets[1].sent]
         assert targets.count(("192.0.2.1", 40003)) >= 80
         assert targets.count(("192.0.2.1", 40007)) >= 15
+
+        fast, slow = ("192.0.2.1", 40003), ("192.0.2.1", 40007)
+        sent = sockets[1].sent
+        shed = Frame(seq=8, path_id=7, payload=b"\x00", flags=FLAG_KEEPALIVE, epoch=10)
+        home._on_link_data(shed.pack(), path_id=0, addr=slow)
+        assert Frame.unpack(sent[-1][0]).is_keepalive_reply
+        assert sent[-1][1] == slow
+        # A delayed copy of the last 250 ms report must not undo the shed.
+        home._on_link_data(frame.pack(), path_id=0, addr=slow)
+        assert home.scheduler._paths[7].weight == 0
+        assert 7 not in home._peer_rtt
+        sent.clear()
+        home.send_keepalives()
+        probe = _keepalive_probes(sent, slow)[-1]
+        reply = Frame(probe.seq, 7, b"", FLAG_KEEPALIVE | FLAG_KEEPALIVE_REPLY, epoch=10)
+        home._on_link_data(reply.pack(), path_id=0, addr=slow)
+        assert home.link_rtt_ms(7) is not None
+        sent.clear()
+        for _ in range(120):
+            assert home.send_payload(b"reply") == 1
+        assert [addr for _, addr in sent] == [fast] * 120
+
+        home.set_link_health(3, False)
+        _assert_downstream_targets(home, sent, {slow})
+        home.set_link_health(3, True)
+        _assert_downstream_targets(home, sent, {fast})
+        for seq, hint in ((9, b""), (10, struct.pack("!H", 250))):
+            request = Frame(seq, 7, hint, FLAG_KEEPALIVE, epoch=10)
+            home._on_link_data(request.pack(), path_id=0, addr=slow)
+            _assert_downstream_targets(home, sent, {fast, slow})
+        # A bare probe ends a shed. On a leg in use it says nothing, and the share
+        # that its slow round trip earned it stays.
+        share = home.scheduler._paths[7].weight
+        assert share == 20
+        request = Frame(11, 7, b"", FLAG_KEEPALIVE, epoch=10)
+        home._on_link_data(request.pack(), path_id=0, addr=slow)
+        assert home.scheduler._paths[7].weight == share
     finally:
         home.close()
 
@@ -720,6 +757,34 @@ def test_home_epoch_adoption_clears_stale_probe_state():
     _verify_epoch_adoption_recovery(same_addr, new_addr)
 
 
+def test_a_restarted_router_gets_nothing_on_a_leg_it_has_not_used_yet():
+    """The router's old sockets died with it. A leg it has not spoken on since still
+    has the address of one, so home sends nothing there until the leg is heard."""
+    home, sockets = _fake_home()
+    sent = sockets[1].sent
+    now = [_whole_second_after(home._clock())]
+    home._clock = lambda: now[0]
+    old_leg, new_leg = ("198.51.100.10", 40001), ("198.51.100.10", 51001)
+    old_other, new_other = ("203.0.113.20", 40002), ("203.0.113.20", 51002)
+    try:
+        _establish_answered_home_leg(home, sent, 1, old_leg, epoch=10)
+        _establish_answered_home_leg(home, sent, 2, old_other, epoch=10)
+        _assert_downstream_targets(home, sent, {old_leg, old_other})
+
+        # The earliest moment at which home follows a restart.
+        now[0] += EPOCH_TAKEOVER_IDLE_S + 0.1
+        home.tick()
+        back = Frame(seq=0, path_id=1, payload=b"wg-handshake", epoch=11)
+        home._on_link_data(back.pack(), path_id=0, addr=new_leg)
+        _assert_downstream_targets(home, sent, {new_leg})
+
+        other = Frame(seq=1, path_id=2, payload=b"wg-data", epoch=11)
+        home._on_link_data(other.pack(), path_id=0, addr=new_other)
+        _assert_downstream_targets(home, sent, {new_leg, new_other})
+    finally:
+        home.close()
+
+
 def _assert_path_pruned(home, path_id):
     assert path_id not in home._links
     assert path_id not in home.scheduler._paths
@@ -856,3 +921,149 @@ def test_home_roam_path1_matching_initial_path0_placeholder_remote():
         _assert_immediate_downstream_delivery(home, sockets[1].sent, placeholder_addr)
     finally:
         home.close()
+
+
+def test_home_witness_reporter_sends_authenticated_received_deltas_and_handles_failure(tmp_path):
+    """#707: home transport pushes per-interval accepted received deltas (excluding
+    unauthenticated wrong-epoch sprays) to the hub with its bearer token, and
+    returns False without raising when the hub is unreachable or refuses."""
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import pytest
+
+    from zippie.home_transport import HomeWitnessReporter
+
+    received_requests: list[tuple[str | None, dict]] = []
+    status_code = [200]
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length))
+            received_requests.append((self.headers.get("Authorization"), body))
+            self.send_response(status_code[0])
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/api/home-witness"
+
+    token_file = tmp_path / "token"
+    token_file.write_text("secret-hub-token\n", encoding="utf-8")
+    token_file.chmod(0o400)
+
+    try:
+        # Invalid URL scheme is refused up front.
+        with pytest.raises(ValueError):
+            HomeWitnessReporter("file:///etc/passwd", str(token_file), "travel-router")
+
+        reporter = HomeWitnessReporter(url, str(token_file), "travel-router", timeout_s=2.0)
+
+        # First interval: 4882 accepted packets received (5 unauthenticated excluded), 2499 sent.
+        assert (
+            reporter.send({"transport": {"received": 4887, "unauthenticated": 5, "sent": 2499}})
+            is True
+        )
+        # Second interval: 35935 more accepted packets received, 29162 more sent.
+        assert (
+            reporter.send(
+                {
+                    "transport": {
+                        "received": 4887 + 35935,
+                        "unauthenticated": 5,
+                        "sent": 2499 + 29162,
+                    }
+                }
+            )
+            is True
+        )
+        # Third interval: only unauthenticated spray arrived (100 frames), 0 accepted -> reports received=0.
+        assert (
+            reporter.send(
+                {
+                    "transport": {
+                        "received": 4887 + 35935 + 100,
+                        "unauthenticated": 105,
+                        "sent": 2499 + 29162 + 500,
+                    }
+                }
+            )
+            is True
+        )
+
+        assert received_requests == [
+            (
+                "Bearer secret-hub-token",
+                {"router": "travel-router", "received": 4882, "sent": 2499},
+            ),
+            (
+                "Bearer secret-hub-token",
+                {"router": "travel-router", "received": 35935, "sent": 29162},
+            ),
+            ("Bearer secret-hub-token", {"router": "travel-router", "received": 0, "sent": 500}),
+        ]
+
+        # Non-2xx response returns False without raising.
+        status_code[0] = 401
+        assert (
+            reporter.send(
+                {
+                    "transport": {
+                        "received": 4887 + 35935 + 100,
+                        "unauthenticated": 105,
+                        "sent": 2499 + 29162 + 500,
+                    }
+                }
+            )
+            is False
+        )
+
+        # Missing token file returns False without raising.
+        missing = HomeWitnessReporter(
+            url, str(tmp_path / "missing"), "travel-router", timeout_s=2.0
+        )
+        assert (
+            missing.send({"transport": {"received": 10, "unauthenticated": 0, "sent": 10}}) is False
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Closed server -> returns False without raising.
+    assert (
+        reporter.send(
+            {
+                "transport": {
+                    "received": 4887 + 35935 + 100,
+                    "unauthenticated": 105,
+                    "sent": 2499 + 29162 + 500,
+                }
+            }
+        )
+        is False
+    )
+
+
+def test_a_damaged_token_file_costs_one_push_and_never_the_reporting_thread(tmp_path):
+    """#707: send() runs unguarded on the thread that also logs stats and load."""
+    from zippie.home_transport import HomeWitnessReporter
+
+    token_file = tmp_path / "token"
+    reporter = HomeWitnessReporter("http://127.0.0.1:1/api/home-witness", str(token_file))
+    stats = {"transport": {"received": 10, "unauthenticated": 0, "sent": 5}}
+    for damaged in (
+        b"\xff\xfe\x80",
+        b"first\nsecond",
+        "t\u00f6ken".encode(),
+        b"a\x00b",
+        b"",
+        b"\n",
+    ):
+        token_file.write_bytes(damaged)
+        assert reporter.send(stats) is False, damaged

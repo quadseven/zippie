@@ -95,6 +95,7 @@ class LegFacts:
     linked: bool
     link_bytes: tuple[int, int] | None
     relay_stats: dict | None = None
+    leg_report: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -121,7 +122,6 @@ class EconomyFacts:
     idle: bool
     probe_interval_s: float
     persistent_keepalive_s: int
-    idle_probe_interval_s: float
     idle_persistent_keepalive_s: int
 
 
@@ -134,6 +134,7 @@ class StatusSnapshot:
     mode: str
     datapath: str
     datapath_engine: str | None
+    links_behind_s: float | None
     transport_stats: dict[str, Any] | None
     economy: EconomyFacts | None
     metered_while_free: tuple[str, ...]
@@ -155,6 +156,11 @@ class StatusSnapshot:
     shaper_auto_rate: bool
     shaper_applied_kbit: tuple[int, int] | None
     pid: int
+    # Phones that are held and say why. Not legs: never counted, never routed.
+    withdrawn_reports: tuple[tuple[str, dict], ...] = ()
+    # Known phones that are on the LAN with their relay port closed, and for how
+    # long. The router's own finding (phone_presence.py), and not legs either.
+    idle_phones: tuple[tuple[str, float], ...] = ()
     config_meta: dict[str, Any] = field(default_factory=dict)
     resolver_watchdog_last_check: bool | None = None
     resolver_watchdog_restarts: int = 0
@@ -162,6 +168,8 @@ class StatusSnapshot:
     resolver_watchdog_last_result: str | None = None
     resolver_watchdog_last_failure: str | None = None
     bearer_rollback: dict[str, object] = field(default_factory=dict)
+    # (name, reason) for every phone goodbye whose reason is still kept (#651).
+    withdrawn: tuple[tuple[str, str], ...] = ()
 
 
 def path_status(leg: LegFacts) -> dict[str, Any]:
@@ -235,6 +243,8 @@ def path_status(leg: LegFacts) -> dict[str, Any]:
         d["lease_s"] = round(leg.lease_s, 1)
         if leg.relay_stats is not None:
             d["relay_stats"] = leg.relay_stats
+        if leg.leg_report is not None:
+            d["leg_report"] = leg.leg_report
     # A usable uplink this leg's pattern matched and nobody took (#212).
     # Empty for every correctly-configured leg, so a non-empty list is
     # always a real finding.
@@ -329,7 +339,9 @@ def economy_status(facts: EconomyFacts | None, legs: tuple[LegFacts, ...]) -> di
         "projected_idle_mb_day": round(
             projected_idle_mb_per_day(
                 metered_legs,
-                facts.idle_probe_interval_s,
+                # #701: probes run at the active rate while idle, so the
+                # projection uses the one interval there is.
+                facts.probe_interval_s,
                 facts.idle_persistent_keepalive_s,
             ),
             2,
@@ -337,9 +349,28 @@ def economy_status(facts: EconomyFacts | None, legs: tuple[LegFacts, ...]) -> di
     }
 
 
+def _withdrawn_entries(
+    reasons: tuple[tuple[str, str], ...], reports: tuple[tuple[str, dict], ...]
+) -> list[dict[str, Any]]:
+    """One entry per absent phone, with its short reason, its report, or both."""
+    entries: dict[str, dict[str, Any]] = {
+        name: {"name": name, "reason": reason} for name, reason in reasons
+    }
+    for name, report in reports:
+        entries.setdefault(name, {"name": name})["leg_report"] = report
+    return list(entries.values())
+
+
 def build(snap: StatusSnapshot) -> dict[str, Any]:
     """The status document for one snapshot. Pure: no I/O, no lock, no net."""
     path_dicts = [path_status(leg) for leg in snap.legs]
+    # WHY A PHONE LEG WENT QUIET (#651). The leg is gone the moment it says goodbye,
+    # so the reason is published twice: on the leg row while that row is still in the
+    # document, and in `withdrawn_legs` for one lease whether or not a row is there.
+    withdrawn = dict(snap.withdrawn)
+    for d in path_dicts:
+        if d.get("name") in withdrawn:
+            d["withdraw_reason"] = withdrawn[d["name"]]
     kbit = snap.shaper_applied_kbit
     return {
         "version": snap.version,
@@ -356,6 +387,8 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         # mode. Not policy.datapath_impl: a Go engine that keeps failing hands
         # the bond to Python, and only this says so.
         "datapath_engine": snap.datapath_engine,
+        # For how long the engine has not run the links the agent wants, or None.
+        "links_behind_s": snap.links_behind_s,
         # Present only in packet mode; the spray/reorder/retransmit
         # counters the epic (#2112) requires for observability parity.
         # None in route mode so the console can tell the modes apart.
@@ -363,8 +396,13 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "economy": economy_status(snap.economy, snap.legs),
         "metered_while_free": sorted(snap.metered_while_free),
         "primary": snap.primary,
-        "active_paths": [leg.base["name"] for leg in snap.legs if leg.effective_weight > 0],
+        "active_paths": [
+            leg.base["name"]
+            for leg in snap.legs
+            if leg.effective_weight > 0 and (snap.datapath != "packet" or leg.activity["in_bond"])
+        ],
         "paths": path_dicts,
+        "idle_phones": [{"name": n, "age_s": age} for n, age in snap.idle_phones],
         # THE DISCREPANCY, MADE LEGIBLE, NOT IMPLIED (#26's third
         # acceptance criterion). A reader was left to notice by hand
         # that a bond "2 of 4 carrying" also listed 4 legs as
@@ -377,6 +415,9 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "legs_carrying": sum(1 for d in path_dicts if d["contributing"]),
         "legs_in_bond": sum(1 for d in path_dicts if d["in_bond"]),
         "legs_total": len(path_dicts),
+        # The reasons phones gave for legs that are gone, oldest first. A name may
+        # also be in `paths` above while the control pass has not run since the goodbye.
+        "withdrawn_legs": _withdrawn_entries(snap.withdrawn, snap.withdrawn_reports),
         # Phones on ethernet waiting for the operator to approve them.
         # Never carries the pairing code: this payload is open to the
         # LAN, and the code is what proves the phone is in hand.

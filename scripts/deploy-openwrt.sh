@@ -515,6 +515,24 @@ if theirs_home_port is not None and mine_home_port:
             sys.exit("could not substitute home_port")
         print("  home_port: preserved the router's value")
 
+# The devices that go first inside the bond (D46). The repo is public, so their
+# addresses are on the router alone. The agent refuses to start on a wrong entry,
+# so one stops the deploy here. The output names none of them.
+first_devices = live_policy.get("first_devices")
+if first_devices:
+    mac = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.I)
+    if not isinstance(first_devices, list) or not all(
+        isinstance(device, str) and mac.fullmatch(device) for device in first_devices
+    ):
+        sys.exit("[policy] first_devices on the router must be a list of MAC addresses. "
+                 "NOTHING was sent - the router is untouched.")
+    line = f"first_devices = {json.dumps(first_devices)}"
+    repo, count = re.subn(r"^\[policy\][ \t]*$", lambda m: m[0] + "\n" + line,
+                          repo, count=1, flags=re.M)
+    if not count:
+        sys.exit("missing [policy] in the router template")
+    print(f"  first_devices: preserved {len(first_devices)} from the router")
+
 # A home identity refresh must not drop the phone console or its client policy.
 agent = live_parsed.get("agent", {})
 tls_fields = ("dashboard_tls_port", "dashboard_tls_cert", "dashboard_tls_key")
@@ -743,9 +761,8 @@ PRETEST_MIN="${ZIPPIE_ROLLBACK_PRETEST_MINUTES:-2}"
 # from what is RUNNING, which is what makes the pre-test safe: restoring this
 # snapshot puts the router back into the state it is already in.
 snapshot_for_rollback() {
-  ssh_run "rm -rf ${REMOTE_ROOT}/zippie.deploy-rollback; \
-           [ -d ${REMOTE_PKG} ] && cp -a ${REMOTE_PKG} ${REMOTE_ROOT}/zippie.deploy-rollback || true"
-  ssh_run "[ -f ${REMOTE_CONFIG} ] && cp ${REMOTE_CONFIG} ${REMOTE_CONFIG}.deploy-rollback || true"
+  ssh_run "/etc/zippie/deploy-rollback.sh snapshot" \
+    || die "could not verify a replacement rollback snapshot; stopping before cutover"
 }
 
 # How many times the rollback has EVER fired, from the append-only marker on
@@ -823,7 +840,6 @@ disarm_rollback() {
 say "arming the rollback"
 
 ssh_run "mkdir -p /etc/zippie /etc/zippie/state ${REMOTE_ROOT}"
-snapshot_for_rollback
 
 # The rollback script itself, from the repo, so it is reviewable and not a heredoc.
 # OWNED BY root AFTER EXTRACTION. busybox tar keeps the uid from the archive, so
@@ -837,6 +853,7 @@ snapshot_for_rollback
 COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh \
   | ssh_run "tar -C /etc/zippie -xf - && chmod +x /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh && chown root:root /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh" \
   || die "could not install the rollback script. NOTHING has been changed."
+snapshot_for_rollback
 
 # ------------------------------------------------------ PRE-TEST THE ROLLBACK
 # "ARMED" IS A CLAIM. THIS IS THE STEP THAT MAKES IT A FACT.
@@ -1282,6 +1299,22 @@ for f in "${HELPER_SCRIPTS[@]}"; do
     - that is exactly what this check exists to catch."
   echo "  ${f}: ${got}"
 done
+
+# The time-server stamp. The client's hotplug runs every executable in
+# /etc/hotplug.d/ntp. A copy that stayed under /etc/zippie would never see the
+# event, the stamp file would never appear, and a future usage period would
+# keep waiting. A merge does not run this step; the travel-router deploy does.
+say "installing the time-server stamp"
+NTP_STAMP_SRC="${REPO_ROOT}/travel/gl-mt3000/ntp-stamp.sh"
+[[ -f "${NTP_STAMP_SRC}" ]] || die "missing ${NTP_STAMP_SRC}"
+ssh_run "mkdir -p /etc/hotplug.d/ntp && cat > /etc/hotplug.d/ntp/20-zippie-ntp-stamp && chmod 755 /etc/hotplug.d/ntp/20-zippie-ntp-stamp" \
+  < "${NTP_STAMP_SRC}" \
+  || die "could not write /etc/hotplug.d/ntp/20-zippie-ntp-stamp"
+want=$(md5_of "${NTP_STAMP_SRC}")
+got=$(ssh_run "md5sum /etc/hotplug.d/ntp/20-zippie-ntp-stamp 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] \
+  || die "the time-server stamp differs after copy (want ${want}, got ${got})"
+echo "  ntp-stamp.sh: ${got}"
 
 
 # Web root guard against TESTKEY / throwaway APKs (zippie#241).

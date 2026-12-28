@@ -27,7 +27,7 @@ public struct ClientRouteRecovery {
     public static let freshReplyAge: TimeInterval = 5
 
     public private(set) var state: State = .capturing
-    private var unreachableSince: Date?
+    private var unreachableSince: TimeInterval?
     private var homeAnswers = false
     private var lastReport: State?
 
@@ -36,7 +36,8 @@ public struct ClientRouteRecovery {
     public var shouldCapture: Bool { state == .capturing }
 
     @discardableResult
-    public mutating func observe(statsJSON: String, at now: Date = Date()) throws -> State {
+    public mutating func observe(statsJSON: String,
+                                 uptime now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> State {
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(statsJSON.utf8))
         // `rx_age_s` alone cannot say that home answers: a new leg starts with a
         // fresh one. A round trip exists only after an answer on that leg.
@@ -53,7 +54,7 @@ public struct ClientRouteRecovery {
             return state
         }
         if let since = unreachableSince {
-            if now.timeIntervalSince(since) >= Self.unreachableInterval {
+            if now - since >= Self.unreachableInterval {
                 state = .released
             }
         } else {

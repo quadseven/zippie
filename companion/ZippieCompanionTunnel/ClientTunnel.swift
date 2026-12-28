@@ -398,20 +398,25 @@ final class ClientTunnel {
     /// Home -> phone. Reassembled packets come back over the same loopback
     /// socket the datapath heard from.
     private func readFromDatapath() {
-        socket?.receiveMessage { [weak self] data, _, _, error in
-            guard let self, self.running else { return }
-            if let data, !data.isEmpty {
-                // The protocol number has to match the packet, or the OS
-                // silently discards it - and a tunnel that receives bytes and
-                // delivers nothing is indistinguishable from a dead one.
-                let family = (data[0] >> 4) == 6 ? AF_INET6 : AF_INET
-                self.packetFlow.writePackets([data], withProtocols: [NSNumber(value: family)])
-            }
-            if let error {
-                Self.log.error("loopback receive: \(error.localizedDescription, privacy: .public)")
-                return
-            }
-            self.readFromDatapath()
+        guard let connection = socket else { return }
+        connection.receiveMessage { [weak self, weak connection] data, _, _, error in
+            guard let self, let connection, self.running, self.socket === connection else { return }
+            ClientDatagramReader.received(data, error: error, deliver: { packet in
+                // An incorrect protocol number silently drops the packet.
+                let family = (packet[0] >> 4) == 6 ? AF_INET6 : AF_INET
+                self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: family)])
+            }, readNext: {
+                self.readFromDatapath()
+            }, retry: { error in
+                Self.log.error("loopback receive: \(error.localizedDescription, privacy: .private)")
+                // Bound persistent errors. A stop or replacement invalidates
+                // this read even if it happens during the delay.
+                self.queue.asyncAfter(deadline: .now() + CellularRelay.receiveAgainAfter) { [weak self] in
+                    guard let self, self.running, self.socket === connection,
+                          CellularRelay.canStillReceive(connection.state) else { return }
+                    self.readFromDatapath()
+                }
+            })
         }
     }
 

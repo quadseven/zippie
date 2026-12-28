@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"time"
@@ -47,6 +48,8 @@ type LinkSpec struct {
 	// MaxKbps is the leg's deliberate throughput ceiling, the agent's
 	// PathConfig.max_kbps. Zero or absent means uncapped; see ratelimit.go.
 	MaxKbps int `json:"max_kbps"`
+	// Reserve is LinkEndpoint.Reserve.
+	Reserve bool `json:"reserve"`
 }
 
 // SyncResult reports what the reconcile actually did. The agent logs it, and
@@ -115,11 +118,13 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 			// and this process disagree about the contract, not a cap.
 			return res, fmt.Errorf("link %q: max_kbps %d is negative", s.Name, s.MaxKbps)
 		}
-		addr, err := net.ResolveUDPAddr("udp4", s.Remote)
-		if err != nil {
-			return res, fmt.Errorf("link %q: bad remote %q: %w", s.Name, s.Remote, err)
+		// An address, never a name: a lookup here would hold syncMu, and with it
+		// every later list, for as long as the resolver takes (#844).
+		addr, err := netip.ParseAddrPort(s.Remote)
+		if err != nil || !addr.Addr().Is4() {
+			return res, fmt.Errorf("link %q: remote %q is not an IPv4 address and port", s.Name, s.Remote)
 		}
-		desired[id] = resolved{spec: s, remote: addr}
+		desired[id] = resolved{spec: s, remote: net.UDPAddrFromAddrPort(addr)}
 	}
 
 	// Snapshot what is live now. Held only long enough to read; AddLink and
@@ -145,6 +150,7 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 		ep := LinkEndpoint{
 			PathID: id, Name: d.spec.Name, Device: d.spec.Device,
 			Remote: d.remote, Weight: d.spec.Weight, MaxKbps: d.spec.MaxKbps,
+			Reserve: d.spec.Reserve,
 		}
 
 		cur, exists := live[id]
@@ -173,6 +179,7 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 			// would move the source port every tick, reset the per-leg RTT and
 			// last-heard clocks so every leg read as brand new forever, and
 			// show the far end a permanently roaming endpoint.
+			t.setReserve(id, ep.Reserve)
 			attrs := t.applyLinkAttrs(id, ep.Weight, d.spec.Healthy)
 			capped := t.applyLinkCap(id, ep.MaxKbps)
 			if attrs || capped {
@@ -231,6 +238,7 @@ func (t *Transport) applyLinkAttrs(id uint8, weight int, healthy bool) bool {
 	if !ok {
 		return false
 	}
+	healthy = healthy && t.mayCarryLocked(id)
 	changed := false
 	if ps.Weight != weight {
 		t.setWeightLocked(id, weight)

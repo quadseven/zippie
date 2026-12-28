@@ -1767,6 +1767,92 @@ than 2.5 s behind the leg heard last, or loses over 10% of its probes. The
 silence is relative because an idle bond probes less often. With no round trip
 known, everything is chosen as before.
 
+The home end sends its small packets once, so a quickest leg that falls silent takes
+a call with it. Home therefore waits only 2.5 times the longest pause that leg showed
+in the last two to four seconds, from 0.4 s up to the 2.5 s above. The router sends
+two copies and keeps the fixed limit.
+
+### D45. The engine lets a reserve carry after half a second of silence
+
+**What:** The agent hands the Go engine the next tier in advance. The engine keeps
+those sockets open and silent. When packets go out and nothing comes back on any
+carrying leg for `takeover_after_ms` (500), the reserve carries until one of those
+legs has answered steadily for a second, or until the agent has decided. Zero turns
+it off.
+
+**Why:** The agent calls a leg dead after six seconds, which is right for one leg
+among several and too long for a call when it was the only one. Only the engine sees
+every packet. It asks the silent legs before it acts, since not every packet has an
+answer, and it waits four round trips on a slow leg, up to one second.
+
+A reserve stays fully silent because home shares its downstream with every leg it
+hears, and the reserve is the leg with the data limit. So one byte that is no frame
+wakes the phone's radio shortly before a takeover, and a probe tells home afterwards
+that the leg rests. It names the router's next packet, because a packet that arrives
+after it may only be late, and home would go on using the reserve. Home stops sending into legs that
+fell silent before the reserve came in. An older home answers that probe like any
+other, and finds the new leg by itself, only more slowly.
+
+### D46. Packets of named devices go first, marked with ECT(1)
+
+**What:** `first_devices` lists MAC addresses. The router's firewall sets ECT(1) on
+what they send into the bond and clears it on everything else. The engine reads the
+mark, sends the packet on the quickest leg with DSCP EF, and flags the frame, so that
+the receiver hands it up without waiting for older ones. Home keeps the mark on the
+connection and sets it on the answers. Its loop empties the WireGuard socket in one
+go and sends marked packets first. `first_max_kbps` (2000) bounds it on each side.
+
+**Why:** WireGuard hides who sent a packet and clears its DSCP, but it copies the ECN
+bits to the outside. They are the only thing the engine can read without a second
+tunnel. The price is that ECT(1) cannot be used for its own purpose inside the bond.
+ECT(0) and CE pass unchanged for every other device.
+
+A second socket at home for marked packets would need the kernel to choose by packet.
+NAT chooses by connection, and all of them share one. Emptying the socket needs no
+such rule, and the loop is the slow part, not the reading.
+
+A device over the rate loses the first place until it is clearly under the rate
+again. Judged packet by packet, half of one stream would pass the other half.
+
+The flag shares its bit with the answer to a probe, which older ends read only on a
+probe. So an older end treats the packet like any other.
+
+### D47. The router splits large UDP packets that forbid it
+
+**What:** The agent keeps an nftables rule that takes "do not fragment" off UDP packets
+larger than the tunnel, before routing. HTTP/3 and what comes out of the bond keep it.
+
+**Why:** A VPN app with a tunnel of 1280 sends packets of 1340 bytes, and the bond
+carries 1263. The kernel drops them with an ICMP message that such an app may ignore,
+so small packets pass and its handshake stalls. A larger tunnel is no way out: its
+frames would not fit the smallest leg. TCP has its MSS clamp for the same reason.
+Splitting costs a second packet, and the loss of either half loses both. HTTP/3 finds
+its own size, so it is better off without. iptables cannot change the mark, so this one
+rule needs `nft`. Without it the router works as before and logs one warning.
+
+**Limit:** Kernel 7.0 loads the rule but stops it at the write, so it does nothing there.
+The router's kernel 5.4 makes the change: a second counter behind the rule saw no large
+packet with the mark. Count behind such a statement, since a match proves nothing.
+
+### D48. One leg that carries may deliver across a gap, off by default
+
+With several legs a missing packet is probably still on a slower one, so waiting
+for it keeps the order. With one leg that carries there is no slower one: the gap is
+a loss, and every later packet waits for the deadline.
+
+`deliver_at_once_on_one_leg` hands each packet up on arrival while exactly one leg
+carries (#648). Its place stays filled, as in D43, so repairs, the bound of the
+buffer and the count of losses do not change. A second leg that carries brings the
+order back.
+
+**The price.** TCP inside the tunnel sees the reordering. So it is off, and stays off
+until a bulk transfer was measured with it.
+
+**Only the router may use it.** It dials its legs and knows them. Home learns a leg
+when it hears from it, so it would count one while the first packet of a second is
+still on its way. Both home roles, in Python and in Go, refuse the setting.
+
+
 ## Two rules that generalize
 
 Almost every entry above is an instance of one of these.

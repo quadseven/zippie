@@ -3,6 +3,7 @@ package zippie
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -126,10 +127,12 @@ func (t *Transport) recordLocked(id uint8) *legRecord {
 // either, so its evidence is dropped whenever it enters or leaves use.
 // Both require linkMu.
 func (t *Transport) setHealthLocked(id uint8, healthy bool) {
+	healthy = healthy && t.mayCarryLocked(id)
 	if ps, ok := t.scheduler.Path(id); ok && ps.Healthy != healthy {
 		t.recordLocked(id).clearEvidence()
 	}
 	t.scheduler.SetHealthy(id, healthy)
+	t.wakeOnCarryingChange()
 }
 
 func (t *Transport) setWeightLocked(id uint8, weight int) {
@@ -137,13 +140,25 @@ func (t *Transport) setWeightLocked(id uint8, weight int) {
 		t.recordLocked(id).clearEvidence()
 	}
 	t.scheduler.SetWeight(id, weight)
+	t.wakeOnCarryingChange()
+}
+
+// forgetRTTLocked drops every round trip time kept for a path id: this end's
+// last and smoothed readings, the probes sent and not yet answered, and the
+// reading the far end reported. Requires linkMu.
+func (t *Transport) forgetRTTLocked(id uint8) {
+	delete(t.linkRTT, id)
+	delete(t.smoothRTT, id)
+	delete(t.kaSent, id)
+	delete(t.peerRTT, id)
 }
 
 // ForgetLink drops what RemoveLink keeps, because the path id now belongs to
-// another leg (#163).
+// another leg (#163). The times measured on it were that leg's too.
 func (t *Transport) ForgetLink(id uint8) {
 	t.linkMu.Lock()
 	defer t.linkMu.Unlock()
+	t.forgetRTTLocked(id)
 	if l, live := t.links[id]; live {
 		// Still attached: the socket goes on, with a clean record.
 		delete(t.legs, id)
@@ -201,12 +216,30 @@ func milliseconds(d time.Duration) float64 { return float64(d.Microseconds()) / 
 // probePayload is the round trip this end last measured on the leg, in whole
 // milliseconds. A Python home shares its downstream by it. Requires linkMu.
 func (t *Transport) probePayloadLocked(id uint8) []byte {
+	if t.toldToRestLocked(id) {
+		return t.restPayloadLocked()
+	}
+	if t.shedLocked(id) {
+		return probeOnly
+	}
 	rtt, ok := t.linkRTT[id]
 	if !ok {
 		return nil
 	}
 	ms := math.Min(math.MaxUint16, math.Max(0, math.Round(milliseconds(rtt))))
 	return binary.BigEndian.AppendUint16(nil, uint16(ms))
+}
+
+// carryingLocked reports whether this leg is one the scheduler sends on. Requires linkMu.
+func (t *Transport) carryingLocked(id uint8) bool {
+	var ids [8]uint8
+	return slices.Contains(t.scheduler.carryingPaths(ids[:0]), id)
+}
+
+// shedLocked reports whether other legs carry and this one does not. With none
+// carrying there is nothing to tell apart. Requires linkMu.
+func (t *Transport) shedLocked(id uint8) bool {
+	return t.scheduler.HealthyCount() > 0 && !t.carryingLocked(id)
 }
 
 // notePeerRTT keeps the round trip the far end put on its own probe.

@@ -47,6 +47,34 @@ class RelayReportFileTest {
         nowMs,
     )
 
+    @Test
+    fun `a fresh widget sees a changed exemption without waiting for a keepalive`() {
+        val path = File(tmp.newFolder(), "status.json")
+        val writer = RelayReportFile(path, persistIntervalMs = 10_000L)
+        val first = reportAt(1_000L)
+        writer.publish(first)
+        val restricted = first.copy(
+            updatedAtMs = 1_001L,
+            stats = first.stats.copy(ignoringBatteryOptimizations = false),
+        )
+        writer.publish(restricted)
+        val fromDisk = RelayReportFile(path).read()
+        assertEquals(false, fromDisk?.stats?.ignoringBatteryOptimizations)
+        assertTrue(fromDisk?.stats?.batteryExemption is BatteryExemption.AtRisk)
+        writer.publish(first.copy(updatedAtMs = 1_002L))
+        assertEquals(true, RelayReportFile(path).read()?.stats?.ignoringBatteryOptimizations)
+    }
+
+    @Test
+    fun `older widget reports keep the default exemption`() {
+        val path = File(tmp.newFolder(), "status.json")
+        RelayReportFile(path).publish(reportAt(1_000L))
+        val legacy = org.json.JSONObject(path.readText())
+        legacy.remove("ignoringBatteryOptimizations")
+        path.writeText(legacy.toString())
+        assertEquals(true, RelayReportFile(path).read()?.stats?.ignoringBatteryOptimizations)
+    }
+
     // ---- fresh-process read -----------------------------------------------
 
     @Test

@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import time
 
 import pytest
 
@@ -143,7 +144,7 @@ def spy(monkeypatch, mock_unreadable_default_routes):
         "ip_route_replace_multipath",
         lambda hops: recorder.routes.append(list(hops)),
     )
-    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, force=False: None)
+    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, **_: None)
 
     def fake_run_or_dry(args, **kwargs):
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -1039,18 +1040,18 @@ class _FakeReassembler:
 
 
 class _FakePacketTransport:
-    """The evidence surface both _probe_packet_leg and
-    BondAgent._packet_datapath_delivering read, mirroring #112's own
-    FakePacketTransport (tests/test_loopback_impairment.py). Not imported from
-    there - this file stays self-contained the way every other file in this
-    suite does (its own `_leg`/`_agent` helper rather than a shared one).
+    """The evidence surface both _probe_packet_leg and the agent's packet-mode
+    control pass read, mirroring #112's own FakePacketTransport
+    (tests/test_loopback_impairment.py). Not imported from there - this file
+    stays self-contained the way every other file in this suite does (its own
+    `_leg`/`_agent` helper rather than a shared one).
 
     Delivery growth is faked on send_keepalives, which is the one call
-    BondAgent.sync_transport actually makes every pass in packet mode - well
-    over PACKET_PROVE_MIN_PAYLOADS/BYTES per call, so the route gate
-    (_packet_datapath_delivering) is satisfied within a pass or two, the same
-    way a real tunnel handshaking and then carrying keepalive-sized frames
-    would clear it.
+    BondAgent.sync_transport actually makes every pass in packet mode. The
+    route gate no longer reads those counts (#704): it judges by the
+    prover's large ping, and this harness runs no prover thread, so the #112
+    test below primes the answered state directly - the stand-in for the
+    ping a real prover would have answered over the leg that carries.
     """
 
     def __init__(self, rx_age, rtt):
@@ -1132,6 +1133,11 @@ def test_the_112_harness_reproduces_the_incident_through_the_real_control_pass(
     # the monkeypatches below neutralise directly, matching
     # test_a_control_pass_never_reaches_the_kernel's own pattern.
     ctl.agent._pin_packet_endpoint = lambda *_a, **_kw: None
+    # This harness runs no prover thread, so the route gate's evidence - one
+    # answered large ping (#704), fresh - is primed directly, standing for the
+    # ping the real prover would answer over leg1.
+    ctl.agent._bulk_ping_answered = True
+    ctl.agent._bulk_ping_answered_monotonic = time.monotonic()
 
     installed: list[list] = []
     monkeypatch.setattr(
@@ -1139,7 +1145,7 @@ def test_the_112_harness_reproduces_the_incident_through_the_real_control_pass(
         "ip_route_replace_multipath",
         lambda hops: installed.append(list(hops)),
     )
-    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, force=False: None)
+    monkeypatch.setattr(net, "ensure_firewall", lambda ifaces, **_: None)
     monkeypatch.setattr(
         net,
         "run_or_dry",

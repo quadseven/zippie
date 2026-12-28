@@ -81,7 +81,13 @@ public enum RelayVerdict: Equatable, Sendable {
         case .stopping: return .stopping
         case .running:  break
         }
-        guard hasToken else { return .noToken }
+        // A running extension can prove forwarding before the app has
+        // recovered the installed profile. A cached count cannot do that.
+        if !hasToken {
+            guard let report, !report.isStale(asOf: now), report.stats.upDatagrams > 0 else {
+                return .noToken
+            }
+        }
         guard let report else { return .awaitingFirstReport }
         if report.isStale(asOf: now) { return .notReporting }
 

@@ -772,9 +772,16 @@ func pushAndTrack(r *Reassembler, n *NackTracker, f Frame, out [][]byte) [][]byt
 }
 
 func pushAndTrackOwned(r *Reassembler, n *NackTracker, f Frame, out [][]byte, owned *[]*[]byte) [][]byte {
+	// Pushed first: a number the reassembler refuses must not count as the
+	// leg's progress, which only ever goes up.
+	implausibleBefore := r.Stats.ImplausibleSeq
+	misanchoredBefore := r.misanchoredStreak
+	out = r.pushWithOwned(f, out, owned)
+	if r.Stats.ImplausibleSeq != implausibleBefore || r.misanchoredStreak > misanchoredBefore {
+		return out
+	}
 	// A resend proves nothing about the leg it arrived on; see Resolve.
 	n.Resolve(f.Seq, f.PathID, !f.IsRetransmit())
-	out = r.pushWithOwned(f, out, owned)
 	if missing := r.MissingSince(nil); len(missing) > 0 {
 		n.NoteGap(missing)
 	}

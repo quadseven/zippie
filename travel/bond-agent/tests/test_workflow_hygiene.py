@@ -64,3 +64,40 @@ def test_every_job_has_timeout(name):
         if not re.search(r"^    timeout-minutes:\s*\d+", body, re.MULTILINE)
     ]
     assert not missing, f"{name}: jobs without timeout-minutes: {missing}"
+
+
+def _paths(text: str, event: str) -> list:
+    """The patterns under `on: <event>: paths:`, in file order."""
+    block = re.search(rf"^  {event}:\n((?:    .*\n|\s*\n)+)", text, re.MULTILINE)
+    assert block, f"no {event} trigger"
+    return re.findall(r"^      - '([^']+)'", block.group(1), re.MULTILINE)
+
+
+def _starts(patterns: list, path: str) -> bool:
+    """GitHub's rule: the last pattern that matches decides, and `!` leaves out."""
+    chosen = False
+    for pattern in patterns:
+        out = (
+            re.escape(pattern.lstrip("!"))
+            .replace(r"\*\*/", "(?:.*/)?")
+            .replace(r"\*\*", ".*")
+            .replace(r"\*", "[^/]*")
+        )
+        if re.fullmatch(out, path):
+            chosen = not pattern.startswith("!")
+    return chosen
+
+
+@pytest.mark.parametrize("event", ["pull_request", "push"])
+def test_a_guide_in_the_engine_starts_no_image_build(event):
+    # The image holds the program alone, so Markdown beside the source cannot change it.
+    patterns = _paths((WORKFLOWS / "build.clienthome-image.yml").read_text(encoding="utf-8"), event)
+    for guide in ("AGENTS.md", "zippie/NOTES.md"):
+        assert not _starts(patterns, f"travel/datapath-go/{guide}"), guide
+    for source in (
+        "go.mod",
+        "Dockerfile.clienthome",
+        "zippie/transport.go",
+        "cmd/zippie-clienthome/main.go",
+    ):
+        assert _starts(patterns, f"travel/datapath-go/{source}"), source

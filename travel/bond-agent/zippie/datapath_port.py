@@ -81,6 +81,9 @@ class DatapathPort(Protocol):
     def set_link_weight(self, path_id: int, weight: int) -> None: ...
     def set_link_health(self, path_id: int, healthy: bool) -> None: ...
     def send_keepalives(self) -> None: ...
+    def set_reserves(self, links: list[LinkEndpoint]) -> None: ...
+    @property
+    def links_applied(self) -> bool: ...
 
     # link facts
     def link_bytes(self) -> dict[int, tuple[int, int]]: ...
@@ -108,6 +111,7 @@ class PythonDatapath:
     """DatapathPort over the in-process Python Transport. Pure delegation."""
 
     engine = "python"
+    links_applied = True  # it takes each link at once, in this process
 
     def __init__(self, transport: Any) -> None:
         self.transport = transport
@@ -129,6 +133,9 @@ class PythonDatapath:
 
     def send_keepalives(self) -> None:
         self.transport.send_keepalives()
+
+    def set_reserves(self, links: list[LinkEndpoint]) -> None:
+        """Only the Go engine takes over by itself; here the agent's own rules do it."""
 
     def link_bytes(self) -> dict[int, tuple[int, int]]:
         return self.transport.link_bytes()

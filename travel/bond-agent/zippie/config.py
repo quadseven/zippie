@@ -142,6 +142,16 @@ def validate_dashboard_tls(
     return all(parts)
 
 
+def _mac_addresses(raw: Any, key: str) -> list[str]:
+    """A name or a typo would mark nobody, and nothing would say so."""
+    if not isinstance(raw, list) or not all(
+        isinstance(mac, str) and re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac)
+        for mac in raw
+    ):
+        raise ValueError(f"policy.{key} must be a list of MAC addresses, got {raw!r}")
+    return [mac.lower() for mac in raw]
+
+
 def _positive_int(raw: Any, key: str) -> int:
     """A config value that must be a positive integer once present at all -
     used where a present-but-<=0 value would otherwise reach a caller as a
@@ -151,6 +161,15 @@ def _positive_int(raw: Any, key: str) -> int:
     if value <= 0:
         raise ValueError(f"{key} must be a positive integer, got {value}")
     return value
+
+
+def _boolean(raw: Any, key: str) -> bool:
+    """A config value that must be a real boolean. `bool("false")` and
+    `bool(1)` are both true, so a string or a number written where a switch
+    belongs would turn one on by accident; refuse it at load instead."""
+    if not isinstance(raw, bool):
+        raise ValueError(f"{key} must be true or false, got {raw!r}")
+    return raw
 
 
 def _management_uplinks(agent_raw: dict) -> tuple[str, ...]:
@@ -192,7 +211,9 @@ def parse_config(
         min_paths=int(policy_raw.get("min_paths", 1)),
         probe_interval_ms=int(policy_raw.get("probe_interval_ms", 500)),
         idle_after_s=float(policy_raw.get("idle_after_s", 60.0)),
-        idle_probe_interval_ms=int(policy_raw.get("idle_probe_interval_ms", 2000)),
+        # idle_probe_interval_ms (#701): retired. An older config carrying it
+        # still loads; the key is simply not read, since idle probes run at
+        # the active rate now.
         idle_persistent_keepalive=int(policy_raw.get("idle_persistent_keepalive", 25)),
         # BondAgent clamps standby to 1 through 10 seconds. Zero disables it.
         relay_standby_interval_s=float(policy_raw.get("relay_standby_interval_s", 3.0)),
@@ -289,6 +310,12 @@ def parse_config(
             else None
         ),
         overtake_max_bytes=int(policy_raw.get("overtake_max_bytes", 250)),
+        deliver_at_once_on_one_leg=_boolean(
+            policy_raw.get("deliver_at_once_on_one_leg", False), "deliver_at_once_on_one_leg"
+        ),
+        takeover_after_ms=max(0, int(policy_raw.get("takeover_after_ms", 500))),
+        first_devices=_mac_addresses(policy_raw.get("first_devices", []), "first_devices"),
+        first_max_kbps=max(0, int(policy_raw.get("first_max_kbps", 2000))),
         transport_roam=bool(policy_raw.get("transport_roam", False)),
         # Refused at load when no adapter has that name, so a typo stops the
         # agent instead of quietly running the Python datapath under a config

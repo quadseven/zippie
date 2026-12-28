@@ -39,9 +39,7 @@ struct RelayScreen: View {
     }()
     @State private var currentSSID: String?
 
-    @State private var foregroundRelay: CellularRelay?
-    @State private var foregroundStats = CellularRelay.Stats()
-    @State private var foregroundRunning = false
+    private var foregroundRunning: Bool { bond.foregroundRelay != nil }
     @State private var startError: String?
     @State private var showsAdvanced = false
 
@@ -154,30 +152,8 @@ struct RelayScreen: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// What the screen may honestly say, decided in the Kit (`RelayVerdict`).
-    ///
-    /// THE VIEW COMPUTES NO TRUTH. It maps `NEVPNStatus` onto the Kit's
-    /// vocabulary and renders the answer. The version that decided for itself
-    /// is the one that shipped "Connected to the router, waiting for traffic to
-    /// carry." on a phone the router had never dialled (#44, seen live
-    /// 2026-08-07) - derived from `cellularReady`, which is a fact about this
-    /// phone's own radio and says nothing whatsoever about the far end.
     private var verdict: RelayVerdict {
-        if foregroundRunning {
-            // In-process counters, so they are current by construction: there
-            // is no second binary here that could have died holding them, which
-            // is the entire reason RelayStatus carries a timestamp at all.
-            return bond.relayVerdict(
-                run: .running,
-                report: RelayStatus(stats: foregroundStats, updatedAt: Date()))
-        }
-        let run: RelayRun
-        switch tunnel.status {
-        case .connected:                run = .running
-        case .connecting, .reasserting: run = .starting
-        case .disconnecting:            run = .stopping
-        default:                        run = .off
-        }
+        let run = bond.screenRelayRun
         return bond.relayVerdict(run: run, report: tunnel.report)
     }
 
@@ -226,13 +202,31 @@ struct RelayScreen: View {
 
     // MARK: - what backs it
 
+    private var shownReport: RelayStatus? {
+        guard foregroundRunning || tunnel.status == .connected else { return nil }
+        return bond.latestReport(including: tunnel.report)
+    }
+
     /// The extension's report wins when the tunnel is up; otherwise the
     /// foreground relay's counters. They are never both live - each control
     /// disables the other - because two processes bound to one UDP port is a
     /// bug, not redundancy.
     private var shownStats: CellularRelay.Stats {
-        if tunnel.status == .connected, let r = tunnel.report { return r.stats }
-        return foregroundStats
+        shownReport?.stats ?? bond.foregroundStats
+    }
+
+    private var shownReportDate: Date {
+        shownReport?.updatedAt ?? bond.now
+    }
+
+    private var faultLines: [RelayFaultLines.Line] {
+        let lines = RelayFaultLines.of(shownStats.faults, at: shownReportDate)
+        if !lines.isEmpty { return lines }
+        // Older extension report with no `faults` history: still show its error.
+        if let e = shownStats.lastError {
+            return [RelayFaultLines.Line(text: e, alarming: true)]
+        }
+        return []
     }
 
     /// "nothing yet" rather than "never": the relay may have started a second
@@ -285,8 +279,8 @@ struct RelayScreen: View {
                 Readout(label: "Refused senders", value: "\(shownStats.rejectedSources)",
                         tone: Ink.degraded)
             }
-            if let e = shownStats.lastError {
-                Note(text: e, tone: .warning)
+            ForEach(Array(faultLines.enumerated()), id: \.offset) { _, line in
+                Note(text: line.text, tone: line.alarming ? .warning : .plain)
             }
         }
     }
@@ -476,11 +470,11 @@ struct RelayScreen: View {
                     ActionButton(title: foregroundRunning
                                  ? "Stop foreground relay" : "Start foreground relay",
                                  role: .quiet,
-                                 enabled: !running) {
+                                 enabled: !running && !bond.foregroundChanging) {
                         Observability.relayControlTapped(
                             control: "foreground",
                             action: foregroundRunning ? "stop" : "start")
-                        toggleForeground()
+                        Task { await toggleForeground() }
                     }
                     Note(text: "Runs the relay inside the app, as it did before the "
                        + "Network Extension existed. Only useful on a build whose "
@@ -574,13 +568,15 @@ struct RelayScreen: View {
         Settings.routerSSIDs = config.routerSSIDs
     }
 
-    private func toggleForeground() {
-        if foregroundRunning {
-            Task {
-                await foregroundRelay?.stop()
-                foregroundRelay = nil
-                foregroundRunning = false
-            }
+    @MainActor
+    private func toggleForeground() async {
+        // A second tap can arrive while the actor is starting or stopping.
+        guard !bond.foregroundChanging else { return }
+        bond.foregroundChanging = true
+        defer { bond.foregroundChanging = false }
+        if let relay = bond.foregroundRelay {
+            await relay.stop()
+            bond.foregroundRelay = nil
             return
         }
         guard let config = configFromForm() else {
@@ -592,20 +588,15 @@ struct RelayScreen: View {
         Task { await bond.refresh(forceBond: true) }
         startError = nil
 
-        let r = CellularRelay(config: config.relayConfig)
-        foregroundRelay = r
-        Task {
-            do {
-                try await r.start { s in
-                    Task { @MainActor in foregroundStats = s }
-                }
-                await MainActor.run { foregroundRunning = true }
-            } catch {
-                await MainActor.run {
-                    startError = "Start failed: \(error.localizedDescription)"
-                    foregroundRelay = nil
-                }
-            }
+        let relay = CellularRelay(config: config.relayConfig)
+        bond.foregroundRelay = relay
+        do {
+            // The shared foreground poll reads counters and settles faults.
+            try await relay.start { _ in }
+        } catch {
+            await relay.stop()
+            bond.foregroundRelay = nil
+            startError = "Start failed: \(error.localizedDescription)"
         }
     }
 }

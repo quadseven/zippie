@@ -13,6 +13,7 @@ from zippie.datapath import (
     DEFAULT_DUPLICATE_FANOUT,
     FLAG_DUPLICATE,
     HEADER_LEN,
+    MAX_MISANCHORED_STREAK,
     DatapathError,
     Frame,
     PathState,
@@ -565,6 +566,21 @@ class TestReassemblerSequenceBounds:
         assert r.stats.reanchors == 1
         assert r.stats.too_late_dropped == 32
 
+    def test_a_stream_that_lost_its_place_goes_on_within_a_few_frames(self):
+        now = [100.0]
+        r = Reassembler(reorder_deadline_ms=250, _clock=lambda: now[0])
+        for seq in range(100):
+            r.push(Frame(seq=seq, path_id=1, payload=b"p", epoch=1))
+        r.push(Frame(seq=60_000, path_id=1, payload=b"p", epoch=1))
+        now[0] += 0.3
+        r.tick()
+
+        delivered = sum(
+            len(r.push(Frame(seq=seq, path_id=1, payload=b"p", epoch=1))) for seq in range(100, 200)
+        )
+        assert delivered == 100 - (MAX_MISANCHORED_STREAK - 1)
+        assert r.stats.reanchors == 1
+
     def test_ordinary_late_frames_never_reanchor(self):
         r = Reassembler()
         for seq in range(1000, 1100):
@@ -589,3 +605,69 @@ class TestReassemblerSequenceBounds:
         d = r.stats.as_dict()
         assert d["implausible_seq"] == 1
         assert d["reanchors"] == 0
+
+
+class TestDeliverAtOnce:
+    """#648. With `deliver_at_once` set, every packet that arrives behind a gap
+    is handed up at once and leaves a marker where it was: the gap in front is
+    still closed when the missing packet turns up, still given up at the
+    deadline, and the markers stay inside the buffer's bound."""
+
+    def _reassembler(self, clock, **kw):
+        r = Reassembler(reorder_deadline_ms=150, _clock=clock, **kw)
+        r.deliver_at_once = True
+        return r
+
+    def test_every_packet_is_handed_up_as_it_arrives(self):
+        r = self._reassembler(_Clock())
+        assert r.push(Frame(seq=0, path_id=0, payload=b"a")) == [b"a"]
+        assert r.push(Frame(seq=2, path_id=0, payload=b"c")) == [b"c"]
+        assert r.push(Frame(seq=3, path_id=0, payload=b"d")) == [b"d"]
+        assert r.stats.delivered == 3
+
+    def test_the_marker_stays_until_the_gap_closes(self):
+        r = self._reassembler(_Clock())
+        r.push(Frame(seq=0, path_id=0, payload=b"a"))
+        r.push(Frame(seq=2, path_id=0, payload=b"c"))
+        r.push(Frame(seq=3, path_id=0, payload=b"d"))
+        assert sorted(r._buffer) == [2, 3], "each handed-up packet must keep its place"
+        assert r.push(Frame(seq=1, path_id=0, payload=b"b")) == [b"b"]
+        assert r._buffer == {}
+        assert (r.stats.delivered, r.stats.overtaken) == (4, 2)
+
+    def test_the_marker_stays_until_the_gap_expires(self):
+        clock = _Clock()
+        r = self._reassembler(clock)
+        r.push(Frame(seq=0, path_id=0, payload=b"a"))
+        r.push(Frame(seq=2, path_id=0, payload=b"c"))
+        assert r.tick() == [], "the gap must not be given up before the deadline"
+        assert sorted(r._buffer) == [2]
+        clock.advance(0.2)
+        assert r.tick() == [], "the marker holds no payload to hand up again"
+        assert r._buffer == {}
+        assert (r.stats.gaps_abandoned, r.stats.lost_estimate) == (1, 1)
+
+    def test_the_markers_are_bounded(self):
+        r = self._reassembler(_Clock(), max_buffered=16)
+        r.push(Frame(seq=0, path_id=0, payload=b"a"))
+        for seq in range(2, 60):
+            r.push(Frame(seq=seq, path_id=0, payload=b"x"))
+        assert r.stats.delivered == 59, "every packet that arrived was handed up"
+        assert len(r._buffer) <= 16
+        assert r.stats.gaps_abandoned >= 1
+
+    def test_a_packet_already_handed_up_is_not_handed_up_again(self):
+        r = self._reassembler(_Clock())
+        r.push(Frame(seq=0, path_id=0, payload=b"a"))
+        assert r.push(Frame(seq=2, path_id=0, payload=b"c")) == [b"c"]
+        assert r.push(Frame(seq=2, path_id=1, payload=b"c")) == []
+        assert r.stats.duplicates_dropped == 1
+        clock = _Clock()
+        clock.advance(0.2)
+        r._clock = clock
+        assert r.tick() == []
+
+    def test_without_the_setting_a_packet_behind_a_gap_is_held(self):
+        r = Reassembler(reorder_deadline_ms=150, _clock=_Clock())
+        r.push(Frame(seq=0, path_id=0, payload=b"a"))
+        assert r.push(Frame(seq=2, path_id=0, payload=b"c")) == []

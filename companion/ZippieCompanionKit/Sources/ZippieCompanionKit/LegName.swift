@@ -114,6 +114,13 @@ public enum LegName {
         }
     }
 
+    /// Read the stored name without minting one, for screens like Diagnostics
+    /// that observe the leg identity without side effects.
+    public static func stored(in defaults: UserDefaults, key: String = "legName") -> String? {
+        guard let existing = defaults.string(forKey: key), isValid(existing) else { return nil }
+        return existing
+    }
+
     /// Read the stored name, or mint and store one on first use.
     ///
     /// The `defaults` here must be the APP GROUP suite, not `.standard`: the
@@ -123,7 +130,7 @@ public enum LegName {
     public static func resolve(in defaults: UserDefaults,
                                deviceName: String,
                                key: String = "legName") -> String {
-        if let existing = defaults.string(forKey: key), isValid(existing) { return existing }
+        if let existing = stored(in: defaults, key: key) { return existing }
         let name = compose(base: deviceName, suffix: newSuffix())
         defaults.set(name, forKey: key)
         return name

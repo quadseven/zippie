@@ -17,6 +17,7 @@ killed leaves no second engine holding the port.
 from __future__ import annotations
 
 import collections
+import ipaddress
 import json
 import logging
 import os
@@ -54,6 +55,8 @@ class GoEngine:
     # first figure and is stopped at the second, before the kernel has to choose
     # which process to kill.
     memory_limit_mib: int = 32
+    # See PolicyConfig.takeover_after_ms.
+    takeover_after_ms: int = 0
     max_rss_mib: int = 64
     poll_s: float = 1.0
     call_timeout_s: float = 1.0
@@ -115,6 +118,14 @@ class _Control:
         self._pending = b""
 
 
+def _is_address(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return True
+
+
 class GoDatapath:
     """DatapathPort over the Go engine, or over Python once it has given up."""
 
@@ -127,6 +138,8 @@ class GoDatapath:
         reorder_deadline_ms: int = 250,
         max_reorder_deadline_ms: int | None = None,
         overtake_max_bytes: int = 0,
+        deliver_at_once_on_one_leg: bool = False,
+        first_max_kbps: int = 0,
         roam: bool = False,
         classifier: ClassifierConfig | None = None,
         duplicate_fanout: int = 2,
@@ -143,6 +156,8 @@ class GoDatapath:
             reorder_deadline_ms,
             max_reorder_deadline_ms,
             overtake_max_bytes,
+            deliver_at_once_on_one_leg,
+            first_max_kbps,
             classifier or ClassifierConfig(),
             duplicate_fanout,
             adaptive_duplicate_loss_pct,
@@ -155,6 +170,11 @@ class GoDatapath:
         self._control = _Control(engine.socket_path, engine.call_timeout_s)
         self._links: dict[int, dict[str, Any]] = {}
         self._endpoints: dict[int, LinkEndpoint] = {}
+        # Legs that wait in the engine for a takeover. The agent does not count
+        # them as links, and the entry in _links wins while a leg is in both.
+        self._reserves: dict[int, dict[str, Any]] = {}
+        self._reserve_left_out = False
+        self._applied = True  # whether the engine took the last list
         self._proc: subprocess.Popen | None = None
         self._up = False
         self._closed = threading.Event()
@@ -168,6 +188,8 @@ class GoDatapath:
         reorder_ms: int,
         max_reorder_ms: int | None,
         overtake_max_bytes: int,
+        deliver_at_once_on_one_leg: bool,
+        first_max_kbps: int,
         classifier: ClassifierConfig,
         fanout: int,
         loss_pct: float,
@@ -184,6 +206,9 @@ class GoDatapath:
             f"-local-port={local_bind[1]}",
             f"-reorder-deadline={reorder_ms}ms",
             f"-overtake-max-bytes={overtake_max_bytes}",
+            f"-deliver-at-once-on-one-leg={flag(deliver_at_once_on_one_leg)}",
+            f"-first-max-kbps={first_max_kbps}",
+            f"-takeover-after={self._engine.takeover_after_ms}ms",
             f"-duplicate={flag(classifier.duplicate_enabled)}",
             f"-duplicate-max-bytes={classifier.duplicate_max_bytes}",
             f"-duplicate-all={flag(classifier.duplicate_all)}",
@@ -217,16 +242,12 @@ class GoDatapath:
                 return self._python.add_link(link)
             if not self._up:
                 return False  # the agent asks again on its next pass
+            if not _is_address(link.remote[0]):
+                # The engine takes addresses alone. A name would hold up the links
+                # that need none, for as long as the resolver takes (#844).
+                return False
             self._endpoints[link.path_id] = link
-            self._links[link.path_id] = {
-                "path_id": link.path_id,
-                "name": link.name,
-                "device": link.device or "",
-                "remote": f"{link.remote[0]}:{link.remote[1]}",
-                "weight": max(0, int(link.weight)),
-                "healthy": True,
-                "max_kbps": link.max_kbps,
-            }
+            self._links[link.path_id] = self._spec(link)
             # A leg that did not come up is not kept: the agent believes the
             # answer, and would never ask for its removal.
             if self._sync() and str(link.path_id) in self._reply.get("legs", {}):
@@ -235,6 +256,30 @@ class GoDatapath:
             log.warning("link %s: the engine could not bring it up; skipping", link.name)
             self._discard(link.path_id)
             return False
+
+    @staticmethod
+    def _spec(link: LinkEndpoint, *, reserve: bool = False) -> dict[str, Any]:
+        return {
+            "path_id": link.path_id,
+            "name": link.name,
+            "device": link.device or "",
+            "remote": f"{link.remote[0]}:{link.remote[1]}",
+            "weight": max(0, int(link.weight)),
+            "healthy": True,
+            "max_kbps": link.max_kbps,
+            "reserve": reserve,
+        }
+
+    def set_reserves(self, links: list[LinkEndpoint]) -> None:
+        """The legs the engine may bring in by itself, replacing the last set."""
+        with self._lock:
+            known = [link for link in links if _is_address(link.remote[0])]
+            self._reserve_left_out = len(known) < len(links)
+            reserves = {link.path_id: self._spec(link, reserve=True) for link in known}
+            if reserves != self._reserves:
+                self._reserves = reserves
+                if self._python is None:
+                    self._sync(refresh=False)
 
     def _discard(self, path_id: int) -> None:
         self._links.pop(path_id, None)
@@ -300,16 +345,24 @@ class GoDatapath:
             self._up = False
             return None
 
+    @property
+    def links_applied(self) -> bool:
+        """Whether the engine runs the links it was last given."""
+        with self._lock:
+            return self._python is not None or (self._applied and not self._reserve_left_out)
+
     def _sync(self, *, refresh: bool = True) -> bool:
+        self._applied = False
         if not self._up:
             return False
         try:
-            self._control.call("sync_links", links=list(self._links.values()))
+            self._control.call("sync_links", links=list({**self._reserves, **self._links}.values()))
         except EngineError as exc:
             # A refusal (one bad address refuses the whole set) is not a dead
             # engine, so the engine stays up and the next pass tries again.
             log.warning("go datapath: %s", exc)
             return False
+        self._applied = True
         return not refresh or self._refresh()
 
     def _refresh(self) -> bool:

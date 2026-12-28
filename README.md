@@ -186,13 +186,14 @@ Measurements: [docs/state-of-play.md](docs/state-of-play.md). Conventions:
 
 This section describes the maintainer's automated reference deployment to a
 live router and private OKE cluster; self-hosted users deploy manually using
-the [Quick start](#quick-start) installers or scripts. A merge deploys to the
-cluster by itself, and to the router never. The apps check for changes daily. There is no staging device.
+the [Quick start](#quick-start) installers or scripts. A merge deploys the
+hub by itself. The router and both home ends wait for a start by hand. The apps check for changes daily. There is no staging device.
 
 | Change | After a merge |
 |---|---|
 | `travel/**` except docs and tests, `scripts/deploy-openwrt.sh`, `scripts/lib/**` | Nothing on the router. `check.device-drift.yml` lists what is merged and not installed. A person starts `deploy.travel-router.yml` with the commit to install, which restarts the bond |
-| `deploy/oke/**` | `deploy.oke-manifests.yml` applies to the cluster and rolls the home pod; it also reconciles every 6 hours |
+| `deploy/oke/zippie-hub/**` | `deploy.oke-manifests.yml` applies to the cluster; it also reconciles every 6 hours |
+| `deploy/oke/zippie-home/**`, `deploy/oke/zippie-clienthome/**` | Nothing at the home ends. A person starts `deploy.oke-manifests.yml` with `target=zippie-home` or `target=zippie-clienthome`, which rolls that pod |
 | `travel/datapath-go/**`, `deploy/oke/zippie-clienthome/**` | `build.clienthome-image.yml` publishes an image and deploys nothing |
 | App sources in `companion-android/`, the Go core in `travel/datapath-go/` | `app.companion-android.release.yml` publishes a signed APK as a GitHub release |
 | App sources in `companion/`, the Go core in `travel/datapath-go/` | `app.companion-ios.testflight.yml` releases a build to the internal testers |

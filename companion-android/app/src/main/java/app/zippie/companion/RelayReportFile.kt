@@ -186,6 +186,7 @@ class RelayReportFile(
             previous.listening != current.listening ||
                 previous.cellularReady != current.cellularReady ||
                 previous.budgetExhausted != current.budgetExhausted ||
+                previous.ignoringBatteryOptimizations != current.ignoringBatteryOptimizations ||
                 previous.announce != current.announce ||
                 previous.lastError != current.lastError
 
@@ -196,6 +197,7 @@ class RelayReportFile(
             o.put("updatedAtMs", report.updatedAtMs)
             o.put("listening", s.listening)
             o.put("cellularReady", s.cellularReady)
+            o.put("ignoringBatteryOptimizations", s.ignoringBatteryOptimizations)
             o.put("upDatagrams", s.upDatagrams)
             o.put("upBytes", s.upBytes)
             o.put("downDatagrams", s.downDatagrams)
@@ -242,6 +244,8 @@ class RelayReportFile(
             val stats = RelayStats(
                 listening = o.optBoolean("listening", false),
                 cellularReady = o.optBoolean("cellularReady", false),
+                // Pre-exemption snapshots carry no evidence of a restriction.
+                ignoringBatteryOptimizations = o.optBoolean("ignoringBatteryOptimizations", true),
                 upDatagrams = o.longOrNull("upDatagrams") ?: 0L,
                 upBytes = o.longOrNull("upBytes") ?: 0L,
                 downDatagrams = o.longOrNull("downDatagrams") ?: 0L,

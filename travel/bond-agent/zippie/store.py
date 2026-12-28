@@ -39,6 +39,7 @@ silently rewritten by a program. This store holds what CHANGES.
 from __future__ import annotations
 
 import calendar
+import fcntl
 import json
 import logging
 import math
@@ -47,10 +48,12 @@ import socket
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from zippie.models import CostClass
 from zippie.transport import LINK_BYTES_DEFINITION
@@ -127,15 +130,111 @@ DEFAULT_BILLING_DAY = 1
 #: bringing up. A boot that reads 1970 (or a firmware build date) would compute
 #: "the current period" as something decades before the stored one.
 #:
-#: Two guards, and this is the second one. `roll` only ever moves FORWARD, so a
-#: backwards clock cannot roll anything on its own. This floor covers the case
-#: the forward-only rule cannot: a counter file with no period recorded yet,
-#: where a 1970 reading would be ADOPTED as the period start and would then
-#: roll - discarding a real month - the moment the clock corrected itself.
+#: Two guards beside the trusted date (#842), and this is the second one. `roll`
+#: only ever moves FORWARD, so a backwards clock cannot roll anything on its own.
+#: This floor covers the case the forward-only rule cannot: a counter file with no
+#: period recorded yet, where a 1970 reading would be ADOPTED as the period start
+#: - it can hold for as long as it likes - and would then roll, discarding a real
+#: month, the moment the clock corrected itself.
 #:
 #: Dated to before this code shipped, so it can only ever reject a clock that
 #: is obviously wrong rather than a date that is merely older than expected.
 CLOCK_SANITY_FLOOR = date(2025, 1, 1)
+
+#: How long the wall date must have held, over how many checks, before a NEW
+#: period may begin on its word alone (#842).
+#:
+#: The floor above only rejects dates that are obviously wrong. A date that is
+#: merely AHEAD - a glitch that puts tomorrow's date on the wall for one tick -
+#: passes the floor and, before this gate, rolled the counter into a period
+#: that had not begun; when the clock came back, the forward-only rule never
+#: rolled back, and the true count of the month stayed hidden until that date
+#: arrived. So a boundary decision now needs a trusted date.
+#:
+#: Trust is the SAME date seen on DATE_TRUST_MIN_CHECKS checks spanning at
+#: least DATE_TRUST_HOLD_S of monotonic time, OR a time-server stamp whose two
+#: clocks still agree (see `ntp_stamp_trusts`). `held_since` is anchored at the
+#: first sighting of the date within this process, which is always at or after
+#: the process start, so a window that spans the hold also spans that much
+#: running time. A real month change begins that much later and loses no bytes
+#: by it; a one-tick glitch pays it never. The hold alone never takes a future
+#: period back: that needs the stamp, because a month-behind clock and a clock
+#: that ran ahead leave the same file.
+DATE_TRUST_HOLD_S = 180.0
+DATE_TRUST_MIN_CHECKS = 3
+#: How far (wall - boot) may differ from the stamp before the date is not the
+#: one recorded when the time client last said it was synced.
+#:
+#: /proc/uptime and the wall clock share one kernel timekeeper (the first is
+#: CLOCK_BOOTTIME, the second CLOCK_REALTIME). A frequency correction moves
+#: both, so the difference does not grow with uptime. It changes when the wall
+#: clock is stepped, and by the gap between the two reads. Two seconds covers
+#: that gap and a one-second leap, and is far under a day. The client's own
+#: step rewrites the stamp after it sets the clock, so that step matches again.
+DATE_TRUST_STAMP_BOUND_S = 2.0
+#: Gone after a boot: /var/run is emptied, so a stamp cannot outlive its boot.
+NTP_STAMP_PATH = Path("/var/run/zippie-ntp-stamp")
+
+
+def boot_seconds() -> float | None:
+    """Seconds since boot, the same clock the stamp script reads from /proc/uptime."""
+    try:
+        raw = Path("/proc/uptime").read_text().split()[0]
+        value = float(raw)
+    except (OSError, ValueError, IndexError):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def read_ntp_stamp(path: Path = NTP_STAMP_PATH) -> tuple[float, float] | None:
+    """Wall seconds and boot seconds from the stamp file, or None.
+
+    Missing, unreadable, or not two finite numbers means there is no stamp.
+    That is today's behaviour, not an error the caller can treat as success.
+    """
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    parts = text.split()
+    if len(parts) != 2:
+        return None
+    try:
+        wall_s, boot_s = float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
+    if not math.isfinite(wall_s) or not math.isfinite(boot_s) or wall_s < 0 or boot_s < 0:
+        return None
+    return wall_s, boot_s
+
+
+def ntp_stamp_trusts(
+    wall_now: float,
+    boot_now: float,
+    stamp: tuple[float, float] | None,
+    bound: float = DATE_TRUST_STAMP_BOUND_S,
+) -> bool:
+    """True when the stamp and the running clocks name one unmoved setting.
+
+    (wall now - boot now) and (wall stamp - boot stamp) differ by the amount
+    the wall clock was moved after the stamp. A missing stamp, or a difference
+    outside `bound`, is not trusted.
+
+    Boot time does not go backwards inside one boot, so a stamp ahead of the
+    running boot clock by any amount is not this boot. The wall stamp is whole
+    seconds (`date +%s`) and keeps `bound`.
+    """
+    if stamp is None or not math.isfinite(wall_now) or not math.isfinite(boot_now):
+        return False
+    if boot_now < 0 or wall_now < 0:
+        return False
+    wall_s, boot_s = stamp
+    if boot_s > boot_now or wall_s > wall_now + bound:
+        return False
+    delta = (wall_now - boot_now) - (wall_s - boot_s)
+    return abs(delta) < bound
 
 
 def _today() -> date:
@@ -236,14 +335,66 @@ class LegUsage:
     period_start: str = ""
     previous_usage_gb: float = 0.0
     previous_period_start: str = ""
+    #: False when the file named a previous period but its count was missing
+    #: or not a number. A recorded zero is True: zero is a count.
+    previous_count_known: bool = False
+    #: The count when a date past this period was first seen, while no such date is
+    #: trusted yet (#842). In the file too, so that a restart keeps the split.
+    pending_usage_gb: float | None = None
+
+
+def _stored_gb(raw: Any) -> float:
+    """A count from the file. Python's json also reads NaN and Infinity, and a leg
+    that starts from one of those never counts again."""
+    gb = float(raw)
+    if not math.isfinite(gb) or gb < 0:
+        raise ValueError(f"not a count: {raw!r}")
+    return gb
+
+
+def _file_entry(usage_gb: float, rec: LegUsage | None) -> dict[str, Any]:
+    """One leg as `usage.json` holds it."""
+    entry: dict[str, Any] = {"usage_gb": round(usage_gb, 4)}
+    if rec is not None and rec.period_start:
+        # The anchor the next start compares against. Omitted when
+        # unknown rather than invented, so a caller that never rolled
+        # writes a file that says so instead of one asserting a
+        # boundary nothing checked.
+        entry["period_start"] = rec.period_start
+        if rec.previous_period_start:
+            # LAST PERIOD'S TOTAL, kept because "why was this leg
+            # demoted last month" has no answer once the counter is
+            # zeroed, and a cap alert nobody can explain afterwards
+            # gets ignored. A count that was missing or damaged is not
+            # written back as zero.
+            if rec.previous_count_known:
+                entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
+            entry["previous_period_start"] = rec.previous_period_start
+        if rec.pending_usage_gb is not None:
+            entry["pending_usage_gb"] = round(rec.pending_usage_gb, 4)
+    return entry
 
 
 class UsageStore:
     """Measured bytes per leg, surviving restarts, counted per billing period."""
 
-    def __init__(self, state_dir: str | Path, clock=time.monotonic, today=_today) -> None:
+    def __init__(
+        self,
+        state_dir: str | Path,
+        clock=time.monotonic,
+        today=_today,
+        ntp_stamp=None,
+        wall_clock=None,
+        boot_clock=None,
+    ) -> None:
         self.path = Path(state_dir) / "usage.json"
         self._clock = clock
+        # The time-server stamp and the two clocks it is compared with.
+        # Injected so a test can show a synced router, a moved clock, or no
+        # file, without touching the machine's own /proc/uptime.
+        self._ntp_stamp = ntp_stamp if ntp_stamp is not None else read_ntp_stamp
+        self._wall_clock = wall_clock if wall_clock is not None else time.time
+        self._boot_clock = boot_clock if boot_clock is not None else boot_seconds
         # TWO CLOCKS, DELIBERATELY. `clock` is monotonic and paces the flush -
         # it must not jump when NTP steps the time. `today` is the wall
         # calendar and is the only thing that can answer "which billing period
@@ -260,6 +411,16 @@ class UsageStore:
         #: Period bookkeeping per leg, kept beside the counter the caller owns.
         self.periods: dict[str, LegUsage] = {}
         self._clock_warned = False
+        # The date-trust gate (#842): which date has been seen, since when
+        # (monotonic), and over how many checks. None means "no date seen yet
+        # in this process"; a date that was never seen cannot have held.
+        self._held_date: date | None = None
+        self._held_since: float | None = None
+        self._held_checks = 0
+        self._untrusted_logged = False
+        self._stamp_rejected_logged = False
+        # Legs whose previous period could not be placed, already logged once.
+        self._unplaced_previous_logged: set[str] = set()
 
     def load(self, billing_days: dict[str, Any] | None = None) -> dict[str, float]:
         """Usage by leg name, FOR THE CURRENT PERIOD. Missing means zero.
@@ -299,9 +460,10 @@ class UsageStore:
                 LINK_BYTES_DEFINITION,
             )
         out: dict[str, float] = {}
-        for name, v in (raw.get("legs") or {}).items():
+        legs = raw.get("legs")
+        for name, v in (legs if isinstance(legs, dict) else {}).items():
             try:
-                gb = float(v.get("usage_gb", 0.0) if isinstance(v, dict) else v)
+                gb = _stored_gb(v.get("usage_gb", 0.0) if isinstance(v, dict) else v)
             except (TypeError, ValueError):
                 continue
             key = str(name)
@@ -309,13 +471,151 @@ class UsageStore:
             if isinstance(v, dict):
                 rec.period_start = str(v.get("period_start") or "")
                 rec.previous_period_start = str(v.get("previous_period_start") or "")
-                try:
-                    rec.previous_usage_gb = float(v.get("previous_usage_gb", 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    rec.previous_usage_gb = 0.0
+                # A recorded zero is a count. A missing or damaged previous count
+                # is not a zero: taking the period back on it would invent one.
+                if "previous_usage_gb" in v:
+                    try:
+                        rec.previous_usage_gb = _stored_gb(v["previous_usage_gb"])
+                        rec.previous_count_known = True
+                    except (TypeError, ValueError):
+                        rec.previous_count_known = False
+                if "pending_usage_gb" in v:
+                    try:
+                        rec.pending_usage_gb = _stored_gb(v["pending_usage_gb"])
+                    except (TypeError, ValueError):
+                        # A damaged split reads as zero: then all of the count
+                        # opens the new period, which errs on the side of the cap.
+                        rec.pending_usage_gb = 0.0
             self.periods[key] = rec
             out[key] = gb
         return self.roll(out, billing_days=billing_days)
+
+    def _time_server_trusted(self) -> bool:
+        """The stamp's two clocks still match the running ones."""
+        try:
+            stamp = self._ntp_stamp()
+        except OSError:
+            stamp = None
+        if stamp is None:
+            return False
+        try:
+            wall_now = float(self._wall_clock())
+            boot_now = self._boot_clock()
+        except (OSError, TypeError, ValueError):
+            boot_now = None
+            wall_now = float("nan")
+        if boot_now is None:
+            self._log_stamp_rejected()
+            return False
+        try:
+            trusted = ntp_stamp_trusts(wall_now, float(boot_now), stamp)
+        except (TypeError, ValueError):
+            trusted = False
+        if trusted:
+            return True
+        self._log_stamp_rejected()
+        return False
+
+    def _log_stamp_rejected(self) -> None:
+        if self._stamp_rejected_logged:
+            return
+        log.warning(
+            "time-server stamp does not match the running clocks; the date is not trusted from it"
+        )
+        self._stamp_rejected_logged = True
+
+    def _log_previous_unplaced(self, name: str, start: date, stored: date, rec: LegUsage) -> None:
+        """Once per leg. The file is left as it is, so the next tick would say it again."""
+        if name in self._unplaced_previous_logged:
+            return
+        self._unplaced_previous_logged.add(name)
+        log.warning(
+            "leg %s: trusted date %s cannot place previous period %r of future "
+            "period %s; the usage file is left as it is",
+            name,
+            start.isoformat(),
+            rec.previous_period_start,
+            stored.isoformat(),
+        )
+
+    def _take_future_period_back(
+        self,
+        name: str,
+        rec: LegUsage,
+        gb: float,
+        start: date,
+        stored: date,
+    ) -> float | None:
+        """Bring a period that begins after today back to the present one.
+
+        The previous count is added only when that previous period IS the
+        present one. An older previous period stays what it is, and the
+        present period keeps the count it already has. A previous period that
+        is present but cannot be read leaves the file alone.
+
+        An empty previous period means there is nothing to add. The period
+        moves back to the present one and keeps the count it already has.
+        Two routers' files are not merged, and a missing previous count is
+        not treated as zero from somewhere else.
+        """
+        previous = _parse_date(rec.previous_period_start)
+        if not rec.previous_period_start:
+            log.info(
+                "leg %s: trusted date %s moves future period %s to %s; "
+                "there is no previous period, so %.3f GB stays and nothing is added",
+                name,
+                start.isoformat(),
+                stored.isoformat(),
+                start.isoformat(),
+                gb,
+            )
+            rec.pending_usage_gb = None
+            rec.period_start = start.isoformat()
+            rec.usage_gb = gb
+            self._dirty = True
+            return gb
+        placeable = previous is not None and rec.previous_count_known and previous <= start
+        if not placeable:
+            self._log_previous_unplaced(name, start, stored, rec)
+            return None
+        if previous < start:
+            log.info(
+                "leg %s: trusted date %s moves future period %s to %s; previous "
+                "period %s is older, so %.3f GB stays and %.3f GB is not added",
+                name,
+                start.isoformat(),
+                stored.isoformat(),
+                start.isoformat(),
+                previous.isoformat(),
+                gb,
+                rec.previous_usage_gb,
+            )
+            rec.pending_usage_gb = None
+            rec.period_start = start.isoformat()
+            rec.usage_gb = gb
+            self._dirty = True
+            return gb
+        total = rec.previous_usage_gb + gb
+        if not math.isfinite(total) or total < 0:
+            self._log_previous_unplaced(name, start, stored, rec)
+            return None
+        log.info(
+            "leg %s: trusted date %s takes back future period %s; %.3f GB of the "
+            "previous period added to %.3f GB already in it",
+            name,
+            start.isoformat(),
+            stored.isoformat(),
+            rec.previous_usage_gb,
+            gb,
+        )
+        rec.previous_usage_gb = 0.0
+        rec.previous_period_start = ""
+        rec.previous_count_known = False
+        rec.pending_usage_gb = None
+        rec.usage_gb = total
+        rec.period_start = start.isoformat()
+        self._dirty = True
+        return total
 
     def roll(
         self,
@@ -340,6 +640,29 @@ class UsageStore:
         FORWARD ONLY. A clock that reads earlier than the recorded period start
         is a wrong clock, not a new period, and rolling on it would discard a
         real month.
+
+        THE DATE MUST BE TRUSTED (#842). The floor above rejects dates that
+        are obviously wrong; a date that is merely AHEAD passes it, and a roll
+        on such a date starts a period that has not begun - one the
+        forward-only rule can never leave again. So a boundary now fires only
+        once the date is trusted: the same date seen over several checks for
+        some minutes of running time (DATE_TRUST_HOLD_S, DATE_TRUST_MIN_CHECKS),
+        or a time-server stamp whose two clocks still agree. Until then this
+        returns the caller's counters untouched, and says once in the log that
+        it is doing so.
+
+        A stored period in the future is taken back only from that stamp, never
+        from the hold, and only when that period begins after today. The
+        previous count is added only when its period is the present one. An
+        older previous period is left as it is. An empty previous period moves
+        the stored period back and keeps its count. The hold and a month-behind
+        clock leave the same file, and the hold must not spend it.
+
+        The bytes counted during that hold are not lost: the count at the first
+        sight of a date past the old period is kept, in the file too, and only that
+        much closes the old one. If the next boundary comes before any date was
+        trusted, the month between has no record of its own: what it counted opens
+        the new period. That can only count too much against a cap, never too little.
         """
         today = self._today()
         if today < CLOCK_SANITY_FLOOR:
@@ -355,6 +678,62 @@ class UsageStore:
         self._clock_warned = False
 
         days = billing_days or {}
+        now = self._clock()
+        if today != self._held_date:
+            # A date that just appeared (including the very first one this
+            # process has seen) has held for nothing yet.
+            self._held_date = today
+            self._held_since = now
+            self._held_checks = 1
+            self._untrusted_logged = False
+        else:
+            self._held_checks += 1
+        held = (
+            self._held_checks >= DATE_TRUST_MIN_CHECKS
+            and (now - self._held_since) >= DATE_TRUST_HOLD_S  # type: ignore[operator]
+        )
+        server = self._time_server_trusted()
+        # The hold opens a new period. Only the stamp takes a future one back.
+        trusted = held or server
+        for name, gb in usage.items():
+            rec = self.periods.get(name)
+            stored = _parse_date(rec.period_start) if rec is not None else None
+            if stored is None:
+                continue
+            start = period_start(today, days.get(name, DEFAULT_BILLING_DAY))
+            if start > stored:
+                # Once, whatever period the date names: every such date lies after the
+                # stored period, and a clock may be corrected from one to another.
+                if rec.pending_usage_gb is None:
+                    rec.pending_usage_gb = gb
+                    self._dirty = True
+            elif trusted and rec.pending_usage_gb is not None:
+                # The date that would have opened it was wrong. One step back is not
+                # enough to say so: a clock may cross midnight twice.
+                rec.pending_usage_gb = None
+                self._dirty = True
+        if not trusted:
+            if not self._untrusted_logged:
+                deferred = any(
+                    (stored := _parse_date(rec.period_start)) is not None
+                    and period_start(today, days.get(name, DEFAULT_BILLING_DAY)) > stored
+                    for name, rec in self.periods.items()
+                )
+                if deferred:
+                    # Once per episode. A held-back boundary that logs nothing
+                    # looks, from the outside, exactly like a hang.
+                    log.warning(
+                        "wall date %s is not trusted yet (no time server known, the date "
+                        "has not held for %d seconds over %d checks) - a stored period "
+                        "would roll, and that waits until the date proves itself",
+                        today.isoformat(),
+                        int(DATE_TRUST_HOLD_S),
+                        DATE_TRUST_MIN_CHECKS,
+                    )
+                    self._untrusted_logged = True
+            return dict(usage)
+        self._untrusted_logged = False
+
         out = dict(usage)
         for name, gb in usage.items():
             rec = self.periods.get(name)
@@ -391,12 +770,27 @@ class UsageStore:
                 rec.period_start = stamp
                 continue
             if start <= stored:
+                # A period is in the future only when it begins after today.
+                # start < stored is also true when the billing day, the leg's
+                # name, or the time zone moves the computed start backward
+                # under a date that is already true. The hold is not enough
+                # either: a month-behind clock leaves the same file, and
+                # taking the count back on that one spends the running month.
+                if server and stored > today:
+                    taken = self._take_future_period_back(name, rec, gb, start, stored)
+                    if taken is not None:
+                        out[name] = taken
                 continue
-            rec.previous_usage_gb = rec.usage_gb
+            # What was counted while the date proved itself belongs to the new
+            # period, so only the count from before that date closes the old one.
+            before = gb if rec.pending_usage_gb is None else min(rec.pending_usage_gb, gb)
+            rec.pending_usage_gb = None
+            rec.previous_usage_gb = before
             rec.previous_period_start = rec.period_start
-            rec.usage_gb = 0.0
+            rec.previous_count_known = True
+            rec.usage_gb = gb - before
             rec.period_start = stamp
-            out[name] = 0.0
+            out[name] = rec.usage_gb
             log.info(
                 "leg %s: usage period rolled %s -> %s; %.3f GB kept as the previous period",
                 name,
@@ -404,7 +798,42 @@ class UsageStore:
                 stamp,
                 rec.previous_usage_gb,
             )
+        # A count whose period ended more than one period ago is over (#843):
+        # its own period passed, then the one after it did, and the link never
+        # came back. Dropped from the bookkeeping here, from the file at the
+        # next flush - otherwise the record of every link ever seen grows for
+        # the life of the process. A leg that IS present is never touched:
+        # its anchor is this period's, and if it somehow were not, dropping
+        # the only record of its month would be the wrong answer to a bug.
+        for name, rec in list(self.periods.items()):
+            if name in usage:
+                continue
+            day = days.get(name, DEFAULT_BILLING_DAY)
+            current = period_start(today, day)
+            stored = _parse_date(rec.period_start)
+            if stored is None:
+                # It came and left before the date was trusted. Dated now, so
+                # that its count can end like every other one.
+                rec.period_start = current.isoformat()
+                continue
+            if stored < period_start(current - timedelta(days=1), day):
+                del self.periods[name]
+                log.info(
+                    "leg %s: dropped the count of period %s - its period and the one "
+                    "after it are over",
+                    name,
+                    stored.isoformat(),
+                )
         return out
+
+    def note(self, name: str, usage_gb: float) -> None:
+        """Keep a leg's running count here too, as it grows (#843).
+
+        A link can leave at any moment, also before the date is trusted. This
+        record is then all that is left of what it used.
+        """
+        self.periods.setdefault(name, LegUsage()).usage_gb = usage_gb
+        self._dirty = True
 
     def mark_dirty(self) -> None:
         self._dirty = True
@@ -422,22 +851,15 @@ class UsageStore:
                 return False
         legs: dict[str, dict[str, Any]] = {}
         for k, v in usage.items():
-            entry: dict[str, Any] = {"usage_gb": round(v, 4)}
-            rec = self.periods.get(k)
-            if rec is not None and rec.period_start:
-                # The anchor the next start compares against. Omitted when
-                # unknown rather than invented, so a caller that never rolled
-                # writes a file that says so instead of one asserting a
-                # boundary nothing checked.
-                entry["period_start"] = rec.period_start
-                if rec.previous_period_start:
-                    # LAST PERIOD'S TOTAL, kept because "why was this leg
-                    # demoted last month" has no answer once the counter is
-                    # zeroed, and a cap alert nobody can explain afterwards
-                    # gets ignored.
-                    entry["previous_usage_gb"] = round(rec.previous_usage_gb, 4)
-                    entry["previous_period_start"] = rec.previous_period_start
-            legs[k] = entry
+            legs[k] = _file_entry(v, self.periods.get(k))
+        # A link that has left keeps its count here until its period and the
+        # one after it are over (#843). The caller only knows the links that
+        # are there now; writing only those would erase a departed link's
+        # month at the next flush, and the restart after it would send a
+        # capped phone back to zero in the middle of its plan.
+        for k, rec in self.periods.items():
+            if k not in legs:
+                legs[k] = _file_entry(rec.usage_gb, rec)
         payload = json.dumps(
             {
                 "version": 2,
@@ -623,10 +1045,10 @@ class HomeAddressStore:
         addresses) is policy and lives with the rest of the home-endpoint policy.
         """
         try:
-            raw = self.path.read_text()
+            raw = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             log.warning("home-ip unreadable (%s); cold start will need DNS", exc)
             return None
         addr = raw.strip()
@@ -655,3 +1077,132 @@ class HomeAddressStore:
             return False
         _atomic_write(self.path, addr + "\n")
         return True
+
+
+def _is_dotted_ipv4(raw: str) -> bool:
+    addr = raw.strip()
+    try:
+        socket.inet_pton(socket.AF_INET, addr)
+    except OSError:
+        return False
+    return True
+
+
+# Two seconds in all. Counted, so no clock can stretch it.
+_LOCK_TRIES = 40
+_LOCK_PAUSE_S = 0.05
+
+
+class PinnedRoutesStore:
+    """Host /32 routes pinned by the agent to home endpoints, persisted on disk (#841)."""
+
+    def __init__(self, state_dir: str | Path) -> None:
+        self.path = Path(state_dir) / "pinned-home-routes"
+        self._holding = False
+
+    def load_or_none(self) -> list[str] | None:
+        """Return deduplicated IPv4 routes, or None if missing, unreadable, or damaged."""
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError) as exc:
+            log.warning("pinned-home-routes unreadable (%s)", exc)
+            return None
+        seen: set[str] = set()
+        out: list[str] = []
+        invalid = 0
+        for line in raw.splitlines():
+            addr = line.strip()
+            if not addr:
+                continue
+            if not _is_dotted_ipv4(addr):
+                invalid += 1
+                log.warning("pinned-home-routes holds %r, not a dotted quad - ignoring", addr)
+                continue
+            if addr not in seen:
+                seen.add(addr)
+                out.append(addr)
+        if not out and invalid:
+            return None
+        return out
+
+    def load(self) -> list[str]:
+        return self.load_or_none() or []
+
+    def save(self, routes: Iterable[str]) -> bool:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in routes:
+            addr = raw.strip()
+            if _is_dotted_ipv4(addr) and addr not in seen:
+                seen.add(addr)
+                cleaned.append(addr)
+        payload = ("\n".join(cleaned) + "\n") if cleaned else ""
+        try:
+            existing: str | None = self.path.read_text(encoding="utf-8")
+        except (FileNotFoundError, OSError, UnicodeDecodeError):
+            existing = None
+        if existing == payload:
+            return False
+        _atomic_write(self.path, payload)
+        return True
+
+    @contextmanager
+    def locked(self) -> Iterator[bool]:
+        """One process at a time changes the list and the routes it names.
+
+        The init script runs `zippie down` while the agent still runs. Held only
+        for the write, the lock would still let one side set a route while the
+        other takes its address off the list, and that route stays for ever.
+        With no lock to be had (a full or read-only disk, or two seconds of
+        waiting) the caller goes on: a stop must not hang, and reaching home
+        comes first. The write itself reports a fault of the disk. Yields whether
+        the lock is held.
+        """
+        if self._holding:
+            yield True
+            return
+        lock = None
+        held = False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lock = open(self.path.with_name(f"{self.path.name}.lock"), "w")
+            self._wait_for(lock)
+            held = True
+        except OSError as exc:
+            log.warning("no lock on the pinned home routes: %s", exc)
+        self._holding = True
+        try:
+            yield held
+        finally:
+            self._holding = False
+            if lock is not None:
+                lock.close()
+
+    @staticmethod
+    def _wait_for(lock: IO[str]) -> None:
+        for _ in range(_LOCK_TRIES):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                time.sleep(_LOCK_PAUSE_S)
+        raise TimeoutError("another process holds it")
+
+    def add(self, ip: str, *, seed: Iterable[str] = ()) -> bool:
+        with self.locked():
+            current = self.load_or_none()
+            routes = list(seed) if current is None else list(current)
+            if ip not in routes:
+                routes.append(ip)
+            return self.save(routes)
+
+    def remove(self, removed: Iterable[str], *, keep: Iterable[str] = ()) -> bool:
+        drop = {r.strip() for r in removed}
+        with self.locked():
+            routes = [ip for ip in self.load() if ip not in drop]
+            for ip in keep:
+                if ip not in routes:
+                    routes.append(ip)
+            return self.save(routes)

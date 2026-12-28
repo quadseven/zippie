@@ -108,7 +108,6 @@ def fixed_agent(tmp_path, monkeypatch):
                 "mode": "aggregate",
                 "probe_interval_ms": 1000,
                 "idle_after_s": 60,
-                "idle_probe_interval_ms": 60000,
                 "idle_persistent_keepalive": 25,
             },
             "paths": [
@@ -135,6 +134,23 @@ def fixed_agent(tmp_path, monkeypatch):
     bond._home_ip = "203.0.113.9"
     bond._shaper_applied_kbit = (50000, 10000)
     return bond
+
+
+def test_active_paths_require_packet_membership_and_weight(fixed_agent):
+    from dataclasses import replace
+
+    from zippie import status_doc
+
+    cell = fixed_agent.paths[0]
+    cell.shed_for_latency = True
+    snap = fixed_agent.status_snapshot()
+    assert status_doc.build(snap)["active_paths"] == ["wan"]
+    assert status_doc.build(replace(snap, datapath="route"))["active_paths"] == ["cell", "wan"]
+    fixed_agent._transport_links.remove(1)
+    assert fixed_agent.status_dict()["active_paths"] == []
+    cell.shed_for_latency = False
+    cell.effective_weight = 0
+    assert fixed_agent.status_dict()["active_paths"] == []
 
 
 def test_status_document_matches_the_golden_key_for_key(fixed_agent):

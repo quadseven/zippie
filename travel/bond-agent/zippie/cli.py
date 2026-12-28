@@ -10,7 +10,8 @@ from pathlib import Path
 
 from zippie import __version__, net
 from zippie.agent import run_agent
-from zippie.config import load_client_bundle, load_config, load_toml
+from zippie.config import AgentConfig, load_client_bundle, load_config, load_toml
+from zippie.store import HomeAddressStore, PinnedRoutesStore
 
 log = logging.getLogger("zippie.cli")
 
@@ -43,6 +44,37 @@ def _clear_management(uplinks: tuple[str, ...], failures: list[str]) -> None:
         failures.append(f"management route: {exc}")
 
 
+def _clear_pinned_home_routes(state_dir: str | None, failures: list[str]) -> None:
+    """Remove every /32 home route persisted on disk without consulting DNS (#841)."""
+    if not state_dir:
+        return
+    store = PinnedRoutesStore(state_dir)
+    with store.locked() as held:
+        routes = store.load_or_none()
+        if routes is None:
+            legacy_ip = HomeAddressStore(state_dir).load()
+            routes = [legacy_ip] if legacy_ip else []
+        if not routes:
+            return
+        deleted: list[str] = []
+        failed: list[str] = []
+        for ip in routes:
+            try:
+                net.del_host_route(f"{ip}/32")
+            except (net.NetError, OSError) as exc:
+                failures.append(f"host route {ip}/32: {exc}")
+                failed.append(ip)
+            else:
+                deleted.append(ip)
+        # Without the lock the agent may be setting one of these right now. The list
+        # stays, so the next stop finds it; deleting a route twice does no harm.
+        if held and not net.dry_run():
+            try:
+                store.remove(deleted, keep=failed)
+            except OSError as exc:
+                failures.append(f"pinned routes store: {exc}")
+
+
 def cmd_down(args: argparse.Namespace) -> int:
     """Tear zippie down and leave the router in a state that ROUTES.
 
@@ -70,28 +102,23 @@ def cmd_down(args: argparse.Namespace) -> int:
 
     # 2. Bring down every tunnel we might own. Done by interface prefix rather
     #    than from config, so a stale or unreadable config cannot strand them.
+    state_dir: str = AgentConfig.state_dir
     try:
         cfg = load_config(args.config)
         prefix = cfg.interface_prefix
-        endpoint = cfg.home.endpoint
+        state_dir = cfg.state_dir
         _clear_management(cfg.management_uplinks, failures)
     except Exception:
         prefix = "pb"
-        endpoint = None
     removed = net.list_tunnel_interfaces(prefix)
     for ifname in removed:
         net.wg_quick_down("", ifname)
     if removed:
         print(f"removed tunnel(s): {', '.join(removed)}")
 
-    # 2b. Drop the /32 route older builds pinned to the home endpoint. Left
-    #     behind, it keeps forcing endpoint traffic down one specific link.
-    if endpoint:
-        host = endpoint.rsplit(":", 1)[0] if endpoint.count(":") == 1 else endpoint
-        try:
-            net.del_host_route(net.resolve_host(host))
-        except (net.NetError, OSError):
-            pass
+    # 2b. Drop every /32 route this agent pinned to the home endpoint, read
+    #     from disk so teardown needs no resolver and touches no other route.
+    _clear_pinned_home_routes(state_dir, failures)
 
     # 2c. Remove the per-link fwmark rules and private tables, and the firewall
     #     rules that let clients onto the tunnels. Both only ever delete, and
@@ -274,7 +301,6 @@ def cmd_import(args: argparse.Namespace) -> int:
         'mode = "prefer"',
         "probe_interval_ms = 500",
         "idle_after_s = 60",
-        "idle_probe_interval_ms = 2000",
         "idle_persistent_keepalive = 25",
         "",
         "[agent]",

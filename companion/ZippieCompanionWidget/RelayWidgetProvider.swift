@@ -42,28 +42,25 @@ struct RelayTimelineProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<RelayEntry>) -> Void) {
-        let entry = currentEntry()
-        let nextRequest = entry.date.addingTimeInterval(WidgetTimeline.requestedRefreshInterval)
-        // `.after` is a request, not a guarantee - see the constant's doc
-        // comment. The content's own staleness check is what actually keeps
-        // this honest between whatever refreshes WidgetKit grants.
-        completion(Timeline(entries: [entry], policy: .after(nextRequest)))
+        let now = Date()
+        let entries = currentEntries(at: now)
+        let nextRequest = now.addingTimeInterval(WidgetTimeline.requestedRefreshInterval)
+        completion(Timeline(entries: entries, policy: .after(nextRequest)))
     }
 
     private func currentEntry() -> RelayEntry {
-        let now = Date()
+        currentEntries(at: Date())[0]
+    }
+
+    private func currentEntries(at now: Date) -> [RelayEntry] {
         guard let defaults = UserDefaults(suiteName: RelayConfiguration.appGroupIdentifier) else {
-            // Same fallback the Kit's own store functions imply: no readable
-            // suite means no report, which WidgetTimeline.build already turns
-            // into the honest ".off" content rather than a fault.
-            return RelayEntry(date: now, content: WidgetTimeline.build(report: nil, now: now))
+            return [RelayEntry(date: now, content: WidgetTimeline.build(report: nil, now: now))]
         }
         let report = RelayStatusStore.read(from: defaults)
-        let content = WidgetTimeline.build(report: report,
-                                            now: now,
-                                            router: routerDisplayName(from: defaults),
-                                            bond: WidgetBondStore.read(from: defaults))
-        return RelayEntry(date: now, content: content)
+        let bond = WidgetBondStore.read(from: defaults)
+        let router = routerDisplayName(from: defaults)
+        return WidgetTimeline.entries(report: report, now: now, router: router, bond: bond)
+            .map { RelayEntry(date: $0.date, content: $0.content) }
     }
 
     /// `Settings.routerDisplayName`'s exact rule (trim, nil when empty),

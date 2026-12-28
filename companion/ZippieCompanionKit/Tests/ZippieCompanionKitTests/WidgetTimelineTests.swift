@@ -13,6 +13,19 @@ final class WidgetTimelineTests: XCTestCase {
 
     private let now = Date(timeIntervalSince1970: 1_000_000)
 
+    func testACachedCarryingEntryExpiresWithoutAnotherProviderCall() {
+        let live = report({
+            $0.upDatagrams = 3
+            $0.lastRouterInboundAt = self.now
+        }, age: 2)
+        let entries = WidgetTimeline.entries(report: live, now: now)
+        XCTAssertEqual(entries.map { $0.content.headline }, ["Carrying", "Not reporting"])
+        XCTAssertEqual(entries.last?.date, live.updatedAt.addingTimeInterval(RelayStatus.stalenessThreshold + 1))
+        XCTAssertTrue(entries.last?.content.legs.isEmpty == true)
+        XCTAssertEqual(WidgetTimeline.entries(report: nil, now: now).count, 1)
+        XCTAssertEqual(WidgetTimeline.entries(report: live, now: now.addingTimeInterval(60)).count, 1)
+    }
+
     private func report(_ mutate: (inout CellularRelay.Stats) -> Void,
                         age: TimeInterval = 0) -> RelayStatus {
         var stats = CellularRelay.Stats()

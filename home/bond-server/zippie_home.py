@@ -985,10 +985,47 @@ def _refuse_private(server_address: str) -> None:
     print("private networks: refused from the bond")
 
 
-def _drop_private_chain() -> None:
-    """Take the chain away again, so going back to an older script leaves nothing.
+# The answers to a device that goes first inside the bond. The travel router marks
+# that device's packets ECT(1), the only bits WireGuard copies to the outside. The
+# mark stays with the connection and goes onto every answer, where the transport
+# reads it. Nobody else's ECT(1) passes, in either direction.
+_FIRST_CHAIN = "ZIPPIE-FIRST"
+_FIRST_HOOKS = [
+    ["FORWARD", way, "pb-home0", "-j", _FIRST_CHAIN] for way in ("-i", "-o")
+]
+_FIRST_RULES = f"""*mangle
+:{_FIRST_CHAIN} - [0:0]
+-A {_FIRST_CHAIN} -i pb-home0 -m tos --tos 0x01/0x03 -j CONNMARK --set-xmark 0x2000/0x2000
+-A {_FIRST_CHAIN} -m tos --tos 0x01/0x03 -j TOS --set-tos 0x00/0x03
+-A {_FIRST_CHAIN} -o pb-home0 -m connmark --mark 0x2000/0x2000 -j TOS --set-tos 0x01/0x03
+COMMIT
+"""
 
-    Only once pb-home0 is gone: while it is up, the chain stays.
+
+def _mark_first() -> None:
+    """Without these rules every answer is treated alike, which is no reason to stop."""
+    done = run(["iptables-restore", "--noflush"], check=False, input_text=_FIRST_RULES)
+    for hook in _FIRST_HOOKS:
+        if done.returncode != 0:
+            break
+        done = run(["iptables", "-t", "mangle", "-C", *hook], check=False)
+        if done.returncode != 0:
+            done = run(["iptables", "-t", "mangle", "-I", *hook], check=False)
+    if done.returncode != 0:
+        print("first devices: iptables failed, no answer goes first", file=sys.stderr)
+
+
+def _drop_first_chain() -> None:
+    for hook in _FIRST_HOOKS:
+        run(["iptables", "-t", "mangle", "-D", *hook], check=False)
+    run(["iptables", "-t", "mangle", "-F", _FIRST_CHAIN], check=False)
+    run(["iptables", "-t", "mangle", "-X", _FIRST_CHAIN], check=False)
+
+
+def _drop_chains() -> None:
+    """Take the chains away again, so going back to an older script leaves nothing.
+
+    Only once pb-home0 is gone: while it is up, they stay.
     """
     if _iface_up():
         print("pb-home0 is still up, keeping its private refusal", file=sys.stderr)
@@ -997,6 +1034,7 @@ def _drop_private_chain() -> None:
         run([tool, "-t", "mangle", "-D", *_PRIVATE_HOOK], check=False)
         run([tool, "-t", "mangle", "-F", _PRIVATE_CHAIN], check=False)
         run([tool, "-t", "mangle", "-X", _PRIVATE_CHAIN], check=False)
+    _drop_first_chain()
 
 
 def cmd_up(_args: argparse.Namespace) -> int:
@@ -1076,6 +1114,7 @@ def cmd_up(_args: argparse.Namespace) -> int:
     print(f"redirects: {mapping}")
     run(["bash", str(redirect)], check=False)
     _refuse_private(meta["server_address"])
+    _mark_first()
     if already_up:
         print("pb-home0 already up")
     else:
@@ -1090,7 +1129,7 @@ def cmd_down(_: argparse.Namespace) -> int:
     ensure_root()
     conf = wg_dir() / "pb-home0.conf"
     run(["wg-quick", "down", str(conf)], check=False)
-    _drop_private_chain()
+    _drop_chains()
     print("pb-home0 down")
     return 0
 

@@ -152,6 +152,10 @@ public struct BudgetLedger: Sendable, Equatable, Codable {
             && ts >= monthStart && ts < nextMonthBoundary
     }
 
+    /// 1 January 2026. No phone ran this app before that day, so an earlier
+    /// time is a clock that is not set.
+    private static let clockIsSetFrom = Date(timeIntervalSince1970: 1_767_225_600)
+
     /// Rolls the day and month counters if the calendar has moved on.
     /// Idempotent, and safe to call on every datagram.
     public mutating func rollover(now: Date = Date(), calendar: Calendar = .current) {
@@ -160,14 +164,21 @@ public struct BudgetLedger: Sendable, Equatable, Codable {
         }
         let d = Self.dayIndex(now, calendar)
         let m = Self.monthIndex(now, calendar)
-        if d != dayStamp {
+        // A clock nobody has set yet, right after a start, says nothing.
+        if now < Self.clockIsSetFrom {
+            return
+        }
+        // Only a later day or month starts at zero. A step back, by a journey
+        // west or a corrected clock, keeps what was used: the stamp follows,
+        // so the next midnight counts again.
+        if d > dayStamp {
             dayUsed = 0
-            dayStamp = d
         }
-        if m != monthStamp {
+        if m > monthStamp {
             monthUsed = 0
-            monthStamp = m
         }
+        dayStamp = d
+        monthStamp = m
         cacheBoundaries(for: now, calendar: calendar)
     }
 

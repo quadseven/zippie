@@ -81,6 +81,9 @@ def test_idle_economy_policy_is_configurable():
             "home": {"endpoint": "home.example.com"},
             "policy": {
                 "idle_after_s": 90,
+                # A config written before #701, when probes backed off while
+                # idle. The key still loads; the value is ignored - idle
+                # probing runs at the active rate now.
                 "idle_probe_interval_ms": 4000,
                 "idle_persistent_keepalive": 25,
             },
@@ -88,7 +91,7 @@ def test_idle_economy_policy_is_configurable():
         }
     )
     assert cfg.policy.idle_after_s == 90
-    assert cfg.policy.idle_probe_interval_ms == 4000
+    assert not hasattr(cfg.policy, "idle_probe_interval_ms")
     assert cfg.policy.idle_persistent_keepalive == 25
 
 
@@ -225,3 +228,30 @@ def test_legacy_client_bundle(tmp_path: Path):
     agent, _ = load_client_bundle(p)
     assert agent.paths[0].private_key == "CPRIV"
     assert agent.policy.mode.value == "failover"
+
+
+class TestDeliverAtOnceOnOneLeg:
+    """#648. The setting is off unless it is written, and only a real boolean
+    turns it on: `bool("false")` and `bool(1)` are both true, so a string or a
+    number here would switch on a behaviour the tunnel inside feels."""
+
+    @staticmethod
+    def _config(policy):
+        return parse_config(
+            {"home": {"endpoint": "home.example.com"}, "policy": policy, "paths": []}
+        )
+
+    def test_it_is_off_unless_enabled(self):
+        assert self._config({}).policy.deliver_at_once_on_one_leg is False
+        assert self._config({"mode": "aggregate"}).policy.deliver_at_once_on_one_leg is False
+
+    def test_true_enables_it_and_false_keeps_it_off(self):
+        on = self._config({"deliver_at_once_on_one_leg": True})
+        off = self._config({"deliver_at_once_on_one_leg": False})
+        assert on.policy.deliver_at_once_on_one_leg is True
+        assert off.policy.deliver_at_once_on_one_leg is False
+
+    @pytest.mark.parametrize("value", ["true", "false", "yes", "1", 1, 0, 1.0, None, [], {}])
+    def test_a_non_boolean_value_is_refused(self, value):
+        with pytest.raises(ValueError):
+            self._config({"deliver_at_once_on_one_leg": value})

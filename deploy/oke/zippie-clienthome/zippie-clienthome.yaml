@@ -42,9 +42,9 @@
 #
 # There is nothing on the other end until the phone client ships (#138).
 #
-# deploy/oke/targets.tsv has it at `auto`: with no committed client list, an
-# apply cannot overwrite live pairing state, so the push deploy and the
-# scheduled reconcile treat it like the other targets.
+# deploy/oke/targets.tsv has it at `dispatch` (#829): a restart cuts the phones'
+# connections, so a merge does not apply it and somebody starts it by hand. An
+# apply cannot overwrite live pairing state, since no client list is committed.
 #
 # amd64 matters: the nodeSelector below pins to an amd64 node, so an arm64
 # image would schedule and never start.
@@ -57,6 +57,10 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: zippie
+  # The same as in zippie-home.yaml. Without it each apply of this file took the
+  # label away, and home then read as behind main for ever (#829).
+  labels:
+    app.kubernetes.io/part-of: zippie
 ---
 # The client list is the Secret `zippie-clienthome-clients` in this namespace.
 # It is created out of band and is NOT committed: it holds real keys. The
@@ -91,6 +95,10 @@ spec:
       # house on a fixed port; a pod IP would need a hairpin for every packet.
       # It is the reason every other permission here is scoped as tightly as
       # it is.
+      # Above the builds that share this node, and it may take a place from one: with no
+      # room for this pod there is no home for phones. The class is made outside this
+      # repository and must be there first, or the pod is refused.
+      priorityClassName: zippie-home
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       automountServiceAccountToken: false
@@ -160,7 +168,8 @@ spec:
             httpGet: {path: /readyz, port: 8788}
             initialDelaySeconds: 5
           resources:
-            requests: {cpu: 50m, memory: 64Mi}
+            # Memory asked for is the limit: a pod over its request is put out first.
+            requests: {cpu: 50m, memory: 256Mi}
             limits: {memory: 256Mi}
       volumes:
         - name: clients

@@ -91,6 +91,7 @@ class WakeReceiver : BroadcastReceiver() {
             optedOut = AndroidManagedConfig.optOut(app),
             alreadyRunning = RelayStatusStore.report.value != null,
             hasUsableConfig = cfg.consoleLanHost.isNotBlank(),
+            budgetAllowed = BootConfigStore.read(app).budgetVerdict.isAllowed,
         )
 
         when (decision) {

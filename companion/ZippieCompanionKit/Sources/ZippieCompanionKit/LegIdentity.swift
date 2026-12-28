@@ -24,11 +24,13 @@ public enum LegIdentity {
     /// so the host alone is nearly enough - but a stale config naming the right
     /// host and the wrong port describes a leg that can never carry, and
     /// claiming it as yours would hide exactly that fault behind a friendly row.
+    ///
+    /// `localIPs` is every address this phone has on a local network. A phone wired
+    /// to the router can be on another Wi-Fi too, and nothing says which is which.
     public static func identifies(endpoint: String?,
                                   listenPort: UInt16,
-                                  localIP: String?) -> Bool {
-        guard let endpoint, let localIP,
-              !endpoint.isEmpty, !localIP.isEmpty else { return false }
+                                  localIPs: [String]) -> Bool {
+        guard let endpoint, !endpoint.isEmpty else { return false }
 
         // rsplit on the LAST colon: an IPv6 literal is full of them, and
         // splitting on the first would produce nonsense rather than no match.
@@ -37,7 +39,7 @@ public enum LegIdentity {
         let port = String(endpoint[endpoint.index(after: colon)...])
 
         guard let parsed = UInt16(port), parsed == listenPort else { return false }
-        return normalise(host) == normalise(localIP)
+        return !host.isEmpty && localIPs.contains { normalise($0) == normalise(host) }
     }
 
     /// IPv6 literals arrive bracketed in an endpoint and bare from the
