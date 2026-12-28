@@ -155,8 +155,8 @@ To run the model tests, which drive the kit with generated, overlapping calls
 scripts/test-models.sh
 ```
 
-A failure prints a token. `scripts/test-models.sh --replay TOKEN` runs that one
-failure again, and `scripts/test-models.sh --plant-bug` shows that the test can
+A failure prints a token. `scripts/test-models.sh --test NAME --replay TOKEN` runs that
+one failure again, and `scripts/test-models.sh --test NAME --plant-bug` shows that the test can
 fail.
 
 ### 5. Configure Contributor mode on the phone

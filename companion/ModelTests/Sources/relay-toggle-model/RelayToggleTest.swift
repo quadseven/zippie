@@ -6,12 +6,21 @@ struct TapSteps: Codable, Sendable, Equatable {
     var count = 0
 }
 
-/// Taps on the Relay screen's start and stop button, one or two at a time.
+/// Taps on the Relay screen's start and stop button, one or two at a time. The
+/// tests differ in the bug they can plant.
 struct RelayToggleTest: TearTest {
+    let id: String
+    let bug: PlantedBug
+
+    static let all = [
+        RelayToggleTest(id: "relay-toggle", bug: .ignoresReservation),
+        RelayToggleTest(id: "tap-during-stop", bug: .ignoresReservationInStop),
+    ]
+
     func info() -> TestInfo {
-        TestInfo(id: "relay-toggle",
+        TestInfo(id: id,
                  description: "the foreground relay under overlapping start and stop taps",
-                 maxSteps: 10, bug: RelayToggleApp.plantedBug, hosts: ["phone"], concurrency: 2)
+                 maxSteps: 10, bug: bug.rawValue, hosts: ["phone"], concurrency: 2)
     }
 
     func hosts() -> [String: AnyTearHost] {
@@ -33,7 +42,10 @@ struct RelayToggleTest: TearTest {
     }
 
     func check(_ w: World<TapSteps>) throws {
-        guard let json = w.snapshot("phone") else { return }
+        // Taken at the start and after every step: without one nothing is proven.
+        guard let json = w.snapshot("phone") else {
+            throw TestFailure.assert("the-phone-has-a-snapshot")
+        }
         let phone = try decodeJSON(json, as: RelaySnapshot.self)
         // A relay that runs outside the slot is one nobody can stop.
         try expect(phone.running, "every-running-relay-is-in-the-slot").toEqual(phone.slotFilled ? 1 : 0)

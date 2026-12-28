@@ -10,6 +10,9 @@ final class ForegroundRelayToggleTests: XCTestCase {
     private final class Relay: ForegroundRelay, @unchecked Sendable {
         @MainActor var running = false
         @MainActor var stops = 0
+        /// Keeps the first stop waiting until the test lets it go on.
+        @MainActor var holdsFirstStop = false
+        @MainActor var stopsBegun = 0
         let fails: Bool
 
         init(fails: Bool = false) { self.fails = fails }
@@ -21,7 +24,9 @@ final class ForegroundRelayToggleTests: XCTestCase {
         }
 
         @MainActor func stop() async {
-            await Task.yield()
+            stopsBegun += 1
+            let isFirst = stopsBegun == 1
+            repeat { await Task.yield() } while isFirst && holdsFirstStop
             running = false
             stops += 1
         }
@@ -64,6 +69,30 @@ final class ForegroundRelayToggleTests: XCTestCase {
         XCTAssertEqual(slot.made.first?.stops, 1)
         XCTAssertNil(slot.foregroundRelay)
         XCTAssertFalse(slot.foregroundChanging)
+    }
+
+    func testATapWhileTheRelayStopsChangesNothing() async throws {
+        let slot = Slot()
+        try await slot.tap()
+        let relay = slot.made[0]
+        relay.holdsFirstStop = true
+        let stopping = Task { try await slot.tap() }
+        for _ in 0..<100 where relay.stopsBegun == 0 { await Task.yield() }
+        XCTAssertEqual(relay.stopsBegun, 1, "the second tap must come during the stop")
+
+        try await slot.tap()
+        XCTAssertEqual(relay.stopsBegun, 1)
+        XCTAssertEqual(slot.made.count, 1)
+        XCTAssertTrue(slot.foregroundRelay === relay)
+        XCTAssertTrue(slot.foregroundChanging)
+
+        relay.holdsFirstStop = false
+        try await stopping.value
+        XCTAssertNil(slot.foregroundRelay)
+        XCTAssertFalse(slot.foregroundChanging)
+        try await slot.tap()
+        XCTAssertEqual(slot.made.count, 2)
+        XCTAssertEqual(slot.foregroundRelay?.running, true)
     }
 
     func testAFailedStartEmptiesTheSlotAndTheNextTapStarts() async throws {

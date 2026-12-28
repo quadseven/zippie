@@ -81,13 +81,13 @@ jobs:
           # a rename or a broken target silently reducing coverage to nothing.
           grep -qE "Executed [1-9][0-9]* test" /tmp/kit-test.log \
             || { echo "::error::no tests actually executed"; exit 1; }
-      # Generated, overlapping calls against the kit's code, 200 runs. The
-      # second step plants the bug the test was written for and replays what it
-      # finds: exit 1 is a found failure, 0 a test that cannot fail, anything
-      # else a broken run.
+      # Generated, overlapping calls against the kit's code, 200 runs a test.
+      # The second step plants each test's own bug and replays what it finds:
+      # exit 1 is a found failure, 0 a test that cannot fail, anything else a
+      # broken run.
       - name: model tests
         run: companion/scripts/test-models.sh
-      - name: the model test finds its planted bug, and the token replays it
+      - name: each model test finds its planted bug, and the token replays it
         run: |
           set -uo pipefail
           must_fail() {
@@ -96,13 +96,15 @@ jobs:
             [ "$code" = 1 ] \
               || { echo "::error::expected exit 1 with the planted bug, got $code"; exit 1; }
           }
-          must_fail
-          found=$(grep -m1 'failed: assert:' /tmp/planted.log)
-          token=$(grep -oE -m1 'tpbt1_[A-Za-z0-9_-]+' /tmp/planted.log) || true
-          [ -n "$token" ] || { echo "::error::no replay token printed"; exit 1; }
-          must_fail --replay "$token"
-          grep -qF "$found" /tmp/planted.log \
-            || { echo "::error::the replay failed in another way than: $found"; exit 1; }
+          for name in relay-toggle tap-during-stop; do
+            must_fail --test "$name"
+            found=$(grep -m1 'failed: assert:' /tmp/planted.log)
+            token=$(grep -oE -m1 'tpbt1_[A-Za-z0-9_-]+' /tmp/planted.log) || true
+            [ -n "$token" ] || { echo "::error::no replay token printed"; exit 1; }
+            must_fail --test "$name" --replay "$token"
+            grep -qF "$found" /tmp/planted.log \
+              || { echo "::error::the replay failed in another way than: $found"; exit 1; }
+          done
 
   app:
     name: app builds

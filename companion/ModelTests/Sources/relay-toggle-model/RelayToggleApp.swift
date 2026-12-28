@@ -27,6 +27,7 @@ struct StartFailed: Error {}
 final class FakeRelay: ForegroundRelay {
     private let fails: Bool
     private(set) var isRunning = false
+    private(set) var isStopping = false
 
     init(fails: Bool) { self.fails = fails }
 
@@ -37,7 +38,9 @@ final class FakeRelay: ForegroundRelay {
     }
 
     func stop() async {
+        isStopping = true
         await giveWay()
+        isStopping = false
         isRunning = false
     }
 
@@ -46,23 +49,35 @@ final class FakeRelay: ForegroundRelay {
     }
 }
 
+/// The planted bugs: the reservation is written and not seen.
+enum PlantedBug: String {
+    /// Never seen, which is the code before the guard was added.
+    case ignoresReservation = "ignores-reservation"
+    /// Not seen while a relay stops, so only a tap during `stop()` shows it.
+    case ignoresReservationInStop = "ignores-reservation-in-stop"
+}
+
 /// The app's shared model, reduced to the slot. The switch is the kit's own.
 @MainActor
 final class Phone: ForegroundRelaySlot {
-    /// The planted bug: the reservation is written and never seen, which is
-    /// the code before the guard was added.
-    private let ignoresReservation: Bool
+    private let bug: PlantedBug?
     private var reserved = false
     private var made: [FakeRelay] = []
     private var stopTaps = 0
 
     var foregroundRelay: FakeRelay?
     var foregroundChanging: Bool {
-        get { ignoresReservation ? false : reserved }
+        get {
+            switch bug {
+            case nil: return reserved
+            case .ignoresReservation: return false
+            case .ignoresReservationInStop: return reserved && foregroundRelay?.isStopping != true
+            }
+        }
         set { reserved = newValue }
     }
 
-    init(ignoresReservation: Bool) { self.ignoresReservation = ignoresReservation }
+    init(bug: PlantedBug?) { self.bug = bug }
 
     func tap(_ tap: Tap) async -> TapReply {
         let stops = foregroundRelay != nil && !foregroundChanging
@@ -89,8 +104,6 @@ final class Phone: ForegroundRelaySlot {
 /// The host. The serving loop blocks its own thread; the taps of one round
 /// start together on the main actor, as two touches in the app do.
 final class RelayToggleApp: TearHostApp, @unchecked Sendable {
-    static let plantedBug = "ignores-reservation"
-
     private final class Replies: @unchecked Sendable {
         var values: [TapReply] = []
     }
@@ -98,8 +111,8 @@ final class RelayToggleApp: TearHostApp, @unchecked Sendable {
     private let phone: Phone
 
     init(ctx: HostCtx) throws {
-        let planted = ctx.bug == Self.plantedBug
-        phone = try onMainActorSync { Phone(ignoresReservation: planted) }
+        let bug = ctx.bug.flatMap(PlantedBug.init(rawValue:))
+        phone = try onMainActorSync { Phone(bug: bug) }
     }
 
     func act(_ action: Tap, ctx: HostCtx) throws -> TapReply {
