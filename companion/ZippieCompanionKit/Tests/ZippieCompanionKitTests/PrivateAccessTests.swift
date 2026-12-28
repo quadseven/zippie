@@ -150,9 +150,9 @@ final class PrivateAccessTests: XCTestCase {
 
     func testOnlyAnAnswerFromHomeCountsAsConnected() throws {
         var recovery = ClientRouteRecovery()
-        let start = Date(timeIntervalSince1970: 1_000)
+        let start: TimeInterval = 1_000
         func report(_ stats: String, _ seconds: TimeInterval) throws -> ClientRouteRecovery.State? {
-            try recovery.observe(statsJSON: stats, at: start.addingTimeInterval(seconds))
+            try recovery.observe(statsJSON: stats, uptime: start + seconds)
             return recovery.reportChange()
         }
         XCTAssertNil(try report(leg(0.1, nil), 0), "a new leg has a fresh clock and no round trip")
