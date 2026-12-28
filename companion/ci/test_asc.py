@@ -182,11 +182,13 @@ class InstalledBuildsTest(unittest.TestCase):
             n = self._devices
             self._devices += 1
             refs.append({"type": "appDevices", "id": f"dev-{n}"})
-            docs.append({
-                "type": "appDevices",
-                "id": f"dev-{n}",
-                "attributes": {"appBuildVersion": v, "model": "Private iPhone"},
-            })
+            docs.append(
+                {
+                    "type": "appDevices",
+                    "id": f"dev-{n}",
+                    "attributes": {"appBuildVersion": v, "model": "Private iPhone"},
+                }
+            )
         return {
             "type": "betaTesters",
             "id": f"tester-{state}-{self._devices}",
@@ -243,13 +245,17 @@ class InstalledBuildsTest(unittest.TestCase):
         self.assertNotIn("Private iPhone", printed)
 
     def test_a_phone_behind_a_build_that_is_a_day_old_fails(self):
-        failed, printed = self.run_command([self.one_tester("24"), self.one_tester("25")])
+        failed, printed = self.run_command(
+            [self.one_tester("24"), self.one_tester("25")]
+        )
         self.assertIn("1 device(s) behind build 25", failed)
         self.assertIn("build 24: installed on 1 device(s)", printed)
 
     def test_two_testers_can_run_the_same_build(self):
         # Separate devices, one build: the reference ids must not collide.
-        failed, printed = self.run_command([self.one_tester("25"), self.one_tester("25")])
+        failed, printed = self.run_command(
+            [self.one_tester("25"), self.one_tester("25")]
+        )
         self.assertIsNone(failed)
         self.assertIn("build 25: installed on 2 device(s)", printed)
 
@@ -288,7 +294,11 @@ class InstalledBuildsTest(unittest.TestCase):
         ]
         included += [
             {"type": "appDevices", "id": "j1", "attributes": None},
-            {"type": "appDevices", "id": "j2", "attributes": {"model": "Private iPhone"}},
+            {
+                "type": "appDevices",
+                "id": "j2",
+                "attributes": {"model": "Private iPhone"},
+            },
             "Private iPhone",
         ]
         failed, printed = self.run_command([(tester, included)])
@@ -298,11 +308,13 @@ class InstalledBuildsTest(unittest.TestCase):
 
     def test_a_document_of_another_type_is_ignored(self):
         tester, included = self.one_tester("25")
-        included.append({
-            "type": "builds",
-            "id": "b1",
-            "attributes": {"appBuildVersion": "26"},
-        })
+        included.append(
+            {
+                "type": "builds",
+                "id": "b1",
+                "attributes": {"appBuildVersion": "26"},
+            }
+        )
         failed, printed = self.run_command([(tester, included)])
         self.assertIsNone(failed)
         self.assertIn("build 25: installed on 1 device(s)", printed)

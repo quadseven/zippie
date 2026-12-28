@@ -286,7 +286,9 @@ def _installed() -> tuple[Counter, Counter, int]:
     # Reference id -> the build that device runs, or None when the document's
     # shape says nothing about a build. Documents of another type are ignored.
     installed = {
-        doc.get("id"): _build_number((doc.get("attributes") or {}).get("appBuildVersion"))
+        doc.get("id"): _build_number(
+            (doc.get("attributes") or {}).get("appBuildVersion")
+        )
         for doc in answer.get("included", [])
         if isinstance(doc, dict) and doc.get("type") == "appDevices"
     }
@@ -297,10 +299,9 @@ def _installed() -> tuple[Counter, Counter, int]:
         facts = tester.get("attributes") or {}
         state = facts.get("state")
         states[state if state in TESTER_STATES else "UNKNOWN"] += 1
-        refs = (
-            ((tester.get("relationships") or {}).get("appDevices") or {}).get("data")
-            or []
-        )
+        refs = ((tester.get("relationships") or {}).get("appDevices") or {}).get(
+            "data"
+        ) or []
         for ref in refs if isinstance(refs, list) else []:
             number = installed.get(ref.get("id")) if isinstance(ref, dict) else None
             if number is None:
