@@ -251,20 +251,37 @@ final class DiagnosticsTests: XCTestCase {
 
         // Any condition that stops the Relay screen from saying Carrying also
         // turns the Diagnostics Bond row off.
+        var idleStats = CellularRelay.Stats()
+        idleStats.cellularReady = true
+        let unmeasured = RelayStatus(stats: idleStats, updatedAt: now)
         let nonCarryingVerdicts: [(String, RelayVerdict)] = [
             ("relay is off", RelayVerdict.evaluate(run: .off, report: fresh, now: now)),
             ("report is stale", RelayVerdict.evaluate(run: .running, report: fresh,
                                                       now: now.addingTimeInterval(60))),
             ("router sees nothing", RelayVerdict.evaluate(run: .running, report: fresh, now: now,
                                                           routerSeesNothing: true)),
-            ("missing token", RelayVerdict.evaluate(run: .running, report: fresh, now: now,
-                                                    hasToken: false)),
+            // A missing token costs the headline only when the extension
+            // proves nothing: the measured count is the whole proof (#880),
+            // so no token with nothing measured still reads No token.
+            ("missing token, nothing measured",
+             RelayVerdict.evaluate(run: .running, report: unmeasured, now: now, hasToken: false)),
         ]
         for (why, verdict) in nonCarryingVerdicts {
             let d = Diagnostics().withRelay(verdict: verdict, legName: "relay-3f9a")
             let bond = try XCTUnwrap(d.rows(now: now).first { $0.label == "Bond" })
             XCTAssertEqual(bond.value, "not carrying", why)
         }
+
+        // The other half of the same rule: measured forwarding carries the
+        // headline with no token at all, and Diagnostics reads it as carrying.
+        let tokenless = RelayVerdict.evaluate(run: .running, report: fresh, now: now,
+                                              hasToken: false)
+        XCTAssertEqual(tokenless, .carrying)
+        let tokenlessDiag = Diagnostics().withRelay(verdict: tokenless, legName: "relay-3f9a")
+        XCTAssertEqual(tokenlessDiag.headline, "Carrying")
+        XCTAssertEqual(try XCTUnwrap(tokenlessDiag.rows(now: now).first { $0.label == "Bond" }),
+                       DiagnosticRow(label: "Bond", value: "carrying", tone: .good,
+                                     hint: "known to the router as relay-3f9a"))
     }
 
     func testWithRelayPreservesOtherMeasurementsAndIgnoresBlankLegName() throws {

@@ -452,7 +452,7 @@ final class TunnelController: ObservableObject {
         // Recorded BEFORE the restart. The app survives its own remedy, unlike
         // the extension, but being killed mid-restart is ordinary on iOS and a
         // marker written afterwards would simply not exist.
-        if let shared { RelaySupervisionStore.recordRemedy(at: now, to: shared) }
+        if let shared { RelaySupervisionStore.beginAppRestart(at: now, to: shared) }
         lastError = why
 
         manager.connection.stopVPNTunnel()
@@ -462,11 +462,11 @@ final class TunnelController: ObservableObject {
         // still up and quietly does nothing - which would leave the wedged
         // extension exactly where it was, having spent the cooldown.
         await waitForDisconnect(manager.connection)
-        // The system reports `stopVPNTunnel()` to the extension as user
-        // initiated, so the extension has just stored an owner's Stop. This
-        // was not one. Without this, a failed start below would leave the
-        // relay stopped for good.
-        if let shared { RelayOwnerStop.clear(from: shared) }
+        if let shared {
+            RelaySupervisionStore.finishAppRestart(in: shared)
+            // An explicit Stop during the wait wins over a pending repair.
+            guard !RelayOwnerStop.isRecorded(in: shared) else { return }
+        }
         do {
             try manager.connection.startVPNTunnel()
         } catch {
@@ -487,7 +487,7 @@ final class TunnelController: ObservableObject {
     /// underneath us, and waiting for a disconnect that will never be reported
     /// is the same trap in a different costume.
     private func waitForDisconnect(_ connection: NEVPNConnection,
-                                   timeout: TimeInterval = 10) async {
+                                   timeout: TimeInterval = RelaySupervisionStore.disconnectTimeout) async {
         let deadline = Date().addingTimeInterval(timeout)
         while connection.status != .disconnected,
               connection.status != .invalid,

@@ -40,6 +40,32 @@ class ConfigSourceWiringTest {
         throw AssertionError("cannot find $relative - if it moved, move this check with it")
     }
 
+    @Test
+    fun `the endpoint saver refreshes the snapshot the locked receiver actually reads`() {
+        val dir = "app/src/main/java/app/zippie/companion/"
+        val model = source(dir + "BondViewModel.kt")
+        val boot = source(dir + "BootReceiver.kt")
+        val store = source(dir + "BootConfigStore.kt")
+        val save = model.substringAfter("saveValidatedEndpoints(").substringBefore("triggerRefresh =")
+        assertTrue(save.contains("mirrorForLockedBoot = { BootConfigStore.sync(context) }"))
+        assertTrue(boot.contains("BootConfigStore.read(context)"))
+        assertTrue(store.substringAfter("fun sync(").contains("putString(KEY_CONSOLE_LAN, config.consoleLanHost)"))
+        assertTrue(store.substringAfter("fun read(").contains("getString(KEY_CONSOLE_LAN,"))
+    }
+
+    @Test
+    fun `the relay panel has one battery message and obeys the verdict for both buttons`() {
+        val ui = source("app/src/main/java/app/zippie/companion/RelayScreen.kt")
+            .substringAfter("private fun RelaySection(").substringBefore("private fun RelayFieldColors(")
+        assertTrue(ui.contains("if (verdict.showStart)"))
+        assertTrue(ui.contains("else if (verdict.showStop)"))
+        assertTrue(ui.contains("if (verdict.showBatterySettings)"))
+        assertTrue(ui.contains("onClick = onRequestExemption"))
+        assertTrue(ui.contains("verdict.detail()"))
+        assertTrue(!ui.contains("BatteryExemption.AT_RISK_REASON"))
+        assertTrue(!ui.contains("BatteryExemption.warningLine("))
+    }
+
     private val decidingFiles = listOf(
         "app/src/main/java/app/zippie/companion/WakeReceiver.kt",
         "app/src/main/java/app/zippie/companion/MainActivity.kt",

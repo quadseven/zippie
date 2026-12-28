@@ -373,6 +373,25 @@ final class RelaySupervisionTests: XCTestCase {
 
     // MARK: - the cooldown has to survive the restart it causes
 
+    func testOnlyTheStopRequestedByTheAppKeepsTheCooldown() {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // The app stops a wedged connection, then the extension hears userInitiated.
+        RelaySupervisionStore.beginAppRestart(at: now, to: defaults)
+        XCTAssertTrue(RelaySupervisionStore.consumeAppRestart(from: defaults, at: now))
+        XCTAssertEqual(RelaySupervisionStore.lastRemedy(from: defaults), now)
+        // The next settings Stop is independent of that restart.
+        XCTAssertFalse(RelaySupervisionStore.consumeAppRestart(from: defaults, at: now))
+        RelaySupervisionStore.beginAppRestart(at: now, to: defaults)
+        XCTAssertFalse(RelaySupervisionStore.consumeAppRestart(
+            from: defaults, at: now.addingTimeInterval(11)))
+        RelaySupervisionStore.beginAppRestart(at: now, to: defaults)
+        RelayOwnerStop.record(to: defaults)
+        XCTAssertFalse(RelaySupervisionStore.consumeAppRestart(from: defaults, at: now))
+        XCTAssertTrue(RelayOwnerStop.isRecorded(in: defaults))
+    }
+
     func testTheRemedyMarkerRoundTripsThroughTheAppGroup() {
         let suite = "zippie.tests.\(UUID().uuidString)"
         let d = UserDefaults(suiteName: suite)!

@@ -105,6 +105,12 @@ sealed class RelayVerdict {
      */
     data class OffByChoice(val source: OptOut) : RelayVerdict()
 
+    // An opt-out is controlled by the switch or management policy.
+    // Neither starting nor stopping the service changes that choice.
+    val showStart: Boolean get() = this is Off
+    val showStop: Boolean get() = this !is Off && this !is OffByChoice
+    val showBatterySettings: Boolean get() = this is BatteryOptimizationRestricted
+
     object Carrying : RelayVerdict()
 
     /** The line at the top of the screen and the notification title. */
@@ -255,7 +261,7 @@ sealed class RelayVerdict {
             stats.budgetExhausted?.let { return Paused(it) }
             if (!stats.cellularReady) return NoCellular(stats.lastError)
             if (!stats.listening) return NotListening(stats.lastError)
-            (stats.batteryExemption as? BatteryExemption.AtRisk)?.let { return BatteryOptimizationRestricted(it.reason) }
+            BatteryExemption.warningLine(stats.batteryExemption)?.let { return BatteryOptimizationRestricted(it) }
 
             if (!routerReachable && (stats.lastRouterInboundAtMs == null || stats.upDatagrams > 0)) return RouterUnreachable
 

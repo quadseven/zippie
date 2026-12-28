@@ -110,7 +110,7 @@ private fun RelaySection(
     // explains it - which is the exact "opened on a control... the thing you
     // actually came for three sections down" complaint RelayScreen.swift's own
     // header comment makes about ITS previous version.
-    val alarmed = verdict is RelayVerdict.NotReporting
+    val alarmed = verdict is RelayVerdict.NotReporting || verdict.showBatterySettings
     Text(
         verdict.headline,
         style = Kind.body,
@@ -124,30 +124,9 @@ private fun RelaySection(
         color = if (alarmed) Ink.down else Ink.secondary,
     )
 
-    // THE EXEMPTION WARNING, orthogonal to the verdict (#178 AC2, #267). The
-    // decision and the data existed; nothing displayed them, so a phone one
-    // setting away from a dead leg said nothing on its own screen. Shown only
-    // for the at-risk combination - Granted and NotNeeded stay silent - and
-    // never alters the headline above it.
-    stats?.batteryExemption?.let { exemption ->
-        BatteryExemption.warningLine(exemption)?.let { warning ->
-            Spacer(Modifier.height(Space.base))
-            Text(warning, style = Kind.caption, color = Ink.down)
-        }
-    }
-
-    Spacer(Modifier.height(Space.base))
-
-    // BATTERY OPTIMIZATION EXEMPTION WARNING AND PROMPT
-    // Only show if the report is live and the phone is contributing but not exempt
-    val batteryExemption = stats?.batteryExemption
-    if (batteryExemption?.isAtRisk == true) {
-        Spacer(Modifier.height(Space.base))
-        Text(
-            BatteryExemption.AT_RISK_REASON,
-            style = Kind.caption,
-            color = Ink.down,
-        )
+    // The verdict's detail already gives the reason. Offer the action
+    // beside it only while the report is current and the relay is enabled.
+    if (verdict.showBatterySettings) {
         Spacer(Modifier.height(Space.base))
         OutlinedButton(
             onClick = onRequestExemption,
@@ -158,24 +137,12 @@ private fun RelaySection(
     }
 
     Spacer(Modifier.height(Space.base))
-    // ONE CONTROL, decided by the verdict already computed above.
-    //
-    // Both buttons used to render unconditionally, so a phone that was actively
-    // carrying still offered "Start contributing" - which reads as "this is not
-    // running" on the one screen whose entire job is saying whether it is. The
-    // operator reported exactly that. RelayScreen.swift has said `if running`
-    // since it was written; this is Android catching up.
-    //
-    // Off is the only verdict meaning no relay exists (RelayVerdict.Off: "no
-    // report exists ... never been started, or just stopped"). Every other
-    // verdict - including NotReporting, where the service is alive but wedged -
-    // is a state you leave by stopping, so Stop is the honest control there.
-    if (verdict is RelayVerdict.Off) {
+    if (verdict.showStart) {
         Button(
             onClick = onStartRelay,
             colors = ButtonDefaults.buttonColors(containerColor = Ink.live, contentColor = Ink.ground),
         ) { Text("Start contributing", style = Kind.label) }
-    } else {
+    } else if (verdict.showStop) {
         OutlinedButton(
             onClick = onStopRelay,
             colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink.live),
@@ -186,7 +153,7 @@ private fun RelaySection(
     // Raw measurements, shown only while the report is live and current - a
     // corpse's byte counts sitting under "not reporting" would look like more
     // evidence when they are the opposite.
-    if (stats != null && verdict !is RelayVerdict.Off && verdict !is RelayVerdict.NotReporting) {
+    if (stats != null && verdict.showStop && verdict !is RelayVerdict.NotReporting) {
         Spacer(Modifier.height(Space.base))
         Text(
             "${Fmt.bytes(stats.upBytes)} up in ${stats.upDatagrams} datagrams, " +

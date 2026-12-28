@@ -1,9 +1,9 @@
 """After a start the route waits for proof, not for a slow timer (#785).
 
-The gate wants 8 payloads and 4096 bytes through the tunnel. One check round brings back
-two payloads of 1312 bytes together (test_relay_wake.py counts them from WireGuard's
-format), so the proof takes four rounds, and at one round per 5 seconds that was 15 to
-20 seconds without a route over a leg that carried from the first second.
+The proof is one answered large ping (#704). The prover hurries while the route
+is still to be earned over a carrying leg, so the first answer lands inside a
+second of a start instead of after one 5 s interval, and a lost route is
+hurried again the moment it has to be re-earned.
 """
 
 from __future__ import annotations
@@ -14,10 +14,9 @@ import pytest
 
 from zippie import agent as agent_module
 from zippie.agent import (
+    PACKET_PROVE_BULK_MISS_STREAK,
     PACKET_PROVE_HURRY_ROUNDS,
     PACKET_PROVE_INTERVAL_S,
-    PACKET_PROVE_MIN_BYTES,
-    PACKET_PROVE_MIN_PAYLOADS,
     BondAgent,
 )
 from zippie.config import parse_config
@@ -25,14 +24,22 @@ from zippie.models import PathState
 
 
 class _Clock:
-    """Time moves only when the prover waits."""
+    """Time moves only when the prover waits, and the control pass reads the
+    gate as the walk goes. The run loop passes every
+    max(0.2, probe_interval_ms / 1000) seconds - 0.5 s at the default 500 ms -
+    so the wait is walked in 0.5 s gate reads, the way loop_once samples the
+    gate on the live agent independently of the prover's own pace."""
+
+    STEP = 0.5
 
     def __init__(self, bond, until, step=lambda: None):
         self.now, self.until, self.bond, self.step = 1000.0, 1000.0 + until, bond, step
 
     def wait(self, seconds):
-        self.now += seconds
-        self.step()
+        end = self.now + seconds
+        while self.now < end:
+            self.now = min(end, self.now + self.STEP)
+            self.step()
         return self.now >= self.until
 
     def is_set(self):
@@ -51,19 +58,17 @@ def bond(tmp_path, monkeypatch):
             }
         )
     )
-    stats = SimpleNamespace(delivered=0, delivered_bytes=0)
-    bond._transport = SimpleNamespace(reassembler=SimpleNamespace(stats=stats))
-    bond.stats, bond.pings, bond.answers = stats, [], True
+    bond._transport = SimpleNamespace(reassembler=SimpleNamespace(stats=SimpleNamespace()))
+    bond.pings, bond.answers = [], True
     leg = bond.paths[0]
     leg.state, leg.effective_weight = PathState.UP, 100
     monkeypatch.setattr("zippie.agent.Path.exists", lambda _self: True)
 
     def ping(*_a, size=None, **_k):
         bond.pings.append((bond._stop.now, size))
-        if bond.answers:
-            stats.delivered += 1
-            stats.delivered_bytes += 1216 if size else 96
-        return None, 0.0
+        # The ping's own answer is the gate's whole evidence: 12 ms when the
+        # tunnel answers, no reply when it does not.
+        return (12.0, 0.0) if bond.answers else (None, 100.0)
 
     monkeypatch.setattr(agent_module.net, "ping_rtt_ms", ping)
     monkeypatch.setattr(agent_module.time, "monotonic", lambda: bond._stop.now)
@@ -80,7 +85,7 @@ def _run(bond, seconds):
 
     bond._stop = _Clock(bond, seconds, gate)
     bond._packet_datapath_delivering()
-    bond._packet_prover()
+    bond._packet_prover(bond._stop, bond._prover_stream)
     return opened[0] if opened else None
 
 
@@ -92,15 +97,16 @@ def test_the_route_is_earned_within_three_seconds_of_a_carrying_leg(bond):
     assert _run(bond, 30) <= 3.0
 
 
-def test_the_proof_itself_is_not_smaller(bond):
-    _run(bond, 3)
-    assert (PACKET_PROVE_MIN_PAYLOADS, PACKET_PROVE_MIN_BYTES) == (8, 4096)
-    bond.stats.delivered, bond.stats.delivered_bytes = 0, 0
-    bond._packet_datapath_delivering()
-    bond.stats.delivered, bond.stats.delivered_bytes = 7, 9000
-    assert not bond._packet_datapath_delivering()
-    bond.stats.delivered, bond.stats.delivered_bytes = 9, 4095
-    assert not bond._packet_datapath_delivering()
+def test_the_proof_is_one_answered_large_ping(bond):
+    """One answered bulk round earns the route; no byte count is read.
+
+    The first hurried wait brings the round and its answer, and the control
+    pass's next 0.5 s gate read opens the route on it - one hurry step plus
+    one pass, two hurry steps in all. Exactly one large ping was needed.
+    """
+    opened = _run(bond, 3)
+    assert opened == 2 * agent_module.PACKET_PROVE_HURRY_S
+    assert len([at for at, size in bond.pings if size]) == 1
 
 
 def test_once_the_route_is_earned_the_check_keeps_its_old_pace(bond):
@@ -127,15 +133,27 @@ def test_a_tunnel_that_never_answers_is_not_hurried_for_ever(bond):
 
 def test_a_route_lost_and_found_again_is_hurried_again(bond):
     _run(bond, 60)
-    bond._stop.now += 60  # the samples and the last delivery are now too old
+    assert bond._packet_datapath_delivering()
+    # The three misses the ladder in test_bulk_ping_answer_gates_the_route
+    # pins withdraw the route; here only the pace matters, through the write
+    # a real prover's missed round makes.
+    for _ in range(PACKET_PROVE_BULK_MISS_STREAK):
+        bond._record_bulk_ping(False, bond._prover_stream)
     assert not bond._packet_datapath_delivering()
     lost = bond._stop.now
+    bond.answers = True
     bond._stop = _Clock(bond, 10)
     bond._stop.now, bond._stop.until = lost, lost + 10
     bond._stop.step = bond._packet_datapath_delivering
     bond.pings.clear()
-    bond._packet_prover()
-    assert sum(at <= lost + 3 for at in _rounds(bond)) >= 4
+    bond._packet_prover(bond._stop, bond._prover_stream)
+    # One hurried round re-earns the route - the verdict moves the gate's
+    # cached answer itself, so the very next wait falls back to the 5 s
+    # interval. Only the first round is hurried; that is the hurry.
+    assert bond._packet_datapath_delivering()
+    rounds = _rounds(bond)
+    assert rounds[0] == lost + agent_module.PACKET_PROVE_HURRY_S
+    assert rounds[1] - rounds[0] == PACKET_PROVE_INTERVAL_S
 
 
 def _tunnel_starts(bond, monkeypatch):

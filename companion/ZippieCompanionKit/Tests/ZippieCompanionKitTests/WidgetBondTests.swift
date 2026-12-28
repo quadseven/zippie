@@ -41,6 +41,33 @@ final class WidgetBondTests: XCTestCase {
         return p
     }
 
+    func testAFreshBondExpiresEvenBeforeItsLongerLivedPhoneReport() throws {
+        let bond = try snapshot([path(name: "wifi", weight: 100)],
+                                age: WidgetBondSnapshot.stalenessThreshold - 2)
+        let entries = WidgetTimeline.entries(report: carryingReport(), now: now, bond: bond)
+        XCTAssertEqual(entries.map { $0.date }, [
+            now, now.addingTimeInterval(3),
+            now.addingTimeInterval(RelayStatus.stalenessThreshold + 1),
+        ])
+        XCTAssertEqual(entries.first?.content.legs.first?.label, "wifi")
+        XCTAssertEqual(entries.dropFirst().first?.content.legs.first?.label, "This phone")
+        XCTAssertEqual(entries.last?.content.headline, "Not reporting")
+    }
+
+    func testOnlyAFreshMatchingLegCanSayTheRouterHasHeardNothing() throws {
+        var ours = path(name: "mine")
+        ours["relay_endpoint"] = "peer"
+        XCTAssertFalse(try snapshot([ours], age: 0).routerSeesNothing(legName: "mine", now: now))
+        ours["link_rx_bytes"] = 0
+        let first = try snapshot([ours], age: 0)
+        XCTAssertTrue(first.routerSeesNothing(legName: "mine", now: now))
+        XCTAssertFalse(first.routerSeesNothing(legName: "other", now: now))
+        XCTAssertFalse(first.routerSeesNothing(legName: nil, now: now))
+        XCTAssertFalse(first.routerSeesNothing(legName: "mine", now: now.addingTimeInterval(60)))
+        ours["link_rx_bytes"] = 1
+        XCTAssertFalse(try snapshot([ours], age: 0).routerSeesNothing(legName: "mine", now: now))
+    }
+
     private func bond(_ paths: [[String: Any]]) throws -> BondStatus {
         try JSONDecoder().decode(
             BondStatus.self,

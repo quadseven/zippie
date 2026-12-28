@@ -143,11 +143,22 @@ func (t *Transport) setWeightLocked(id uint8, weight int) {
 	t.wakeOnCarryingChange()
 }
 
+// forgetRTTLocked drops every round trip time kept for a path id: this end's
+// last and smoothed readings, the probes sent and not yet answered, and the
+// reading the far end reported. Requires linkMu.
+func (t *Transport) forgetRTTLocked(id uint8) {
+	delete(t.linkRTT, id)
+	delete(t.smoothRTT, id)
+	delete(t.kaSent, id)
+	delete(t.peerRTT, id)
+}
+
 // ForgetLink drops what RemoveLink keeps, because the path id now belongs to
-// another leg (#163).
+// another leg (#163). The times measured on it were that leg's too.
 func (t *Transport) ForgetLink(id uint8) {
 	t.linkMu.Lock()
 	defer t.linkMu.Unlock()
+	t.forgetRTTLocked(id)
 	if l, live := t.links[id]; live {
 		// Still attached: the socket goes on, with a clean record.
 		delete(t.legs, id)

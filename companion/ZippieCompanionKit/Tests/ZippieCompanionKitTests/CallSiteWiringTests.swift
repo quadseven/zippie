@@ -28,6 +28,21 @@ import XCTest
 /// Written 2026-08-10 for #48.
 final class CallSiteWiringTests: XCTestCase {
 
+    func testTwoSimultaneousNetworkChangesGiveOneAnswer() throws {
+        let once = FirstPathUpdate()
+        let answer = expectation(description: "resume once")
+        answer.assertForOverFulfill = true
+        DispatchQueue.concurrentPerform(iterations: 2) { _ in
+            if once.take() { answer.fulfill() }
+        }
+        wait(for: [answer], timeout: 1)
+        XCTAssertFalse(once.take())
+        let facts = codeOnly(try source("ZippieCompanionApp/NetworkFacts.swift"), commentPrefix: "//")
+        let guardIndex = try XCTUnwrap(facts.range(of: "guard first.take() else { return }"))
+        let resume = try XCTUnwrap(facts.range(of: "cont.resume(returning:"))
+        XCTAssertLessThan(guardIndex.lowerBound, resume.lowerBound)
+    }
+
     func testNearbyRowCallsTheKitSelection() throws {
         let screen = try source("ZippieCompanionApp/Design/BondScreen.swift")
         let model = try source("ZippieCompanionApp/Design/BondModel.swift")
@@ -54,6 +69,22 @@ final class CallSiteWiringTests: XCTestCase {
         XCTAssertTrue(client.contains("ipv4.excludedRoutes = [NEIPv4Route.default()]"))
         XCTAssertTrue(provider.contains("ClientTunnel.networkSettings(config, state: state)"))
         XCTAssertTrue(model.contains("ClientProtectionStore.isReleased"))
+    }
+
+    func testClientRearmsItsLoopbackReadAfterAReceiveError() throws {
+        let client = codeOnly(try source("ZippieCompanionTunnel/ClientTunnel.swift"), commentPrefix: "//")
+        let read = try XCTUnwrap(client.range(of: "private func readFromDatapath()"))
+        let end = try XCTUnwrap(client.range(of: "func statsJSON()", range: read.upperBound..<client.endIndex))
+        let body = String(client[read.upperBound..<end.lowerBound])
+        assertCalls(body, "ClientDatagramReader.received(", "a receive error ends the read loop")
+        let failure = try XCTUnwrap(body.range(of: "retry: { error in"))
+        let retry = try XCTUnwrap(body.range(of: "asyncAfter(", range: failure.upperBound..<body.endIndex))
+        let nextRead = try XCTUnwrap(body.range(of: "self.readFromDatapath()",
+                                               range: retry.upperBound..<body.endIndex))
+        XCTAssertTrue(body[retry.upperBound..<nextRead.lowerBound].contains("CellularRelay.canStillReceive("))
+        XCTAssertTrue(body[retry.upperBound..<nextRead.lowerBound].contains("self.socket ==="))
+        let policy = try source("ZippieCompanionKit/Sources/ZippieCompanionKit/ClientRouteRecovery.swift")
+        XCTAssertTrue(policy.contains("ProcessInfo.processInfo.systemUptime"))
     }
 
     func testFailedClientRouteSettingsReachRecoveryWithoutClaimingProtection() throws {
@@ -243,12 +274,21 @@ final class CallSiteWiringTests: XCTestCase {
         let start = try XCTUnwrap(app.range(of: "func startTunnel("))
         let cleared = try XCTUnwrap(app.range(of: "RelayOwnerStop.clear("))
         XCTAssertTrue(start.lowerBound < cleared.lowerBound && cleared.lowerBound < stop.lowerBound)
-        // A restart by supervision stops the tunnel through the same call the
-        // system reports as user initiated, so it has to take that back.
+        // The provider must recognise an automatic stop before it can erase
+        // the cooldown. Clearing the owner's choice after waiting loses a real
+        // Stop that arrives while the app is suspended.
+        let intent = try XCTUnwrap(app.range(of: "RelaySupervisionStore.beginAppRestart("))
+        let automatic = try XCTUnwrap(app.range(of: "manager.connection.stopVPNTunnel()",
+                                               range: intent.upperBound..<app.endIndex))
+        XCTAssertLessThan(intent.lowerBound, automatic.lowerBound)
         let restart = try XCTUnwrap(app.range(of: "await waitForDisconnect("))
-        XCTAssertNotNil(app.range(of: "RelayOwnerStop.clear(", range: restart.upperBound..<app.endIndex))
+        XCTAssertLessThan(automatic.lowerBound, restart.lowerBound)
+        XCTAssertNil(app.range(of: "RelayOwnerStop.clear(", range: restart.upperBound..<app.endIndex))
 
         let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
+        let consume = try XCTUnwrap(ext.range(of: "RelaySupervisionStore.consumeAppRestart("))
+        let clear = try XCTUnwrap(ext.range(of: "RelaySupervisionStore.clear("))
+        XCTAssertLessThan(consume.lowerBound, clear.lowerBound)
         assertCalls(ext, "RelayOwnerStop.record(", "a Stop from the system settings is overruled at the next launch")
         assertCalls(ext, "RelayOwnerStop.clear(", "a relay that is running still counts as stopped by its owner")
     }
@@ -284,7 +324,7 @@ final class CallSiteWiringTests: XCTestCase {
         let goodbye = try XCTUnwrap(stop.range(of: "await announcer.stop(goodbye, report: .stopped(why))"))
         let done = try XCTUnwrap(stop.range(of: "completionHandler()"))
         XCTAssertLessThan(goodbye.lowerBound, done.lowerBound)
-        assertCalls(stop, "ownEnding ?? RelayStopReason(reason)",
+        assertCalls(stop, "ownEnding ?? (supervisedRestart ? .relayFailed : RelayStopReason(reason))",
                     "a relay that ended itself reports the system's reason and not its own")
         XCTAssertEqual(ext.components(separatedBy: "announcer.stop(").count - 1, 1)
     }
@@ -579,7 +619,7 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(provider, "WidgetBondStore.read(from: defaults)",
                     "the provider never reads what the app writes, so the two halves of the "
                   + "handoff can drift apart with nothing failing")
-        assertCalls(provider, "WidgetTimeline.build(",
+        assertCalls(provider, "WidgetTimeline.entries(",
                     "the provider is assembling content somewhere other than the tested function")
     }
 
@@ -682,6 +722,12 @@ final class CallSiteWiringTests: XCTestCase {
                     "RelayScreen is not sharing the relay verdict with Diagnostics")
 
         let bond = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        assertCalls(bond, "snapshot?.routerSeesNothing(legName: legName, now: now)",
+                    "the app never checks the phone's leg")
+        assertCalls(bond, "routerSeesNothing: noReply",
+                    "the router's observation never reaches the phone")
+        assertCalls(bond, "hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? true",
+                    "a missing profile is not proof of an absent token")
         assertCalls(bond, "let verdict = relayVerdict(run: screenRelayRun, report: tunnel.report)",
                     "Diagnostics must use the same run state and report as Relay")
         assertCalls(bond, "measured.withRelay(verdict: verdict, legName: legName)",
