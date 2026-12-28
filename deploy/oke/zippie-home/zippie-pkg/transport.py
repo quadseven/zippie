@@ -466,11 +466,11 @@ _KA_LOSS_WINDOW = 40
 #
 # WHY RECEIVE AGE AND NOT client_idle_s. client_idle_for_s stops advancing
 # only when real client data stops, and a phone asleep on the router's wifi
-# produces none. But the travel side probes every leg at least every 2 s
-# whether or not anyone is browsing (agent._idle_transport_probe_interval_s
-# floors the idle cadence at PACKET_LINK_STALE_S / 3), so a leg the peer can
-# still reach us on is heard from every couple of seconds, idle or not.
-# Receive age therefore separates "the peer is gone" from "nobody is
+# produces none. But the travel side probes every leg at the active cadence
+# whether or not anyone is browsing (since #701 the probes do not back off
+# while idle any more; only the WireGuard keepalive slows), so a leg the
+# peer can still reach us on is heard from every couple of seconds, idle or
+# not. Receive age therefore separates "the peer is gone" from "nobody is
 # browsing"; idle time does not.
 #
 # 30 s IS FROM DATA, NOT A GUESS. Home stats for 2026-09-03/04, 1,896

@@ -170,9 +170,6 @@ class PolicyConfig:
     # Packet mode's economy state starts after this long without a real
     # WireGuard data packet. Handshakes and empty keepalives do not reset it.
     idle_after_s: float = 60.0
-    # Per-leg zippie probes back off while idle, but the agent clamps this to a
-    # cadence that cannot extend PACKET_LINK_STALE_S.
-    idle_probe_interval_ms: int = 2000
     # WireGuard's own empty keepalive is also slowed while idle. Real traffic
     # still leaves immediately and restores the active value on the next tick.
     idle_persistent_keepalive: int = 25
