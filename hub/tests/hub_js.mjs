@@ -271,22 +271,43 @@ await settle();
 check('degraded alone does not raise the headline', byId.headline.textContent, 'All quiet');
 
 // 2026-12-20: "All quiet" sat over a phone leg that had not answered for two
-// hours. A silent leg is named in the headline, by name and for how long.
+// hours. The page never says that over a silent leg. While another leg carries
+// and answers, the line under the headline names the silent one; when none does,
+// the headline does.
 const fiSilent = { name: 'phone-b', label: 'Phone B', relay_endpoint: '192.0.2.36:51999',
   state: 'degraded', in_bond: true, effective_weight: 0, rtt_ms: null, rx_bytes: 0, no_reply_elapsed_s: 7668 };
 const starlink = { name: 'hotspot', label: 'Wi-Fi Repeater', state: 'up', in_bond: true, effective_weight: 160, rtt_ms: 27 };
 render([node('travel-router', { degraded: true, legs: [starlink, fiSilent] })]);
 await settle();
-check('a silent leg is named in the headline, with how long',
+check('a silent leg beside one that answers takes no headline, and it is not all quiet',
+      byId.headline.textContent, 'Carrying');
+check('the line below names it, with how long',
+      byId.subhead.textContent, '1 node carrying. Not answering: Phone B (2 h 8 min).');
+render([node('travel-router', { degraded: true, legs: [{ ...fiSilent, effective_weight: 160 }] })]);
+await settle();
+check('a silent leg with no other leg to carry is named in the headline, with how long',
       byId.headline.textContent, 'Phone B silent for 2 h 8 min');
-check('the subhead says the node still carries on its other legs',
-      byId.subhead.textContent.startsWith('1 node carrying on its other legs.'), true);
+check('the subhead says what the router does',
+      byId.subhead.textContent, 'No other leg carries. The router keeps sending to Phone B and nothing comes back.');
+render([node('travel-router', { legs: [{ ...starlink, in_bond: false }, fiSilent] })]);
+await settle();
+check('a leg held out of the bond does not carry for it',
+      byId.headline.textContent, 'Phone B silent for 2 h 8 min');
+render([node('home', { legs: [starlink] }), node('travel-router', { legs: [fiSilent] })]);
+await settle();
+check('a leg of another node does not carry for it either',
+      byId.headline.textContent, 'Phone B silent for 2 h 8 min');
 render([node('travel-router', { legs: [starlink, { ...fiSilent, no_reply_elapsed_s: 30 }] })]);
 await settle();
 check('a leg that missed a few replies does not raise the headline', byId.headline.textContent, 'All quiet');
 render([node('travel-router', { legs: [starlink, fiSilent, { ...fiSilent, name: 'p2', label: 'P2', no_reply_elapsed_s: 600 }] })]);
 await settle();
-check('two silent legs are counted', byId.headline.textContent, '2 legs silent');
+check('two silent legs beside one that answers take no headline', byId.headline.textContent, 'Carrying');
+check('both are named below, longest first',
+      byId.subhead.textContent, '1 node carrying. Not answering: Phone B (2 h 8 min), P2 (10 min).');
+render([node('travel-router', { legs: [fiSilent, { ...fiSilent, name: 'p2', label: 'P2', no_reply_elapsed_s: 600 }] })]);
+await settle();
+check('two silent legs and no other are counted', byId.headline.textContent, '2 legs silent');
 render([node('dead', { unreachable: true }), node('travel-router', { legs: [starlink, fiSilent] })]);
 await settle();
 check('a node that cannot be seen outranks a silent leg', byId.headline.textContent, '1 needing attention');
@@ -342,6 +363,10 @@ check('a measured reply is not overridden by the relay\'s account',
 check('a relay claiming to carry does not hide router silence',
       wordOf({ ...fiSilent, leg_report: { v: 1, state: 'carrying', age_s: 2 } }), 'silent for 2 h 8 min');
 render([node('travel-router', { degraded: true, legs: [starlink, { ...fiSilent, leg_report: cellularDown }] })]);
+await settle();
+check('the line below gives the relay\'s reason instead of the time',
+      byId.subhead.textContent, '1 node carrying. Not answering: Phone B (cellular not ready).');
+render([node('travel-router', { degraded: true, legs: [{ ...fiSilent, leg_report: cellularDown }] })]);
 await settle();
 check('the headline names the relay\'s reason instead of silence',
       byId.headline.textContent, 'Phone B cellular not ready');
