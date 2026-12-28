@@ -158,47 +158,34 @@ class AppStoreConnectErrorsTest(unittest.TestCase):
 class InstalledBuildsTest(unittest.TestCase):
     """What the testers' devices run, and what must never reach a public log.
 
-    The answers here hold the shape Apple really sends, read 2026-12-28 from
-    13 red runs of the watch: the testers carry their devices only as
-    relationship references, and the build numbers live in the included
-    documents. The old fixtures held full device objects inside the tester's
-    attributes, a shape the server never sends, so every offline test passed
-    while the watch had never once been green.
+    The devices ride in the tester's attributes: the red run of 07:01:53Z
+    found four there and could not read one of them, so the form of the
+    values the server sends is unknown until the watch prints it. Each
+    unreadable device must leave one masked line - the shape of its
+    appBuildVersion (digits as 9, letters as a, cut at 20 signs) or
+    "missing", beside its key names. The private words below may ride in
+    the answer unasked; none of them may print.
     """
 
     now = datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc)
     private = ("Someone", "someone@example.com", "iPhone99,9", "Private iPhone")
 
-    def setUp(self):
-        self._devices = 0
-
     def one_tester(self, *versions, state="INSTALLED"):
-        """One tester in Apple's shape. The state sits in the attributes (the
-        server may still send more than the call asks for, and it must never
-        print); each device is one reference here and one included document
-        carrying the build number and a model the log must never show."""
-        refs, docs = [], []
-        for v in versions:
-            n = self._devices
-            self._devices += 1
-            refs.append({"type": "appDevices", "id": f"dev-{n}"})
-            docs.append(
-                {
-                    "type": "appDevices",
-                    "id": f"dev-{n}",
-                    "attributes": {"appBuildVersion": v, "model": "Private iPhone"},
-                }
-            )
+        """One tester in Apple's shape: the devices ride in the tester's
+        attributes, as the red run showed. More may ride than the call asks
+        for - a name, an address, a model - and none of it may ever print."""
+        devices = [
+            {"model": "iPhone99,9", "platform": "IOS", "appBuildVersion": v}
+            for v in versions
+        ]
         return {
-            "type": "betaTesters",
-            "id": f"tester-{state}-{self._devices}",
             "attributes": {
                 "firstName": "Someone",
                 "email": "someone@example.com",
                 "state": state,
-            },
-            "relationships": {"appDevices": {"data": refs}},
-        }, docs
+                "appDevices": devices,
+            }
+        }
 
     def answer(self, body, status=200):
         response = requests.Response()
@@ -208,17 +195,10 @@ class InstalledBuildsTest(unittest.TestCase):
 
     def run_command(self, testers, builds=(("25", "2026-12-20T10:00:00-08:00"),)):
         """The exit message (None for success), and everything that was printed."""
-        data, included = [], []
-        for tester_data, tester_devices in testers:
-            data.append(tester_data)
-            included.extend(tester_devices)
         listed = [
             {"attributes": {"version": v, "uploadedDate": at}} for v, at in builds
         ]
-        answers = [
-            self.answer({"data": data, "included": included}),
-            self.answer({"data": listed}),
-        ]
+        answers = [self.answer({"data": testers}), self.answer({"data": listed})]
         failed = None
         with (
             patch.object(asc, "_token", return_value="synthetic-token"),
@@ -242,7 +222,6 @@ class InstalledBuildsTest(unittest.TestCase):
         self.assertIn("testers INSTALLED: 1", printed)
         self.assertIn("build 25: installed on 1 device(s)", printed)
         self.assertIn("build 25 is the newest one that is due", printed)
-        self.assertNotIn("Private iPhone", printed)
 
     def test_a_phone_behind_a_build_that_is_a_day_old_fails(self):
         failed, printed = self.run_command(
@@ -252,7 +231,7 @@ class InstalledBuildsTest(unittest.TestCase):
         self.assertIn("build 24: installed on 1 device(s)", printed)
 
     def test_two_testers_can_run_the_same_build(self):
-        # Separate devices, one build: the reference ids must not collide.
+        # Separate testers, one build: both devices must count.
         failed, printed = self.run_command(
             [self.one_tester("25"), self.one_tester("25")]
         )
@@ -274,80 +253,69 @@ class InstalledBuildsTest(unittest.TestCase):
         self.assertIn("no device reports a build", failed)
         self.assertIn("testers ACCEPTED: 1", printed)
 
+    def test_an_unreadable_device_leaves_its_masked_form_and_key_names(self):
+        # The lead's proof: one line per unreadable device naming the SHAPE of
+        # what the server sent, a digit as 9 and a letter as a, with the
+        # device's key names, so the real answer speaks from the log without a
+        # value, a name, or an address in it.
+        failed, printed = self.run_command(
+            [self.one_tester("25"), self.one_tester("1.2x")]
+        )
+        self.assertIn("1 device(s) unreadable", failed)
+        self.assertIn("appBuildVersion form 9.9a", printed)
+        self.assertIn("keys appBuildVersion,model,platform", printed)
+        self.assertNotIn("1.2x", printed)
+
+    def test_a_device_without_a_value_says_missing(self):
+        # A device document without an appBuildVersion says so out loud, with
+        # whatever keys it did carry, instead of staying quiet.
+        tester = self.one_tester()
+        tester["attributes"]["appDevices"] = [{"model": "Private iPhone"}]
+        failed, printed = self.run_command([tester])
+        self.assertIn("no device reports a build", failed)
+        self.assertIn("build unreadable: 1 device(s)", printed)
+        self.assertIn("appBuildVersion form missing", printed)
+        self.assertIn("keys model", printed)
+
+    def test_a_long_form_is_cut_at_twenty_signs(self):
+        # Thirty digits: unreadable by the build-number rule, and its masked
+        # form stops at twenty signs so no log line can grow without bound.
+        tester = self.one_tester("9" * 30)
+        failed, printed = self.run_command([tester])
+        self.assertIn("build unreadable: 1 device(s)", printed)
+        self.assertIn("9" * 20, printed)
+        self.assertNotIn("9" * 21, printed)
+
     def test_a_value_that_is_not_a_build_number_is_counted_and_not_printed(self):
         failed, printed = self.run_command(
-            [self.one_tester("25"), self.one_tester("Private iPhone", state="Someone")]
+            [self.one_tester("25", "Private iPhone", state="Someone")]
         )
         self.assertIn("1 device(s) unreadable", failed)
         self.assertIn("testers UNKNOWN: 1", printed)
         self.assertIn("build 25: installed on 1 device(s)", printed)
 
     def test_devices_of_another_shape_are_unreadable_and_not_a_crash(self):
-        # Three references the server answered badly for: a document without a
-        # build, a document whose attributes are gone, and no document at all.
-        # A bare string in the included list must not crash the reader either.
-        tester, included = self.one_tester("25")
-        tester["relationships"]["appDevices"]["data"] += [
-            {"type": "appDevices", "id": "j1"},
-            {"type": "appDevices", "id": "j2"},
-            {"type": "appDevices", "id": "j3"},
-        ]
-        included += [
-            {"type": "appDevices", "id": "j1", "attributes": None},
-            {
-                "type": "appDevices",
-                "id": "j2",
-                "attributes": {"model": "Private iPhone"},
-            },
+        # Three shapes the server should not send for appDevices: a bare
+        # device object, a bare string, and a list holding a string. None of
+        # them may crash the reader, and each leaves its evidence line.
+        for shape in (
+            {"model": "Private iPhone"},
             "Private iPhone",
-        ]
-        failed, printed = self.run_command([(tester, included)])
-        self.assertIn("3 device(s) unreadable", failed)
-        self.assertIn("build 25: installed on 1 device(s)", printed)
-        self.assertNotIn("Private iPhone", printed)
-
-    def test_a_document_of_another_type_is_ignored(self):
-        tester, included = self.one_tester("25")
-        included.append(
-            {
-                "type": "builds",
-                "id": "b1",
-                "attributes": {"appBuildVersion": "26"},
-            }
-        )
-        failed, printed = self.run_command([(tester, included)])
-        self.assertIsNone(failed)
-        self.assertIn("build 25: installed on 1 device(s)", printed)
-        self.assertNotIn("build 26", printed)
+            ["Private iPhone"],
+        ):
+            with self.subTest(type(shape).__name__):
+                odd = self.one_tester("25")
+                odd["attributes"]["appDevices"] = shape
+                failed, printed = self.run_command([self.one_tester("25"), odd])
+                self.assertIn("1 device(s) unreadable", failed)
+                self.assertIn("appBuildVersion form missing", printed)
 
     def test_only_the_state_and_the_devices_are_asked_for(self):
         self.run_command([self.one_tester("25")])
         params = self.sent.call_args_list[0].kwargs["params"]
-        self.assertEqual(params["fields[betaTesters]"], "state")
-        self.assertEqual(params["include"], "appDevices")
-        self.assertEqual(params["fields[appDevices]"], "appBuildVersion")
-
-    def test_the_form_of_the_build_value_is_printed_masked(self):
-        # The proof the lead asked for: one line naming the SHAPE of what
-        # Apple sends, a digit shown as 9 and a letter as a, so the real
-        # answer can speak from the log without a value or a name in it.
-        failed, printed = self.run_command(
-            [self.one_tester("25"), self.one_tester("1.2x")]
-        )
-        self.assertIn(
-            "form of the appBuildVersion Apple sends: 9.9a x1, 99 x1", printed
-        )
-        self.assertNotIn("1.2x", printed)
-
-    def test_the_form_line_says_when_apple_sent_no_value_at_all(self):
-        # A device document without an appBuildVersion: the form line must
-        # say so out loud instead of keeping an empty answer quiet.
-        tester, included = self.one_tester("25")
-        for doc in included:
-            doc["attributes"] = {"model": "Private iPhone"}
-        failed, printed = self.run_command([(tester, included)])
-        self.assertIn("no device reports a build", failed)
-        self.assertIn("form of the appBuildVersion Apple sends: none was sent", printed)
+        self.assertEqual(params["fields[betaTesters]"], "state,appDevices")
+        self.assertNotIn("include", params)
+        self.assertNotIn("fields[appDevices]", params)
 
     def test_a_refused_call_prints_nothing_the_server_said(self):
         said = {

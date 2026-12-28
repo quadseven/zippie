@@ -267,17 +267,19 @@ def _form(value: object) -> str:
     )
 
 
-def _installed() -> tuple[Counter, Counter, int, Counter]:
+def _installed() -> tuple[Counter, Counter, int, list[str]]:
     """What the testers' devices run: devices by build, testers by state, the
-    number of devices whose build could not be read, and the forms of the
-    appBuildVersion values as the server sent them.
+    number of devices whose build could not be read, and one masked line of
+    evidence per unreadable device.
 
-    Apple puts the devices in the included documents and leaves only
-    references on the tester, so the call must name them (include) or every
-    device comes back unreadable - 13 red runs of the watch, 2026-12-28,
-    before this was read. Asks only for the state and the devices, never for
-    a name or an address, and returns only numbers and known states. A
-    device's model is dropped here.
+    The devices ride in the tester's attributes: the red run of 07:01:53Z
+    found four there and could not read one of them, so the form of the
+    values the server sends is unknown until the watch prints it. Asks only
+    for the state and the devices, never for a name or an address, and
+    returns only numbers, known states, and masked forms: an unreadable
+    device leaves the shape of its appBuildVersion (digits as 9, letters as
+    a, cut at 20 signs) or "missing", beside its key names - never a value,
+    a model, or a state outside the known ones.
     """
     answer = _request(
         "GET",
@@ -285,42 +287,38 @@ def _installed() -> tuple[Counter, Counter, int, Counter]:
         private=True,
         params={
             "filter[apps]": APP_ID,
-            "fields[betaTesters]": "state",
-            "include": "appDevices",
-            "fields[appDevices]": "appBuildVersion",
+            "fields[betaTesters]": "state,appDevices",
             "limit": TESTER_PAGE,
         },
     ).json()
     if answer.get("links", {}).get("next"):
         sys.exit("installed-builds: more testers than one page, so this is incomplete")
-    # Reference id -> the build that device runs, or None when the document's
-    # shape says nothing about a build. Documents of another type are ignored.
-    installed: dict = {}
-    forms: Counter = Counter()
-    for doc in answer.get("included", []):
-        if not (isinstance(doc, dict) and doc.get("type") == "appDevices"):
-            continue
-        value = (doc.get("attributes") or {}).get("appBuildVersion")
-        if value is not None:
-            forms[_form(value)] += 1
-        installed[doc.get("id")] = _build_number(value)
     builds: Counter = Counter()
     states: Counter = Counter()
     unread = 0
+    evidence: list[str] = []
     for tester in answer["data"]:
         facts = tester.get("attributes") or {}
         state = facts.get("state")
         states[state if state in TESTER_STATES else "UNKNOWN"] += 1
-        refs = ((tester.get("relationships") or {}).get("appDevices") or {}).get(
-            "data"
-        ) or []
-        for ref in refs if isinstance(refs, list) else []:
-            number = installed.get(ref.get("id")) if isinstance(ref, dict) else None
+        devices = facts.get("appDevices") or []
+        for device in devices if isinstance(devices, list) else [None]:
+            # Anything of another shape is a device whose build cannot be read.
+            shape = device if isinstance(device, dict) else {}
+            value = shape.get("appBuildVersion")
+            number = _build_number(value)
             if number is None:
                 unread += 1
+                keys = ",".join(sorted(str(key) for key in shape)) or "none"
+                shown = "missing"
+                if value is not None and value != "":
+                    shown = _form(value)[:20]
+                evidence.append(
+                    f"unread device: appBuildVersion form {shown}, keys {keys}"
+                )
             else:
                 builds[number] += 1
-    return builds, states, unread, forms
+    return builds, states, unread, evidence
 
 
 def _due_build(now: datetime) -> int | None:
@@ -346,16 +344,13 @@ def _due_build(now: datetime) -> int | None:
 
 
 def installed_builds(now: datetime | None = None) -> None:
-    """Print the installed builds and one line on the shape of the build
-    values as the server sent them; exit non-zero when a device is behind."""
-    builds, states, unread, forms = _installed()
+    """Print the installed builds with one masked evidence line per unreadable
+    device; exit non-zero when a device is behind."""
+    builds, states, unread, evidence = _installed()
     for state in sorted(states):
         print(f"testers {state}: {states[state]}")
-    if forms:
-        shapes = ", ".join(f"{shape} x{forms[shape]}" for shape in sorted(forms))
-        print(f"form of the appBuildVersion Apple sends: {shapes}")
-    else:
-        print("form of the appBuildVersion Apple sends: none was sent")
+    for line in evidence:
+        print(line)
     for number in sorted(builds, reverse=True):
         print(f"build {number}: installed on {builds[number]} device(s)")
     if unread:
