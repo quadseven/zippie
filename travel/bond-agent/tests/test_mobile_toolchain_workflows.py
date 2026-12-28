@@ -45,6 +45,23 @@ def test_workflow_change_detection_includes_the_shared_setup_script():
     assert re.search(r"DATAPATH_RE='[^']*travel/datapath-go/", active_text)
 
 
+def test_the_agent_suite_runs_when_a_phone_source_it_reads_changes():
+    """A change of the app that skipped this suite turned main red (#891)."""
+    active_text = _without_comments(
+        (ROOT / ".github" / "workflows" / "check.agent-tests.yml").read_text()
+    )
+    pattern = re.search(r"AGENT_RE='([^']+)'", active_text).group(1)
+    for path in (
+        "companion/ZippieCompanionApp/Design/BondModel.swift",
+        "companion/ZippieCompanionTunnel/PacketTunnelProvider.swift",
+        "companion/ZippieCompanionWidget/Info.plist",
+        "companion-android/app/src/main/AndroidManifest.xml",
+    ):
+        assert re.search(pattern, path), path
+        folder = re.match(r"companion/[^/]+|companion-android/app/src/main", path).group(0)
+        assert f"- '{folder}/**'" in active_text
+
+
 def test_shared_setup_checks_both_binary_versions():
     text = (ROOT / "companion" / "scripts" / "setup-gomobile.sh").read_text()
     active_text = _without_comments(text)
