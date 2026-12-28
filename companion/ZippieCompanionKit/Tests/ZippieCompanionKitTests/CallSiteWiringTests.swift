@@ -403,6 +403,14 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(screen, "PrivatePagesSection(locked: editingLocked)", "nobody can turn private pages on")
         let section = try source("ZippieCompanionApp/Design/PrivatePagesSection.swift")
         assertCalls(section, "PhoneKey.loadOrCreate().publicCode", "the phone never makes or shows its key")
+        let keyFile = try source("ZippieCompanionKit/Sources/ZippieCompanionKit/PhoneKey.swift")
+        assertCalls(keyFile, "catch Failure.corrupt {",
+                    "a damaged key can be healed at all")
+        let dropped = try XCTUnwrap(keyFile.range(of: "SecItemDelete(item as CFDictionary)"))
+        let remade = try XCTUnwrap(keyFile.range(of: "return try makeNewKey()",
+                                                 range: dropped.upperBound..<keyFile.endIndex))
+        XCTAssertLessThan(dropped.lowerBound, remade.lowerBound,
+                          "the dead handle goes before the new key is made")
         let app = codeOnly(try source("ZippieCompanionApp/TunnelController.swift"), commentPrefix: "//")
         assertCalls(app, "config.privateAccess = Settings.privateAccessOn ? Settings.privateAccess : nil",
                     "the switch does not reach the profile")
@@ -410,6 +418,8 @@ final class CallSiteWiringTests: XCTestCase {
 
         let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
         assertCalls(ext, "PhoneKey.load().frameKey(for: access)", "the tunnel does not agree the key itself")
+        assertDoesNotContain(ext, "loadOrCreate",
+                             "the tunnel never makes a key; only the person's own scan heals a damaged one")
         assertCalls(ext, "startPrivateAccess(access, done: completionHandler)", "private pages never run alone")
         let client = codeOnly(try source("ZippieCompanionTunnel/ClientTunnel.swift"), commentPrefix: "//")
         let kept = try XCTUnwrap(client.range(of: "guard config.releasesRoutesWhenHomeIsSilent else { return }"))

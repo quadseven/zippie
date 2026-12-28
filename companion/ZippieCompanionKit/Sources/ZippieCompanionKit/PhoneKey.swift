@@ -94,24 +94,38 @@ public struct PhoneKey {
         }
     }
 
-    /// The key this phone has, or a new one when it has none. Any other failure
-    /// is reported: a second key would silently undo the pairing.
+    /// The key this phone has, or a new one when it has none, or a new one in
+    /// place of a damaged one: this is the person's own scan, the only place a
+    /// key may be remade. Any other failure is reported: a second key would
+    /// silently undo the pairing.
     public static func loadOrCreate() throws -> PhoneKey {
         do {
             return try load()
         } catch Failure.missing {
-            guard SecureEnclave.isAvailable else { throw Failure.noSecureHardware }
-            guard let access = SecAccessControlCreateWithFlags(
-                nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, .privateKeyUsage, nil) else {
-                throw Failure.noSecureHardware
-            }
-            let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
-            var attributes = item
-            attributes[kSecValueData as String] = key.dataRepresentation
-            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let status = SecItemAdd(attributes as CFDictionary, nil)
-            guard status == errSecSuccess else { throw Failure.keychain(status) }
-            return PhoneKey(key: key)
+            return try makeNewKey()
+        } catch Failure.corrupt {
+            // A damaged handle never mends by waiting, and this scan is the
+            // person being present, so the dead handle may be dropped and a
+            // new key made for home to hear. The tunnel calls load(), never
+            // this, so nothing remakes a key on its own.
+            SecItemDelete(item as CFDictionary)
+            return try makeNewKey()
         }
+    }
+
+    /// A new key for a phone that has none, or whose damaged one was just dropped.
+    private static func makeNewKey() throws -> PhoneKey {
+        guard SecureEnclave.isAvailable else { throw Failure.noSecureHardware }
+        guard let access = SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, .privateKeyUsage, nil) else {
+            throw Failure.noSecureHardware
+        }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+        var attributes = item
+        attributes[kSecValueData as String] = key.dataRepresentation
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        guard status == errSecSuccess else { throw Failure.keychain(status) }
+        return PhoneKey(key: key)
     }
 }
