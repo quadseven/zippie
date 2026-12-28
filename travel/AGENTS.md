@@ -1,6 +1,6 @@
 # travel/: the router and its packet engine
 
-Read the root `AGENTS.md` first. This file covers `gl-mt3000/`, `datapath-go/` and the router scripts in `../scripts/`. The agent has its own in `bond-agent/`.
+Read the root `AGENTS.md` first. This file covers `gl-mt3000/`, `datapath-go/` and the router scripts in `../scripts/`. The agent has its own in `bond-agent/`, the engine its own in `datapath-go/`.
 
 **The router's only uplink is the bond this code implements.** Its default route is `dev pbz0`; there is no management path beside it. A change that breaks the agent also removes the way to repair it. That has happened (D18 to D21 in `DECISIONS.md`).
 
