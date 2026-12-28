@@ -1,0 +1,22 @@
+# The packet process beside the tunnel pod (#805).
+# packet.py feeds only the resting colour. serving/packet.py is the pin for
+# the colour in service. A change of packet.py leaves that pin alone.
+# A merge does not install this directory. targets.tsv has it at mode none, so a start does not apply it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: zippie
+resources:
+  - packet.yaml
+configMapGenerator:
+  - name: zippie-home-packet-resting
+    files:
+      - packet.py
+    options:
+      labels:
+        zippie.dev/colour: resting
+  - name: zippie-home-packet-serving
+    files:
+      - serving/packet.py
+    options:
+      labels:
+        zippie.dev/colour: serving
