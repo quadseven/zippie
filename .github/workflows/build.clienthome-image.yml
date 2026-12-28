@@ -151,6 +151,9 @@ on:
       # Glob the build context rather than enumerating files: enumeration fails
       # OPEN, so a new source file would silently stop being covered.
       - 'travel/datapath-go/**'
+      # Below its include, since the last match decides. The image holds the
+      # program alone, so a guide beside the source cannot change it.
+      - '!travel/datapath-go/**/*.md'
       # The manifest is here because the last step guards the digest pinned in
       # it. These paths are the guard's two inputs - what the image is built
       # from, and what claims to name it - so a change that can invalidate the
@@ -161,6 +164,7 @@ on:
     branches: [main]
     paths:
       - 'travel/datapath-go/**'
+      - '!travel/datapath-go/**/*.md'
       - 'deploy/oke/zippie-clienthome/**'
       - '.github/workflows/build.clienthome-image.yml'
   workflow_dispatch:
