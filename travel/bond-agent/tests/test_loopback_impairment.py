@@ -1296,12 +1296,14 @@ def test_the_control_pass_probes_every_leg_including_the_dead_one(tmp_path):
 # the sender and watch.
 
 
-def _bottleneck(buffer_bytes, rate_bps, delay_ms=0.0):
+def _bottleneck(buffer_bytes, rate_bytes_s, delay_ms=0.0):
     clock, advance = _clockwork()
     inner = FakeSocket()
     imp = Impairer(
         seed=1,
-        plan={0: Impairment(rate_bps=rate_bps, buffer_bytes=buffer_bytes, delay_ms=delay_ms)},
+        plan={
+            0: Impairment(rate_bytes_s=rate_bytes_s, buffer_bytes=buffer_bytes, delay_ms=delay_ms)
+        },
         clock=clock,
     )
     return imp, imp.wrap(0, inner), inner, advance
@@ -1311,7 +1313,7 @@ def test_a_bottleneck_releases_a_datagram_after_its_wire_time():
     """2400 bytes on a 1200 byte-per-second wire owe 2.0 seconds of wire. A
     rate that released early is not a rate, and a test that let the real
     clock decide would be flaky in the same stroke."""
-    imp, sock, inner, advance = _bottleneck(buffer_bytes=100_000, rate_bps=1200.0)
+    imp, sock, inner, advance = _bottleneck(buffer_bytes=100_000, rate_bytes_s=1200.0)
     sock.sendto(b"x" * 2400, PEER)
 
     advance(1.999)
@@ -1327,7 +1329,7 @@ def test_a_bottleneck_serialises_back_to_back_datagrams():
     """A wire carries one datagram at a time. Two 1200-byte datagrams offered
     together take 2.0 seconds between them, not two 1.0-second stretches in
     parallel - the second starts when the first leaves."""
-    imp, sock, inner, advance = _bottleneck(buffer_bytes=100_000, rate_bps=1200.0)
+    imp, sock, inner, advance = _bottleneck(buffer_bytes=100_000, rate_bytes_s=1200.0)
     sock.sendto(b"a" * 1200, PEER)
     sock.sendto(b"b" * 1200, PEER)
 
@@ -1345,7 +1347,9 @@ def test_bottleneck_delay_is_propagation_on_top_of_the_wire_time():
     datagram leaves after its wire time AND arrives after the path. The
     delay-only impairment is already pinned above; this is its composition
     with a rate."""
-    imp, sock, inner, advance = _bottleneck(buffer_bytes=100_000, rate_bps=1200.0, delay_ms=500.0)
+    imp, sock, inner, advance = _bottleneck(
+        buffer_bytes=100_000, rate_bytes_s=1200.0, delay_ms=500.0
+    )
     sock.sendto(b"x" * 1200, PEER)
 
     advance(1.2)
@@ -1365,7 +1369,9 @@ def test_the_delay_does_not_join_the_serial_clock():
     second on a 49 Mbit/s wire. Two 1200-byte datagrams at 1200 B/s plus
     500 ms of path: the first arrives at 1.5 s, the second at 2.5 s, one
     wire-time after its predecessor, not two."""
-    imp, sock, inner, advance = _bottleneck(buffer_bytes=100_000, rate_bps=1200.0, delay_ms=500.0)
+    imp, sock, inner, advance = _bottleneck(
+        buffer_bytes=100_000, rate_bytes_s=1200.0, delay_ms=500.0
+    )
     sock.sendto(b"a" * 1200, PEER)
     sock.sendto(b"b" * 1200, PEER)
 
@@ -1386,7 +1392,7 @@ def test_a_full_bottleneck_buffer_raises_eagain_like_the_kernel():
     frame and marks the leg unhealthy. An impairment that swallowed the
     excess silently would answer "the sender never loses anything" by
     construction - measuring its own mercy instead of the datapath."""
-    imp, sock, _inner, _advance = _bottleneck(buffer_bytes=2000, rate_bps=1200.0)
+    imp, sock, _inner, _advance = _bottleneck(buffer_bytes=2000, rate_bytes_s=1200.0)
     sock.sendto(b"a" * 1200, PEER)
     with pytest.raises(BlockingIOError) as excinfo:
         sock.sendto(b"b" * 1200, PEER)
@@ -1396,7 +1402,7 @@ def test_a_full_bottleneck_buffer_raises_eagain_like_the_kernel():
 
 def test_the_bottleneck_accepts_up_to_its_capacity_and_not_one_byte_more():
     """The boundary is the buffer, not the buffer minus one datagram."""
-    imp, sock, _inner, _advance = _bottleneck(buffer_bytes=2000, rate_bps=1200.0)
+    imp, sock, _inner, _advance = _bottleneck(buffer_bytes=2000, rate_bytes_s=1200.0)
     sock.sendto(b"a" * 1200, PEER)
     sock.sendto(b"b" * 800, PEER)
     assert imp.counters()[0]["buffer_full"] == 0
@@ -1408,7 +1414,7 @@ def test_releasing_the_queue_reopens_the_buffer():
     """A real send buffer drains at the wire rate and accepts again. The
     queue's outstanding bytes must fall when datagrams leave, or the first
     burst would jam the leg for the rest of the run."""
-    imp, sock, inner, advance = _bottleneck(buffer_bytes=2000, rate_bps=1200.0)
+    imp, sock, inner, advance = _bottleneck(buffer_bytes=2000, rate_bytes_s=1200.0)
     sock.sendto(b"a" * 1200, PEER)
     with pytest.raises(BlockingIOError):
         sock.sendto(b"b" * 1200, PEER)
@@ -1430,7 +1436,7 @@ def test_the_buffer_reopens_when_the_wire_takes_the_frame_not_when_it_arrives():
     inner = FakeSocket()
     imp = Impairer(
         seed=1,
-        plan={0: Impairment(rate_bps=1200.0, buffer_bytes=2000, delay_ms=5000.0)},
+        plan={0: Impairment(rate_bytes_s=1200.0, buffer_bytes=2000, delay_ms=5000.0)},
         clock=clock,
     )
     sock = imp.wrap(0, inner)
@@ -1452,7 +1458,7 @@ def test_loss_is_decided_before_the_bottleneck_too():
     clock, _advance = _clockwork()
     inner = FakeSocket()
     imp = Impairer(
-        seed=2, plan={0: Impairment(loss=1.0, rate_bps=1200.0, buffer_bytes=1200)}, clock=clock
+        seed=2, plan={0: Impairment(loss=1.0, rate_bytes_s=1200.0, buffer_bytes=1200)}, clock=clock
     )
     sock = imp.wrap(0, inner)
     for _ in range(20):
@@ -1467,7 +1473,7 @@ def test_bottleneck_counters_close():
     """Every datagram offered is accounted: offered = dropped + passed +
     buffer_full + still queued. A counter that leaked would corrupt every
     figure the experiment reports."""
-    imp, sock, _inner, advance = _bottleneck(buffer_bytes=2000, rate_bps=1200.0)
+    imp, sock, _inner, advance = _bottleneck(buffer_bytes=2000, rate_bytes_s=1200.0)
     offered = 0
     for i in range(10):
         try:
@@ -1489,7 +1495,7 @@ def test_a_rate_of_zero_is_no_bottleneck():
     everything."""
     clock, advance = _clockwork()
     inner = FakeSocket()
-    imp = Impairer(seed=1, plan={0: Impairment(rate_bps=0.0, buffer_bytes=1)}, clock=clock)
+    imp = Impairer(seed=1, plan={0: Impairment(rate_bytes_s=0.0, buffer_bytes=1)}, clock=clock)
     sock = imp.wrap(0, inner)
     sock.sendto(b"passthrough", PEER)
     assert [d for d, _addr in inner.sent] == [b"passthrough"]
@@ -1502,6 +1508,6 @@ def test_a_rate_without_a_buffer_is_refused():
     experiment mistaken for a bottleneck. Refuse the combination rather than
     guess."""
     with pytest.raises(ValueError):
-        Impairment(rate_bps=1000.0, buffer_bytes=0)
-    Impairment(rate_bps=0.0, buffer_bytes=0)
-    Impairment(rate_bps=0.0, buffer_bytes=5000)
+        Impairment(rate_bytes_s=1000.0, buffer_bytes=0)
+    Impairment(rate_bytes_s=0.0, buffer_bytes=0)
+    Impairment(rate_bytes_s=0.0, buffer_bytes=5000)

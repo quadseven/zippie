@@ -37,12 +37,16 @@ frame counts below are the run's to the nearest few.
     offered 20000 payloads at ~8000/s (~81 Mbit/s) into
     wire 6125000 B/s (49 Mbit/s), delay 250 ms, buffer 212992 B:
 
-    frames the sender put on the wire:  ~1360  (~7% of the burst)
+    frames the sender put on the wire:  ~360   (~2% of the burst, the head)
     frames lost at the full buffer:     1      (send_buffer_full == buffer_full)
-    payloads discarded by the sender:   ~19635 (~98% of the burst, no_path)
+    payloads discarded by the sender:   ~19640 (~98% of the burst, no_path)
     leg pulled by the first EAGAIN:     yes   (out of the carrying set)
 
-The loss is NOT the buffer's frame or two. One EAGAIN marks the leg
+The head is arithmetic, not luck: the wire carries 6125000/1291, about
+4740 frames a second, the offer comes at 8000, so the 165-frame buffer
+fills in about 50 ms and the first EAGAIN lands there. The rest is the
+aftermath, and it dwarfs the fill. The loss is NOT the buffer's frame or
+two. One EAGAIN marks the leg
 unhealthy ("as if the link had gone" - #750's own words), the scheduler
 stops choosing it, and the single-leg sender sheds EVERYTHING behind the
 burst head as no_path. A ~98% silent discard, of which the counted send
@@ -99,7 +103,7 @@ def rig(monkeypatch):
         seed=1,
         plan={
             0: Impairment(
-                rate_bps=SAT_RATE_BPS, buffer_bytes=SAT_BUFFER_BYTES, delay_ms=SAT_DELAY_MS
+                rate_bytes_s=SAT_RATE_BPS, buffer_bytes=SAT_BUFFER_BYTES, delay_ms=SAT_DELAY_MS
             )
         },
     )
@@ -135,6 +139,12 @@ def _offer(sock, dest, payload, count, pps, transport, imp):
         delay = next_at - time.monotonic()
         if delay > 0:
             time.sleep(delay)
+        else:
+            # Behind schedule (a stalled runner): do NOT catch up. Catching
+            # up would offer more frames at once than the buffer holds and
+            # fill it by chance - a fluke of the harness, not the sender.
+            # Restart the pace from now (next_at = max(next_at, now)).
+            next_at = time.monotonic()
     transport.run_once(0.0)
     imp.pump()
     return sent
@@ -165,6 +175,9 @@ def test_a_burst_into_the_satellite_pulls_the_leg_and_the_sender_sheds(rig):
 
     imp_c = imp.counters()[0]
     stats = t.stats_dict()["transport"]
+    # The burst's own figure, taken BEFORE the recovery adds its 1000: the
+    # printed number has to be the burst's, not the test's running total.
+    sent_burst = stats["sent"]
 
     # THE BURST HEAD CROSSED: the sender emitted frames until the buffer
     # filled, and everything it emitted was handed to the far socket.
@@ -174,6 +187,18 @@ def test_a_burst_into_the_satellite_pulls_the_leg_and_the_sender_sheds(rig):
         "frames the transport counted as sent and frames the wire carried disagree"
     )
     assert stats["sent"] < OFFER_TOTAL // 4, "the whole burst crossed a half-rate wire"
+
+    # CONSERVATION: every payload the transport read took exactly one of the
+    # three ways out - the wire (sent), the shed (no_path), the full buffer
+    # (send_buffer_full, which is also one EAGAIN). No counter for a frame
+    # lost IN THE KERNEL before the transport sees it exists, so the equation
+    # is exact only because the rig cannot lose there: a burst is at most
+    # RECV_BATCH wide and is drained in the same pass, and the pace above
+    # never catches up after a stall, so the receive buffer never holds more
+    # than one burst.
+    assert sent_burst + stats["send_buffer_full"] + stats["no_path"] == OFFER_TOTAL, (
+        "payloads vanished between the feed and the three counted ways out"
+    )
 
     # THE SENDER'S OWN LOSS, in the kernel's own voice: a full send buffer
     # raised EAGAIN, and `_send_on` counted it.
@@ -213,20 +238,23 @@ def test_a_burst_into_the_satellite_pulls_the_leg_and_the_sender_sheds(rig):
     assert sink.packets == imp_c["passed"], "the wire lost frames the buffer never refused"
 
     # THE FIGURES, printed for the record (pytest -s): the box's evidence is
-    # "the test and its figures".
+    # "the test and its figures". The sent figure is the BURST's alone (kept
+    # before the recovery offered its 1000); `arrived` is the test's whole
+    # run, burst plus recovery, which the sink counted.
     print(
         "\n#750 satellite-bottleneck figures: offered {} at ~{}/s, wire {} B/s "
-        "delay {}ms buffer {} B -> frames sent {}, buffer_full {}, "
-        "no_path {}, recovery {} passed, arrived {}".format(
+        "delay {}ms buffer {} B -> burst sent {}, buffer_full {}, "
+        "no_path {}, recovery {} offered {} arrived, arrived {}".format(
             OFFER_TOTAL,
             OFFER_PPS,
             SAT_RATE_BPS,
             SAT_DELAY_MS,
             SAT_BUFFER_BYTES,
-            stats["sent"],
+            sent_burst,
             imp_c["buffer_full"],
             before[0],
             RECOVERY_TOTAL,
+            sink.packets - sent_burst,
             sink.packets,
         )
     )

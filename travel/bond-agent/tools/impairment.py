@@ -113,9 +113,9 @@ class Impairment:
     # wrapped exactly as before). Bytes rather than bits because every other
     # quantity here is bytes, and a kbit figure divided by 8 in the wrong
     # place is an 8x error that still looks like a working limiter.
-    rate_bps: float = 0.0
+    rate_bytes_s: float = 0.0
     # Bytes the leg may hold in front of the wire while a datagram waits for
-    # its wire time. Ignored unless rate_bps is set.
+    # its wire time. Ignored unless rate_bytes_s is set.
     buffer_bytes: int = 0
 
     def __post_init__(self) -> None:
@@ -123,15 +123,15 @@ class Impairment:
             raise ValueError(f"loss must be a fraction 0..1, got {self.loss}")
         if self.delay_ms < 0.0:
             raise ValueError(f"delay_ms must not be negative, got {self.delay_ms}")
-        if self.rate_bps < 0.0:
-            raise ValueError(f"rate_bps must not be negative, got {self.rate_bps}")
+        if self.rate_bytes_s < 0.0:
+            raise ValueError(f"rate_bytes_s must not be negative, got {self.rate_bytes_s}")
         if self.buffer_bytes < 0:
             raise ValueError(f"buffer_bytes must not be negative, got {self.buffer_bytes}")
-        if self.rate_bps > 0.0 and self.buffer_bytes <= 0:
+        if self.rate_bytes_s > 0.0 and self.buffer_bytes <= 0:
             # A rate with no buffer would EAGAIN on the very first datagram:
             # a leg-dead experiment mistaken for a bottleneck.
             raise ValueError(
-                f"rate_bps {self.rate_bps} needs a buffer_bytes above 0, got {self.buffer_bytes}"
+                f"rate_bytes_s {self.rate_bytes_s} needs a buffer_bytes above 0, got {self.buffer_bytes}"
             )
 
 
@@ -259,7 +259,7 @@ class Impairer:
             # drop, which is a link-death experiment rather than a loss one.
             return len(data)
 
-        if leg.imp.rate_bps > 0.0:
+        if leg.imp.rate_bytes_s > 0.0:
             # THE BOTTLENECK. Queue in front of a wire of fixed rate; when the
             # buffer is full, raise EAGAIN like the kernel would. The raise is
             # the whole point: `_send_on` drops the frame, counts
@@ -277,7 +277,7 @@ class Impairer:
             # the serial clock - folding it in here would serve one datagram
             # per (wire time + delay), a queue that drains at four frames a
             # second on a satellite figure, caught by the first composed run.
-            serve = max(now, leg.next_release) + len(data) / leg.imp.rate_bps
+            serve = max(now, leg.next_release) + len(data) / leg.imp.rate_bytes_s
             leg.next_release = serve
             # (arrive, depart, data, addr): depart is when its wire turn comes
             # and it leaves the modelled buffer; arrive is one path-delay
@@ -310,7 +310,7 @@ class Impairer:
         return n
 
     def _release(self, leg: _LegState, now: float) -> None:
-        if leg.imp.rate_bps > 0.0:
+        if leg.imp.rate_bytes_s > 0.0:
             self._release_bottleneck(leg, now)
             return
         q = leg.queue
