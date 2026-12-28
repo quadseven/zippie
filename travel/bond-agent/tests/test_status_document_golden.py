@@ -108,7 +108,6 @@ def fixed_agent(tmp_path, monkeypatch):
                 "mode": "aggregate",
                 "probe_interval_ms": 1000,
                 "idle_after_s": 60,
-                "idle_probe_interval_ms": 60000,
                 "idle_persistent_keepalive": 25,
             },
             "paths": [
