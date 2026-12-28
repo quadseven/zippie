@@ -604,7 +604,20 @@ async function tick() {
     announceStatus('hub-unreachable', 'Hub not answering', 'assertive');
     return;
   }
-  render((await res.json()).nodes || []);
+  let nodes = null;
+  try {
+    nodes = (await res.json()).nodes;
+  } catch {
+    // A body cut short or not JSON at all: there is no list to show.
+  }
+  if (!Array.isArray(nodes)) {
+    document.getElementById('headline').textContent = "Cannot read the hub's list";
+    document.getElementById('subhead').textContent =
+      'The hub answered with something this page could not read, so nothing below can be trusted.';
+    announceStatus('hub-unreadable', "Cannot read the hub's list", 'assertive');
+    return;
+  }
+  render(nodes);
 }
 
 tick();
