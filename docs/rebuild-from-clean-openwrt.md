@@ -43,11 +43,12 @@ standard input, never as a command-line argument.
 | Needed | Used by | Comes from |
 |---|---|---|
 | SSH public key(s) allowed to log in as root | `openwrt-first-boot.sh base --authorized-key` | The operator's deploy identity and the CI deploy identity: the public halves of the keys the agents and the deploy workflow use. Public keys, not secrets. |
+| The router's complete login key set (`authorized_keys` file, with a comment on every key) | `deploy-openwrt.sh --ssh-keys` (or `ZIPPIE_AUTHORIZED_KEYS_FILE`) | The operator's secret store, never this repository: the comments name the estate's machines. The deploy installs exactly this set, reads it back by comment and refuses to finish on a mismatch. With no file given it keeps the set the router records, or, when none is recorded, adopts the router's own set with a warning; it refuses, before changing anything, when that set is missing, empty, has an invalid line or has drifted from the record; `drift-check.sh` reports a missing or extra key by comment. A flash keeps it (`zippie.keep`). |
 | `TS_AUTHKEY` and `TS_HOSTNAME` | `openwrt-first-boot.sh base` | Optional. If `TS_AUTHKEY` is unset, `tailscaled` is enabled and started without joining a tailnet (continue using `${STOCK_ADDR}` in later steps). When set, provide a single-use, pre-authorised tailnet key and the `TS_HOSTNAME` the tailnet's access rules expect (remove any stale device of the same name first so the tailnet does not append a suffix). |
 | `--identity FILE` or `--client-bundle FILE` (`endpoint`, `server_public_key`, optional `lan_endpoints`, `ports`, `home_port`) | `deploy-openwrt.sh` | The home server's operator (or `client.json` directly via `--client-bundle` when `lan_endpoints` and custom ports are not needed). The repository ships these scrubbed on purpose (see the comment above the renderer in the script). On a router that already has them the deploy preserves them; a freshly flashed router has none, so they come from this file. |
 | Client bundle (`client.json`) | `openwrt-first-boot.sh secrets --client-bundle` | `zippie-home add-client` on the home server. It carries one WireGuard private key per leg, so it is a secret. |
 | Wi-Fi passphrases (JSON map of SSID to passphrase) | `openwrt-first-boot.sh secrets --wifi-secrets` | The operator's password manager. |
-| `NEXTDNS_PROFILE` | `openwrt-first-boot.sh base` | The resolver account's profile id. Optional: unset leaves the package default. |
+| `NEXTDNS_PROFILE` | `openwrt-first-boot.sh base` | The resolver account's profile id. Required: `base` and the deploy refuse without one (the deploy keeps the router's own value when it already has one). The deploy also sets `report_client_info=1` and verifies dnsmasq's only upstream is the resolver client with `add-mac`. |
 | `DD_API_KEY`, `DD_SITE`, `ZIPPIE_TAGS` | `openwrt-first-boot.sh secrets` | The operator's secret store for the telemetry key; the site and tags are plain settings. Optional: unset leaves telemetry off. |
 | CI deploy key and target | `.github/workflows/deploy.travel-router.yml` | Repository secrets `ROUTER_DEPLOY_SSH_KEY_B64` and `ROUTER_DEPLOY_TARGET`. If the rebuilt router's tailnet address differs from the old one, update the target secret. Not needed for the rebuild itself, only for deploys on merge afterwards. |
 
@@ -96,7 +97,7 @@ password login back on after four minutes.
 ```sh
 export TS_AUTHKEY=...          # optional: omit to skip tailnet join
 export TS_HOSTNAME=...         # optional: required only when TS_AUTHKEY is set
-export NEXTDNS_PROFILE=...     # optional
+export NEXTDNS_PROFILE=...     # required
 bash scripts/openwrt-first-boot.sh base "${STOCK_ADDR}" --authorized-key ~/keys.pub
 ```
 

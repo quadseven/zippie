@@ -181,8 +181,9 @@ jobs:
   # Every job here is trusted-only: the deploy holds an OIDC role and the
   # cluster, so an untrusted pull request skips this workflow outright.
   route:
-    # Trusted runs get arc-zippie, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
+    # Only `deploy` takes arc-zippie, because it reaches the cluster. `render`
+    # and `cadence` need neither, so they run hosted. _route.yml holds the only
+    # copy of the trusted list.
     name: trust route
     uses: ./.github/workflows/_route.yml
     permissions: {}
@@ -213,7 +214,7 @@ jobs:
     if: github.event_name != 'pull_request' && always()
     needs: deploy
     name: assert the reconcile schedule is still firing
-    runs-on: arc-zippie
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -223,9 +224,8 @@ jobs:
           persist-credentials: false
       - name: Age of the last successful reconcile
         env:
-          # `gh` is NOT installed on the self-hosted Linux runner, and jq is not guaranteed
-          # either, so this is stdlib python against the REST API - the same
-          # choice infra's emitters make for the same reason.
+          # Stdlib python against the REST API, so the check needs neither `gh`
+          # nor jq on the runner and stays a tested module.
           RECONCILE_TOKEN: ${{ github.token }}
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           # Three consecutive 6-hourly windows. Tight enough that a dead cron
@@ -247,7 +247,7 @@ jobs:
     needs: route
     if: ${{ needs.route.outputs.trusted == 'true' }}
     name: render manifests (no cluster)
-    runs-on: arc-zippie
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5

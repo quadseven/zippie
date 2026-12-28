@@ -37,10 +37,8 @@ APPS = [
     "agent-openai-codex[bot]",
 ]
 GEMINI = "agent-google-gemini[bot]"
-# Datadog Bits Code opens PRs as the Datadog App (operator decision
-# 2026-12-07): admitted like Gemini, outside the signing workflows only,
-# and kept off the persistent mac mini.
-DATADOG = "datadog[bot]"
+# Let in on 2026-12-07 and taken out again: no pull request ever came from it.
+RETIRED = "datadog[bot]"
 # The free-model lanes are not trusted: their PRs run on hosted runners.
 FREE = "agent-free-models[bot]"
 
@@ -51,6 +49,15 @@ ROUTED = ["deploy.oke-manifests.yml"]
 # skip; PUSH_ONLY jobs never run on a PR.
 TRUSTED_ONLY = {"deploy.oke-manifests.yml": {"render", "deploy"}}
 PUSH_ONLY = {"deploy.oke-manifests.yml": {"cadence"}}
+# Only the job that reaches the cluster takes the self-hosted pool. The render
+# reads the checkout and the cadence check reads the GitHub API.
+ROUTED_RUNNERS = {
+    "deploy.oke-manifests.yml": {
+        "cadence": "ubuntu-latest",
+        "render": "ubuntu-latest",
+        "deploy": "arc-zippie",
+    }
+}
 TRUSTED_IF = "needs.route.outputs.trusted == 'true'"
 
 # Check workflows that run every job on a GitHub-hosted runner (#538), with the
@@ -145,13 +152,9 @@ def test_gemini_passes_on_its_own_pr(workflow: str) -> None:
 
 
 @pytest.mark.parametrize("workflow", ROUTED)
-def test_datadog_passes_only_on_its_own_pr(workflow: str) -> None:
-    assert not _blocks(workflow, DATADOG)
-    # Its own PR only: never from a fork, never pushed or re-run by a stranger.
-    assert _blocks(workflow, DATADOG, head="someone-else/zippie")
-    assert _blocks(workflow, DATADOG, actor="someone-else", triggering=DATADOG)
-    assert _blocks(workflow, DATADOG, triggering="someone-else")
-    # Exact login: a look-alike App is still blocked.
+def test_a_retired_app_is_blocked_on_its_own_pr(workflow: str) -> None:
+    assert _blocks(workflow, RETIRED)
+    # A look-alike too.
     assert _blocks(workflow, "datadog-bits[bot]")
 
 
@@ -388,6 +391,12 @@ def test_untrusted_pr_never_lands_on_arc_zippie(workflow: str) -> None:
             assert name in TRUSTED_ONLY[workflow] | PUSH_ONLY.get(workflow, set()), (
                 f"{workflow}: {name}"
             )
+
+
+@pytest.mark.parametrize("workflow", ROUTED)
+def test_only_the_cluster_job_takes_the_self_hosted_pool(workflow: str) -> None:
+    jobs = {name: job for name, job in _jobs(workflow).items() if name != "route"}
+    assert {name: _runs_on(job) for name, job in jobs.items()} == ROUTED_RUNNERS[workflow]
 
 
 def test_no_check_workflow_names_a_self_hosted_label() -> None:

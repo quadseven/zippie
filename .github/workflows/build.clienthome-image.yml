@@ -81,7 +81,7 @@ name: Build - clienthome image
 # different digest every time (measured: 2fd948c gave a7cef0b2..., 8663af6 gave
 # db9250be..., same source), and the first version of this workflow shipped a
 # manifest pin that was stale against its own branch HEAD as a direct result.
-# The determinism is what turns "remember to re-pin" into a red check.
+# The determinism is what lets a check compare the pin at all.
 #
 # Measured both ways rather than argued. SOURCE_DATE_EPOCH ALONE was not
 # enough - 3641d79 gave d3387d13..., fdd7944 gave e76a7eff..., same source -
@@ -115,10 +115,10 @@ name: Build - clienthome image
 #
 # THE PIN GUARD, AND WHEN IT DOES NOT RUN
 # ------------------------------------------------------------------
-# The last step fails if deploy/oke/zippie-clienthome/zippie-clienthome.yaml
-# does not pin the digest this commit just published. A guard that fires on
-# ordinary work gets switched off, so here is every case where it stays quiet,
-# deliberately:
+# The last step warns if deploy/oke/zippie-clienthome/zippie-clienthome.yaml
+# does not pin the digest this commit just published, on main too: which image
+# is installed is a person's choice (#829). It fails only when the manifest does
+# not pin exactly one image by digest. Where it stays quiet, deliberately:
 #
 #   - FORK PR. Nothing was published (a fork's GITHUB_TOKEN cannot write
 #     packages), so there is no digest to compare. Skipped, with a warning that
@@ -132,11 +132,10 @@ name: Build - clienthome image
 #
 # It DOES fire, correctly, if the runner's buildkit changes what it emits for
 # unchanged source. That is a real change to the published artifact, and the
-# failure names the digest to paste.
+# warning names the digest.
 #
-# Changing the datapath is therefore a two-push loop: push the change, the
-# guard fails and prints the new digest, paste it into the manifest, push
-# again. That is deliberate. The alternative - CI rewriting the manifest it
+# To install a new image, paste its digest into the manifest in a pull request
+# of its own. The alternative - CI rewriting the manifest it
 # deploys - makes "what is running" a question about the pipeline rather than
 # about git, and this repo has spent a fortnight on that class of question
 # already.
@@ -383,47 +382,28 @@ jobs:
             exit 1; }
 
           if [ "$pinned" != "$PUBLISHED" ]; then
-            # FATAL ON main, ADVISORY ON A PULL REQUEST.
-            #
-            # The pin is consumed at DEPLOY time, from main, so a mismatch on
-            # a feature branch is not a fault -
-            # it is the ordinary state of any commit that changed the datapath
-            # and has not yet been given the digest its own build produced.
-            #
-            # Failing there coupled two unrelated things: #116 touched
-            # travel/datapath-go/zippie/frame.go, a change about NACK timing,
-            # and went red for not editing a Kubernetes manifest belonging to a
-            # workload nothing deploys. A guard that reds an author's PR for
-            # something they did not do wrong is a guard that gets switched off,
-            # and a switched-off guard is worse than none - which is the same
-            # reasoning this file already applies to its own extractor.
-            #
-            # On main the mismatch is real drift, and it stays fatal.
-            if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
-              LEVEL=warning
-            else
-              LEVEL=error
-            fi
-            echo "::$LEVEL::$MANIFEST pins $pinned but this commit publishes $PUBLISHED. Update the image line to: $IMAGE@$PUBLISHED"
+            # A WARNING, ON main TOO. An install of the home end is a step a
+            # person takes (#829), and the manifest names the image they chose.
+            # It may stand behind main on purpose: the manifest says so when it
+            # does (#592). A red check here asked for a new pin after every
+            # change of the datapath, and the next install would have taken an
+            # image nobody had chosen (#501).
+            echo "::warning::$MANIFEST pins $pinned but this commit publishes $PUBLISHED. To install this one, set the image line to: $IMAGE@$PUBLISHED"
             {
-              echo "### The clienthome manifest pin is stale"
+              echo "### The clienthome manifest pins another image"
               echo ""
               echo "| | |"
               echo "|---|---|"
               echo "| pinned | \`$pinned\` |"
               echo "| published | \`$PUBLISHED\` |"
               echo ""
-              echo "Set the \`image:\` line in \`$MANIFEST\` to:"
+              echo "To install the published one, set the \`image:\` line in \`$MANIFEST\` to:"
               echo ""
               echo "\`\`\`"
               echo "          image: $IMAGE@$PUBLISHED"
               echo "\`\`\`"
-              echo ""
-              echo "The digest is a function of the build context, so pasting"
-              echo "this and pushing again is the whole fix - the rebuild will"
-              echo "produce the same digest."
             } >> "$GITHUB_STEP_SUMMARY"
-            [ "$LEVEL" = "warning" ] || exit 1
+            exit 0
           fi
 
           echo "$MANIFEST pins $pinned, which is what this commit published"

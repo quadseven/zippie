@@ -31,6 +31,17 @@ from zippie.store import LegStore
 
 _IPV4_UDP_HEADER_BYTES = 28
 _WIREGUARD_EMPTY_TRANSPORT_BYTES = 32
+# The delivery check's own wire cost, measured on the wire (#704): the
+# small ping (56 B payload) leaves the bond as a 173 B frame, the large one
+# (the agent's PACKET_PROVE_BULK_PAYLOAD, 1184 B) as a 1293 B frame. One
+# round asks the small ping on the two heaviest legs when two or more are
+# metered (home answers once, so asks plus one reply), and the large ping
+# once for the tunnel, ask and reply. This is the projection's billing
+# figure; the agent's PACKET_PROVE_ROUND_BYTES, which discounts the
+# check's bytes out of the client-activity clock, is deliberately rougher
+# and stays where it is.
+_DELIVERY_CHECK_SMALL_WIRE_BYTES = 173
+_DELIVERY_CHECK_BULK_WIRE_BYTES = 1293
 
 # The plan description a leg publishes (PathConfig.carrier and its siblings),
 # which legs.json may replace on the console. billing_day is here for display
@@ -41,7 +52,10 @@ _METERED_COST_CLASSES = frozenset({CostClass.METERED, CostClass.EXPENSIVE})
 
 
 def projected_idle_mb_per_day(
-    metered_legs: int, probe_interval_s: float, keepalive_s: int
+    metered_legs: int,
+    probe_interval_s: float,
+    keepalive_s: int,
+    delivery_check_interval_s: float | None = None,
 ) -> float:
     """Estimate packet-mode idle traffic, including IP/UDP and RTT-hint bytes.
 
@@ -49,6 +63,14 @@ def projected_idle_mb_per_day(
     `2 * (HEADER_LEN + _IPV4_UDP_HEADER_BYTES) + 2`: two framed probes and
     the request's two RTT-hint payload bytes. The reply has no payload.
     Periodic WireGuard keepalives are accounted separately below.
+
+    The `check` term, when the caller passes the delivery check's idle
+    pace (#704), charges the agent's own delivery check at that pace: per
+    round, one small-ping ask per heaviest leg (two when two or more legs
+    are metered) plus its one reply, and one large ask and reply, all at
+    the wire sizes measured in the constants above. Without the interval
+    the floor stays the probes-plus-keepalive number, so old callers see
+    no change.
     """
     if metered_legs <= 0:
         return 0.0
@@ -62,7 +84,14 @@ def projected_idle_mb_per_day(
             * seconds_per_day
             / keepalive_s
         )
-    return (probes + keepalives) / 1_000_000
+    check = 0.0
+    if delivery_check_interval_s is not None and delivery_check_interval_s > 0:
+        small_asks = min(2, metered_legs)
+        check_round = (small_asks + 1) * _DELIVERY_CHECK_SMALL_WIRE_BYTES + (
+            2 * _DELIVERY_CHECK_BULK_WIRE_BYTES
+        )
+        check = check_round * seconds_per_day / max(0.2, delivery_check_interval_s)
+    return (probes + keepalives + check) / 1_000_000
 
 
 @dataclass(frozen=True)
@@ -122,8 +151,11 @@ class EconomyFacts:
     idle: bool
     probe_interval_s: float
     persistent_keepalive_s: int
-    idle_probe_interval_s: float
     idle_persistent_keepalive_s: int
+    # The agent's delivery check paces itself at this while the bond is
+    # idle (#704); None means the caller does not bill it. The idle floor
+    # above charges the check's measured wire bytes at this pace.
+    delivery_check_idle_interval_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -340,8 +372,13 @@ def economy_status(facts: EconomyFacts | None, legs: tuple[LegFacts, ...]) -> di
         "projected_idle_mb_day": round(
             projected_idle_mb_per_day(
                 metered_legs,
-                facts.idle_probe_interval_s,
+                # #701: probes run at the active rate while idle, so the
+                # projection uses the one interval there is.
+                facts.probe_interval_s,
                 facts.idle_persistent_keepalive_s,
+                # #704: the bond's own delivery check is part of the idle
+                # floor now, billed at the idle pace it actually keeps.
+                facts.delivery_check_idle_interval_s,
             ),
             2,
         ),

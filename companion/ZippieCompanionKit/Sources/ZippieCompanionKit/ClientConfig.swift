@@ -192,6 +192,14 @@ public struct ClientConfig: Sendable, Equatable {
                            subnetMask: "255.255.255.255")
     }
 
+    /// What the system is told about the far end. It takes an address only and
+    /// refuses every setting with a name in its place, so a named home gets the
+    /// documentation address the relay's tunnel uses (RFC 5737). Display only:
+    /// the datapath dials `homeEndpoint`.
+    public var tunnelRemoteAddress: String {
+        isIPv4Literal(homeHost) ? homeHost : "192.0.2.1"
+    }
+
     private func isIPv4Literal(_ s: String) -> Bool {
         let parts = s.split(separator: ".")
         guard parts.count == 4 else { return false }
@@ -217,6 +225,13 @@ public struct ClientConfig: Sendable, Equatable {
     /// True when this configuration takes over ALL of the phone's traffic.
     /// Worth naming: it is the setting that costs the user their tailnet.
     public var isFullTunnel: Bool { routes.contains(where: \.isDefaultRoute) }
+
+    /// Whether the routes are taken down while home is silent.
+    ///
+    /// Only a full tunnel gains by it: the phone gets its own internet back. A
+    /// private address has no other way to go, and without its route no packet
+    /// enters the tunnel, which is all an older home would ever answer.
+    public var releasesRoutesWhenHomeIsSilent: Bool { isFullTunnel }
 
     /// The same configuration with every leg pinned to the interface that
     /// plays its ROLE right now.

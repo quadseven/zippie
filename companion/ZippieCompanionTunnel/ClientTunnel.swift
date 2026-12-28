@@ -58,6 +58,10 @@ final class ClientTunnel {
     private var appliedRouteState = ClientRouteRecovery.State.capturing
     private var applyingRoutes = false
     var applyRouteState: ((ClientRouteRecovery.State, @escaping (Error?) -> Void) -> Void)?
+    /// A full tunnel: told when its routes have moved.
+    var routeStateChanged: ((ClientRouteRecovery.State) -> Void)?
+    /// Told when home answers, and when it has fallen silent.
+    var homeStateChanged: ((ClientRouteRecovery.State) -> Void)?
 
     // MARK: - path observation (#64) and rebuild (#65)
 
@@ -91,7 +95,7 @@ final class ClientTunnel {
     /// plus the time iOS takes to apply the new settings.
     static func networkSettings(_ config: ClientConfig,
                                 state: ClientRouteRecovery.State) -> NEPacketTunnelNetworkSettings {
-        let s = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: config.homeHost)
+        let s = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: config.tunnelRemoteAddress)
 
         let ipv4 = NEIPv4Settings(addresses: [config.tunnelAddress],
                                   subnetMasks: ["255.255.255.255"])
@@ -237,6 +241,9 @@ final class ClientTunnel {
             Self.log.error("client reachability stats invalid: \(error.localizedDescription, privacy: .public)")
             return
         }
+        if let change = recovery.reportChange() { homeStateChanged?(change) }
+        // Otherwise the routes stay, whatever home does.
+        guard config.releasesRoutesWhenHomeIsSilent else { return }
         guard desired != appliedRouteState, !applyingRoutes else { return }
         guard let applyRouteState else {
             Self.log.error("client route change has no settings handler")
@@ -252,9 +259,7 @@ final class ClientTunnel {
                     Self.log.error("client route change failed: \(error.localizedDescription, privacy: .public)")
                 } else {
                     self.appliedRouteState = desired
-                    if let defaults = RelayConfiguration.sharedDefaults {
-                        ClientProtectionStore.write(desired, to: defaults)
-                    }
+                    self.routeStateChanged?(desired)
                     Self.log.log("client routes: \(desired.rawValue, privacy: .public)")
                 }
             }

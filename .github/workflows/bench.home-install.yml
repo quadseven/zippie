@@ -1,0 +1,79 @@
+name: Bench · home install and way back
+
+# Tries an install of the home end, and the way back, before anybody does it live
+# (#819). One hosted machine holds a one-node cluster that runs the home end from its
+# own manifests, a real kernel tunnel and both ends' real engines. It reaches no live
+# machine and holds no credential.
+#
+#   install  each end is installed and put back, in every order, and the longest pause
+#            of each step is printed
+#   undo     six home ends are broken on purpose, and the watch puts the old one back
+#
+# Start it by hand before an install. OLD is the commit that is live at home, and the
+# default has to move with each install.
+on:
+  workflow_dispatch:
+    inputs:
+      old:
+        description: "Full commit id of the version that is live at home"
+        required: false
+        default: b269cf723fbd8af419b3fbbae46f5e19db814d2e
+  pull_request:
+    paths:
+      - 'bench/**'
+      - '.github/workflows/bench.home-install.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zippie-home-install-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [install, undo]
+    env:
+      # The hosted machine is smaller than the live node.
+      HOME_WATCH_FREE_CORES: '1'
+      OLD: ${{ inputs.old || 'b269cf723fbd8af419b3fbbae46f5e19db814d2e' }}
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: travel/datapath-go/go.mod
+          cache: false
+      - name: Build both engines
+        run: |
+          set -euo pipefail
+          [[ "$OLD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::old is no full commit id"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/old"
+          git archive "$OLD" | tar -x -C "$RUNNER_TEMP/old"
+          (cd travel/datapath-go && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/new-engine" ./cmd/zippie-datapath)
+          (cd "$RUNNER_TEMP/old/travel/datapath-go" && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/old-engine" ./cmd/zippie-datapath)
+      - name: Bench
+        run: |
+          set -euo pipefail
+          # Ubuntu confines every program at this path, in containers too. The live node
+          # has no such profile, and this machine is thrown away after the run.
+          for p in /etc/apparmor.d/wg /etc/apparmor.d/wg-quick; do
+            if [ -e "$p" ]; then sudo apparmor_parser -R "$p" || true; fi
+          done
+          # This sudo passes no environment on, so what the bench needs is named here.
+          sudo env PATH="$PATH" BENCH_SUMMARY="$RUNNER_TEMP/bench.md" \
+            HOME_WATCH_FREE_CORES="$HOME_WATCH_FREE_CORES" \
+            python3 bench/install_bench.py "$PART" "$PWD" "$RUNNER_TEMP/old" \
+            "$RUNNER_TEMP/new-engine" "$RUNNER_TEMP/old-engine" 2
+      - name: Summary
+        if: always()
+        run: cat "$RUNNER_TEMP/bench.md" >> "$GITHUB_STEP_SUMMARY" || true

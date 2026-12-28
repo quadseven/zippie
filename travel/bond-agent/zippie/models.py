@@ -170,9 +170,6 @@ class PolicyConfig:
     # Packet mode's economy state starts after this long without a real
     # WireGuard data packet. Handshakes and empty keepalives do not reset it.
     idle_after_s: float = 60.0
-    # Per-leg zippie probes back off while idle, but the agent clamps this to a
-    # cadence that cannot extend PACKET_LINK_STALE_S.
-    idle_probe_interval_ms: int = 2000
     # WireGuard's own empty keepalive is also slowed while idle. Real traffic
     # still leaves immediately and restores the active value on the next tick.
     idle_persistent_keepalive: int = 25
@@ -487,6 +484,13 @@ class PolicyConfig:
     # restarts a minute in the worst case. Zero means every flip kicks - to
     # turn the mechanism off, empty the service path above rather than this.
     resolver_kick_min_interval_s: float = 10.0
+    # The resolver watchdog's upstream probe: a real query through the client's
+    # own local listener (the dnsmasq upstream), once a minute. The client wedged
+    # three times on 2026-12-21 with its process up and port 53 answering, which
+    # no other check saw. An empty name turns the probe off. See
+    # net.resolver_query_answers.
+    resolver_probe_port: int = 5342
+    resolver_probe_name: str = "example.com"
     # Which datapath carries traffic. See Datapath. Default keeps the kernel
     # ECMP behaviour, so enabling the per-packet transport is a deliberate act.
     datapath: Datapath = Datapath.ROUTE

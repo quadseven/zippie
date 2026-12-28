@@ -79,6 +79,8 @@ function reportedFault(leg) {
 // and ensures a node changing worry rank keeps its own open state rather than
 // handing it to whichever node takes its slot.
 const expanded = new Set();
+// The same for the closed lines inside a node: "Not connected" and "Details".
+const openParts = new Set();
 
 function scheduleFrame(fn) {
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(fn);
@@ -125,6 +127,15 @@ function absentByChoice(leg) {
   ));
 }
 
+/** An empty slot: never there since the hub started, and nothing said about it.
+ *  The hub decides it; the page only keeps it out of the counts. */
+const neverSeen = (leg) => !!(leg && leg.missing && leg.never_seen === true);
+
+/** A path that was there and left, or gave a reason. That one is a fault. */
+const leftUs = (leg) => leg.missing && !neverSeen(leg) && !absentByChoice(leg);
+
+const realLegs = (node) => (node.legs || []).filter((leg) => !neverSeen(leg));
+
 /** Worry, high first. The whole design is this function.
  *
  * DEGRADED-BUT-CARRYING IS NOT WORRY. Legs on this bond read degraded
@@ -141,7 +152,7 @@ function worry(node) {
   if (node.configError) return 0;               // the hub never asked - its own bug
   if (node.unreachable) return 0;               // cannot be seen at all
   if (node.staleMs > STALE_AFTER_MS) return 1;  // reporting stopped
-  if ((node.legs || []).some((leg) => leg.missing && !absentByChoice(leg))) return 2;
+  if ((node.legs || []).some(leftUs)) return 2;
   if (node.carrying === 0) return 2;            // present and carrying nothing
   if (node.degraded) return 8;                  // holding on - notable, not urgent
   return 9;                                     // fine, and quiet about it
@@ -181,6 +192,12 @@ function silentLegs(nodes) {
   return out.sort((a, b) => b.s - a.s);
 }
 
+/** Does another leg of this node carry AND answer? Then nobody has to act on the
+ *  silent one now, and it takes no headline. legClass never calls a silent leg
+ *  carrying, so a leg cannot stand in for itself. */
+const stillCarries = (node) => (node.legs || []).some(
+  (leg) => ['carrying', 'degraded'].includes(legClass(leg)));
+
 function lastSeen(value) {
   return value ? 'last seen ' + age(Date.now() - Date.parse(value)) : 'never seen';
 }
@@ -193,7 +210,7 @@ function stateWord(node) {
     if (node.bond === 'down') return 'the bond is down';
   }
   if (node.state === 'down') return 'DOWN · ' + (node.reason || 'not answering');
-  const missing = (node.legs || []).filter((leg) => leg.missing && !absentByChoice(leg)).length;
+  const missing = (node.legs || []).filter(leftUs).length;
   if (missing) return (node.carrying ? 'carrying' : 'carrying nothing') + ' · ' + missing + ' DOWN';
   // #17: a bad hub config and a genuinely dead router used to read as the
   // identical "not answering" banner. This is a claim about THE HUB, not the
@@ -236,13 +253,17 @@ function render(nodes) {
   const ordered = [...nodes].sort((a, b) => worry(a) - worry(b) || a.name.localeCompare(b.name));
   const needing = ordered.filter((n) => worry(n) < NEEDS_ATTENTION).length;
 
-  const silent = silentLegs(ordered);
+  const allSilent = silentLegs(ordered);
+  const silent = allSilent.filter((x) => !stillCarries(x.node));
   const legName = (x) => x.leg.label || x.leg.name;
+  const named = (list) => list.map(
+    (x) => `${legName(x)} (${reportedFault(x.leg) || duration(x.s)})`).join(', ');
 
   // A node that cannot be seen outranks a leg that cannot be heard. Below
-  // that, a silent leg is named in the headline, by name and for how long:
+  // that, a silent leg is named in the headline, by name and for how long, when
+  // no other leg of its node carries. When one does, the line below names it.
   // "All quiet" over a leg that has not answered for two hours is the page
-  // telling the reader the one thing that is not true.
+  // telling the reader the one thing that is not true, so it never says that.
   let headlineText;
   let stateKey;
   if (needing > 0) {
@@ -257,6 +278,9 @@ function render(nodes) {
   } else if (silent.length > 1) {
     headlineText = `${silent.length} legs silent`;
     stateKey = `silent:${silent.map((x) => `${x.node.name}/${x.leg.name}`).join(',')}`;
+  } else if (allSilent.length) {
+    headlineText = 'Carrying';
+    stateKey = `carrying, silent:${allSilent.map((x) => `${x.node.name}/${x.leg.name}`).sort().join(',')}`;
   } else {
     headlineText = 'All quiet';
     stateKey = 'quiet';
@@ -271,15 +295,16 @@ function render(nodes) {
   const nodesWord = `${carryingNodes} node${carryingNodes === 1 ? '' : 's'} carrying`;
   let subhead;
   if (needing > 0) {
-    const missing = ordered.flatMap((n) => (n.legs || []).filter((leg) => leg.missing && !absentByChoice(leg)));
+    const missing = ordered.flatMap((n) => (n.legs || []).filter(leftUs));
     subhead = missing.length ? 'DOWN · ' + missing.map((leg) => leg.label || leg.name).join(', ')
       : 'Sorted by how much attention each one needs.';
   } else if (silent.length === 1) {
-    subhead = `${nodesWord} on its other legs. The router keeps sending to `
+    subhead = `No other leg carries. The router keeps sending to `
       + `${legName(silent[0])} and nothing comes back.`;
   } else if (silent.length > 1) {
-    subhead = `${nodesWord} on the other legs. Not answering: `
-      + `${silent.map((x) => `${legName(x)} (${duration(x.s)})`).join(', ')}.`;
+    subhead = `No other leg carries. Not answering: ${named(silent)}.`;
+  } else if (allSilent.length) {
+    subhead = `${nodesWord}. Not answering: ${named(allSilent)}.`;
   } else {
     const degraded = ordered.filter((n) => !node_bad(n) && n.degraded).length;
     subhead = degraded > 0
@@ -292,6 +317,7 @@ function render(nodes) {
   // that has been up for months and has seen phones come and go.
   const present = new Set(ordered.map((n) => n.name));
   for (const name of expanded) if (!present.has(name)) expanded.delete(name);
+  for (const key of openParts) if (!present.has(key.split('\n')[0])) openParts.delete(key);
 
   const list = document.getElementById('nodes');
   reconcileList(list, ordered);
@@ -314,6 +340,8 @@ function restoreFocus(list, focusState, nextRows) {
   if (!focusState) return;
   const matched = nextRows.find((li) => li.dataset.node === focusState.name);
   if (matched) {
+    // A line inside the row kept its own focus, see updateNodeRow.
+    if (matched.contains(document.activeElement)) return;
     const summary = matched.querySelector('summary');
     if (summary && document.activeElement !== summary) {
       summary.focus({ preventScroll: true });
@@ -447,15 +475,55 @@ function updateNodeRow(li, node) {
   s.querySelector('.name').textContent = node.label || node.name;
   // A router is a PLACE, a client is a PERSON. Naming the kind is what stops
   // the two being read as the same thing at different sizes.
-  s.querySelector('.kind').textContent = node.kind === 'client' ? 'phone' : 'router';
+  const kind = node.kind === 'client' ? 'phone' : 'router';
+  s.querySelector('.kind').textContent = (node.label || '').toLowerCase().includes(kind) ? '' : kind;
   const wordEl = s.querySelector('.word');
   wordEl.className = word === 'carrying' ? 'word carrying' : 'word';
   wordEl.textContent = word;
   s.querySelector('.age').textContent = node.state === 'down' ? lastSeen(node.lastSeen) : age(node.staleMs);
-  updateTicks(s.querySelector('.legs'), node.legs || []);
+  const real = realLegs(node);
+  updateTicks(s.querySelector('.legs'), real);
 
   const detail = d.querySelector('.detail');
-  detail.replaceChildren(...(node.legs || []).map(legRow));
+  const focused = partIn(detail, (part) => part.contains(document.activeElement))?.dataset.part;
+  const absent = (node.legs || []).filter(neverSeen);
+  detail.replaceChildren(...real.map((leg) => legRow(leg, node.name)),
+    ...(absent.length ? [absentLine(absent, node.name)] : []));
+  // The lines are built anew on every poll, so the focus has to be handed on.
+  if (focused) partIn(detail, (part) => part.dataset.part === focused)?.querySelector('summary').focus({ preventScroll: true });
+}
+
+/** A closed line that opens in place and stays as the reader left it. */
+function closedPart(key, className, title, body) {
+  const d = document.createElement('details');
+  d.className = `part ${className}`;
+  d.dataset.part = key;
+  d.open = openParts.has(key);
+  d.addEventListener('toggle', () => {
+    if (d.open) openParts.add(key);
+    else openParts.delete(key);
+  });
+  const s = document.createElement('summary');
+  s.textContent = title;
+  d.append(s, body);
+  return d;
+}
+
+function partIn(detail, test) {
+  for (const row of Array.from(detail.children)) {
+    for (const el of [row, ...Array.from(row.children)]) {
+      if (el.dataset.part && test(el)) return el;
+    }
+  }
+  return null;
+}
+
+/** What could be plugged in and never was: one quiet line, not a row of alarms. */
+function absentLine(legs, nodeName) {
+  const names = document.createElement('p');
+  names.className = 'note';
+  names.textContent = legs.map((leg) => leg.label || leg.name).join(', ');
+  return closedPart(`${nodeName}\nabsent`, 'absent', `Not connected (${legs.length})`, names);
 }
 
 // Why a phone took its leg away, as its goodbye said it (#651).
@@ -468,6 +536,8 @@ const GOODBYE = new Map([
   ['data_cap', 'The phone has used up its relay data limit.'],
   ['cellular_unbound', 'The phone has no mobile data connection to relay over.'],
   ['budget_exhausted', 'The phone has used up its relay data limit.'],
+  // The hub's own word for a leg that left without one.
+  ['absent from report', 'The router no longer lists it.'],
 ]);
 const inWords = (reason) => GOODBYE.get(reason) || reason;
 
@@ -492,7 +562,7 @@ function appendIdle(row, leg) {
   row.append(note);
 }
 
-function legRow(leg) {
+function legRow(leg, nodeName = '') {
   const row = document.createElement('div');
   row.className = 'leg';
   const carrying = (leg.effective_weight || 0) > 0 && (leg.in_bond !== false);
@@ -511,12 +581,13 @@ function legRow(leg) {
     const why = typeof leg.idle_on_wifi_s === 'number'
       ? 'on Wi-Fi, relay not running' : reportedFault(leg);
     row.querySelector('.word').textContent = why || 'DOWN';
+    if (!why) row.querySelector('.word').className = 'word fault';
     row.querySelector('.age').textContent = lastSeen(leg.lastSeen);
     if (!why || GOODBYE.has(leg.last_error)) {
       const note = document.createElement('p');
       note.className = 'note bad';
       note.textContent = inWords(leg.last_error)
-        || (leg.lastSeen == null ? 'awaiting first report' : 'absent from report');
+        || (leg.lastSeen == null ? 'awaiting first report' : inWords('absent from report'));
       row.append(note);
     }
     appendIdle(row, leg);
@@ -566,9 +637,9 @@ function legRow(leg) {
     // The router's own sentence counts probes and checks ("6060 probes;
     // still waiting, not dropped (3/8)"). That is for the router's log; the
     // reader needs what it means.
-    n.className = 'note bad';
-    n.textContent = `No reply for ${duration(silentS)}. The router is still `
-      + 'trying and has not dropped the leg.';
+    n.className = 'note';
+    n.textContent = 'The router keeps trying.';
+    row.querySelector('.word').className = 'word fault';
     row.append(n);
   } else if (leg.last_error) {
     n.className = 'note' + (leg.in_bond === false ? '' : ' bad');
@@ -589,7 +660,7 @@ function legRow(leg) {
     fields.push(`Refused senders ${stats.refused}` + (stats.refused_source ? ` (${stats.refused_source})` : ''));
     fields.push(`Errors ${stats.errors}` + (stats.last_error ? ` (${stats.last_error})` : ''));
     note.textContent = fields.join(' · ');
-    row.append(note);
+    row.append(closedPart(`${nodeName}\nraw\n${leg.name}`, 'raw', 'Details', note));
   }
   return row;
 }

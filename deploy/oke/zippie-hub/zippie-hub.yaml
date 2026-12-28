@@ -50,9 +50,17 @@ data:
       "routers": [
         {
           "name": "travel-router",
-          "label": "the travel router (GL-MT3000)",
+          "label": "Travel router",
           "expected_legs": ["ethernet", "hotspot", "hotspot-2ghz"],
           "relay_slots": ["iphone", "pixel-1", "pixel-2"],
+          "leg_names": {
+            "ethernet": "Ethernet",
+            "hotspot": "Wi-Fi",
+            "hotspot-2ghz": "Second Wi-Fi",
+            "iphone": "iPhone",
+            "pixel-1": "Android phone",
+            "pixel-2": "Second Android phone"
+          },
           "status_url": "http://${TRAVEL_ROUTER_HOST}:8787/api/status"
         }
       ]

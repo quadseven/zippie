@@ -24,3 +24,7 @@ Read the root `AGENTS.md` and `../AGENTS.md` first: eight of these modules also 
 - `AF_UNIX path too long` from a test that runs the Go engine under `tmp_path`: a socket path holds about 100 bytes. Use the `socket_path` fixture in `tests/go_engine.py`.
 - A test that reads the bond's output through a UDP socket with the default buffer blames the engine for its own loss: a gap releases up to 0.25 s of packets at once. Raise `SO_RCVBUF` and pace the sender, as `test_go_travel_python_home.py` does.
 - A built file added to `build.fingerprint` reports drift for ever, because the checks compute it from a source tree without the build. Record its digest in the deploy stamp, as `engine_sha256` does (`test_deploy_ships_the_engine.py`).
+- Client names in the resolver's log: the client reads them only from the DHCP lease file, where a device without a hostname stands as `*`. `client-names.sh` mirrors the panel's names into it.
+- A resolver check that asks for the root name passes while every real lookup times out. Ask for a real name through the client's own listener, as `resolver_query_answers` does.
+- An input of `deploy-openwrt.sh` that is judged after the step that arms the rollback costs two restarts of the bond when it is refused. Judge it before, and say NOTHING was sent.
+- A firmware upgrade keeps only what `/lib/upgrade/keep.d/*` names. A new path the deploy installs goes into `travel/gl-mt3000/zippie.keep`.

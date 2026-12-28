@@ -46,6 +46,7 @@ NOT_IN_LANE = {
     "deploy.oke-manifests.yml:render": "needs kubectl and kustomize",
     "deploy.oke-manifests.yml:deploy": "needs the cluster; not run on a pull request",
     "build.clienthome-image.yml:build": "publishes an image; needs the registry",
+    "bench.home-install.yml:bench": "needs docker, a one-node cluster and root",
 }
 
 

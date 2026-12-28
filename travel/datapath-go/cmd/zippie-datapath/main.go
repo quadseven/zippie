@@ -76,6 +76,8 @@ func main() {
 	memoryLimit := flag.Int64("memory-limit-mib", 0, "soft limit on this process's memory; 0 sets none")
 	exitOnStdinClose := flag.Bool("exit-on-stdin-close", false,
 		"stop when standard input closes, which is how the engine notices that its agent has died")
+	join := flag.String("join", "",
+		"open every port beside the engine that already holds it, as its successor of this colour: even or odd")
 	flag.Parse()
 	if *version {
 		fmt.Printf("zippie-datapath %s %s/%s\n", commit, runtime.GOOS, runtime.GOARCH)
@@ -113,6 +115,10 @@ func main() {
 		}
 	}
 
+	colour, err := zippie.ParseColour(*join)
+	if err != nil {
+		log.Fatalf("-join: %v", err)
+	}
 	var t *zippie.Transport
 	switch *role {
 	case "home":
@@ -128,6 +134,7 @@ func main() {
 		}
 		cfg.Identity, cfg.Auth = ident, auth
 		cfg.OvertakeMaxBytes = *overtake
+		cfg.Join = colour
 		cfg.DeliverAtOnceOnOneLeg = *deliverAtOnce
 		t, err = zippie.NewHome(cfg)
 	case "travel":
@@ -146,6 +153,7 @@ func main() {
 		cfg.TakeoverAfter = *takeover
 		cfg.FirstMaxKbps = *firstKbps
 		cfg.OvertakeMaxBytes = *overtake
+		cfg.Join = colour
 		cfg.DeliverAtOnceOnOneLeg = *deliverAtOnce
 		cfg.AdaptiveRecovery, cfg.MaxReorderDeadline = true, *maxReorder
 		cfg.DuplicateFanout, cfg.DuplicateLossPct = *fanout, *duplicateLoss

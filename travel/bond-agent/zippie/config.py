@@ -211,7 +211,9 @@ def parse_config(
         min_paths=int(policy_raw.get("min_paths", 1)),
         probe_interval_ms=int(policy_raw.get("probe_interval_ms", 500)),
         idle_after_s=float(policy_raw.get("idle_after_s", 60.0)),
-        idle_probe_interval_ms=int(policy_raw.get("idle_probe_interval_ms", 2000)),
+        # idle_probe_interval_ms (#701): retired. An older config carrying it
+        # still loads; the key is simply not read, since idle probes run at
+        # the active rate now.
         idle_persistent_keepalive=int(policy_raw.get("idle_persistent_keepalive", 25)),
         # BondAgent clamps standby to 1 through 10 seconds. Zero disables it.
         relay_standby_interval_s=float(policy_raw.get("relay_standby_interval_s", 3.0)),
@@ -284,6 +286,8 @@ def parse_config(
         # stop the agent booting on a router in a car.
         resolver_kick_service=str(policy_raw.get("resolver_kick_service", "/etc/init.d/nextdns")),
         resolver_kick_min_interval_s=float(policy_raw.get("resolver_kick_min_interval_s", 10.0)),
+        resolver_probe_port=int(policy_raw.get("resolver_probe_port", 5342)),
+        resolver_probe_name=str(policy_raw.get("resolver_probe_name", "example.com")),
         # Packet datapath (#2112). Absent / "route" keeps kernel ECMP; "packet"
         # routes every byte through the per-packet transport. A bad value fails
         # LOUD at load rather than silently falling back, because the two modes

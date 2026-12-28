@@ -396,6 +396,63 @@ final class CallSiteWiringTests: XCTestCase {
                     "a client with no live leg can still start and report itself as a bond")
     }
 
+    /// Private pages: the switch reaches the profile, the tunnel starts them
+    /// after the relay and by themselves, and the key never enters the profile.
+    func testPrivatePagesAreReachableFromTheScreenToTheTunnel() throws {
+        let screen = try source("ZippieCompanionApp/Design/RelayScreen.swift")
+        assertCalls(screen, "PrivatePagesSection(locked: editingLocked)", "nobody can turn private pages on")
+        let section = try source("ZippieCompanionApp/Design/PrivatePagesSection.swift")
+        assertCalls(section, "PhoneKey.loadOrCreate().publicCode", "the phone never makes or shows its key")
+        assertCalls(section, ".onAppear { if access != nil { showKey() } }",
+                    "merely opening the page shows the key or the message; it never remakes a key")
+        assertCalls(section, "PhoneKey.loadOrHeal().publicCode",
+                    "only the person's own scan or typed code may heal a damaged key")
+        assertCalls(section, "showKey(healing: true)", "the healing form is reached from use(code) alone")
+        let keyFile = try source("ZippieCompanionKit/Sources/ZippieCompanionKit/PhoneKey.swift")
+        let plain = try XCTUnwrap(keyFile.range(of: "public static func loadOrCreate()"))
+        let healing = try XCTUnwrap(keyFile.range(of: "public static func loadOrHeal()"))
+        let corrupt = try XCTUnwrap(keyFile.range(of: "catch Failure.corrupt {"))
+        let fresh = try XCTUnwrap(keyFile.range(of: "private static func makeNewKey()"))
+        XCTAssertLessThan(plain.lowerBound, healing.lowerBound, "the two ways both exist")
+        XCTAssertGreaterThan(corrupt.lowerBound, healing.lowerBound,
+                             "the corrupt catch is loadOrHeal's alone, loadOrCreate never remakes a damaged key")
+        XCTAssertLessThan(corrupt.lowerBound, fresh.lowerBound,
+                          "the corrupt catch sits inside loadOrHeal, not in the shared maker")
+        let dropped = try XCTUnwrap(keyFile.range(of: "SecItemDelete(item as CFDictionary)"))
+        let remade = try XCTUnwrap(keyFile.range(of: "return try makeNewKey()",
+                                                 range: dropped.upperBound..<keyFile.endIndex))
+        XCTAssertLessThan(dropped.lowerBound, remade.lowerBound,
+                          "the dead handle goes before the new key is made")
+        let app = codeOnly(try source("ZippieCompanionApp/TunnelController.swift"), commentPrefix: "//")
+        assertCalls(app, "config.privateAccess = Settings.privateAccessOn ? Settings.privateAccess : nil",
+                    "the switch does not reach the profile")
+        assertDoesNotContain(app, "PhoneKey", "the app hands the key to the VPN profile")
+
+        let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
+        assertCalls(ext, "PhoneKey.load().frameKey(for: access)", "the tunnel does not agree the key itself")
+        assertDoesNotContain(ext, "loadOrCreate",
+                             "the tunnel never makes a key; only the person's own scan heals a damaged one")
+        assertDoesNotContain(ext, "loadOrHeal",
+                             "the tunnel never heals either; nothing remakes a key on its own")
+        assertCalls(ext, "startPrivateAccess(access, done: completionHandler)", "private pages never run alone")
+        let client = codeOnly(try source("ZippieCompanionTunnel/ClientTunnel.swift"), commentPrefix: "//")
+        let kept = try XCTUnwrap(client.range(of: "guard config.releasesRoutesWhenHomeIsSilent else { return }"))
+        let released = try XCTUnwrap(client.range(of: "applyRouteState(desired)"))
+        XCTAssertLessThan(kept.lowerBound, released.lowerBound, "a silent home takes the private routes down")
+        assertCalls(client, "recovery.reportChange()", "the screen is told by something no test reaches")
+        let used = try XCTUnwrap(ext.range(of: "PhoneKey.load().frameKey(for: access)"))
+        let said = try XCTUnwrap(ext.range(of: "report(.keyWorks)"))
+        XCTAssertLessThan(used.lowerBound, said.lowerBound, "it says the key works before it has used it")
+        assertCalls(ext, "endsWithTheFirstUnlock == true", "a relay started before the first unlock never opens them")
+        // The relay is up and has said so before anything can go wrong here.
+        let relayUp = try XCTUnwrap(ext.range(of: "Self.log.log(\"relay started\")"))
+        let added = try XCTUnwrap(ext.range(
+            of: "if let access = config.privateAccess { self.addPrivateAccess(access) }"))
+        XCTAssertLessThan(relayUp.lowerBound, added.lowerBound)
+        assertCalls(ext, "if clientTunnel == nil, ownEnding == nil { RelayOwnerStop.record(to: shared) }",
+                    "a relay with private pages beside it no longer stores its owner's Stop (relay modes are the clientTunnel == nil ones; a supervised app restart is main's newer exception and must not record)")
+    }
+
     /// The DNS controller and profile model predated their UI. With no screen
     /// constructing the controller, every unit test stayed green while nobody
     /// could enter a profile or enable it (#25).
@@ -691,21 +748,18 @@ final class CallSiteWiringTests: XCTestCase {
 
     // Replay 710-pass1: a second tap during start or stop must see a busy
     // model until the first operation completes, including on a failed start.
+    // ForegroundRelayToggleTests and companion/ModelTests run the switch
+    // itself; this proves that the screen has no second one of its own.
     func testForegroundToggleReservesTheRelayBeforeSuspending() throws {
         let screen = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
         let toggle = try XCTUnwrap(screen.components(separatedBy: "func toggleForeground()").last)
-        let check = try XCTUnwrap(toggle.range(of: "guard !bond.foregroundChanging else { return }"))
-        let reserve = try XCTUnwrap(toggle.range(of: "bond.foregroundChanging = true"))
-        let release = try XCTUnwrap(toggle.range(of: "defer { bond.foregroundChanging = false }"))
-        let read = try XCTUnwrap(toggle.range(of: "if let relay = bond.foregroundRelay"))
-        let suspend = try XCTUnwrap(toggle.range(of: "await "))
-        XCTAssertLessThan(check.lowerBound, reserve.lowerBound)
-        XCTAssertLessThan(reserve.lowerBound, release.lowerBound)
-        XCTAssertLessThan(release.lowerBound, read.lowerBound)
-        XCTAssertLessThan(read.lowerBound, suspend.lowerBound)
-        XCTAssertEqual(toggle.components(separatedBy: "bond.foregroundChanging = false").count, 2)
-        assertCalls(toggle, "try await relay.start", "The start must finish before another tap can stop it")
-        assertCalls(toggle, "await relay.stop()", "The stop must finish before releasing the relay")
+        assertCalls(toggle, "try await bond.toggleForeground { foregroundRelayFromForm() }",
+                    "the button must go through the kit's guarded switch")
+        assertCalls(screen, "!bond.foregroundChanging", "the button must be off while the relay changes")
+        assertDoesNotContain(screen, "bond.foregroundRelay =", "the screen writes the slot past the guard")
+        assertDoesNotContain(screen, "bond.foregroundChanging =", "the screen writes the guard itself")
+        let model = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        assertCalls(model, "ObservableObject, ForegroundRelaySlot", "the shared model must hold the slot")
     }
 
     /// #710: the Relay screen renders fault history through `RelayFaultLines`,

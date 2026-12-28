@@ -51,13 +51,16 @@ datapath_impl = "go"
 transport_port = 51830
 home_port = 51902
 probe_interval_ms = 1000
-# Automatic idle economy (#260). At three legs this reduces the zippie probe
-# floor to about 54 transport bytes/s (3 legs x a 19 B request and 17 B reply
-# every 2 s), or 12.19 MB/day including IPv4/UDP headers and one 25 s
-# WireGuard keepalive. Two missed probes still fit inside the existing 6 s
-# stale window, while real WireGuard data restores the 1 s cadence.
+# Idle economy (#701). The zippie probes no longer back off while idle: they
+# stay at the 1 s cadence set above, on purpose, so the route gate always
+# judges fresh evidence. Idle saves only on the WireGuard keepalive, which
+# stretches to one every 25 s. At three legs the probes cost about
+# 108 transport bytes/s (3 legs x a 19 B request and 17 B reply every 1 s),
+# or 24.11 MB/day including IPv4/UDP headers and one 25 s WireGuard
+# keepalive. The agent's own delivery check idles with the bond: one round
+# every 15 s instead of every 5 s, and the status document's idle floor
+# counts its measured wire bytes at that pace (#704).
 idle_after_s = 60
-idle_probe_interval_ms = 2000
 idle_persistent_keepalive = 25
 # The Fi dongle legitimately runs 800-1000ms; the 400ms default marked
 # it DOWN, which is right for a peer link and wrong for a reserve.
