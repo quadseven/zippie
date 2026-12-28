@@ -249,6 +249,8 @@ This file holds what is true for the whole repo. A folder with traps of its own 
 
 - There is no staging router. The operator may be traveling on the one that changes.
 - **A merge never installs on the router (#824).** An install restarts the bond, so the operator hears of it first. Then somebody starts `deploy.travel-router.yml` by hand from `main` and names the full commit. It fails when the router does not answer. The router's status names the commit it runs, and only that says what is installed.
+- App builds are released at most once a day, with the day's changes grouped: the daily run is that release.
+- Nothing is installed in place without a tested way back (#801).
 - A push applies only the targets whose own folder changed. A `*.md` under `deploy/oke/` applies nothing. The run every 6 hours applies them again, except the two home ends, and warns when one is behind `main` (#829).
 
 ## Files that exist twice
