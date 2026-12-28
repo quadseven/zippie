@@ -81,6 +81,9 @@ def test_idle_economy_policy_is_configurable():
             "home": {"endpoint": "home.example.com"},
             "policy": {
                 "idle_after_s": 90,
+                # A config written before #701, when probes backed off while
+                # idle. The key still loads; the value is ignored - idle
+                # probing runs at the active rate now.
                 "idle_probe_interval_ms": 4000,
                 "idle_persistent_keepalive": 25,
             },
@@ -88,7 +91,7 @@ def test_idle_economy_policy_is_configurable():
         }
     )
     assert cfg.policy.idle_after_s == 90
-    assert cfg.policy.idle_probe_interval_ms == 4000
+    assert not hasattr(cfg.policy, "idle_probe_interval_ms")
     assert cfg.policy.idle_persistent_keepalive == 25
 
 

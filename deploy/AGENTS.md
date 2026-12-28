@@ -15,5 +15,4 @@ Read the root `AGENTS.md` first: it says what a merge restarts and which files h
 
 ## Hub
 
-- A green deploy does not prove a hub change live: the step `Prove the cluster is running THIS commit's code` reads only `zippie-home` and passes without a look at the hub. Read `hub.py` in the ConfigMap that the running Deployment mounts, with `go-template` and `index`; `jsonpath` reads the dot in the file name as a separator and returns nothing.
-- `hub/tests` read counters that another thread writes. Wait, with a limit, for the state itself; a test that read two counters in between failed at random (#14).
+Read `hub/AGENTS.md`: tests, copies, and how to prove a hub change live.

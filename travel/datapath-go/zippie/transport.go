@@ -328,6 +328,10 @@ type Transport struct {
 	loopUS  atomic.Uint64 // rolling mean of processing time, microseconds x100
 	wake    chan struct{} // 1-buffered wakeup signal for event-driven deadline timer
 	stop    chan struct{}
+	// startMu keeps Start and Close apart. Close waits for the group, and a
+	// Start that added to it once Close had begun waiting would end the
+	// program. Held alone: nothing else is taken under it.
+	startMu sync.Mutex
 	wg      sync.WaitGroup
 	stopped atomic.Bool
 }
@@ -526,6 +530,9 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 	}
 	rec := t.recordLocked(ep.PathID)
 	rec.clearEvidence()
+	// A socket that has just been opened has measured nothing: the times kept
+	// for this path id belong to the leg this one replaces.
+	t.forgetRTTLocked(ep.PathID)
 	l.rec.Store(rec)
 	t.links[ep.PathID] = l
 	t.restUsedLocked(l)
@@ -635,8 +642,14 @@ func (t *Transport) LocalAddr() *net.UDPAddr {
 }
 
 // Start starts the local reader and the periodic tick, and returns. Close ends
-// them. Call it once, or Run instead.
+// them. Call it once, or Run instead. A Close that has already begun wins:
+// this starts nothing.
 func (t *Transport) Start() {
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+	if t.stopped.Load() {
+		return
+	}
 	t.wg.Add(2)
 	go t.readLocal()
 	go t.ticker()
@@ -656,6 +669,11 @@ func (t *Transport) Close() {
 	if t.stopped.Swap(true) {
 		return
 	}
+	// A Start under way has finished adding its goroutines by the time this
+	// returns; a Start that begins after the swap finds the transport stopped
+	// and adds nothing. Neither can add while Wait below is waiting.
+	t.startMu.Lock()
+	t.startMu.Unlock()
 	close(t.stop)
 	t.local.Close()
 	t.linkMu.Lock()

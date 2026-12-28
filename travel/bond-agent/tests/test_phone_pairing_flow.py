@@ -90,7 +90,7 @@ def test_profile_token_and_router_reachability_both_inform_the_relay_verdict():
     model = (APP / "Design" / "BondModel.swift").read_text()
     verdict = model.split("func relayVerdict(", 1)[1].split("\n    }", 1)[0]
     assert "ConsoleWriteToken" not in verdict
-    assert "hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? false" in verdict
+    assert "hasToken: tunnel.activeRelay?.hasAnnouncementToken ?? true" in verdict
     assert "routerReachable: !checkFailed" in verdict
     assert "return bond.relayVerdict(run: run, report: tunnel.report)" in screen
     assert "return RelayVerdict.evaluate(" not in screen
