@@ -110,19 +110,20 @@ final class RelaySourceGuardTests: XCTestCase {
                                     budget: DataBudget(dailyBytes: 1, monthlyBytes: 1)))
     }
 
-    private func refuse(_ relay: CellularRelay, _ ip: String, at now: Date) -> CellularRelay.Stats {
-        relay.testRefuseRouter(endpoint(ip), at: now)
-        return relay.testCurrentStats(at: now)
+    private func refuse(_ relay: CellularRelay, _ ip: String, at now: Date) async -> CellularRelay.Stats {
+        await relay.testRefuseRouter(endpoint(ip), at: now)
+        return await relay.testCurrentStats(at: now)
     }
 
     /// The refused count the relay screen shows rises only for senders that
     /// are not the router (#734). A public source is refused and named, and
     /// because it is not even local it also raises the fault the screen
     /// carries as an error - a stranger's datagram is an intrusion, not a
-    /// network quirk.
-    func testARefusedPublicSenderRaisesTheShownCountAndTheFault() {
+    /// network quirk. (That the fault stays despite cellular becoming ready
+    /// again is RelayFaultsTests' `testCellularBecomingReadyDoesNotClear...`.)
+    func testARefusedPublicSenderRaisesTheShownCountAndTheFault() async {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let stats = refuse(refusedRelay(), "203.0.113.7", at: now)
+        let stats = await refuse(refusedRelay(), "203.0.113.7", at: now)
         XCTAssertEqual(stats.rejectedSources, 1)
         XCTAssertEqual(stats.refusedSource, "ipv4")
         XCTAssertEqual(stats.lastError, "refused a non-local source")
@@ -134,9 +135,9 @@ final class RelaySourceGuardTests: XCTestCase {
     /// The refusal side of "the router's own address takes over at once"
     /// without a count is the listener test's `rejectedSources == 0` in
     /// CellularRelayListenerHealthTests.
-    func testARefusedPlausibleLocalSenderRaisesTheCountButNotTheFault() {
+    func testARefusedPlausibleLocalSenderRaisesTheCountButNotTheFault() async {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let stats = refuse(refusedRelay(), "169.254.1.1", at: now)
+        let stats = await refuse(refusedRelay(), "169.254.1.1", at: now)
         XCTAssertEqual(stats.rejectedSources, 1)
         XCTAssertEqual(stats.refusedSource, "ipv4")
         XCTAssertNil(stats.lastError)
