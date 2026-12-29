@@ -408,7 +408,7 @@ class LegAnnouncer(
             // A worker that replaces one told to leave speaks only after that
             // goodbye has gone out, so the goodbye can never land after the new
             // announcement and take the leg away.
-            waitForGoodbye?.await(TIMEOUT_MS + 1_000L, TimeUnit.MILLISECONDS)
+            waitForGoodbye?.done?.await(TIMEOUT_MS + 1_000L, TimeUnit.MILLISECONDS)
             while (running) {
                 val startedAtNs = System.nanoTime()
                 if (ownLeaving.requested.get()) {

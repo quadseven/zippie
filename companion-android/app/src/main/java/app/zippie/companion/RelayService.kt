@@ -211,8 +211,15 @@ class RelayService : Service() {
      * first message, and a resting phone has no announcer at all.
      */
     private val mayAnnounce: Boolean
-        get() = offer.keepsLeg &&
-            (offer.phase != MobileDataOffer.Phase.HOLDING || announcer.hasLeg)
+        get() {
+            // ONE READ OF THE PHASE, NOT TWO. The phase is volatile, so every
+            // thread sees the callback thread's last word at once; read twice,
+            // a caller could see HOLDING in the first and RESTING in the
+            // second, and open the gate on a resting phone.
+            val phase = offer.phase
+            return phase != MobileDataOffer.Phase.RESTING &&
+                (phase != MobileDataOffer.Phase.HOLDING || announcer.hasLeg)
+        }
 
     /** The router's last word on this phone's announcement, in the words the
      *  router used. Null until the first attempt returns. */

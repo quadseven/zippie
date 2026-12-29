@@ -214,9 +214,29 @@ class MobileDataWiringTest {
             assertTrue("$signature must respect the rule first", text.contains("if (!mayAnnounce) return"))
         }
         val may = body(service, "private val mayAnnounce:", nextMember = "\n    private ")
-        assertTrue(may.contains("offer.keepsLeg"))
+        assertTrue(may.contains("val phase = offer.phase"))
         assertTrue(may.contains("MobileDataOffer.Phase.HOLDING"))
         assertTrue(may.contains("announcer.hasLeg"))
+    }
+
+    @Test
+    fun `the gate reads the rule's phase once, and that phase is volatile`() {
+        // The gate is read on the announcer's thread and on the recovery
+        // threads, while the rule is written on the callback thread. The phase
+        // is volatile, so the last word is seen at once; and the gate reads it
+        // ONCE, because two reads could see HOLDING and then RESTING, and open
+        // the gate on a resting phone.
+        val rule = codeOnly(source("app/src/main/java/app/zippie/companion/MobileDataOffer.kt"))
+        assertTrue(
+            "other threads read the phase, so it must be volatile",
+            rule.contains("@Volatile var phase: Phase"),
+        )
+
+        val may = body(service, "private val mayAnnounce:", nextMember = "\n    private ")
+        assertTrue(may.contains("val phase = offer.phase"))
+        assertFalse("a second read of the phase could see RESTING", may.contains("offer.keepsLeg"))
+        assertTrue(may.contains("phase != MobileDataOffer.Phase.RESTING"))
+        assertTrue(may.contains("phase != MobileDataOffer.Phase.HOLDING || announcer.hasLeg"))
     }
 
     @Test

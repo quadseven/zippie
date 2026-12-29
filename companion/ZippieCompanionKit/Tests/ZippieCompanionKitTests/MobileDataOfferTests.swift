@@ -23,7 +23,7 @@ final class MobileDataOfferTests: XCTestCase {
     // MARK: - before the system has said anything
 
     func testStartsWithNoWordFromTheSystemAndNoTimer() {
-        let rule = offer()
+        var rule = offer()
         XCTAssertEqual(rule.phase, .starting)
         XCTAssertNil(rule.holdEnds(at: 0))
         XCTAssertEqual(rule.holdExpired(at: 0), .none)
