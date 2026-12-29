@@ -151,7 +151,7 @@ class MobileDataWiringTest {
         assertTrue(
             "arming a hold for a kept leg must hold the processor for a bounded time, " +
                 "because the renewal and this timer both wait on clocks that stop in sleep",
-            settle.contains("stayAwakeToRecover(") && settle.contains("HOLD_AWAKE_MARGIN_MS"),
+            settle.contains("stayAwakeForHold(") && settle.contains("HOLD_AWAKE_MARGIN_MS"),
         )
         assertTrue(settle.contains("announcer.hasLeg"))
 
@@ -207,7 +207,7 @@ class MobileDataWiringTest {
     fun `nothing starts or wakes an announcer the rule forbids`() {
         for (signature in listOf(
             "private fun startAnnouncing(",
-            "private fun recoverAnnounceIfUnlocked(",
+            "internal fun recoverAnnounceIfUnlocked(",
             "private fun recoverLegIfAbsent(",
         )) {
             val text = body(service, signature)

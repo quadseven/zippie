@@ -524,7 +524,17 @@ class RelayService : Service() {
      * NOT CALLED FROM A FAILED BIND, which repeats for as long as there is no
      * coverage and would hold the phone awake all that time.
      */
-    private fun stayAwakeToRecover(forMs: Long = RECOVERY_AWAKE_MS) {
+    private fun stayAwakeToRecover() {
+        recoveryLock?.acquire(RECOVERY_AWAKE_MS)
+    }
+
+    /**
+     * The same lock for [forMs], which the hold of a kept leg asks for: the
+     * hold's timer and the renewal that keeps the leg both wait on clocks that
+     * stop in sleep, so without the processor the leg would expire in a tunnel
+     * while the phone still counted it as kept (zippie#911).
+     */
+    private fun stayAwakeForHold(forMs: Long) {
         recoveryLock?.acquire(forMs)
     }
 
@@ -545,9 +555,6 @@ class RelayService : Service() {
 
     private fun onAnnounced(name: String, outcome: LegAnnouncer.Outcome) {
         if (outcome is LegAnnouncer.Outcome.Announced && cellularReady) releaseRecovery()
-        // The goodbye of a phone going to rest has gone out: nothing more is
-        // owed the processor for it (zippie#911).
-        if (outcome is LegAnnouncer.Outcome.Held && outcome.reason == RESTING) releaseRecovery()
         val text = when (outcome) {
             is LegAnnouncer.Outcome.Announced ->
                 "Announced as $name, lease ${outcome.leaseRemainingS.toInt()}s."
@@ -562,6 +569,9 @@ class RelayService : Service() {
             is LegAnnouncer.Outcome.Held ->
                 "Not announcing: ${outcome.reason}"
         }
+        // The goodbye of a phone going to rest has gone out: nothing more is
+        // owed the processor for it (zippie#911).
+        if (outcome is LegAnnouncer.Outcome.Held && outcome.reason == RESTING) releaseRecovery()
         if (text == announceState) return
         announceState = text
         // Logged without the token, which lives only in the Config and is
@@ -1036,7 +1046,7 @@ class RelayService : Service() {
                 // hold's timer wait on clocks that stop in sleep: without the
                 // processor the leg would expire in a tunnel while the phone
                 // still counted it as kept.
-                stayAwakeToRecover((remaining * 1000.0).toLong() + HOLD_AWAKE_MARGIN_MS)
+                stayAwakeForHold((remaining * 1000.0).toLong() + HOLD_AWAKE_MARGIN_MS)
             }
         }
         when {

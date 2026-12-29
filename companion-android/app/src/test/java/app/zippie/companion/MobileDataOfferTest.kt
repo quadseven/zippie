@@ -122,20 +122,23 @@ class MobileDataOfferTest {
         val offer = MobileDataOffer()
         offer.mobileData(true, now = 0.0, homeReplies = 0)
         var rests = 0
+        var offers = 0
         // One message a second, and the hold's timer on every second too, for
-        // ten minutes: whatever a phone in a dead spot delivers.
+        // ten minutes: whatever a phone in a dead spot delivers. Both go
+        // through the rule as the wiring does, so an offer here would be an
+        // offer the phone made.
         for (second in 1..600) {
             val now = second.toDouble()
-            if (offer.mobileData(false, now, homeReplies = 0) == Effect.REST) rests++
-            if (offer.holdExpired(now) == Effect.REST) rests++
-            if (offer.mobileData(true, now, homeReplies = 0) == Effect.OFFER) {
-                throw AssertionError("a phone with no mobile data offered itself at ${second}s")
+            for (effect in listOf(offer.mobileData(false, now, homeReplies = 0), offer.holdExpired(now))) {
+                if (effect == Effect.REST) rests++
+                if (effect == Effect.OFFER) offers++
             }
             if (offer.holdEnds(now) != null && second > hold + 1) {
                 throw AssertionError("a timer was still owed at ${second}s")
             }
         }
         assertEquals("the leg must be withdrawn exactly once", 1, rests)
+        assertEquals("a phone with no mobile data offered itself", 0, offers)
         assertEquals(Phase.RESTING, offer.phase)
         assertNull(offer.holdEnds(600.0))
         assertEquals(Effect.NONE, offer.holdExpired(601.0))

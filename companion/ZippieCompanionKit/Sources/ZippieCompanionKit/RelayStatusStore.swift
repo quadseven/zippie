@@ -73,7 +73,8 @@ public struct RelayStatus: Sendable, Equatable, Codable {
 ///
 /// Flushes immediately on the first report or whenever any field of
 /// `CellularRelay.Stats` changes, and suppresses unchanged idle writes until
-/// `idleKeepaliveInterval` elapses.
+/// `idleKeepaliveInterval` elapses. A resting report is written once, when the
+/// phone goes to rest, and is never kept alive after that (#911).
 public struct RelayStatusFlushPolicy: Sendable {
     public let idleKeepaliveInterval: TimeInterval
     private var lastFlushedStats: CellularRelay.Stats?
@@ -91,6 +92,12 @@ public struct RelayStatusFlushPolicy: Sendable {
                             resting: Bool = false) -> Bool {
         guard let lastStats = lastFlushedStats, let lastAt = lastFlushedAt else {
             return true
+        }
+        // THE RESTING REPORT IS WRITTEN ONCE (#911). Nothing ticks at rest, so
+        // there is no heartbeat to keep alive, and a keepalive write would only
+        // make a deliberate silence look like a live report.
+        if resting, lastFlushedResting {
+            return false
         }
         if stats != lastStats {
             return true
