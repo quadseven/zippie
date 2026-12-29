@@ -27,9 +27,8 @@
 #   - `home-key.pem`, home's own private key. Make it with
 #     `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256`.
 #
-# THE IMAGE PINNED BELOW IS OLDER. It reads records with a shared secret in
-# `key_hex` and no `allowed_ips`, and it reads no home key. Both files have to be
-# in place BEFORE a newer digest is pinned, or the pod does not start (#592).
+# Both files have to be in the Secret BEFORE a digest that needs them is pinned,
+# or the pod does not start (#592).
 # `main_test.go` in the program's directory loads this example through the real
 # loader, so a shape change that forgets this comment fails `go test`.
 #
@@ -128,15 +127,11 @@ spec:
           # in the image config. To install a new image, read its digest out of
           # the warning and paste it here in a pull request of its own.
           #
-          # The readable twin of this digest is the tag `sha-0089c1b20d23`.
+          # The readable twin of this digest is the tag `sha-e883d047c02c`.
           # More than one tag may point here, and that is information rather
           # than a bug: those commits did not change the image.
           #
-          # HELD BEHIND MAIN on purpose (#592): this is the last image that
-          # loads the live client list. Newer images need the two files the
-          # header describes. Put them in place first, then pin the digest the
-          # warning names.
-          image: ghcr.io/quadseven/zippie-clienthome@sha256:e1d241ef51bbffb83a7b053126daa50f2848a0dcc9f55757c35d46fc79f6b994
+          image: ghcr.io/quadseven/zippie-clienthome@sha256:c833c3321d4821586d06b93214b43e42d5174dcb44a7c463bc6b78ed205fe80b
           args:
             - -listen=:51920           # NOT 51901/51902 - those are the live bond
             - -tun=zippie0
