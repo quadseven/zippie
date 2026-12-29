@@ -95,9 +95,11 @@ public enum WidgetTimeline {
                         bond: WidgetBondSnapshot? = nil,
                         now: Date = Date()) -> [WidgetLeg] {
         switch verdict {
-        case .off, .starting, .stopping, .awaitingFirstReport, .notReporting:
+        case .off, .starting, .stopping, .awaitingFirstReport, .notReporting, .resting:
             // Nothing measured yet, or the measurement is a corpse - see rule
-            // 4 (neverStateUnmeasured). No row beats a fabricated one.
+            // 4 (neverStateUnmeasured). No row beats a fabricated one. A phone
+            // resting with no mobile data (#911) belongs here for the same
+            // reason: it withdrew its leg, so there is no leg to describe.
             return []
         default:
             break

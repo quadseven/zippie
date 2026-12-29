@@ -166,6 +166,19 @@ public enum RelaySupervision: Equatable, Sendable {
               + "makes every write vanish in silence.")
         }
 
+        // A RESTING PHONE HAS NO HEARTBEAT ON PURPOSE (#911). It withdrew its
+        // leg because it had no mobile data and stopped everything that sends
+        // or ticks, so its report is quiet for as long as it rests. Judged
+        // before the heartbeat check: restarting it would find no mobile data
+        // either, and the tunnel's own on-demand rule is not what brings a
+        // resting phone back - the system's word about the cellular path is.
+        if report.resting {
+            return .standDown(why:
+                "The phone has no mobile data and is resting: it withdrew its leg and stopped "
+              + "everything that sends or ticks, so its report is quiet on purpose. It offers "
+              + "itself again when mobile data comes back.")
+        }
+
         // A CLOCK THAT WENT BACKWARDS MUST NEVER READ AS A STOPPED HEARTBEAT.
         // These phones sit unattended for days and take NTP corrections
         // unprompted, so a negative age is expected rather than impossible. It

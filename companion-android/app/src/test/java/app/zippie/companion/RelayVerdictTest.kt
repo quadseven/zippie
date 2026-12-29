@@ -510,4 +510,49 @@ class RelayVerdictTest {
         val v = RelayVerdict.Carrying
         assertEquals(v.detail(), v.detail(router = "travel-router"))
     }
+
+    // ------------------------------------------------------ resting (#911) ----
+
+    /**
+     * A phone with no mobile data stops its heartbeat on purpose, so its
+     * report is old by the wall clock while the relay is exactly as it should
+     * be. Reading that as "Not reporting" would blame the system for killing a
+     * relay that is waiting correctly, so rest is decided before staleness.
+     */
+    @Test
+    fun `a resting phone says so, however old its report is`() {
+        val resting = report { copy(resting = true, cellularReady = false) }
+        assertEquals(RelayVerdict.Resting, RelayVerdict.evaluate(resting, now))
+        assertEquals("No cell signal, resting", RelayVerdict.Resting.headline)
+
+        val hourOld = report(ageMs = 60 * 60_000L) { copy(resting = true, cellularReady = false) }
+        assertEquals(RelayVerdict.Resting, RelayVerdict.evaluate(hourOld, now))
+
+        // The same age without the word is still a relay that stopped reporting.
+        assertEquals(RelayVerdict.NotReporting, RelayVerdict.evaluate(report(ageMs = 60 * 60_000L), now))
+    }
+
+    @Test
+    fun `resting is not a fault and offers nothing to start`() {
+        val v = RelayVerdict.Resting
+        assertFalse(v.showStart)
+        assertTrue(v.showStop)
+        assertFalse(v.showBatterySettings)
+        assertTrue("resting must explain itself", v.detail().isNotBlank())
+        assertEquals(
+            "naming a router must not change a sentence about this phone",
+            v.detail(),
+            v.detail(router = "travel-router"),
+        )
+    }
+
+    @Test
+    fun `a switch in the app still outranks rest, and no report is still off`() {
+        val resting = report { copy(resting = true) }
+        assertEquals(
+            RelayVerdict.OffByChoice(OptOut.Phone),
+            RelayVerdict.evaluate(resting, now, optOut = OptOut.Phone),
+        )
+        assertEquals(RelayVerdict.Off, RelayVerdict.evaluate(null, now))
+    }
 }

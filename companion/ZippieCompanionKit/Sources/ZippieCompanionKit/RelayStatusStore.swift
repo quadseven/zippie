@@ -19,9 +19,34 @@ public struct RelayStatus: Sendable, Equatable, Codable {
     public var stats: CellularRelay.Stats
     public var updatedAt: Date
 
-    public init(stats: CellularRelay.Stats, updatedAt: Date) {
+    /// The extension withdrew this phone's leg because it had no mobile data
+    /// for the whole hold, and stopped everything that sends or ticks (#911).
+    ///
+    /// A resting report is stale within ten seconds and stays that way, which
+    /// is the point: nothing rewrites it. `RelayVerdict` and
+    /// `RelaySupervision` read this before they read the timestamp, so a
+    /// deliberate silence is never mistaken for a dead extension.
+    public var resting: Bool
+
+    public init(stats: CellularRelay.Stats, updatedAt: Date, resting: Bool = false) {
         self.stats = stats
         self.updatedAt = updatedAt
+        self.resting = resting
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case stats, updatedAt, resting
+    }
+
+    /// A report written by an extension from before #911 carries no `resting`
+    /// key. A stored property with a default does NOT make the synthesized
+    /// decoder tolerate a missing key, so this is written out: an older report
+    /// decodes as not resting rather than failing to decode at all.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        stats = try container.decode(CellularRelay.Stats.self, forKey: .stats)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        resting = try container.decodeIfPresent(Bool.self, forKey: .resting) ?? false
     }
 
     /// How often the provider is expected to rewrite the record.
@@ -53,16 +78,24 @@ public struct RelayStatusFlushPolicy: Sendable {
     public let idleKeepaliveInterval: TimeInterval
     private var lastFlushedStats: CellularRelay.Stats?
     private var lastFlushedAt: Date?
+    /// Whether the last write said the phone was resting. Resting changes what
+    /// an otherwise identical report MEANS, so it is part of what the gate
+    /// compares (#911).
+    private var lastFlushedResting = false
 
     public init(idleKeepaliveInterval: TimeInterval = RelayStatus.idleKeepaliveInterval) {
         self.idleKeepaliveInterval = idleKeepaliveInterval
     }
 
-    public func shouldFlush(_ stats: CellularRelay.Stats, at now: Date = Date()) -> Bool {
+    public func shouldFlush(_ stats: CellularRelay.Stats, at now: Date = Date(),
+                            resting: Bool = false) -> Bool {
         guard let lastStats = lastFlushedStats, let lastAt = lastFlushedAt else {
             return true
         }
         if stats != lastStats {
+            return true
+        }
+        if resting != lastFlushedResting {
             return true
         }
         let elapsed = now.timeIntervalSince(lastAt)
@@ -72,9 +105,11 @@ public struct RelayStatusFlushPolicy: Sendable {
         return elapsed >= idleKeepaliveInterval
     }
 
-    public mutating func recordFlush(_ stats: CellularRelay.Stats, at now: Date = Date()) {
+    public mutating func recordFlush(_ stats: CellularRelay.Stats, at now: Date = Date(),
+                                     resting: Bool = false) {
         lastFlushedStats = stats
         lastFlushedAt = now
+        lastFlushedResting = resting
     }
 
     public mutating func reset() {
@@ -98,8 +133,9 @@ public enum RelayStatusStore {
     /// time can be read mid-write and show up 12 / down 0 for a frame.
     public static func write(_ stats: CellularRelay.Stats,
                              to defaults: UserDefaults,
-                             at now: Date = Date()) {
-        let status = RelayStatus(stats: stats, updatedAt: now)
+                             at now: Date = Date(),
+                             resting: Bool = false) {
+        let status = RelayStatus(stats: stats, updatedAt: now, resting: resting)
         guard let data = try? JSONEncoder().encode(status) else { return }
         defaults.set(data, forKey: key)
     }
@@ -110,10 +146,11 @@ public enum RelayStatusStore {
     public static func writeIfNeeded(_ stats: CellularRelay.Stats,
                                      to defaults: UserDefaults,
                                      policy: inout RelayStatusFlushPolicy,
-                                     at now: Date = Date()) -> Bool {
-        guard policy.shouldFlush(stats, at: now) else { return false }
-        write(stats, to: defaults, at: now)
-        policy.recordFlush(stats, at: now)
+                                     at now: Date = Date(),
+                                     resting: Bool = false) -> Bool {
+        guard policy.shouldFlush(stats, at: now, resting: resting) else { return false }
+        write(stats, to: defaults, at: now, resting: resting)
+        policy.recordFlush(stats, at: now, resting: resting)
         return true
     }
 

@@ -342,6 +342,9 @@ object BondLegs {
     fun thisPhoneFallback(report: RelayReport?, nowMs: Long): List<Leg> {
         if (report == null || report.isStale(nowMs)) return emptyList()
         val verdict = RelayVerdict.evaluate(report, nowMs)
+        // No row for a resting phone (zippie#911): it has withdrawn its leg,
+        // and a row saying "not carrying" would describe a leg that is not there.
+        if (verdict is RelayVerdict.Resting) return emptyList()
         val state = when (WidgetContent.toneOf(verdict)) {
             WidgetContent.Tone.LIVE -> LegState.CARRYING
             WidgetContent.Tone.DOWN -> LegState.DOWN

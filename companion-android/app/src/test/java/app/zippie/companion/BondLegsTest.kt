@@ -303,4 +303,23 @@ class BondLegsTest {
             faulted.note,
         )
     }
+
+    // MARK: - resting
+
+    @Test
+    fun `a resting phone draws no fallback row, however fresh its report`() {
+        // zippie#911: the leg is withdrawn. A row saying "not carrying" would
+        // describe a leg that is not there, and a row built from the counters
+        // would present a resting phone's last count as current.
+        val now = 1_000_000L
+        val stats = RelayStats(
+            listening = true,
+            cellularReady = false,
+            upDatagrams = 40,
+            upBytes = 4_000,
+            lastRouterInboundAtMs = now - 1_000,
+            resting = true,
+        )
+        assertEquals(emptyList<Leg>(), BondLegs.thisPhoneFallback(RelayReport(stats, now), now))
+    }
 }

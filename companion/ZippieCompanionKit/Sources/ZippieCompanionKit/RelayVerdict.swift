@@ -39,6 +39,11 @@ public enum RelayVerdict: Equatable, Sendable {
     /// A report exists and has gone quiet - the relay was killed and its
     /// counters are a corpse (RelayStatus.stalenessThreshold).
     case notReporting
+    /// The extension withdrew this phone's leg because it had no mobile data
+    /// for the whole hold, and is resting until mobile data comes back (#911).
+    /// NOT a fault: the phone is doing what it should, and its report is quiet
+    /// on purpose.
+    case resting
     case paused(reason: String)
     case noCellular(detail: String?)
     /// Cellular is up and NOTHING has ever arrived from the router.
@@ -81,6 +86,11 @@ public enum RelayVerdict: Equatable, Sendable {
         case .stopping: return .stopping
         case .running:  break
         }
+        // A RESTING PHONE IS NOT A BROKEN ONE, and its report is stale by
+        // design: nothing rewrites it while it rests. Said before the token
+        // check, which needs a fresh report, and before the staleness check,
+        // which would call a deliberate silence a dead extension.
+        if let report, report.resting { return .resting }
         // A running extension can prove forwarding before the app has
         // recovered the installed profile. A cached count cannot do that.
         if !hasToken {
@@ -125,6 +135,7 @@ public enum RelayVerdict: Equatable, Sendable {
         case .noToken:             return "No token"
         case .awaitingFirstReport: return "Starting"
         case .notReporting:        return "Not reporting"
+        case .resting:             return "No cell signal, resting"
         case .paused:              return "Paused"
         case .noCellular:          return "No cellular"
         // NOT "Standing by", which was the old word for this state and reads as
@@ -178,6 +189,9 @@ public enum RelayVerdict: Equatable, Sendable {
         case .notReporting:
             return "The relay stopped checking in. It was most likely terminated "
                  + "by the system for using too much memory."
+        case .resting:
+            return "This phone has no mobile data, so it has withdrawn its leg and "
+                 + "stopped relaying. It offers itself again when mobile data comes back."
         case let .paused(reason):
             return reason
         case let .noCellular(detail):
@@ -260,6 +274,7 @@ public enum RelayVerdict: Equatable, Sendable {
     /// the payload-free cases would miss exactly the sentences that vary.
     static let allCasesForCopyReview: [RelayVerdict] = [
         .off, .starting, .stopping, .noToken, .awaitingFirstReport, .notReporting,
+        .resting,
         .paused(reason: "Daily cap of 2 GB reached."),
         .noCellular(detail: nil),
         .noCellular(detail: "cellular unavailable (interface not usable)"),

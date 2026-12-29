@@ -262,6 +262,47 @@ final class LegAnnouncerTests: XCTestCase {
 
         XCTAssertEqual(seen.exchange([:])["isp_name"] as? String, "Example-Broadband")
     }
+
+    /// #911: a phone with no mobile data withdraws its leg and then sends
+    /// nothing at all - not a renewal, not a second goodbye - for as long as it
+    /// rests. Ten minutes at the real cadence is forty renewals; at the test
+    /// cadence it is forty short ones, which is the same statement about the
+    /// loop made in two seconds instead of ten minutes.
+    func testARestingPhoneWithdrawsOnceAndThenSendsNothingForTenMinutes() async {
+        let interval = 0.05
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        let seen = Locked<[String]>([])
+        StubProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            _ = seen.exchange(seen.exchange([]) + [path])
+            return (200, Data(#"{"lease_s":45}"#.utf8))
+        }
+        defer { StubProtocol.handler = nil }
+        let a = LegAnnouncer(session: URLSession(configuration: cfg), renewInterval: interval)
+
+        await a.start(config(), address: { "192.0.2.151" })
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(seen.exchange([]).isEmpty, "the renewal loop never ran, so the stop proves nothing")
+
+        await a.stop(config(), report: LegReport(state: "cellular_not_ready",
+                                                  reason: "cellular_unusable"))
+        // Four renewal intervals of quiet before the count is read, so a
+        // renewal that was already on the wire when the stop was called has
+        // finished and is counted here rather than mistaken for one sent
+        // during the ten minutes below.
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        let atStop = seen.exchange([])
+        XCTAssertEqual(atStop.filter { $0 == "/api/legs/withdraw" }.count, 1)
+        // A renewal already on the wire when the stop was called is not one
+        // sent after it, and the loop is sequential, so there is at most one.
+        XCTAssertLessThanOrEqual(atStop.filter { $0 == "/api/legs/announce" }.count, 1,
+                                 "a renewal was sent after the withdraw")
+
+        let renewals = 600.0 / LegAnnouncer.renewInterval
+        try? await Task.sleep(nanoseconds: UInt64(renewals * interval * 1_000_000_000))
+        XCTAssertEqual(seen.exchange([]), [], "a resting phone sent something")
+    }
 }
 
 /// Captures the body, which URLProtocol otherwise strips into a stream.

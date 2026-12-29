@@ -188,6 +188,7 @@ class RelayReportFile(
                 previous.budgetExhausted != current.budgetExhausted ||
                 previous.ignoringBatteryOptimizations != current.ignoringBatteryOptimizations ||
                 previous.announce != current.announce ||
+                previous.resting != current.resting ||
                 previous.lastError != current.lastError
 
         private fun encode(report: RelayReport): String {
@@ -197,6 +198,7 @@ class RelayReportFile(
             o.put("updatedAtMs", report.updatedAtMs)
             o.put("listening", s.listening)
             o.put("cellularReady", s.cellularReady)
+            o.put("resting", s.resting)
             o.put("ignoringBatteryOptimizations", s.ignoringBatteryOptimizations)
             o.put("upDatagrams", s.upDatagrams)
             o.put("upBytes", s.upBytes)
@@ -244,6 +246,8 @@ class RelayReportFile(
             val stats = RelayStats(
                 listening = o.optBoolean("listening", false),
                 cellularReady = o.optBoolean("cellularReady", false),
+                // A record from a build that did not know the word is not resting.
+                resting = o.optBoolean("resting", false),
                 // Pre-exemption snapshots carry no evidence of a restriction.
                 ignoringBatteryOptimizations = o.optBoolean("ignoringBatteryOptimizations", true),
                 upDatagrams = o.longOrNull("upDatagrams") ?: 0L,

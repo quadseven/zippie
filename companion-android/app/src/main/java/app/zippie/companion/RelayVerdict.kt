@@ -47,6 +47,19 @@ sealed class RelayVerdict {
 
     data class Paused(val reason: String) : RelayVerdict()
 
+    /**
+     * The system reports no mobile data and the hold has run out, so this phone
+     * has withdrawn its leg and is not offering its relay (zippie#911).
+     *
+     * NOT [NoCellular] and NOT [NotReporting]. NoCellular is a phone trying to
+     * carry without a radio; this is a phone that has stopped offering on
+     * purpose, and it will offer again by itself. And it has stopped its
+     * heartbeat on purpose too, so its report grows old while the relay is
+     * exactly as it should be - which is why this is decided before the
+     * staleness check below.
+     */
+    object Resting : RelayVerdict()
+
     /** The LAN socket never bound. Nothing the router could ever reach, so
      *  nothing below this can honestly be blamed on the router.
      *
@@ -119,6 +132,7 @@ sealed class RelayVerdict {
             Off -> "Off"
             NotReporting -> "Not reporting"
             is Paused -> "Paused"
+            Resting -> "No cell signal, resting"
             is NotListening -> "Not listening"
             is NoCellular -> "No cellular"
             // NOT "Standing by" - that reads as "in position, ready to go", a
@@ -172,6 +186,10 @@ sealed class RelayVerdict {
                 "The relay stopped checking in. It was most likely killed by " +
                     "the system for using too much memory."
             is Paused -> reason
+            Resting ->
+                "This phone has no mobile data, so it has withdrawn its leg " +
+                    "and is not offering its relay. It will offer itself again " +
+                    "when mobile data returns."
             is NotListening -> cause ?: "The relay could not bind its listening socket."
             is NoCellular -> cause ?: "Cellular is not usable right now."
             // THE SENTENCE quadseven/zippie#44 IS ABOUT. It used to be derived
@@ -255,6 +273,9 @@ sealed class RelayVerdict {
         ): RelayVerdict {
             optOut?.let { return OffByChoice(it) }
             if (report == null) return Off
+            // BEFORE the staleness check: a resting relay sends no heartbeat,
+            // so its report is old by design and the relay is not dead.
+            if (report.stats.resting) return Resting
             if (report.isStale(nowMs)) return NotReporting
 
             val stats = report.stats
@@ -309,6 +330,7 @@ sealed class RelayVerdict {
             Off,
             NotReporting,
             Paused("Daily cap of 2 GB reached."),
+            Resting,
             NotListening(null),
             NotListening("cannot listen on 51999: address in use"),
             NoCellular(null),

@@ -416,4 +416,57 @@ final class RelayVerdictTests: XCTestCase {
         let v = RelayVerdict.carrying
         XCTAssertEqual(v.detail(router: "travel-router"), v.detail())
     }
+
+    // MARK: - a phone resting with no mobile data (#911)
+
+    /// A resting phone's report stops being rewritten ON PURPOSE, so it is
+    /// stale within ten seconds and stays that way. Reading that silence as
+    /// "not reporting" would send somebody looking for a killed extension on a
+    /// phone that is doing exactly what it should.
+    func testARestingReportIsSaidEvenWhenItIsStale() {
+        var stats = CellularRelay.Stats()
+        stats.cellularReady = false
+        stats.lastError = "cellular lost"
+        let resting = RelayStatus(stats: stats,
+                                  updatedAt: now.addingTimeInterval(-3600),
+                                  resting: true)
+        let v = RelayVerdict.evaluate(run: .running, report: resting, now: now)
+        XCTAssertEqual(v, .resting)
+        XCTAssertEqual(v.headline, "No cell signal, resting")
+        XCTAssertFalse(v.isDownLeg, "resting is not a fault")
+        XCTAssertFalse(v.isCarryingLeg)
+        // A token this phone has not got is a fault to show when it next
+        // offers, not a reason to hide why it is quiet now.
+        XCTAssertEqual(RelayVerdict.evaluate(run: .running, report: resting, now: now,
+                                             hasToken: false), .resting)
+        // A tunnel that is off is off, whatever the last report said.
+        XCTAssertEqual(RelayVerdict.evaluate(run: .off, report: resting, now: now), .off)
+    }
+
+    func testARestingReportSurvivesTheTripThroughTheAppGroup() throws {
+        let resting = RelayStatus(stats: report { _ in }.stats, updatedAt: now, resting: true)
+        let decoded = try JSONDecoder().decode(RelayStatus.self,
+                                               from: JSONEncoder().encode(resting))
+        XCTAssertTrue(decoded.resting)
+        XCTAssertEqual(decoded, resting)
+    }
+
+    /// An extension from before this change writes no `resting` key at all.
+    /// Decoding must not throw on it, and must not invent a rest.
+    func testAnOlderReportWithoutTheKeyIsNotResting() throws {
+        let old = report { $0.cellularReady = false }
+        // The key is TAKEN OUT of what this build writes, rather than assumed
+        // to be missing from it: an encoder that wrote `resting: false` would
+        // make this test pass without ever testing an older report.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(old))
+                                 as? [String: Any])
+        json.removeValue(forKey: "resting")
+        XCTAssertNil(json["resting"])
+        let decoded = try JSONDecoder().decode(RelayStatus.self,
+                                               from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertFalse(decoded.resting)
+        XCTAssertEqual(decoded, old)
+        XCTAssertEqual(RelayVerdict.evaluate(run: .running, report: decoded, now: now),
+                       .noCellular(detail: nil))
+    }
 }

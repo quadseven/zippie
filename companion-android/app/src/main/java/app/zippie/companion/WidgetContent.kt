@@ -168,6 +168,10 @@ data class WidgetContent(
             // which in a car is worse than saying nothing.
             RelayVerdict.Listening -> Tone.IDLE
             is RelayVerdict.RouterQuiet -> Tone.IDLE
+            // NOT DOWN, and not red: the phone has no mobile data and has
+            // withdrawn its leg on purpose (zippie#911). It is not a broken
+            // phone, and it will offer itself again by itself.
+            RelayVerdict.Resting -> Tone.IDLE
             RelayVerdict.Off -> Tone.DOWN
             RelayVerdict.NotReporting -> Tone.DOWN
             is RelayVerdict.Paused -> Tone.DOWN
@@ -214,7 +218,8 @@ data class WidgetContent(
             bond: WidgetBondSnapshot?,
             nowMs: Long,
         ): List<Leg> = when (verdict) {
-            RelayVerdict.Off, RelayVerdict.NotReporting, is RelayVerdict.OffByChoice -> emptyList()
+            RelayVerdict.Off, RelayVerdict.NotReporting, is RelayVerdict.OffByChoice,
+            RelayVerdict.Resting -> emptyList()
             else -> {
                 val rows = freshBondRows(bond, nowMs)
                 if (rows.isNotEmpty()) rows else legsOfThisPhone(verdict)
@@ -234,6 +239,9 @@ data class WidgetContent(
             RelayVerdict.Carrying -> listOf(Leg(THIS_PHONE, Leg.State.CARRYING))
             RelayVerdict.Listening, is RelayVerdict.RouterQuiet ->
                 listOf(Leg(THIS_PHONE, Leg.State.IDLE))
+            // No row: the leg is withdrawn, and a row saying "down" would
+            // describe a leg that is not there (zippie#911).
+            RelayVerdict.Resting -> emptyList()
             else -> listOf(Leg(THIS_PHONE, Leg.State.DOWN))
         }
 

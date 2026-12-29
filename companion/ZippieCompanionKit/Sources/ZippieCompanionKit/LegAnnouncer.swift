@@ -63,10 +63,16 @@ public actor LegAnnouncer {
     }
 
     private let session: URLSession
+    /// How long one renewal waits. A `let` set here rather than the static
+    /// alone, so a test can run ten minutes' worth of renewals in two seconds
+    /// (#911). Production takes the default, which is the static.
+    private let renewInterval: Double
     private var renewTask: Task<Void, Never>?
 
-    public init(session: URLSession = .shared) {
+    public init(session: URLSession = .shared,
+                renewInterval: Double = LegAnnouncer.renewInterval) {
         self.session = session
+        self.renewInterval = renewInterval
     }
 
     /// One announcement. `address` is this phone's own LAN address; nil means
@@ -165,7 +171,7 @@ public actor LegAnnouncer {
                 let outcome = await self.announce(config, address: address(), ispName: ispName(),
                                                   stats: await stats())
                 report?(outcome)
-                try? await Task.sleep(nanoseconds: UInt64(Self.renewInterval * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(max(0, self.renewInterval) * 1_000_000_000))
             }
         }
     }
