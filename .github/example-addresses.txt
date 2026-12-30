@@ -1,0 +1,71 @@
+# Addresses this repo's code, tests and examples may hold: standard ranges and
+# made-up values, each named in full. The leak scan lets exactly these through
+# and refuses a range or a pattern here. It reads this file from the base
+# commit, so a new entry needs the marker on its line until it is merged.
+# Never add an address of a network somebody runs.
+
+10.0.0.0           # leak-guard-allow: example
+10.0.0.0/8         # leak-guard-allow: example
+10.50.0.1          # leak-guard-allow: example
+10.50.0.1/24       # leak-guard-allow: example
+10.66.1.7          # leak-guard-allow: example
+10.77.0.4          # leak-guard-allow: example
+10.99.0.1          # leak-guard-allow: example
+10.99.0.2          # leak-guard-allow: example
+10.99.0.3          # leak-guard-allow: example
+10.99.0.5          # leak-guard-allow: example
+10.99.0.55         # leak-guard-allow: example
+10.99.0.77         # leak-guard-allow: example
+10.99.0.99         # leak-guard-allow: example
+10.99.0.100        # leak-guard-allow: example
+10.99.0.150        # leak-guard-allow: example
+10.99.0.151        # leak-guard-allow: example
+10.99.0.152        # leak-guard-allow: example
+10.99.0.174        # leak-guard-allow: example
+10.99.0.188        # leak-guard-allow: example
+10.99.0.241        # leak-guard-allow: example
+10.99.30.0/24      # leak-guard-allow: example
+10.99.30.11        # leak-guard-allow: example
+10.99.42.17        # leak-guard-allow: example
+10.99.99.0/30      # leak-guard-allow: example
+10.99.99.1/32      # leak-guard-allow: example
+100.64.0.0         # leak-guard-allow: example
+100.64.0.0/10      # leak-guard-allow: example
+100.64.0.1         # leak-guard-allow: example
+100.64.0.1/32      # leak-guard-allow: example
+100.64.0.2         # leak-guard-allow: example
+100.64.1.5         # leak-guard-allow: example
+100.64.7.9         # leak-guard-allow: example
+100.64.100.1       # leak-guard-allow: example
+100.64.100.2       # leak-guard-allow: example
+100.64.100.3       # leak-guard-allow: example
+100.100.100.100    # leak-guard-allow: example
+100.127.255.254    # leak-guard-allow: example
+100.127.255.255    # leak-guard-allow: example
+172.16.0.0         # leak-guard-allow: example
+172.16.0.0/12      # leak-guard-allow: example
+172.16.0.1         # leak-guard-allow: example
+172.16.4.4         # leak-guard-allow: example
+172.20.10.1        # leak-guard-allow: example
+172.20.10.2/28     # leak-guard-allow: example
+172.20.10.3        # leak-guard-allow: example
+172.20.10.15       # leak-guard-allow: example
+172.31.255.1       # leak-guard-allow: example
+172.31.255.254     # leak-guard-allow: example
+172.31.255.255     # leak-guard-allow: example
+192.168.0.0/16     # leak-guard-allow: example
+192.168.3.95       # leak-guard-allow: example
+192.168.42.1       # leak-guard-allow: example
+192.168.42.2       # leak-guard-allow: example
+192.168.43.1       # leak-guard-allow: example
+192.168.43.2       # leak-guard-allow: example
+
+# Placeholder hardware addresses.
+00:00:00:00:00:00  # leak-guard-allow: example
+00:00:00:00:00:01  # leak-guard-allow: example
+00:00:00:00:00:02  # leak-guard-allow: example
+00:00:00:00:00:03  # leak-guard-allow: example
+11:22:33:44:55:66  # leak-guard-allow: example
+77:66:55:44:33:22  # leak-guard-allow: example
+99:88:77:66:55:44  # leak-guard-allow: example
+aa:bb:cc:dd:ee:ff  # leak-guard-allow: example

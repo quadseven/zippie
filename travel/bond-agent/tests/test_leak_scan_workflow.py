@@ -65,6 +65,15 @@ def test_workflow_enforces_findings():
     assert with_inputs.get("enforce", True) is True, "leak findings must fail the check"
 
 
+def test_the_named_list_of_example_addresses_exists():
+    """The scan fails closed on a missing list, so the caller must name a real file."""
+    with_inputs = _load_workflow().get("jobs", {}).get("leak-scan", {}).get("with", {})
+    named = with_inputs.get("example-addresses-file", "")
+    assert named == ".github/example-addresses.txt"
+    lines = (REPO_ROOT / named).read_text(encoding="utf-8").splitlines()
+    assert [ln for ln in lines if ln.split("#", 1)[0].strip()], "the list holds no address"
+
+
 def test_allowed_repo_refs_lists_only_public_repos():
     data = _load_workflow()
     leak_job = data.get("jobs", {}).get("leak-scan", {})

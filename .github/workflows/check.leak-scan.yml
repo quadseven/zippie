@@ -8,10 +8,11 @@ run-name: leak-scan
 # scanner and its patterns live in quadseven/infra-public; see
 # _reusable.leak-scan.yml there for the mechanism and exit-code contract.
 #
-# Enforcing mode makes findings fail the PR check. This repo uses private-range
-# addresses in tests and examples; deliberate values need a reason beside a
-# `leak-guard-allow` marker on the same line. The separate operator-hosts guard
-# checks the address ranges permitted in the current tree.
+# Enforcing mode makes findings fail the PR check. The made-up private-range
+# addresses of tests and examples are listed one by one in
+# .github/example-addresses.txt; any other deliberate value needs a reason
+# beside a `leak-guard-allow` marker on the same line. The separate
+# operator-hosts guard checks the address ranges permitted in the current tree.
 #
 # DENY-LIST LAYER (#38). Hostnames have no shape: the operator-hosts guard can
 # allowlist address RANGES, but a bare router nickname matches no pattern, and
@@ -40,7 +41,7 @@ permissions:
 
 jobs:
   leak-scan:
-    uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf
+    uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@fb2ecb06c6cfb4f63508dd9d48ad1ecc06a4709f
     permissions:
       contents: read
       # Mint the OIDC token for the deny-list read role.
@@ -48,6 +49,7 @@ jobs:
     with:
       allowed-repo-refs: infra-public, muster
       enforce: true
+      example-addresses-file: .github/example-addresses.txt
       deny-list-ssm-param: /infra/leak-scan/deny-list
     secrets:
       aws-role-arn: ${{ secrets.LEAK_SCAN_ROLE_ARN }}
