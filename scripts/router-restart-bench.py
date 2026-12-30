@@ -472,7 +472,7 @@ class Bench:
         back = "GOING BACK" in on("router", "cat /etc/zippie/state/install-watch.log")
         same = on(
             "router",
-            f"cmp -s {LIVE}/agent.py /new/travel/bond-agent/zippie/agent.py && echo new || cmp -s {LIVE}/agent.py /old/travel/bond-agent/zippie/agent.py && echo old || true",
+            f"for v in new old; do if cmp -s {LIVE}/agent.py /$v/travel/bond-agent/zippie/agent.py; then echo $v; fi; done",
         ).strip()
         disabled = on("router", "if [ -e /run/disabled ]; then echo yes; fi").strip()
         if disabled or back != broken or same != ("old" if broken else "new"):
