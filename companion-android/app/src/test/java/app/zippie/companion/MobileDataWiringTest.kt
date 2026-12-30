@@ -17,8 +17,9 @@ import org.junit.Test
  *
  * The properties they hold in place:
  *
- * - the system's own network message is what decides, and it is OBSERVED, never
- *   requested - a relay must not be the reason a phone turns its radio on;
+ * - the system's own network message is what decides, on a request that is held
+ *   through rest - with wifi up, Android may keep mobile data down when nobody
+ *   asks for it, and the phone would never wake;
  * - the gap is measured on a clock that keeps running while the phone sleeps;
  * - the hold has exactly one timer, and rest leaves none;
  * - nothing that could send runs at rest.
@@ -74,26 +75,26 @@ class MobileDataWiringTest {
     }
 
     @Test
-    fun `mobile data is observed, never asked for`() {
-        // requestNetwork asks the system to BRING a network up. The question
-        // this callback answers is whether mobile data is there at all, and a
-        // relay that asked would be the reason a phone in a dead spot keeps
-        // its radio on.
+    fun `the watcher asks for mobile data, so a resting phone on wifi can wake`() {
+        // A relay phone is on the router's wifi. With wifi up Android may take
+        // mobile data down once no app asks for it, and rest gives the relay's
+        // own request back. A passive callback would then wait for good.
         val watch = body(service, "private fun watchMobileData(")
-        assertTrue("the watcher must register a passive callback", watch.contains("registerNetworkCallback("))
-        assertFalse("the watcher must never request a network", watch.contains("requestNetwork("))
+        assertTrue("the watcher must hold a request", watch.contains("cm.requestNetwork(request, callback, handler)"))
+        assertFalse("a passive callback cannot bring mobile data back", watch.contains("registerNetworkCallback("))
 
         // Every message re-reads the system's own list rather than trusting the
         // one network object it was handed: a phone can hold two cellular
         // networks at once, and losing one of them is not losing mobile data.
         val callback = watch.substring(watch.indexOf("object : ConnectivityManager.NetworkCallback()"))
         assertTrue(callback.contains("override fun onAvailable(network: Network) = onMobileData(mobileDataNow())"))
-        assertTrue(callback.contains("override fun onLost(network: Network) = onMobileData(mobileDataNow())"))
+        assertTrue(callback.contains("override fun onLost(network: Network) = onMobileData(mobileDataNow(lost = network))"))
         assertTrue(callback.contains("onCapabilitiesChanged("))
         assertTrue(callback.contains("= onMobileData(mobileDataNow())"))
 
         val now = body(service, "private fun mobileDataNow(")
         assertTrue(now.contains("cm.allNetworks"))
+        assertTrue("the list may still hold the network just lost", now.contains("if (network == lost) return@any false"))
         assertTrue(now.contains("TRANSPORT_CELLULAR"))
         assertTrue(now.contains("NET_CAPABILITY_INTERNET"))
     }
@@ -119,8 +120,9 @@ class MobileDataWiringTest {
         val onMobileData = body(service, "private fun onMobileData(")
         val first = indexAfter(onMobileData, "offer.mobileData(available, now, replies)")
         val guard = indexAfter(onMobileData, "effect == MobileDataOffer.Effect.REST && available", first)
-        val second = indexAfter(onMobileData, "offer.mobileData(true, now, replies)", guard)
-        assertTrue(second > guard)
+        val leave = indexAfter(onMobileData, "rest()", guard)
+        val second = indexAfter(onMobileData, "offer.mobileData(true, now, replies)", leave)
+        assertTrue(second < indexAfter(onMobileData, "when (effect)"))
         assertTrue(onMobileData.contains("MobileDataOffer.Effect.REST -> rest()"))
         assertTrue(onMobileData.contains("MobileDataOffer.Effect.OFFER -> startOffering()"))
     }
@@ -169,12 +171,17 @@ class MobileDataWiringTest {
         assertTrue("the cellular request, its bind retries and its watchdog must go", rest.contains("withdrawCellularRequest()"))
         assertTrue("the last report says the phone is resting", rest.contains("publish()"))
         assertFalse(
+            "the watcher's request is what wakes a resting phone, so rest must not touch it",
+            rest.contains("mobileDataCallback"),
+        )
+        assertFalse(
             "nothing may be scheduled at rest",
             rest.contains("postDelayed(") || rest.contains("Timer("),
         )
 
         val withdraw = body(service, "private fun withdrawCellularRequest(")
         assertTrue(withdraw.contains("unregisterNetworkCallback(callback)"))
+        assertFalse(withdraw.contains("mobileDataCallback"))
         assertTrue(withdraw.contains("cellularController?.stop()"))
     }
 

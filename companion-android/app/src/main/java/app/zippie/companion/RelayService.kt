@@ -261,7 +261,7 @@ class RelayService : Service() {
      */
     private val offer = MobileDataOffer()
 
-    /** OBSERVES mobile data; never asks for it. */
+    /** Reports mobile data, and holds the request that lets it come back. */
     private var mobileDataCallback: ConnectivityManager.NetworkCallback? = null
 
     /** The hold's one timer. Cancelled whenever there is no hold to time. */
@@ -937,14 +937,19 @@ class RelayService : Service() {
     // ---- what the system says about mobile data (zippie#911) -------------
 
     /**
-     * OBSERVE mobile data; never ask for it.
+     * WATCH mobile data, with a request that outlives rest.
      *
-     * requestNetwork, which this relay already uses to bind its socket, asks
-     * the system to bring a network up. The question this callback answers is
-     * a different one - is mobile data there at all - and a relay must never
-     * be the reason a phone turns its radio on. So this only watches, with
-     * the same request the relay binds on, and every callback re-reads the
-     * system's own list of networks rather than trusting one network object.
+     * requestNetwork, not registerNetworkCallback. A phone that relays is on
+     * the router's wifi, and with wifi up Android may take mobile data down
+     * once no app asks for it. [rest] gives the relay's own request back, so a
+     * watcher that only listened could wait for a network nobody asks for, and
+     * the phone would rest for good after its mobile data returned.
+     *
+     * It costs a running relay nothing: the same request is already held to
+     * bind the socket. It does not override the user or the network either:
+     * in aeroplane mode, with mobile data off or with no service the request
+     * just waits. Every callback re-reads the system's own list of networks
+     * rather than trusting one network object.
      *
      * ON THE CALLBACK THREAD, like everything else here, so the rule and all
      * it touches are driven by one thread.
@@ -967,7 +972,7 @@ class RelayService : Service() {
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = onMobileData(mobileDataNow())
-            override fun onLost(network: Network) = onMobileData(mobileDataNow())
+            override fun onLost(network: Network) = onMobileData(mobileDataNow(lost = network))
             override fun onCapabilitiesChanged(
                 network: Network,
                 caps: NetworkCapabilities,
@@ -975,7 +980,7 @@ class RelayService : Service() {
         }
         mobileDataCallback = callback
         try {
-            cm.registerNetworkCallback(request, callback, handler)
+            cm.requestNetwork(request, callback, handler)
         } catch (e: SecurityException) {
             mobileDataCallback = null
             note("cannot observe mobile data: ${e.message}", FaultSource.CELLULAR)
@@ -987,10 +992,13 @@ class RelayService : Service() {
         handler.post { onMobileData(mobileDataNow()) }
     }
 
-    /** The system's own answer: is there a cellular network with INTERNET? */
-    private fun mobileDataNow(): Boolean {
+    /** The system's own answer: is there a cellular network with INTERNET?
+     *  [lost] is the network a message just called gone, which the list may
+     *  still hold for a moment. */
+    private fun mobileDataNow(lost: Network? = null): Boolean {
         val cm = connectivity ?: return false
         return cm.allNetworks.any { network ->
+            if (network == lost) return@any false
             val caps = cm.getNetworkCapabilities(network)
             caps != null &&
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
@@ -1012,7 +1020,9 @@ class RelayService : Service() {
             // The message that found the hold over may be the one that says
             // mobile data is back. The gap was longer than the hold, so the leg
             // goes first; the same system's word, read once more, is what makes
-            // the phone offer itself again.
+            // the phone offer itself again. The new announcer waits for the
+            // goodbye of the old one (LegAnnouncer.start).
+            rest()
             effect = offer.mobileData(true, now, replies)
         }
         when (effect) {
@@ -1066,7 +1076,7 @@ class RelayService : Service() {
      * everything that could send is stopped: the announcer, the heartbeat and
      * its name lookups, and the cellular request with its bind retries and
      * stall watchdog. The hold's timer is cancelled. What stays is the
-     * system's own network callback, which is what wakes the phone again.
+     * watcher's request to the system, which is what wakes the phone again.
      */
     private fun rest() {
         callbackHandler?.removeCallbacks(holdRunnable)
