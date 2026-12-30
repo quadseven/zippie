@@ -252,8 +252,9 @@ case "$result" in
         # untouched (musterwrt validates before it writes) so nothing
         # is broken yet - but a rotation the operator believes has happened has
         # not, and the two ends will disagree the moment the far end moves.
-        # The one exception names console.token in the detail: the key landed
-        # and only the console token would not write. The next poll retries it.
+        # The one exception says "could not be written" in the detail: the key
+        # landed, and only the phone roster or the console token would not
+        # write. The next poll retries it.
         log "REFUSED: $detail"
         dd_event "zippie: the travel router refused muster's answer" "$detail" error
         exit 2

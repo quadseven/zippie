@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from zippie import musterwrt
+from zippie.dynamic import RELAY_FILE
 
 GOOD = "cMkhUCDaGTjInWtCEG8TpMRo40f5BimY1IWKZ18rmmc="
 OTHER = "A" * 43 + "="
@@ -234,3 +235,51 @@ def test_a_console_token_file_that_is_not_text_is_repaired(tmp_path, monkeypatch
     path.write_bytes(b"\xff\xfe\x00damaged")
     _refresh(tmp_path, monkeypatch, app_config(datapath_line("key.current", GOOD), TOKEN_LINE))
     assert path.read_text() == TOKEN
+
+
+def _policy(key: str, *lines: str, roster: str | None = None) -> dict:
+    files = app_config(datapath_line("key.current", key), *lines)
+    if roster is not None:
+        files["relay-roster"] = roster
+    return files
+
+
+def test_a_bond_key_file_that_is_not_text_is_repaired(tmp_path, monkeypatch):
+    _refresh(tmp_path, monkeypatch, _policy(GOOD))
+    (tmp_path / "bond.key").write_bytes(b"\xff\xfe\x00damaged")
+    assert _refresh(tmp_path, monkeypatch, _policy(GOOD)).startswith("updated")
+    assert (tmp_path / "bond.key").read_text() == GOOD
+
+
+def test_a_roster_file_that_is_not_text_is_repaired_and_the_key_lands(tmp_path, monkeypatch):
+    path = tmp_path / "state" / RELAY_FILE
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff\xfe\x00damaged")
+    roster = _roster("a" * 32)
+    _refresh(tmp_path, monkeypatch, _policy(GOOD, roster=roster))
+    assert (tmp_path / "bond.key").read_text() == GOOD
+    assert path.read_text() == roster
+
+
+def test_a_roster_that_will_not_write_stops_neither_the_key_nor_the_token(tmp_path, monkeypatch):
+    _refresh(tmp_path, monkeypatch, _policy(GOOD))
+    blocked = tmp_path / "state" / RELAY_FILE
+    blocked.mkdir(parents=True)  # a file cannot be renamed over a directory
+    roster = _roster("a" * 32)
+    files = _policy(OTHER, TOKEN_LINE, roster=roster)
+    with pytest.raises(musterwrt.Refused, match="relay-roster could not be written") as refused:
+        _refresh(tmp_path, monkeypatch, files)
+    assert (tmp_path / "bond.key").read_text() == OTHER
+    assert (tmp_path / "state" / "console_token").read_text() == TOKEN
+    assert "updated (revision rev1" in str(refused.value)
+    assert "a" * 32 not in str(refused.value)
+
+    blocked.rmdir()
+    assert _refresh(tmp_path, monkeypatch, files).startswith("unchanged")
+    assert blocked.read_text() == roster
+
+
+def test_a_bad_roster_writes_nothing_when_policy_names_no_token(tmp_path, monkeypatch):
+    with pytest.raises(musterwrt.Refused, match="invalid managed relay roster"):
+        _refresh(tmp_path, monkeypatch, _policy(GOOD, roster="[{"))
+    assert _written(tmp_path) == []
