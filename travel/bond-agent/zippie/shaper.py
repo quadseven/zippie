@@ -31,8 +31,9 @@ do not pass through the shaper, so its own queue does not show in them.
 After a restart no leg has shown a queue yet, and steps of a quarter from the
 floor held a download at a tenth of the link for 18 seconds (#767). So until the
 first queue the steps are large and come on every pass. They go past the link on
-purpose: such an estimate is a guess, and the first queue on any leg drops the
-guesses of all legs at once.
+purpose. The first queue on any leg ends the start for all legs, and what lies
+above the most a leg really carried was a guess and goes. Slow answers from a leg
+that carries nothing are no queue, and an upload does not end the download's start.
 
 A queue on a leg that carries much less than the shaper allows means the link
 got slower (or another user fills it). That is weaker proof, so the estimate
@@ -70,6 +71,10 @@ RAISE_REST_S = 60.0
 # The step until the first queue shows. From the floor of 1 Mbit/s two of
 # them pass 50 Mbit/s, so a download waits 3 seconds at most.
 START_FACTOR = 8.0
+# Only a leg that carries this much can end the start with a queue. It is what
+# fills the smallest rate, 500 kbit/s up, so no leg makes a guess below it. More
+# would be wrong: after a step past the link a slow leg fills little of the rate.
+LOADED_BPS = LIMITED_SHARE * 500_000.0
 # Less than this share of the other way is taken for its answers.
 ANSWER_SHARE = 0.25
 # The upload is never shaped below this share of the download, because the answers
@@ -118,8 +123,9 @@ class LegCapacityEstimator:
         default_factory=lambda: deque(maxlen=QUEUE_READINGS), repr=False
     )
     _raise_after: float = field(default=0.0, repr=False)
-    _queue_seen: bool = field(default=False, repr=False)
-    _guessed: bool = field(default=False, repr=False)
+    # Down and up: whether the fast start is over, and the most really carried.
+    _start_ended: tuple[bool, bool] = field(default=(False, False), repr=False)
+    _carried: tuple[float, float] = field(default=(0.0, 0.0), repr=False)
 
     def queue_stands(self, rtt_ms: float | None, now: float) -> bool | None:
         """Does the round trip show a queue? `None` when it is not known."""
@@ -156,27 +162,42 @@ class LegCapacityEstimator:
         self.observe(rx_bps, tx_bps, now, queued=bool(queued), limited=limited)
         if queued:
             self._raise_after = now + RAISE_REST_S
-        elif queued is False and any(limited) and now >= self._raise_after:
+        elif queued is False:
             self._raise(limited, now)
         return bool(queued)
 
     def _raise(self, limited: tuple[bool, bool], now: float) -> None:
         """One step up, on each way where the shaper is the limit."""
-        factor = RAISE_FACTOR if self._queue_seen else START_FACTOR
-        if limited[0]:
-            self.download_bps *= factor
-        if limited[1]:
-            self.upload_bps *= factor
-        if self._queue_seen:
-            self._raise_after = now + RAISE_EVERY_S
-        else:
-            self._guessed = True
+        resting = now < self._raise_after
 
-    def end_start(self, rx_bps: float | None, tx_bps: float | None) -> None:
-        """The first queue is there: small steps from now on, and no guess stays."""
-        if self._guessed:
-            self.download_bps, self.upload_bps = rx_bps or 0.0, tx_bps or 0.0
-        self._queue_seen, self._guessed = True, False
+        def factor(way: int) -> float:
+            if not limited[way]:
+                return 1.0
+            if not self._start_ended[way]:
+                return START_FACTOR
+            return 1.0 if resting else RAISE_FACTOR
+
+        down, up = factor(0), factor(1)
+        self.download_bps *= down
+        self.upload_bps *= up
+        if RAISE_FACTOR in (down, up):
+            self._raise_after = now + RAISE_EVERY_S
+
+    def filled(self, rx_bps: float | None, tx_bps: float | None) -> tuple[bool, bool]:
+        """Which ways can have caused a queue on this leg: a leg that carries next
+        to nothing answers slowly for another reason."""
+        rx, tx = rx_bps or 0.0, tx_bps or 0.0
+        loaded = max(rx, tx) >= LOADED_BPS
+        return loaded and rx >= tx * ANSWER_SHARE, loaded and tx >= rx * ANSWER_SHARE
+
+    def end_start(self, ways: tuple[bool, bool]) -> None:
+        """The first queue is there: small steps from now on, and what lies above
+        the most that was really carried was a guess and goes."""
+        if ways[0] and not self._start_ended[0]:
+            self.download_bps = min(self.download_bps, self._carried[0])
+        if ways[1] and not self._start_ended[1]:
+            self.upload_bps = min(self.upload_bps, self._carried[1])
+        self._start_ended = (self._start_ended[0] or ways[0], self._start_ended[1] or ways[1])
 
     def observe(
         self,
@@ -192,6 +213,7 @@ class LegCapacityEstimator:
         # The round trip covers both ways. The answers to a download are a small
         # stream the other way, and they did not fill anything.
         rx, tx = rx_bps or 0.0, tx_bps or 0.0
+        self._carried = (max(self._carried[0], rx), max(self._carried[1], tx))
         down_queued = queued and rx >= tx * ANSWER_SHARE
         up_queued = queued and tx >= rx * ANSWER_SHARE
         self.download_bps = self._track(self.download_bps, rx_bps, elapsed, down_queued, limited[0])
@@ -271,12 +293,16 @@ class ShaperRateController:
             )
 
         queued = False
+        ended = (False, False)
         for name, (rx_bps, tx_bps) in carrying.items():
             est = self._legs.setdefault(name, LegCapacityEstimator(decay_s=self.decay_s))
-            queued |= est.learn(rx_bps, tx_bps, (rtts or {}).get(name), now, limited)
-        if queued:  # on any leg, because the one rate is the sum of all of them
-            for name, (rx_bps, tx_bps) in carrying.items():
-                self._legs[name].end_start(rx_bps, tx_bps)
+            if est.learn(rx_bps, tx_bps, (rtts or {}).get(name), now, limited):
+                queued = True
+                down, up = est.filled(rx_bps, tx_bps)
+                ended = (ended[0] or down, ended[1] or up)
+        # On all legs, also one that is away: the one rate is the sum of them.
+        for est in self._legs.values():
+            est.end_start(ended)
         total_down_bps = sum(self._legs[name].download_bps for name in carrying)
         total_up_bps = sum(self._legs[name].upload_bps for name in carrying)
 
