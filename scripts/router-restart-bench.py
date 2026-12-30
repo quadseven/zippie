@@ -186,7 +186,8 @@ class Bench:
                 Path(folder, "Dockerfile").write_text(
                     f"FROM {IMAGES.get(name, 'alpine:3.20')}\n"
                     "RUN apk add --no-cache wireguard-tools python3 iputils iproute2 iptables "
-                    "ip6tables nftables bash && for t in iptables iptables-save iptables-restore "
+                    "ip6tables nftables bash && (apk add --no-cache py3-tomli || (apk add --no-cache "
+                    "py3-pip && pip install tomli)) && for t in iptables iptables-save iptables-restore "
                     "ip6tables ip6tables-save ip6tables-restore; do "
                     "ln -sf xtables-nft-multi /sbin/$t; done; iptables -V\n"
                 )
