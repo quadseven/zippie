@@ -213,6 +213,7 @@ def provisioned(tmp_path: Path, _provisioned_template: dict):
         "bundle": copy.deepcopy(_provisioned_template["bundle"]),
         "client_dir": client_dir,
         "cfg": cfg,
+        "home_state": home_state,
         "home_wg": home_wg,
         "run_dir": run_dir,
     }
@@ -275,7 +276,7 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch, world: FakeWorld, agent: Bon
                 0,
                 stdout=json.dumps(
                     [
-                        {"dev": "wlan0", "gateway": "192.168.1.1", "dst": "default"},
+                        {"dev": "wlan0", "gateway": "192.0.2.1", "dst": "default"},
                         {"dev": "wlan1", "gateway": "192.168.43.1", "dst": "default"},
                         {"dev": "wlan2", "gateway": "192.168.42.1", "dst": "default"},
                     ]
@@ -315,7 +316,8 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch, world: FakeWorld, agent: Bon
 def test_home_wg_conf_has_three_peers(provisioned):
     conf = (provisioned["home_wg"] / "pb-home0.conf").read_text(encoding="utf-8")
     assert conf.count("[Peer]") == 3
-    handed_out = ipaddress.ip_network("10.66.0.0/24")  # leak-guard-allow: the home end's default
+    meta = json.loads((provisioned["home_state"] / "server.json").read_text(encoding="utf-8"))
+    handed_out = ipaddress.ip_network(meta["network"])
     for host in (2, 3, 4):
         assert f"{handed_out[host]}/32" in conf
 

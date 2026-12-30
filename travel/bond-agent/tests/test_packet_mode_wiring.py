@@ -228,7 +228,7 @@ def test_any_match_adopts_whatever_uplink_is_present():
     from zippie.agent import BondAgent
 
     for iface, ssid in (("apclix0", "HotelGuest"), ("eth0", None), ("wwan0", None)):
-        got = BondAgent._match_by_any([_L(iface, ssid=ssid)], set(), {iface: "192.168.1.1"})
+        got = BondAgent._match_by_any([_L(iface, ssid=ssid)], set(), {iface: "192.0.2.1"})
         assert got is not None and got.ifname == iface, f"{iface} was not adopted"
 
 
