@@ -127,6 +127,16 @@ cycle per attempt, so sysrq is the mitigation rather than the fix.
 
 Verified on the travel router 2026-08-19: `kernel.sysrq = 1`, `/proc/sysrq-trigger` present.
 
+## No internet right after a start of the router
+
+Devices behind the router wait until the bond carries, for 45 seconds at most from the moment the uplink is there (`/etc/zippie/boot-wait.sh`). A sign-in page of the network ends the wait too. The router itself and the relay phones do not wait.
+
+```bash
+ssh root@<router> 'logread | grep zippie-boot-wait; nft list table inet zippie_boot_wait'
+```
+
+The first shows how long the wait was and what ended it. The second fails when nobody waits. To open the way by hand: `nft delete table inet zippie_boot_wait`. The script then ends by itself.
+
 ## Why did the router start again?
 
 ```bash
