@@ -77,6 +77,8 @@ dashboard starts:
 - Default Linux (`state_dir = "/var/lib/zippie"`):
   `/var/lib/zippie/console_token`
 
+A router that refreshes from muster takes the token from policy instead when `app-config` sets `console.token` under `zippie.datapath`. Each refresh rewrites the file if it is missing, has the wrong mode or holds another value, so a wiped router gets the same token back. Without that key the token the agent created stays.
+
 Read the token over SSH:
 
 ```bash
