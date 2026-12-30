@@ -719,6 +719,22 @@ check('the line stays open and keeps the focus over a poll',
 render([node('one-uplink', { legs: [sibling, missing, ...spares], carrying: 1 })]);
 check('a leg that left is still DOWN beside them', summaryFor('one-uplink').querySelector('.word').textContent, 'carrying · 1 DOWN');
 check('and it alone is named', byId.subhead.textContent, 'DOWN · backup');
+// The router moved to another upstream network. The old one is not a fault: no red,
+// no count, and its row says so in plain words. The hub drops it after a day.
+const leftNetwork = { name: 'radio', label: 'Hotel Wi-Fi', missing: true, left_network: true, state: 'absent',
+  in_bond: false, effective_weight: 0, lastSeen: new Date().toISOString(), last_error: null };
+render([node('moved', { legs: [sibling, leftNetwork], carrying: 1 })]);
+check('a left network does not raise the headline', byId.headline.textContent, 'All quiet');
+check('a left network is not counted DOWN', summaryFor('moved').querySelector('.word').textContent, 'carrying');
+check('a left network has no segment in the bar', summaryFor('moved').querySelector('.legs').children.length, 1);
+check('a left network keeps its row, without red and without a note',
+      [legRow(leftNetwork).querySelector('.word').textContent, legRow(leftNetwork).querySelector('.word').className,
+       legRow(leftNetwork).querySelector('.note'), legRow(leftNetwork).querySelector('.age').textContent],
+      ['network left', 'word', null, 'last seen just now']);
+render([node('moved', { legs: [sibling, leftNetwork, missing], carrying: 1 })]);
+check('a real fault beside a left network is counted and named alone',
+      [summaryFor('moved').querySelector('.word').textContent, byId.subhead.textContent],
+      ['carrying · 1 DOWN', 'DOWN · backup']);
 check('a leg that left is drawn as a fault', legRow(missing).querySelector('.word').className, 'word fault');
 check('a silent leg is a fault, and its note says what the router does',
       [legRow(fiSilent).querySelector('.word').className, legRow(fiSilent).querySelector('.note').textContent],
