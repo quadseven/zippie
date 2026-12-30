@@ -131,8 +131,12 @@ function absentByChoice(leg) {
  *  The hub decides it; the page only keeps it out of the counts. */
 const neverSeen = (leg) => !!(leg && leg.missing && leg.never_seen === true);
 
+/** A network the repeater left for another one. The hub decides it, and drops it
+ *  after a day. It keeps a quiet row and is not a fault. */
+const leftNetwork = (leg) => !!(leg && leg.missing && leg.left_network === true);
+
 /** A path that was there and left, or gave a reason. That one is a fault. */
-const leftUs = (leg) => leg.missing && !neverSeen(leg) && !absentByChoice(leg);
+const leftUs = (leg) => leg.missing && !neverSeen(leg) && !leftNetwork(leg) && !absentByChoice(leg);
 
 const realLegs = (node) => (node.legs || []).filter((leg) => !neverSeen(leg));
 
@@ -482,7 +486,7 @@ function updateNodeRow(li, node) {
   wordEl.textContent = word;
   s.querySelector('.age').textContent = node.state === 'down' ? lastSeen(node.lastSeen) : age(node.staleMs);
   const real = realLegs(node);
-  updateTicks(s.querySelector('.legs'), real);
+  updateTicks(s.querySelector('.legs'), real.filter((leg) => !leftNetwork(leg)));
 
   const detail = d.querySelector('.detail');
   const focused = partIn(detail, (part) => part.contains(document.activeElement))?.dataset.part;
@@ -571,6 +575,11 @@ function legRow(leg, nodeName = '') {
   if (absentByChoice(leg)) {
     row.querySelector('.word').textContent = inWords('off_by_choice');
     row.querySelector('.age').textContent = leg.missing ? lastSeen(leg.lastSeen) : '';
+    return row;
+  }
+  if (leftNetwork(leg)) {
+    row.querySelector('.word').textContent = 'network left';
+    row.querySelector('.age').textContent = lastSeen(leg.lastSeen);
     return row;
   }
   if (leg.missing) {

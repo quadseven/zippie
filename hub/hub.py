@@ -424,6 +424,19 @@ def _choice_leg(name: str) -> dict:
     }
 
 
+def _left_network(record: dict) -> dict:
+    """A repeater leg whose network was left for another one. Not a fault."""
+    return {
+        **record,
+        "left_network": True,
+        "state": "absent",
+        "missing": True,
+        "in_bond": False,
+        "effective_weight": 0,
+        "last_error": None,
+    }
+
+
 def bond_legs(status: dict) -> list[dict]:
     """The legs a router's status document describes, ignoring malformed ones.
 
@@ -1586,12 +1599,20 @@ def serve_leg_after_update(handler: BaseHTTPRequestHandler, reg: Registry) -> No
     return handler._send(200, json.dumps(answer).encode(), "application/json")
 
 
+# How long a network the repeater has left stays on the page.
+LEFT_NETWORK_S = 24 * 3600.0
+
+
 class FleetHistory:
     """Keep only display fields from old reports. Called under the registry lock."""
 
     def __init__(self, config: dict):
         self.last_seen = None
         self.legs = {}
+        # When each repeater leg was last there, and which of them are networks
+        # the repeater has left for another one.
+        self.repeater_seen: dict[str, float] = {}
+        self.left_networks: set[str] = set()
         names = config.get("leg_names")
         # What a reader calls a path that has not told us its own name.
         self.plain = names if isinstance(names, dict) else {}
@@ -1667,8 +1688,30 @@ class FleetHistory:
                 "last_error": str(reason)[:512] if reason else None,
             }
         if router:
+            self._observe_repeater(status, now)
             self._observe_withdrawals(status.get("withdrawn_legs"))
             self._observe_withdrawals([{"name": n} for n in idle_phones(status)])
+
+    def _observe_repeater(self, status: dict, now: float) -> None:
+        """Tell a network the repeater left from a repeater leg that failed.
+
+        The router has one leg per station radio, and only such a leg reports
+        an SSID. When one of them carries, every other one that is gone was
+        left behind. That stays true when the next network fails later: then
+        that one is the fault, not the one from before.
+        """
+        present = {
+            _leg_name(leg): leg
+            for leg in bond_legs(status)
+            if not leg.get("missing") and not leg.get("relay_endpoint")
+        }
+        for name, leg in present.items():
+            if leg.get("ssid") or name in self.repeater_seen:
+                self.repeater_seen[name] = now
+                self.left_networks.discard(name)
+        here = self.repeater_seen.keys() & present.keys()
+        if carrying_legs([present[name] for name in here]):
+            self.left_networks |= self.repeater_seen.keys() - here
 
     def _observe_withdrawals(self, withdrawn):
         """A withdrawal supplies a reason without advancing lastSeen."""
@@ -1700,6 +1743,7 @@ class FleetHistory:
     def complete(
         self,
         node: dict,
+        now: float,
         reports: dict[str, dict] | None = None,
         idle: dict[str, float] | None = None,
     ) -> dict:
@@ -1729,6 +1773,10 @@ class FleetHistory:
         records.update(self.legs)
         for name, record in records.items():
             if name in present:
+                continue
+            if name in self.left_networks:
+                if now - self.repeater_seen[name] <= LEFT_NETWORK_S:
+                    node["legs"].append(_left_network(record))
                 continue
             # A failed poll describes the node, not a leg it has never reported.
             fallback = (
@@ -2026,14 +2074,14 @@ class Registry:
                 status = (self._router_state.get(name) or {}).get("status")
                 out.append(
                     self._history["router", name].complete(
-                        node, withdrawn_reports(status), idle_phones(status)
+                        node, now, withdrawn_reports(status), idle_phones(status)
                     )
                 )
             for name, seen in self._clients.items():
                 if now - seen["at"] > CLIENT_STALE_S:
                     seen["status"] = None
                 node = self._node(name, seen["label"], "client", seen, now)
-                out.append(self._history["client", name].complete(node))
+                out.append(self._history["client", name].complete(node, now))
         return out
 
     @staticmethod

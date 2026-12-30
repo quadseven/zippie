@@ -247,6 +247,104 @@ def test_a_declared_relay_nobody_has_seen_is_never_seen():
     assert leg["never_seen"] and leg["label"] == "Android phone"
 
 
+def radio(name, ssid="Upstream one", **extra):
+    """A repeater leg as the router reports it: only a station radio has an SSID."""
+    return path(name, ssid=ssid, **extra)
+
+
+def _moved_network(advance, *after):
+    """The repeater carried on one radio, then `after` is all the router lists."""
+    reg = hub.Registry([{"name": "r", "expected_legs": ["radio-5", "radio-2"]}])
+    reg.note_router("r", {"paths": [radio("radio-5")]})
+    advance(5)
+    reg.note_router("r", {"paths": list(after)})
+    return reg
+
+
+# The expected values below are the rule the operator's order gives: a repeater
+# leg that is gone while the repeater carries elsewhere is a network that was
+# left. It is no fault, and it is off the page after a day.
+def test_a_network_the_repeater_left_is_not_a_fault(advance):
+    reg = _moved_network(advance, radio("radio-2", "Upstream two"))
+    leg = _legs(reg)["radio-5"]
+    assert leg["left_network"] is True and leg["missing"] is True
+    assert leg["state"] == "absent" and leg["last_error"] is None
+    assert leg["lastSeen"] == hub._iso(100)
+    assert not leg.get("never_seen")
+    assert reg.snapshot()[0]["carrying"] == 1
+
+
+def test_a_slot_the_router_lists_without_an_interface_is_a_left_network(advance):
+    """The router keeps every configured slot in its report, empty ones too."""
+    empty = {"name": "radio-5", "interface": None, "ssid": None, "state": "down"}
+    reg = _moved_network(advance, empty, radio("radio-2", "Upstream two"))
+    assert _legs(reg)["radio-5"]["left_network"] is True
+
+
+def test_a_left_network_is_gone_after_a_day_and_not_before(advance):
+    reg = _moved_network(advance, radio("radio-2", "Upstream two"))
+    advance(DAY - 5)  # exactly one day after it was last seen
+    assert "radio-5" in _legs(reg)
+    advance(1)
+    assert "radio-5" not in _legs(reg)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        [],
+        [radio("radio-2", "Upstream two", in_bond=False)],
+        [dict(radio("radio-2", "Upstream two"), effective_weight=0)],
+        [path("cable")],
+        [path("phone", relay_endpoint="relay", ssid="Upstream two")],
+    ],
+    ids=["nothing", "out-of-bond", "no-weight", "cable", "phone"],
+)
+def test_a_repeater_leg_stays_down_while_no_other_repeater_leg_carries(advance, after):
+    leg = _legs(_moved_network(advance, *after))["radio-5"]
+    assert not leg.get("left_network") and leg["state"] == "down"
+
+
+def test_a_cable_that_went_away_stays_down(advance):
+    reg = hub.Registry([{"name": "r"}])
+    reg.note_router("r", {"paths": [path("cable"), radio("radio-2")]})
+    advance(5)
+    reg.note_router("r", {"paths": [radio("radio-2")]})
+    leg = _legs(reg)["cable"]
+    assert not leg.get("left_network") and leg["state"] == "down"
+
+
+def test_a_left_network_stays_left_when_the_next_one_fails(advance):
+    reg = _moved_network(advance, radio("radio-2", "Upstream two"))
+    advance(5)
+    reg.note_router("r", {"paths": []})
+    legs = _legs(reg)
+    assert legs["radio-5"]["left_network"] is True
+    assert legs["radio-2"]["state"] == "down", "the one in use is the fault"
+    reg.note_router("r", None)
+    assert _legs(reg)["radio-5"]["left_network"] is True
+
+
+def test_a_network_that_is_joined_again_starts_over(advance):
+    reg = _moved_network(advance, radio("radio-2", "Upstream two"))
+    advance(DAY * 2)
+    reg.note_router("r", {"paths": [radio("radio-5")]})
+    assert not _legs(reg)["radio-5"].get("missing")
+    advance(5)
+    reg.note_router("r", {"paths": []})
+    leg = _legs(reg)["radio-5"]
+    assert not leg.get("left_network") and leg["state"] == "down"
+
+
+def test_a_phones_own_report_never_makes_a_left_network(advance):
+    reg = hub.Registry([])
+    reg.note_client("c", {"paths": [radio("wifi")]})
+    advance(5)
+    reg.note_client("c", {"paths": [radio("wifi-2", "Upstream two")]})
+    leg = _legs(reg)["wifi"]
+    assert not leg.get("left_network") and leg["state"] == "down"
+
+
 def test_the_routers_own_name_wins_and_the_plain_name_fills_the_gap(monkeypatch):
     monkeypatch.setenv("HUB_RELAY_NAMES", "private-pin")
     names = {"wan": "Ethernet", "radio": "Second Wi-Fi", "phone-1": "Android phone"}
