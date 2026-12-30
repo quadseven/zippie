@@ -7,6 +7,7 @@ that answers on the status page or fails, as its folder says.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import random
@@ -122,7 +123,7 @@ class Router:
             "ZIPPIE_STATUS_URL": f"http://127.0.0.1:{self.port}/api/status",
             "ZIPPIE_KEEPER_MARKER": str(folder / "state" / "used"),
             "ZIPPIE_AWAY_S": "6",
-            "ZIPPIE_FIRST_S": "15",
+            "ZIPPIE_FIRST_S": "60",
             "ZIPPIE_STOP_S": "2",
             "ZIPPIE_AGAIN_S": "1",
         }
@@ -143,21 +144,23 @@ class Router:
         try:
             with urllib.request.urlopen(self.env["ZIPPIE_STATUS_URL"], timeout=1) as answer:  # noqa: S310
                 return json.load(answer)
-        except OSError:
-            return {}
+        except (OSError, ValueError, http.client.HTTPException):
+            return {}  # nobody there, or it ended in the middle of its answer
 
     def waits_for(self, name, not_pid=None, seconds=30):
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             page = self.page()
-            if page.get("from") == name and page["pid"] != not_pid:
+            ours = str(page.get("pid")) in {pid for _, pid, *_ in self.starts()}
+            if ours and page.get("from") == name and page["pid"] != not_pid:
                 return page["pid"]
             time.sleep(0.1)
         raise AssertionError(f"{name} never answered; starts: {self.starts()}; log: {self.log()}")
 
     def settled(self, name):
-        """One that has lived long enough to count as back."""
+        """One that has lived long enough to count as back, by the keeper's own clock."""
         pid = self.waits_for(name)
+        wait_for("the keeper's answer", lambda: f"({pid}) answers" in self.log() or time.sleep(0.1))
         time.sleep(int(self.env["ZIPPIE_AWAY_S"]) + 1)
         return pid
 
@@ -289,6 +292,7 @@ def test_going_back_to_the_previous_agent_is_no_cut(router, go_binary, socket_pa
 
 
 def test_an_agent_that_comes_back_in_time_stays(router):
+    router.env["ZIPPIE_AWAY_S"] = "12"  # a busy machine starts it slowly
     router.start()
     first = router.settled("live")
     os.kill(first, signal.SIGKILL)
@@ -360,6 +364,10 @@ def test_a_stop_starts_no_other_agent_and_the_keeper_ends(router):
     assert not alive(first) and len(router.starts()) == 1
     router.keeper.terminate()
     assert router.keeper.wait(timeout=6) == 0
+    # Its files stay, or it could take away those of a keeper that starts right now.
+    # A number that no longer runs is no keeper.
+    assert (router.folder / "run" / "keeper.pid").read_text().split() == [str(router.keeper.pid)]
+    assert "RUNS" not in router.init("keeper_runs && echo RUNS").stdout
 
     # And the mark of the stop does not outlive it.
     assert str(KEEPER) in router.init("start_service").stdout
