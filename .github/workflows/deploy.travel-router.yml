@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: 'The full 40-character commit of main to install. This restarts the bond.'
+        description: 'The full 40-character commit to install: one of main, or the one in travel/router-release.txt. This restarts the bond.'
         required: true
         type: string
       reinstall:
@@ -85,8 +85,14 @@ jobs:
             exit 1
           fi
           if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
-            echo "::error::$COMMIT is not on main, so it was not reviewed and is not installed"
-            exit 1
+            # Or the one reviewed commit that main itself names, read from main and never
+            # from the commit in question. Two names in there are no name.
+            named=$(git show origin/main:travel/router-release.txt 2>/dev/null | grep -Ev '^ *(#|$)' || true)
+            if [ "$named" != "$COMMIT" ] || ! git cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
+              echo "::error::$COMMIT is not on main, and main does not name it in travel/router-release.txt, so it was not reviewed and is not installed"
+              exit 1
+            fi
+            echo "::notice::this commit is beside main, and main names it as the reviewed release"
           fi
           git checkout -q --detach "$COMMIT"
           echo "::notice::installing $(git log -1 --format='%h %s')"

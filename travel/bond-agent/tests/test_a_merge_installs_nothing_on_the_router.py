@@ -165,6 +165,50 @@ def test_the_install_refuses_anything_but_a_full_commit_of_main(history, case, t
     assert not ran.exists()
 
 
+def _release(repo: Path, text: str, branch: str = "main") -> None:
+    """Name a release on a branch; only what lies on main counts."""
+    _git(repo, "checkout", "-q", branch)
+    (repo / "travel").mkdir(exist_ok=True)
+    (repo / "travel/router-release.txt").write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "Name a release")
+    if branch == "main":
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+
+
+def test_the_install_takes_the_one_release_that_main_names(history):
+    repo, commits = history
+    _release(repo, f"# why\n\n{commits['side']}\n")
+    done = _choose(repo, commits["side"])
+    assert done.returncode == 0, done.stdout
+    assert "main names it" in done.stdout
+    assert _git(repo, "rev-parse", "HEAD") == commits["side"]
+    _git(repo, "checkout", "-q", "main")
+    assert _choose(repo, commits["installed"]).returncode == 0, "a commit of main still goes"
+
+
+@pytest.mark.parametrize("case", ["two names", "another", "comment", "own branch", "unknown"])
+def test_no_other_commit_beside_main_is_a_release(history, case):
+    repo, commits = history
+    side = commits["side"]
+    if case == "own branch":
+        _release(repo, f"{side}\n", branch="side")
+    else:
+        text = {
+            "two names": f"{side}\n{commits['engine']}\n",
+            "another": f"{commits['engine']}\n",
+            "comment": f"# {side}\n",
+            "unknown": "1" * 40 + "\n",
+        }[case]
+        _release(repo, text)
+    before = _git(repo, "rev-parse", "HEAD")
+    done = _choose(repo, "1" * 40 if case == "unknown" else side)
+    assert done.returncode != 0
+    assert "::error::" in done.stdout
+    assert _git(repo, "rev-parse", "HEAD") == before
+
+
 def _reach(tmp_path, ssh_script: str, host: str = "router.example.com"):
     programs = tmp_path / "bin"
     programs.mkdir()
