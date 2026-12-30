@@ -5,6 +5,9 @@ name: Bench · install on the router
 # end and a host on the internet, each in a container. It reaches no live machine and holds
 # no credential.
 #
+#   restart  the cut of an install and of the way back
+#   cap      upload-cap-trial.sh: the cap holds, and it goes by itself
+#
 # Start it by hand before an install. OLD is the commit that runs on the router, NEW the
 # one to install.
 on:
@@ -24,6 +27,7 @@ on:
   pull_request:
     paths:
       - 'scripts/router-restart-bench.py'
+      - 'scripts/upload-cap-*'
       - '.github/workflows/bench.router-restart.yml'
 
 permissions:
@@ -35,13 +39,18 @@ concurrency:
 
 jobs:
   bench:
-    name: restart
+    name: ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [restart, cap]
     env:
       OLD: ${{ inputs.old || 'b269cf723fbd8af419b3fbbae46f5e19db814d2e' }}
       NEW: ${{ inputs.new || '30a75d3b26cc8a53e5c5149996080e31d66fd03b' }}
       LOAD: ${{ inputs.load || '1.5' }}
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -68,9 +77,14 @@ jobs:
           done
           sudo modprobe wireguard
           sudo modprobe sch_netem || echo "no delay on this machine"
-          sudo env PATH="$PATH" BENCH_SUMMARY="$RUNNER_TEMP/bench.md" PYTHONUNBUFFERED=1 \
-            python3 scripts/router-restart-bench.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" \
-            "$RUNNER_TEMP/engine" "$LOAD" 3
+          if [ "$PART" = cap ]; then
+            sudo modprobe sch_htb
+            sudo modprobe sch_fq_codel || echo "fq_codel is built in"
+            set -- scripts/upload-cap-bench.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/engine"
+          else
+            set -- scripts/router-restart-bench.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/engine" "$LOAD" 3
+          fi
+          sudo env PATH="$PATH" BENCH_SUMMARY="$RUNNER_TEMP/bench.md" PYTHONUNBUFFERED=1 python3 "$@"
       - name: Summary
         if: always()
         run: cat "$RUNNER_TEMP/bench.md" >> "$GITHUB_STEP_SUMMARY" || true
