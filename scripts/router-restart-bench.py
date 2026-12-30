@@ -95,6 +95,8 @@ while True:
 OPENWRT = r"""
 set -e
 mkdir -p /etc/init.d /etc/zippie/state /run/zippie /opt/zippie-agent /var/lock
+# These are links to busybox, and a write would go through them.
+rm -f /usr/bin/logger /usr/bin/crontab
 cat > /etc/rc.common <<'E'
 #!/bin/sh
 procd_open_instance() { :; }
@@ -350,7 +352,7 @@ class Bench:
             for a, b in zip(new, new[1:], strict=False)
             if b[0] - a[0] > 0.35
         )
-        plain = sum(0.1 for _, who in new if who != WAN["home"])
+        plain = sum((0.1 for _, who in new if who != WAN["home"]), 0.0)
         back = [t for t, who in new if who != WAN["home"]]
         pause = max(
             (b - a for a, b in zip(kept, kept[1:], strict=False)), default=float("nan")
