@@ -12,7 +12,9 @@ each answer says whether the bond or the plain uplink carried it.
 
 It cannot show radios, a phone leg, or what a vendor's firmware adds to the firewall.
 
-Usage: sudo python3 router-restart-bench.py OLD_TREE NEW_TREE ENGINE LOAD_SECONDS ROUNDS
+Usage: sudo python3 router-restart-bench.py OLD_TREE NEW_TREE ENGINE LOAD_SECONDS ROUNDS [PART]
+PART is `rounds`, `good` or `broken`: the installs somebody starts, or the one that nobody
+watches, with an agent that works or one that does not. Without it all three are played.
 LOAD_SECONDS is how long the agent takes to load on the real router; the router container
 gets so little processor time that it takes as long. BENCH_SUMMARY names a file for the table.
 """
@@ -453,6 +455,9 @@ class Bench:
 
 def main():
     old, new, engine, load, rounds = sys.argv[1:6]
+    part = sys.argv[6] if len(sys.argv) > 6 else "all"
+    if part not in ("all", "rounds", "good", "broken"):
+        raise SystemExit(f"no such part: {part}")
     bench, table = Bench(old, new, engine), []
 
     def say(speed):
@@ -479,12 +484,15 @@ def main():
         on("router", "/etc/init.d/zippie start")
         bench.settled(time.time(), 90)
         print("the bond carries", flush=True)
-        bench.rounds(1, say("full speed"))
+        if part in ("all", "rounds"):
+            bench.rounds(1, say("full speed"))
         cores, took = bench.as_slow_as(float(load))
         slow = f"{cores:.2f} cores, agent loads in {took:.1f} s"
-        bench.rounds(int(rounds), say(slow))
-        bench.by_itself(say(slow), broken=False)
-        bench.by_itself(say(slow), broken=True)
+        if part in ("all", "rounds"):
+            bench.rounds(int(rounds), say(slow))
+        for name in ("good", "broken"):
+            if part in ("all", name):
+                bench.by_itself(say(slow), broken=name == "broken")
     except BaseException:
         bench.look()
         raise

@@ -5,7 +5,9 @@ name: Bench · install on the router
 # end and a host on the internet, each in a container. It reaches no live machine and holds
 # no credential.
 #
-#   restart  the cut of an install and of the way back
+#   rounds   the cut of an install and of the way back
+#   good     an install with nobody there: the router finds it good by itself
+#   broken   the same with an agent that does not start: the router goes back by itself
 #   cap      upload-cap-trial.sh: the cap holds, and it goes by itself
 #
 # Start it by hand before an install. OLD is the commit that runs on the router, NEW the
@@ -45,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [restart, cap]
+        part: [rounds, good, broken, cap]
     env:
       OLD: ${{ inputs.old || 'b269cf723fbd8af419b3fbbae46f5e19db814d2e' }}
       NEW: ${{ inputs.new || 'e979076daf4d8b270610458e80c0c0de82986717' }}
@@ -82,7 +84,7 @@ jobs:
             sudo modprobe sch_fq_codel || echo "fq_codel is built in"
             set -- scripts/upload-cap-bench.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/engine"
           else
-            set -- scripts/router-restart-bench.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/engine" "$LOAD" 3
+            set -- scripts/router-restart-bench.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/engine" "$LOAD" 3 "$PART"
           fi
           sudo env PATH="$PATH" BENCH_SUMMARY="$RUNNER_TEMP/bench.md" PYTHONUNBUFFERED=1 python3 "$@"
       - name: Summary
