@@ -14,7 +14,22 @@ tethering (`RNDIS/NCM`) using [travel/gl-mt3000/README.md](../travel/gl-mt3000/R
 
 On first use, **Relay** opens **Pair this phone**. Enter the private LAN address and HTTPS port. For a self-signed P-256 listener, also enter its Base64 SHA-256 SPKI pin. The optional remote field accepts a full HTTPS status URL.
 
-On devices with camera scanning support, **Scan router QR code** fills the form from a version 1 JSON object with `consoleLanHost`, `consoleSpkiSha256`, `homeHost`, numeric `homePort` and `listenPort`, optional `consoleUrl`, and optional `routerSSIDs` (an array of the router's wifi names). Review the addresses, pin and wifi names, or enter the names by hand. **Pair and start** saves the separate write token in Keychain and starts the relay with automatic rejoin scoped to those wifi names. The code contains no credential. See the [phone setup guide](../docs/phone-setup.md) for manual setup and verification.
+On devices with camera scanning support, **Scan router QR code** fills the form from a version 1 JSON object with `consoleLanHost`, `consoleSpkiSha256`, `homeHost`, numeric `homePort` and `listenPort`, optional `consoleUrl`, and optional `routerSSIDs` (an array of the router's wifi names). Review the addresses, pin and wifi names, or enter the names by hand. **Pair and start** saves the separate write token in Keychain and starts the relay. The code contains no credential. See the [phone setup guide](../docs/phone-setup.md) for manual setup and verification.
+
+## When the relay starts and stops by itself
+
+Wifi names are optional. The app cannot read the name of the current wifi, because that needs an entitlement it does not have, so a saved name is one that somebody entered or scanned.
+
+| | Starts | Stops |
+|---|---|---|
+| Wifi names saved | On a wifi with a saved name, and where the router's console answers | On any other wifi, and on cellular |
+| No names saved | Where the router's console answers | After 10 minutes in which the console has not answered the relay |
+
+- iOS asks the console itself, with its own certificate trust. A console with a self-signed certificate is trusted only by this app's pin, so iOS asks it over plain HTTP instead: `http://<console address>:8787/api/status`. The router must keep answering that path on that port, with 200 and no credential. The answer only says that something like the router is here. The announce, the token and every console call use the pinned HTTPS connection.
+- **Stop relaying** in the app switches the automatic start off until the next start by hand.
+- Each time the app opens, and now and then in the background, it repairs a VPN profile that is disabled, not armed or has out-of-date rules. It leaves the profile alone after a stop by the owner, in the app or in iOS Settings, and while another VPN is up. iOS keeps the old rules until the new build has run once.
+- If the relay ends itself while the phone stays on the router's network, for example because the router's agent was down for more than 10 minutes, iOS may not ask again until the network changes. The app starts it when it is open, or in a background refresh, and the console answers on its LAN address.
+- A relay that stops tells the router why, in the fixed words of [docs/leg-report/schema.json](../docs/leg-report/schema.json). The app does the same when it finds the relay down at the router and cannot or must not start it. A phone that is not paired, or is refused local network access, cannot send a reason.
 
 ## Building and installing from source
 
@@ -133,6 +148,17 @@ cd ZippieCompanionKit
 swift test
 ```
 
+To run the model tests, which drive the kit with generated, overlapping calls
+(Swift 6 and Node required):
+
+```bash
+scripts/test-models.sh
+```
+
+A failure prints a token. `scripts/test-models.sh --test NAME --replay TOKEN` runs that
+one failure again, and `scripts/test-models.sh --test NAME --plant-bug` shows that the test can
+fail.
+
 ### 5. Configure Contributor mode on the phone
 
 Once installed, follow [docs/phone-setup.md](../docs/phone-setup.md) to bind
@@ -146,7 +172,10 @@ tab.
 ## Operator TestFlight releases
 
 Operator builds are distributed via private internal TestFlight using
-`.github/workflows/app.companion-ios.testflight.yml` (`workflow_dispatch` only).
+`.github/workflows/app.companion-ios.testflight.yml`. The daily check at
+09:07 UTC releases changes since the last delivery. A manual run from `main`
+can release immediately. How it gets onto the phone, and how to see
+which build a phone runs: [docs/iphone-delivery.md](../docs/iphone-delivery.md).
 That workflow runs without `Local.xcconfig`, substitutes `__APPLE_TEAM_ID__` in
 `project.yml` and `ci/ExportOptions.plist`, and builds the `Release`
 configuration with manual `Apple Distribution` signing and operator provisioning

@@ -1,6 +1,7 @@
 package app.zippie.companion
 
 import java.io.File
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -111,6 +112,81 @@ class CellularHandoverWiringTest {
         assertTrue(
             "onDestroy must clear callbackHandler before quitting callbackThread",
             clearHandlerIdx < quitIdx,
+        )
+    }
+
+    @Test
+    fun theAnnouncementIsGatedOnABoundCellularSocket() {
+        // zippie#603: no bound socket, no announcement. A gate that is dropped
+        // or that reads something other than cellularReady puts the unbound
+        // leg back on the router.
+        val start = codeOnly(body(source(), "private fun startAnnouncing("))
+        val gateIdx = start.indexOf("gate =")
+        val startIdx = start.indexOf("announcer.start(")
+        assertTrue("startAnnouncing must start the announcer", startIdx >= 0)
+        assertTrue(
+            "startAnnouncing must pass the announcer a gate (zippie#603)",
+            gateIdx > startIdx,
+        )
+        assertTrue(
+            "the gate must read cellularReady",
+            start.substring(gateIdx).substringBefore("onAnnounced").contains("cellularReady"),
+        )
+    }
+
+    @Test
+    fun everyCellularStateChangeWakesTheAnnouncer() {
+        val bound = codeOnly(body(source(), "private fun onCellularBound("))
+        val failed = codeOnly(body(source(), "private fun onCellularBindFailed("))
+        val lost = codeOnly(body(source(), "private fun onCellularLost("))
+        for ((name, text) in listOf("onCellularBound" to bound, "onCellularBindFailed" to failed, "onCellularLost" to lost)) {
+            assertTrue(
+                "$name must wake the announcer so the gate change is acted on at once (zippie#603)",
+                text.contains("announcer.wake()"),
+            )
+        }
+        assertTrue(
+            "onCellularBound must set cellularReady before it wakes the announcer",
+            bound.indexOf("cellularReady = true") in 0 until bound.indexOf("announcer.wake()"),
+        )
+        assertTrue(
+            "onCellularLost must clear cellularReady before it wakes the announcer",
+            lost.indexOf("cellularReady = false") in 0 until lost.indexOf("announcer.wake()"),
+        )
+    }
+
+    @Test
+    fun aHeldAnnouncementNeverReadsAsAnnounced() {
+        // RelayStats.isAnnounced is a prefix test on this text, and the
+        // second-chance guard trusts it.
+        val text = codeOnly(body(source(), "private fun onAnnounced("))
+        val held = text.substring(text.indexOf("Outcome.Held"))
+        assertTrue(
+            "the held text must start with Not announcing",
+            held.substringBefore("}").contains("\"Not announcing: "),
+        )
+    }
+
+    /** #777. The bind retry, its watchdog and the renewal run on clocks that
+     *  stop in sleep, so each way out of the bond buys a bounded minute awake. */
+    @Test
+    fun losingCellularKeepsThePhoneAwakeForABoundedTime() {
+        val src = source()
+        assertTrue(codeOnly(body(src, "private fun onCellularLost(")).contains("stayAwakeToRecover()"))
+        assertTrue(
+            codeOnly(body(src, "private fun registerCellularCallbackLocked("))
+                .contains("if (!cellularReady) stayAwakeToRecover()"),
+        )
+        assertTrue(codeOnly(body(src, "override fun onStartCommand(")).contains("recoverLegIfAbsent()"))
+        assertTrue(codeOnly(body(src, "private fun recoverLegIfAbsent(")).contains("stayAwakeToRecover()"))
+        assertTrue(codeOnly(body(src, "private fun stayAwakeToRecover(")).contains("acquire(RECOVERY_AWAKE_MS)"))
+        assertFalse(
+            "a failed bind repeats without coverage and would hold the phone awake",
+            codeOnly(body(src, "private fun onCellularBindFailed(")).contains("stayAwakeToRecover()"),
+        )
+        assertTrue(codeOnly(body(src, "override fun onDestroy(")).contains("releaseRecovery()"))
+        assertTrue(
+            java.io.File("src/main/AndroidManifest.xml").readText().contains("android.permission.WAKE_LOCK"),
         )
     }
 }

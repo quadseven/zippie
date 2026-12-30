@@ -433,6 +433,18 @@ def _peer_section(text: str) -> str:
     return ""
 
 
+def _server_conf(
+    wg_path: Path, meta: dict[str, Any], *, keep_peers: bool
+) -> tuple[str, str]:
+    """pb-home0.conf as it is on disk, and as server.json wants it."""
+    old = wg_path.read_text(encoding="utf-8") if wg_path.is_file() else ""
+    new = _render_interface(meta)
+    peers = _peer_section(old) if keep_peers else ""
+    if peers:
+        new = new.rstrip("\n") + "\n\n" + peers
+    return old, new
+
+
 def _write_server_conf(
     wg_path: Path, meta: dict[str, Any], *, keep_peers: bool
 ) -> bool:
@@ -461,11 +473,7 @@ def _write_server_conf(
     not end in .conf - wg-quick treats every *.conf in /etc/wireguard as an
     interface.
     """
-    old = wg_path.read_text(encoding="utf-8") if wg_path.is_file() else ""
-    new = _render_interface(meta)
-    peers = _peer_section(old) if keep_peers else ""
-    if peers:
-        new = new.rstrip("\n") + "\n\n" + peers
+    old, new = _server_conf(wg_path, meta, keep_peers=keep_peers)
     if new == old:
         return False
 
@@ -906,7 +914,138 @@ def _default_match(name: str) -> dict[str, Any]:
     return mapping.get(name, {"type": "any"})
 
 
-def cmd_up(_args: argparse.Namespace) -> int:
+# The bond is an internet exit. Everything else it could reach from here (this
+# host, the home network, the tailnet, the cluster) is refused.
+_PRIVATE_CHAIN = "ZIPPIE-PRIVATE"
+_PRIVATE_HOOK = ["PREROUTING", "-i", "pb-home0", "-j", _PRIVATE_CHAIN]
+_TAILNET_DIRECT_PORT = 41641
+_NOT_INTERNET = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",  # leak-guard-allow: a standard range, no real address
+    "100.64.0.0/10",  # leak-guard-allow: a standard range, no real address
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",  # leak-guard-allow: a standard range, no real address
+    "192.168.0.0/16",  # leak-guard-allow: a standard range, no real address
+    "224.0.0.0/3",
+)
+
+
+def _private_rules(server_address: str) -> dict[str, str]:
+    """iptables-restore input per tool.
+
+    mangle PREROUTING and not filter: it runs before any DNAT, so one chain
+    covers this host, forwarded traffic and cluster service addresses, and no
+    ACCEPT that another tool puts first in filter INPUT or FORWARD skips it.
+    """
+    server = server_address.split("/")[0]
+    v4 = [
+        "-m conntrack --ctstate ESTABLISHED --ctdir REPLY -j RETURN",
+        # The travel router proves each path by pinging the server's bond address.
+        f"-d {server}/32 -p icmp --icmp-type echo-request -j RETURN",
+        # The tailnet client's direct path, open by port alone to any address.
+        # Who may talk is up to the tailnet client that listens there. Without
+        # it those devices fall back to a slower relay.
+        f"-p udp --dport {_TAILNET_DIRECT_PORT} -j RETURN",
+        "-m addrtype --dst-type LOCAL -j DROP",
+        *(f"-d {net} -j DROP" for net in _NOT_INTERNET),
+    ]
+    # The bond carries no IPv6.
+    chains = {"iptables": v4, "ip6tables": ["-j DROP"]}
+    return {
+        tool: f"*mangle\n:{_PRIVATE_CHAIN} - [0:0]\n"
+        + "".join(f"-A {_PRIVATE_CHAIN} {rule}\n" for rule in rules)
+        + "COMMIT\n"
+        for tool, rules in chains.items()
+    }
+
+
+def _packet_filters() -> list[str]:
+    ipv6 = Path("/proc/net/if_inet6").exists()
+    return ["iptables", "ip6tables"] if ipv6 else ["iptables"]
+
+
+def _refuse_private(server_address: str) -> None:
+    """Install the IPv4 chain, or keep pb-home0 down and exit.
+
+    Runs on every `up`, before the interface exists, and also when it is already
+    up. The restore swaps the whole chain in one step.
+    """
+    rules = _private_rules(server_address)
+    for tool in _packet_filters():
+        done = run(
+            [f"{tool}-restore", "--noflush"], check=False, input_text=rules[tool]
+        )
+        if done.returncode == 0:
+            done = run([tool, "-t", "mangle", "-C", *_PRIVATE_HOOK], check=False)
+            if done.returncode != 0:
+                done = run([tool, "-t", "mangle", "-I", *_PRIVATE_HOOK], check=False)
+        if done.returncode != 0 and tool == "ip6tables":
+            # Every peer is listed with one IPv4 address, so no IPv6 can arrive
+            # from the bond. Losing this second lock must not cost the bond.
+            print(
+                "private networks: no IPv6 refusal, ip6tables failed", file=sys.stderr
+            )
+        elif done.returncode != 0:
+            # An interface left up by an earlier pod must not stay up unguarded.
+            run(["wg-quick", "down", str(wg_dir() / "pb-home0.conf")], check=False)
+            sys.exit(f"private networks: {tool} failed, pb-home0 is kept down")
+    print("private networks: refused from the bond")
+
+
+# The answers to a device that goes first inside the bond. The travel router marks
+# that device's packets ECT(1), the only bits WireGuard copies to the outside. The
+# mark stays with the connection and goes onto every answer, where the transport
+# reads it. Nobody else's ECT(1) passes, in either direction.
+_FIRST_CHAIN = "ZIPPIE-FIRST"
+_FIRST_HOOKS = [
+    ["FORWARD", way, "pb-home0", "-j", _FIRST_CHAIN] for way in ("-i", "-o")
+]
+_FIRST_RULES = f"""*mangle
+:{_FIRST_CHAIN} - [0:0]
+-A {_FIRST_CHAIN} -i pb-home0 -m tos --tos 0x01/0x03 -j CONNMARK --set-xmark 0x2000/0x2000
+-A {_FIRST_CHAIN} -m tos --tos 0x01/0x03 -j TOS --set-tos 0x00/0x03
+-A {_FIRST_CHAIN} -o pb-home0 -m connmark --mark 0x2000/0x2000 -j TOS --set-tos 0x01/0x03
+COMMIT
+"""
+
+
+def _mark_first() -> None:
+    """Without these rules every answer is treated alike, which is no reason to stop."""
+    done = run(["iptables-restore", "--noflush"], check=False, input_text=_FIRST_RULES)
+    for hook in _FIRST_HOOKS:
+        if done.returncode != 0:
+            break
+        done = run(["iptables", "-t", "mangle", "-C", *hook], check=False)
+        if done.returncode != 0:
+            done = run(["iptables", "-t", "mangle", "-I", *hook], check=False)
+    if done.returncode != 0:
+        print("first devices: iptables failed, no answer goes first", file=sys.stderr)
+
+
+def _drop_first_chain() -> None:
+    for hook in _FIRST_HOOKS:
+        run(["iptables", "-t", "mangle", "-D", *hook], check=False)
+    run(["iptables", "-t", "mangle", "-F", _FIRST_CHAIN], check=False)
+    run(["iptables", "-t", "mangle", "-X", _FIRST_CHAIN], check=False)
+
+
+def _drop_chains() -> None:
+    """Take the chains away again, so going back to an older script leaves nothing.
+
+    Only once pb-home0 is gone: while it is up, they stay.
+    """
+    if _iface_up():
+        print("pb-home0 is still up, keeping its private refusal", file=sys.stderr)
+        return
+    for tool in _packet_filters():
+        run([tool, "-t", "mangle", "-D", *_PRIVATE_HOOK], check=False)
+        run([tool, "-t", "mangle", "-F", _PRIVATE_CHAIN], check=False)
+        run([tool, "-t", "mangle", "-X", _PRIVATE_CHAIN], check=False)
+    _drop_first_chain()
+
+
+def cmd_up(args: argparse.Namespace) -> int:
     ensure_root()
     meta_path, meta = _load_meta()
     conf = wg_dir() / "pb-home0.conf"
@@ -931,6 +1070,15 @@ def cmd_up(_args: argparse.Namespace) -> int:
     # travel device to change a port number. server.json is the source of truth
     # and its keys are read, never regenerated; the conf is derived state.
     missing = _conf_inputs_missing(meta)
+    if already_up and args.bounce_if_changed and not missing:
+        # The pod leaves the interface up when it stops (#802), so its next start is
+        # the one moment at which changed settings can still reach the interface.
+        # Down BEFORE the write: the old conf holds the rules that have to go.
+        on_disk, wanted = _server_conf(conf, meta, keep_peers=True)
+        if on_disk != wanted:
+            print("wg conf: changed, taking pb-home0 down to apply it")
+            run(["wg-quick", "down", str(conf)], check=False)
+            already_up = _iface_up()
     if missing:
         # Leave a working conf alone rather than write a broken one over it.
         print(
@@ -982,6 +1130,8 @@ def cmd_up(_args: argparse.Namespace) -> int:
     _sync_transport_env(state_dir(), transport_port=tport_int, wg_server_port=ports[0])
     print(f"redirects: {mapping}")
     run(["bash", str(redirect)], check=False)
+    _refuse_private(meta["server_address"])
+    _mark_first()
     if already_up:
         print("pb-home0 already up")
     else:
@@ -996,6 +1146,7 @@ def cmd_down(_: argparse.Namespace) -> int:
     ensure_root()
     conf = wg_dir() / "pb-home0.conf"
     run(["wg-quick", "down", str(conf)], check=False)
+    _drop_chains()
     print("pb-home0 down")
     return 0
 
@@ -1092,6 +1243,11 @@ def build_parser() -> argparse.ArgumentParser:
     rev.set_defaults(func=cmd_revoke_client)
 
     up = sub.add_parser("up", help="bring up WireGuard exit")
+    up.add_argument(
+        "--bounce-if-changed",
+        action="store_true",
+        help="restart a running interface when its settings differ from server.json",
+    )
     up.set_defaults(func=cmd_up)
     down = sub.add_parser("down", help="tear down WireGuard exit")
     down.set_defaults(func=cmd_down)

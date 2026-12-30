@@ -5,12 +5,16 @@
     "commit",
     "config_matches_deploy",
     "deployed_at",
+    "engine_matches_deploy",
+    "engine_sha256",
     "fingerprint",
     "matches_deploy",
     "modules"
   ],
   "mode": "aggregate",
   "datapath": "packet",
+  "datapath_engine": "go",
+  "links_behind_s": null,
   "transport": {
     "client_payload_bytes": 200,
     "client_idle_s": 120.0
@@ -22,9 +26,9 @@
     "metered_bytes": 1000,
     "bytes_definition": "v2-includes-ipv4-udp",
     "metered_amplification": 5.0,
-    "probe_interval_ms": 2000,
+    "probe_interval_ms": 1000,
     "persistent_keepalive_s": 3,
-    "projected_idle_mb_day": 4.24
+    "projected_idle_mb_day": 25.1
   },
   "metered_while_free": [
     "cell"
@@ -54,6 +58,8 @@
       "effective_weight": 100,
       "weight_rises_in_window": 0,
       "on_probation": false,
+      "evicted": false,
+      "evicted_since_ms": null,
       "config_weight": 100,
       "label": "cell",
       "tier": 1,
@@ -114,6 +120,8 @@
       "effective_weight": 100,
       "weight_rises_in_window": 0,
       "on_probation": false,
+      "evicted": false,
+      "evicted_since_ms": null,
       "config_weight": 100,
       "label": "wan",
       "tier": 1,
@@ -154,9 +162,11 @@
       "link_rx_bytes": 1000
     }
   ],
+  "idle_phones": [],
   "legs_carrying": 2,
   "legs_in_bond": 2,
   "legs_total": 2,
+  "withdrawn_legs": [],
   "pairing_requests": [],
   "uptime_s": 0.0,
   "home": "home.example",

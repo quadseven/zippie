@@ -285,18 +285,18 @@ final class RelaySupervisionTests: XCTestCase {
         XCTAssertTrue(r.acts)
     }
 
-    /// THE HARD GATE. With no router SSID configured `OnDemandPolicy` installs
-    /// no rule, so cancelling would turn a leg that carries nothing into a leg
-    /// that is gone until somebody opens the app.
+    /// THE HARD GATE. With no saved wifi name and a console that is not
+    /// answering, no Connect rule matches, so cancelling would turn a leg that
+    /// carries nothing into a leg that is gone until somebody opens the app.
     func testTheExtensionRefusesToCancelWithNothingToBringItBack() {
         let r = wedged.remedy(for: .tunnelExtension, onDemandArmed: false,
                               lastRemedyAt: nil, now: now)
 
         XCTAssertFalse(r.acts)
-        XCTAssertTrue(r.why.contains("OnDemandPolicy installs no rule"), r.why)
+        XCTAssertTrue(r.why.contains("no on-demand rule would match"), r.why)
         // And it says what would fix it, because a refusal nobody can act on is
         // a refusal nobody reads twice.
-        XCTAssertTrue(r.why.contains("Set the router's wifi names"), r.why)
+        XCTAssertTrue(r.why.contains("once the console answers"), r.why)
     }
 
     func testAHealthyRelayIsNeverTouchedByEitherSupervisor() {
@@ -372,6 +372,25 @@ final class RelaySupervisionTests: XCTestCase {
     }
 
     // MARK: - the cooldown has to survive the restart it causes
+
+    func testOnlyTheStopRequestedByTheAppKeepsTheCooldown() {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // The app stops a wedged connection, then the extension hears userInitiated.
+        RelaySupervisionStore.beginAppRestart(at: now, to: defaults)
+        XCTAssertTrue(RelaySupervisionStore.consumeAppRestart(from: defaults, at: now))
+        XCTAssertEqual(RelaySupervisionStore.lastRemedy(from: defaults), now)
+        // The next settings Stop is independent of that restart.
+        XCTAssertFalse(RelaySupervisionStore.consumeAppRestart(from: defaults, at: now))
+        RelaySupervisionStore.beginAppRestart(at: now, to: defaults)
+        XCTAssertFalse(RelaySupervisionStore.consumeAppRestart(
+            from: defaults, at: now.addingTimeInterval(11)))
+        RelaySupervisionStore.beginAppRestart(at: now, to: defaults)
+        RelayOwnerStop.record(to: defaults)
+        XCTAssertFalse(RelaySupervisionStore.consumeAppRestart(from: defaults, at: now))
+        XCTAssertTrue(RelayOwnerStop.isRecorded(in: defaults))
+    }
 
     func testTheRemedyMarkerRoundTripsThroughTheAppGroup() {
         let suite = "zippie.tests.\(UUID().uuidString)"

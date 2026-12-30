@@ -100,7 +100,6 @@ import json
 import logging
 import os
 import re
-import stat
 import subprocess
 import tempfile
 import urllib.error
@@ -157,14 +156,34 @@ _KEY = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 # value is caught too.
 _PLACEHOLDER = re.compile(r"^<.*>$")
 
+# A console write token is `secrets.token_urlsafe(24)` - 32 characters of the
+# urlsafe alphabet - and deliberately NOT shaped like a WireGuard key, so it
+# is validated by its own shape, never by _KEY above.
+_CONSOLE_TOKEN = re.compile(r"^[_A-Za-z0-9-]{16,128}$")
+
+# The file `BondAgent.console_token` reads, under the same state_dir this
+# module's caller already targets: muster-refresh.sh passes no state_dir, so
+# refresh lands on keys_path.parent / "state", which is the agent's
+# configured state_dir on the travel router.
+# noqa justified, not waved through: a file NAME, not a secret. The scanner
+# matches the word token; this constant carries no token, only where the
+# console keeps one.
+CONSOLE_TOKEN_FILE = "console_token"
+
 # The whole vocabulary this router will act on. A CLOSED SET, for the same
 # reason `policy.MANAGED_FILES` is closed on the server: what is written here
 # becomes key material, and an open set is a remote write primitive over
 # whatever else lives in keys.json.
 CURRENT = "key.current"
 PREVIOUS = "key.previous"
-CONSOLE = "console.token"
-_KNOWN_KEYS = (CURRENT, PREVIOUS, CONSOLE)
+# The console write token rides the same policy file and the same closed set
+# (#650): policy names it, the refresh writes it to the file the console
+# reads, and a typo of it is refused like any other unknown key.
+# noqa justified, not waved through: a policy KEY name, not a secret. It
+# names the app-config key that CARRIES the token; its value is the string
+# "console.token" itself.
+CONSOLE_TOKEN = "console.token"
+_KNOWN_KEYS = (CURRENT, PREVIOUS, CONSOLE_TOKEN)
 
 
 class Refused(Exception):
@@ -238,16 +257,6 @@ def _refuse_bad_key(name: str, value: str) -> None:
         )
 
 
-def _announce_tokens(files: dict[str, str]) -> set[str]:
-    """The roster's tokens, read by the parser that the announce route uses."""
-    from zippie.dynamic import relay_bindings
-
-    try:
-        return {token for _, token in relay_bindings(files.get("relay-roster", "[]")).values()}
-    except ValueError as exc:
-        raise Refused("invalid managed relay roster") from exc
-
-
 def datapath_keys(files: dict[str, str]) -> dict[str, str]:
     """The validated key set in muster's answer, or Refused.
 
@@ -300,20 +309,56 @@ def datapath_keys(files: dict[str, str]) -> dict[str, str]:
                 "two ends disagree."
             )
         keys[PREVIOUS] = mine[PREVIOUS]
-
-    if CONSOLE in mine:
-        token = mine[CONSOLE]
-        # A bearer token has its own syntax and must never share a bond key. Nor
-        # may it be a relay's announce token: that one only renews its own leg,
-        # and the same value here would let that phone make any console write.
-        if (
-            not re.fullmatch(r"[A-Za-z0-9._~+/-]{16,256}={0,2}", token)
-            or token in keys.values()
-            or token in _announce_tokens(files)
-        ):
-            raise Refused(f"Invalid {CONSOLE}. The cached credentials stay in force.")
-        keys[CONSOLE] = token
     return keys
+
+
+def _refuse_bad_console_token(value: str) -> None:
+    """The console token's own validation, separate from the keys' (#650).
+
+    A token is not a key: the 43-characters-and-an-equals rule would refuse
+    every real token, including what the agent itself mints. What its own
+    shape must survive is what _refuse_bad_key survives for the keys - a
+    blank cannot reach this module (the grammar refuses the line), a
+    placeholder is valid text to every check that only asks whether the file
+    parses, and anything outside the urlsafe alphabet is either a mangled
+    delivery or not a token at all.
+    """
+    if _PLACEHOLDER.match(value):
+        raise Refused(
+            f"{CONSOLE_TOKEN} is a placeholder ({value!r}). This is the "
+            "2026-08-29 outage exactly: a placeholder is valid text and every "
+            "check that only asks whether the file parses will pass it."
+        )
+    if not _CONSOLE_TOKEN.match(value):
+        raise Refused(
+            f"{CONSOLE_TOKEN} is not a console token: {len(value)} characters, "
+            "expected 16 to 128 of the urlsafe alphabet. Refusing rather than "
+            "applying - the local token stays in force."
+        )
+
+
+def console_token(files: dict[str, str]) -> str | None:
+    """The console write token policy names, validated on its own, or None.
+
+    None when policy names none, which is not a withdrawal: without the key
+    the local token stands (#650). A named one is validated by its own shape,
+    never by the key rules, and a bad one refuses the whole refresh by the
+    same one-bad-line doctrine the bond keys keep: half an applied policy is
+    the state this module exists to prevent.
+
+    Parses the app-config itself rather than reaching into datapath_keys's
+    return, so the two credentials keep separate validators and neither can
+    drift into the other's shape.
+    """
+    if "app-config" not in files:
+        # Unreachable from refresh, which lets datapath_keys refuse the
+        # absent file first; kept so this function stands on its own.
+        return None
+    mine = parse_app_config(files["app-config"]).get(DATAPATH_SUBJECT, {})
+    if CONSOLE_TOKEN not in mine:
+        return None
+    _refuse_bad_console_token(mine[CONSOLE_TOKEN])
+    return mine[CONSOLE_TOKEN]
 
 
 # ---------------------------------------------------------------- the cache
@@ -415,21 +460,6 @@ def write_secret(path: Path, secret: str) -> None:
         except OSError:
             pass
         raise
-
-
-def _repair_console_token(path: Path, token: str) -> None:
-    """Make the file the console reads hold `token` at 0600, or leave it alone."""
-    try:
-        mode = path.lstat().st_mode
-        if (
-            stat.S_ISREG(mode)
-            and stat.S_IMODE(mode) == 0o600
-            and path.read_bytes() == token.encode("ascii")
-        ):
-            return
-    except FileNotFoundError:
-        pass
-    write_secret(path, token)
 
 
 def write_keys(path: Path, document: dict) -> None:
@@ -669,6 +699,28 @@ def _sync_bindings(files: dict[str, str], state_dir: Path) -> None:
     write_secret(path, raw)
 
 
+def _sync_console_token(token: str | None, state_dir: Path) -> str:
+    """Policy's console token into the file the console reads; a note when it moved.
+
+    ABSENT POLICY TOUCHES NOTHING: the token the agent minted for itself
+    stays in force, which is the whole fallback (#650). Drift repairs even
+    on a poll where the bond keys are unchanged - the wipe that lost the
+    token did not change the keys, so a sync tied to them never ran
+    (2026-12-20). NOTHING HERE SAYS THE TOKEN: the note names it by digest,
+    the only form of it a log is allowed to carry.
+    """
+    if token is None:
+        return ""
+    path = state_dir / CONSOLE_TOKEN_FILE
+    try:
+        if path.read_text(encoding="utf-8") == token and path.stat().st_mode & 0o777 == 0o600:
+            return ""
+    except OSError:
+        pass
+    write_secret(path, token)
+    return f"; console write token set from policy ({_digest(token)})"
+
+
 def refresh(
     base_url: str,
     identity_key: Path,
@@ -685,38 +737,22 @@ def refresh(
     They are different credentials with different jobs and are deliberately not
     the same argument.
 
-    Returns a one-line human summary of the datapath keys. Unreachable, or an
-    answer that fails validation, leaves the keys and the console token exactly
-    as they were. The console token is written LAST, so a disk that will not
-    take it cannot stop a key rotation: that raises Refused with the keys already
-    settled, and the next poll tries the token again.
+    Returns a one-line human summary. Raises Refused or Unreachable, and in
+    EVERY failing case both files are exactly as they were - which is the whole
+    contract this module exists to keep.
     """
     files, revision = fetch_configuration(base_url, identity_key, certificate_pem)
     keys = datapath_keys(files)
+    token = console_token(files)
     existing = read_keys(keys_path)
     # An unchanged transport key does not imply an unchanged phone roster.
-    state = state_dir or keys_path.parent / "state"
-    _sync_bindings(files, state)
-    # Not a datapath key, so it must not reach keys.json with them.
-    token = keys.pop(CONSOLE, None)
-    summary = _apply_datapath_keys(existing, keys, revision, keys_path, bond_key_path)
-    if token is not None:
-        # Checked on every poll: an unchanged datapath key does not imply an
-        # unchanged console token file.
-        try:
-            _repair_console_token(state / "console_token", token)
-        except OSError as failed:
-            raise Refused(
-                f"{CONSOLE} could not be written ({type(failed).__name__}: "
-                f"{failed.strerror}). The datapath key is settled: {summary}"
-            ) from failed
-    return summary
-
-
-def _apply_datapath_keys(
-    existing: dict, keys: dict[str, str], revision: str, keys_path: Path, bond_key_path: Path
-) -> str:
-    """Write the validated keys if they changed, and say what happened."""
+    _sync_bindings(files, state_dir or keys_path.parent / "state")
+    # The console token repairs even when the keys are unchanged (#650), so
+    # its sync sits before the unchanged short-circuit, and its note rides
+    # whichever summary this poll ends with. Both validations above ran
+    # before the first byte was written, so a refusal still leaves every
+    # file exactly as it was.
+    token_note = _sync_console_token(token, state_dir or keys_path.parent / "state")
     held = existing.get(KEYS_SECTION, {})
 
     # COMPARED BY DIGEST AGAINST THE RECORD, and then confirmed against the FILE.
@@ -733,7 +769,7 @@ def _apply_datapath_keys(
         # not rewrite an unchanged zippie.toml: a file whose mtime moves on every
         # poll teaches an operator reading `ls -l` that the key rotated when it
         # did not.
-        return f"unchanged (revision {revision}, current {_digest(keys[CURRENT])})"
+        return f"unchanged (revision {revision}, current {_digest(keys[CURRENT])}{token_note})"
 
     # THE SECRET FIRST, THE RECORD SECOND. If the record were written first and
     # the key write then failed, the next poll would read "unchanged" and never
@@ -753,7 +789,7 @@ def _apply_datapath_keys(
     return (
         f"updated (revision {revision}, current {_digest(keys[CURRENT])}"
         + (f", previous {_digest(keys[PREVIOUS])}" if PREVIOUS in keys else "")
-        + f") -> {bond_key_path}{note}"
+        + f") -> {bond_key_path}{note}{token_note}"
     )
 
 

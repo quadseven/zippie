@@ -30,6 +30,15 @@ public struct WidgetBondSnapshot: Sendable, Equatable, Codable {
         self.updatedAt = updatedAt
     }
 
+    /// Only a fresh observation of this phone's own companion path is evidence.
+    public func routerSeesNothing(legName: String?, now: Date) -> Bool {
+        guard let legName, !legName.isEmpty, !isStale(asOf: now) else { return false }
+        guard let path = status.paths?.first(where: { $0.name == legName }) else { return false }
+        // Missing counters are unknown, even on a recent snapshot.
+        guard path.linkRxBytes != nil || path.rxBytes != nil else { return false }
+        return path.neverAnswered
+    }
+
     /// How often the app's own poll is expected to rewrite this record. Pinned
     /// to `BondModel.bondInterval`, which is the number that actually drives
     /// the fetch - restated rather than imported because that type is in the

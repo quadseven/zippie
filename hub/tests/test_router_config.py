@@ -332,12 +332,12 @@ def test_a_router_that_has_never_been_polled_at_all_still_reads_never():
 # ---------------------------------------------------------------------------
 
 
-def test_config_error_logs_its_own_explicit_value_and_zeroes_the_rest():
+def test_config_error_logs_its_own_explicit_value_and_claims_no_count():
     reading = hub.router_health("travel-router", None, False, config_error=True)
     assert reading["config_error"] == 1
     assert reading["reachable"] == 0
     assert reading["answering"] == 0
-    assert reading["carrying_legs"] == 0
+    assert reading["carrying_legs"] == "unknown"
 
 
 def test_a_healthy_cycle_still_emits_an_explicit_zero_for_config_error():

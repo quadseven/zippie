@@ -194,7 +194,10 @@ class MainActivity : ComponentActivity() {
                         // truth about the last boot would be worse than none.
                         val bootLog = remember { BootLog.readAll(this@MainActivity) }
                         DiagnosticsScreen(
-                            diagnostics = diagnostics,
+                            diagnostics = state.diagnostics(
+                                measured = diagnostics,
+                                optOut = AndroidManagedConfig.optOut(this@MainActivity),
+                            ),
                             measuring = measuring,
                             onRefresh = ::remeasure,
                             onBack = { showDiagnostics = false },

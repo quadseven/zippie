@@ -459,4 +459,42 @@ class CellularBindingControllerTest {
         assertTrue(watchdog.cancelled)
         assertTrue(harness.listener.stalledAfterMs.isEmpty())
     }
+
+    /**
+     * The field case (zippie#603): an IPv6-only carrier with 464XLAT, where the
+     * system never answers the first cellular request. On a build without the
+     * watchdog the relay then sat in "cellular not ready" for hours. Here the
+     * watchdog reports the stall, the owner re-requests (as RelayService does in
+     * reRequestCellular), the system answers the new request, and the home host
+     * resolves only to a NAT64-synthesised IPv6 address, so the relay binds.
+     */
+    @Test
+    fun unansweredRequestOnIpv6OnlyNetworkIsReRequestedAndBindsToNat64Address() {
+        // 192.0.2.10 under the well-known NAT64 prefix (documentation address).
+        val nat64Home = InetAddress.getByName("64:ff9b::c000:20a")
+        val harness = ControllerHarness(
+            bindAction = { _, _ -> InetSocketAddress(nat64Home, 51820) },
+        )
+        val cellular = FakeNetwork("cell-ipv6-only")
+
+        // The system has been asked and stays silent: nothing binds.
+        harness.controller.watch()
+        assertFalse(harness.listener.cellularReady)
+        assertEquals(0, harness.createdSockets.size)
+
+        // The watchdog fires; the owner makes the request again.
+        harness.scheduler.runPending(stall[0])
+        assertEquals(listOf(stall[0]), harness.listener.stalledAfterMs)
+        assertFalse(harness.listener.cellularReady)
+
+        // The fresh request is answered. The relay binds and can send.
+        harness.controller.onAvailable(cellular)
+
+        assertTrue(harness.listener.cellularReady)
+        assertSame(harness.createdSockets.single(), harness.listener.activeSocket)
+        assertEquals(InetSocketAddress(nat64Home, 51820), harness.listener.homeAddress)
+        assertTrue(harness.listener.homeAddress!!.address is java.net.Inet6Address)
+        // No watchdog is left pending once bound.
+        assertEquals(0, harness.scheduler.activeTaskCount())
+    }
 }

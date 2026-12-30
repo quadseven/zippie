@@ -197,7 +197,7 @@ class SeriesStore:
                 "rx_bps": getattr(p, "rx_bps", None),
                 "rtt_ms": getattr(p, "rtt_ms", None),
                 "loss_pct": getattr(p, "loss_pct", None),
-                "state": getattr(getattr(p, "state", None), "value", None),
+                "state": getattr(getattr(p, "shown_state", None), "value", None),
                 "weight": getattr(p, "effective_weight", 0),
             }
         self._points.append(entry)

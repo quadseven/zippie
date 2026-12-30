@@ -3,8 +3,8 @@
 # Build, SIGN and VERIFY a release APK for the Zippie Android companion.
 #
 # This is the whole release build. Both workflows call it - the PR gate
-# (check.android-signing.yml, always with a throwaway key) and the manual
-# release (app.companion-android.release.yml, with the real key) - so the two
+# (check.android-signing.yml, always with a throwaway key) and the release
+# (app.companion-android.release.yml, with the real key) - so the two
 # cannot drift apart, and in particular cannot drift on the VERSION NUMBERING,
 # which is the part that decides whether one build can be installed over
 # another.
@@ -323,13 +323,22 @@ DIST_APK="$DIST_DIR/zippie-companion-$BUILT_NAME.apk"
 cp "$APK" "$DIST_APK"
 
 APK_BYTES="$(wc -c < "$DIST_APK" | tr -d ' ')"
+# The digest of the file that ships, so that a copy anywhere else (a release, a
+# store, a phone) can be compared with this build without fetching it again.
+# python3, already needed above: sha256sum and shasum are not both on every runner.
+APK_SHA256="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$DIST_APK")"
+[[ "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "could not hash $DIST_APK"
 
 echo "built $DIST_APK"
 echo "  package     $BUILT_PACKAGE"
 echo "  versionCode $BUILT_CODE"
 echo "  versionName $BUILT_NAME"
 echo "  size        $APK_BYTES bytes"
+echo "  file        SHA-256 $APK_SHA256"
 echo "  signer      SHA-256 $CERT_DIGEST"
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+fi
 
 # ---------------------------------------------------------------------------
 # The bundle, for managed Google Play
@@ -422,6 +431,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo "| versionCode | \`$BUILT_CODE\` |"
         echo "| versionName | \`$BUILT_NAME\` |"
         echo "| size | $APK_BYTES bytes |"
+        echo "| file SHA-256 | \`$APK_SHA256\` |"
         echo "| signer SHA-256 | \`$CERT_DIGEST\` |"
         echo
         echo "Install with \`adb install -r <file>\`. The signer digest is the"

@@ -14,6 +14,55 @@ final class RelaySourceGuardTests: XCTestCase {
         .hostPort(host: .ipv4(IPv4Address(ip)!), port: NWEndpoint.Port(rawValue: port)!)
     }
 
+    func testOnlyTheSameLocalAddressCanChangePortsBeforeFiveSeconds() {
+        let live = endpoint("127.0.0.1", 40000)
+        let restarted = endpoint("127.0.0.1", 40001)
+        let other = endpoint("127.0.0.2", 40001)
+        XCTAssertTrue(CellularRelay.canAdoptRouter(restarted, current: live, idle: 0))
+        XCTAssertFalse(CellularRelay.canAdoptRouter(other, current: live, idle: 4.999))
+        XCTAssertTrue(CellularRelay.canAdoptRouter(other, current: live, idle: 5))
+        XCTAssertFalse(CellularRelay.canAdoptRouter(endpoint("203.0.113.1"), current: live, idle: 6))
+    }
+
+    func testOnlyRecoveredRouterErrorsSettleOnInboundTraffic() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let settled = t0.addingTimeInterval(RelayFaults.settleInterval)
+        for (source, message) in [(FaultSource.lanReceive, "router receive: cancelled"),
+                                  (FaultSource.routerSource, "refused a non-local source")] {
+            var faults = RelayFaults()
+            faults.failed(source, message: message, at: t0)
+            faults.receivedRouterDatagram()
+            XCTAssertEqual(RelayFaults.current(faults.snapshot(at: t0.addingTimeInterval(1))), message)
+            XCTAssertNil(RelayFaults.current(faults.snapshot(at: settled)))
+        }
+        var faults = RelayFaults()
+        faults.failed(.cellular, message: "cellular: offline", at: t0)
+        faults.receivedRouterDatagram()
+        XCTAssertEqual(RelayFaults.current(faults.snapshot(at: settled)), "cellular: offline")
+    }
+
+    func testSuccessfulSendsSettleOnlyTheirOwnDirection() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let settled = t0.addingTimeInterval(RelayFaults.settleInterval)
+        var downFaults = RelayFaults()
+        downFaults.failed(.lanSend, message: "down: unavailable", at: t0)
+        downFaults.sentDatagram(upstream: true)
+        XCTAssertEqual(RelayFaults.current(downFaults.snapshot(at: settled)), "down: unavailable")
+        downFaults.sentDatagram(upstream: false)
+        XCTAssertEqual(RelayFaults.current(downFaults.snapshot(at: t0.addingTimeInterval(1))), "down: unavailable")
+        XCTAssertNil(RelayFaults.current(downFaults.snapshot(at: settled)))
+
+        for message in ["up: unavailable", "dropped upstream: cellular not ready"] {
+            var upFaults = RelayFaults()
+            upFaults.failed(.cellSend, message: message, at: t0)
+            upFaults.sentDatagram(upstream: false)
+            XCTAssertEqual(RelayFaults.current(upFaults.snapshot(at: settled)), message)
+            upFaults.sentDatagram(upstream: true)
+            XCTAssertEqual(RelayFaults.current(upFaults.snapshot(at: t0.addingTimeInterval(1))), message)
+            XCTAssertNil(RelayFaults.current(upFaults.snapshot(at: settled)))
+        }
+    }
+
     /// OPEN RELAY. On any wifi the phone joins, a stranger could send a
     /// datagram and have it forwarded over the user's CELLULAR to the home
     /// endpoint - their bytes, your data plan, your home transport.
@@ -54,5 +103,43 @@ final class RelaySourceGuardTests: XCTestCase {
     func testNonIpv4EndpointsAreRefused() {
         XCTAssertFalse(CellularRelay.isLocalEndpoint(.service(
             name: "x", type: "_x._udp", domain: "local", interface: nil)))
+    }
+
+    private func refusedRelay() -> CellularRelay {
+        CellularRelay(config: .init(listenPort: 51_901, homeHost: "127.0.0.1",
+                                    budget: DataBudget(dailyBytes: 1, monthlyBytes: 1)))
+    }
+
+    private func refuse(_ relay: CellularRelay, _ ip: String, at now: Date) async -> CellularRelay.Stats {
+        await relay.testRefuseRouter(endpoint(ip), at: now)
+        return await relay.testCurrentStats(at: now)
+    }
+
+    /// The refused count the relay screen shows rises only for senders that
+    /// are not the router (#734). A public source is refused and named, and
+    /// because it is not even local it also raises the fault the screen
+    /// carries as an error - a stranger's datagram is an intrusion, not a
+    /// network quirk. (That the fault stays despite cellular becoming ready
+    /// again is RelayFaultsTests' `testCellularBecomingReadyDoesNotClear...`.)
+    func testARefusedPublicSenderRaisesTheShownCountAndTheFault() async {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let stats = await refuse(refusedRelay(), "203.0.113.7", at: now)
+        XCTAssertEqual(stats.rejectedSources, 1)
+        XCTAssertEqual(stats.refusedSource, "ipv4")
+        XCTAssertEqual(stats.lastError, "refused a non-local source")
+    }
+
+    /// A plausible local source that tries to take a live router's place is
+    /// counted - it is still not the router - but raises no fault: a second
+    /// device on the LAN is a quirk to watch, not an intrusion to alarm over.
+    /// The refusal side of "the router's own address takes over at once"
+    /// without a count is the listener test's `rejectedSources == 0` in
+    /// CellularRelayListenerHealthTests.
+    func testARefusedPlausibleLocalSenderRaisesTheCountButNotTheFault() async {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let stats = await refuse(refusedRelay(), "169.254.1.1", at: now)
+        XCTAssertEqual(stats.rejectedSources, 1)
+        XCTAssertEqual(stats.refusedSource, "ipv4")
+        XCTAssertNil(stats.lastError)
     }
 }

@@ -309,6 +309,107 @@ def test_a_restart_that_applies_nothing_is_a_warning(tmp_path, monkeypatch, capl
     assert not _lines(caplog, logging.INFO, "cake re-applied")
 
 
+# ------------------------------------------------------ trying again (#763)
+def _clock(monkeypatch) -> dict[str, float]:
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("zippie.agent.time.monotonic", lambda: clock["now"])
+    return clock
+
+
+def _run(agent, clock, seconds: int) -> None:
+    """The agent's passes, one a second."""
+    for _ in range(seconds):
+        clock["now"] += 1.0
+        agent._update_bond_shaper_rate()
+
+
+def test_a_failed_start_is_tried_again_ever_more_slowly(tmp_path, monkeypatch, caplog):
+    """Pauses of 60, 120, 240, 480 and then 600 seconds: six tries in 1500 s,
+    counting the first, and one line in the log for all of them."""
+    host = _Host(qdisc=NOQUEUE, enabled="1", restart=(1, "", "pbz0 is not up"))
+    agent = _agent(tmp_path, monkeypatch, host)
+    clock = _clock(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="zippie.agent"):
+        agent._ensure_packet_tunnel()
+        _run(agent, clock, 1500)
+    assert host.restarts == 6
+    assert len(_lines(caplog, logging.WARNING, "pbz0 is not up")) == 1
+
+
+def test_the_bond_is_shaped_as_soon_as_a_try_works(tmp_path, monkeypatch, caplog):
+    host = _Host(qdisc=NOQUEUE, enabled="1", restart=(1, "", "pbz0 is not up"))
+    agent = _agent(tmp_path, monkeypatch, host)
+    clock = _clock(monkeypatch)
+    agent._ensure_packet_tunnel()
+    host.restart = (0, "", "")
+    with caplog.at_level(logging.INFO, logger="zippie.agent"):
+        _run(agent, clock, 61)
+    assert host.qdisc == CAKE
+    assert _lines(caplog, logging.INFO, "cake re-applied")
+    # And a later loss of the shaper is noticed at the ordinary pace again.
+    host.qdisc = NOQUEUE
+    _run(agent, clock, 31)
+    assert host.qdisc == CAKE
+
+
+def test_a_new_reason_is_said(tmp_path, monkeypatch, caplog):
+    host = _Host(qdisc=NOQUEUE, enabled="1", restart=(1, "", "first reason"))
+    agent = _agent(tmp_path, monkeypatch, host)
+    clock = _clock(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="zippie.agent"):
+        agent._ensure_packet_tunnel()
+        host.restart = (2, "", "second reason")
+        _run(agent, clock, 61)
+    assert _lines(caplog, logging.WARNING, "first reason")
+    assert _lines(caplog, logging.WARNING, "second reason")
+
+
+def test_a_hanging_start_waits_the_longest_pause(tmp_path, monkeypatch):
+    """Each hang holds the loop for the length of the timeout."""
+    host = _Host(qdisc=NOQUEUE, enabled="1", restart=net.NetError("command timed out"))
+    agent = _agent(tmp_path, monkeypatch, host)
+    clock = _clock(monkeypatch)
+    agent._ensure_packet_tunnel()
+    _run(agent, clock, 599)
+    assert host.restarts == 1
+    _run(agent, clock, 1)
+    assert host.restarts == 2
+
+
+def test_an_agent_that_finds_the_tunnel_already_up_still_checks(tmp_path, monkeypatch):
+    """After a crash the new process creates nothing, and must look all the same."""
+    host = _Host(qdisc=NOQUEUE, enabled="1")
+    agent = _agent(tmp_path, monkeypatch, host, live=True)
+    clock = _clock(monkeypatch)
+    agent._ensure_packet_tunnel()
+    assert host.restarts == 0
+    _run(agent, clock, 31)
+    assert host.qdisc == CAKE
+
+
+def test_a_fixed_rate_does_not_switch_the_check_off(tmp_path, monkeypatch):
+    host = _Host(qdisc=NOQUEUE, enabled="1", restart=(1, "", "not yet"))
+    agent = _agent(tmp_path, monkeypatch, host)
+    monkeypatch.setattr(agent.config.policy, "shaper_auto_rate", False)
+    clock = _clock(monkeypatch)
+    agent._ensure_packet_tunnel()
+    host.restart = (0, "", "")
+    _run(agent, clock, 61)
+    assert host.qdisc == CAKE
+
+
+def test_a_section_switched_on_later_is_started_and_an_off_one_never(tmp_path, monkeypatch):
+    host = _Host(qdisc=NOQUEUE, enabled="0")
+    agent = _agent(tmp_path, monkeypatch, host)
+    clock = _clock(monkeypatch)
+    agent._ensure_packet_tunnel()
+    _run(agent, clock, 300)
+    assert host.restarts == 0
+    host.enabled = "1"
+    _run(agent, clock, 31)
+    assert host.restarts == 1
+
+
 # ------------------------------------------------------------- the gate
 def test_the_gate_is_the_root_qdisc_not_the_word_cake(tmp_path, monkeypatch):
     """sqm leaves an `ingress` qdisc behind when it stops, and a future

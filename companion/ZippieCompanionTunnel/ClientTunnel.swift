@@ -58,6 +58,10 @@ final class ClientTunnel {
     private var appliedRouteState = ClientRouteRecovery.State.capturing
     private var applyingRoutes = false
     var applyRouteState: ((ClientRouteRecovery.State, @escaping (Error?) -> Void) -> Void)?
+    /// A full tunnel: told when its routes have moved.
+    var routeStateChanged: ((ClientRouteRecovery.State) -> Void)?
+    /// Told when home answers, and when it has fallen silent.
+    var homeStateChanged: ((ClientRouteRecovery.State) -> Void)?
 
     // MARK: - path observation (#64) and rebuild (#65)
 
@@ -91,7 +95,7 @@ final class ClientTunnel {
     /// plus the time iOS takes to apply the new settings.
     static func networkSettings(_ config: ClientConfig,
                                 state: ClientRouteRecovery.State) -> NEPacketTunnelNetworkSettings {
-        let s = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: config.homeHost)
+        let s = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: config.tunnelRemoteAddress)
 
         let ipv4 = NEIPv4Settings(addresses: [config.tunnelAddress],
                                   subnetMasks: ["255.255.255.255"])
@@ -237,6 +241,9 @@ final class ClientTunnel {
             Self.log.error("client reachability stats invalid: \(error.localizedDescription, privacy: .public)")
             return
         }
+        if let change = recovery.reportChange() { homeStateChanged?(change) }
+        // Otherwise the routes stay, whatever home does.
+        guard config.releasesRoutesWhenHomeIsSilent else { return }
         guard desired != appliedRouteState, !applyingRoutes else { return }
         guard let applyRouteState else {
             Self.log.error("client route change has no settings handler")
@@ -252,9 +259,7 @@ final class ClientTunnel {
                     Self.log.error("client route change failed: \(error.localizedDescription, privacy: .public)")
                 } else {
                     self.appliedRouteState = desired
-                    if let defaults = RelayConfiguration.sharedDefaults {
-                        ClientProtectionStore.write(desired, to: defaults)
-                    }
+                    self.routeStateChanged?(desired)
                     Self.log.log("client routes: \(desired.rawValue, privacy: .public)")
                 }
             }
@@ -393,20 +398,25 @@ final class ClientTunnel {
     /// Home -> phone. Reassembled packets come back over the same loopback
     /// socket the datapath heard from.
     private func readFromDatapath() {
-        socket?.receiveMessage { [weak self] data, _, _, error in
-            guard let self, self.running else { return }
-            if let data, !data.isEmpty {
-                // The protocol number has to match the packet, or the OS
-                // silently discards it - and a tunnel that receives bytes and
-                // delivers nothing is indistinguishable from a dead one.
-                let family = (data[0] >> 4) == 6 ? AF_INET6 : AF_INET
-                self.packetFlow.writePackets([data], withProtocols: [NSNumber(value: family)])
-            }
-            if let error {
-                Self.log.error("loopback receive: \(error.localizedDescription, privacy: .public)")
-                return
-            }
-            self.readFromDatapath()
+        guard let connection = socket else { return }
+        connection.receiveMessage { [weak self, weak connection] data, _, _, error in
+            guard let self, let connection, self.running, self.socket === connection else { return }
+            ClientDatagramReader.received(data, error: error, deliver: { packet in
+                // An incorrect protocol number silently drops the packet.
+                let family = (packet[0] >> 4) == 6 ? AF_INET6 : AF_INET
+                self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: family)])
+            }, readNext: {
+                self.readFromDatapath()
+            }, retry: { error in
+                Self.log.error("loopback receive: \(error.localizedDescription, privacy: .private)")
+                // Bound persistent errors. A stop or replacement invalidates
+                // this read even if it happens during the delay.
+                self.queue.asyncAfter(deadline: .now() + CellularRelay.receiveAgainAfter) { [weak self] in
+                    guard let self, self.running, self.socket === connection,
+                          CellularRelay.canStillReceive(connection.state) else { return }
+                    self.readFromDatapath()
+                }
+            })
         }
     }
 

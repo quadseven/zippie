@@ -125,6 +125,30 @@ def fingerprint(package_dir: Path | None = None, full: bool = False) -> str:
     return hexdigest if full else hexdigest[:SHORT_LEN]
 
 
+def engine_digest(package_dir: Path | None = None) -> str | None:
+    """SHA-256 of the Go engine shipped in the package, or None if there is none.
+
+    NOT PART OF `fingerprint()`. drift-check.sh and check-device-drift.py compute
+    that from a source tree, which holds no built program, so folding the engine
+    in would report drift on every router for ever. `matches_deploy` covers it
+    instead, against the digest in the deploy stamp.
+    """
+    path = (package_dir or _package_dir()) / "bin" / "zippie-datapath"
+    try:
+        st = path.stat()
+        key = ((path.name, st.st_mtime_ns, st.st_size),)
+        with _CACHE_LOCK:
+            cached = _FINGERPRINT_CACHE.get(path)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
+    with _CACHE_LOCK:
+        _FINGERPRINT_CACHE[path] = (key, digest)
+    return digest
+
+
 def module_count(package_dir: Path | None = None) -> int:
     """How many modules went into the fingerprint."""
     root = package_dir or _package_dir()
@@ -236,7 +260,8 @@ def build_info(
     Old stamps carry no `config_sha256`. That is UNKNOWN, not drift, so it
     leaves `config_matches_deploy` as None and `matches_deploy` falls back to
     the code comparison alone - the same "absent is not 0" discipline the
-    fingerprint has always had.
+    fingerprint has always had. `engine_sha256` follows the same rule: a stamp
+    that names no engine says nothing about one.
     """
     stamp = _read_stamp(stamp_path or DEPLOY_STAMP)
     root = package_dir or _package_dir()
@@ -251,12 +276,15 @@ def build_info(
     else:
         config_matches = deployed_config == config_sha256
 
+    engine = engine_digest(root)
+    deployed_engine = stamp.get("engine_sha256")
+    engine_matches = deployed_engine == engine if deployed_engine else None
+
     if code_matches is None:
         matches_deploy = None
-    elif config_matches is None:
-        matches_deploy = code_matches
     else:
-        matches_deploy = code_matches and config_matches
+        known = (code_matches, config_matches, engine_matches)
+        matches_deploy = all(match for match in known if match is not None)
 
     return {
         "fingerprint": current,
@@ -266,4 +294,6 @@ def build_info(
         "matches_deploy": matches_deploy,
         "code_matches_deploy": code_matches,
         "config_matches_deploy": config_matches,
+        "engine_sha256": engine,
+        "engine_matches_deploy": engine_matches,
     }

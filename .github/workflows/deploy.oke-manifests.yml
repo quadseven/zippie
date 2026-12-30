@@ -4,8 +4,8 @@ name: Deploy - k8s-oke manifests
 #
 # WHY THIS EXISTS. These manifests moved here from quadseven/infra on
 # 2026-08-06 (infra#2255) and their deploy path did not come with them:
-# infra's `sync.k8s-manifests` only watches `production/oke/manifests/**` in
-# that repo. So from the split until this workflow, every merged change to
+# infra's `sync.k8s-manifests` only watches its own repo.
+# So from the split until this workflow, every merged change to
 # deploy/oke/ was applied to nothing. Measured 2026-08-07 against the
 # ConfigMaps the live home-exit pod actually mounts, FOUR of the seven shipped
 # files were stale: zippie_home.py (live 625L / git 735L), transport.py
@@ -181,8 +181,9 @@ jobs:
   # Every job here is trusted-only: the deploy holds an OIDC role and the
   # cluster, so an untrusted pull request skips this workflow outright.
   route:
-    # Trusted runs get arc-zippie, every other run a hosted runner with no
-    # secrets. _route.yml holds the only copy of the trusted list.
+    # Only `deploy` takes arc-zippie, because it reaches the cluster. `render`
+    # and `cadence` need neither, so they run hosted. _route.yml holds the only
+    # copy of the trusted list.
     name: trust route
     uses: ./.github/workflows/_route.yml
     permissions: {}
@@ -213,7 +214,7 @@ jobs:
     if: github.event_name != 'pull_request' && always()
     needs: deploy
     name: assert the reconcile schedule is still firing
-    runs-on: arc-zippie
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -223,9 +224,8 @@ jobs:
           persist-credentials: false
       - name: Age of the last successful reconcile
         env:
-          # `gh` is NOT installed on the self-hosted Linux runner, and jq is not guaranteed
-          # either, so this is stdlib python against the REST API - the same
-          # choice infra's emitters make for the same reason.
+          # Stdlib python against the REST API, so the check needs neither `gh`
+          # nor jq on the runner and stays a tested module.
           RECONCILE_TOKEN: ${{ github.token }}
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           # Three consecutive 6-hourly windows. Tight enough that a dead cron
@@ -247,7 +247,7 @@ jobs:
     needs: route
     if: ${{ needs.route.outputs.trusted == 'true' }}
     name: render manifests (no cluster)
-    runs-on: arc-zippie
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -447,9 +447,8 @@ jobs:
           #               changed or not (#38).
           # mode=dispatch NEVER applied by a push, and NEVER by the schedule.
           #               Applied only via workflow_dispatch with target=<name>.
-          #               No row uses it today; zippie-clienthome did until
-          #               its committed placeholder client list was replaced
-          #               by the out-of-band Secret it now mounts (#361).
+          #               Both home ends use it (#829), because a restart
+          #               cuts every connection that runs through them.
           #
           # ONE table, read two ways: spec_for() looks a single name up, and
           # the scheduled reconcile enumerates the auto rows FROM THE SAME
@@ -658,6 +657,29 @@ jobs:
             echo "::error::prune step failed"
             exit 1
           }
+
+      - name: Say what waits for a start by hand
+        # A dispatch-only target is not mended by the schedule, so the schedule says
+        # when it is behind (#829). A warning and not a failure: waiting for a
+        # good moment is the plan, and a red run here would also stop the cadence
+        # check from seeing a reconcile that worked. An error is not a match, though.
+        if: ${{ always() && github.event_name == 'schedule' && steps.plan.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          FAILED=0
+          while read -r name flag path; do
+            rc=0
+            kubectl diff "$flag" "$path" || rc=$?
+            case "$rc" in
+              0) echo "$name: runs what main holds" ;;
+              1)
+                echo "::warning title=Merged, not installed::$name is behind main. Look with preview=true, then start this workflow with target=$name. The difference is above."
+                echo "- **Merged, not installed:** \`$name\` is behind main and waits for a start by hand." >> "$GITHUB_STEP_SUMMARY"
+                ;;
+              *) echo "::error::cannot compare $name with the cluster (exit $rc)"; FAILED=1 ;;
+            esac
+          done < <(awk '$1 !~ /^#/ && $2 == "dispatch" { print $1, $3, $4 }' deploy/oke/targets.tsv)
+          exit $FAILED
 
       - name: Verify rollouts
         # Runs even if Apply partially failed: whatever DID apply mutated the

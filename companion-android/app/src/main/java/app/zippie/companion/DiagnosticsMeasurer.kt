@@ -69,12 +69,16 @@ class DiagnosticsMeasurer(
             null
         }
 
+        // From the store the service mints it in, and never minted here.
+        val legName = LegNameStore.read(context)
+
         // ORDER MATTERS, and it is the order of causation. A network with no
         // resolver cannot reach anything by name, so probing the MDM first would
         // report a DNS fault as an MDM fault - which is precisely how a DHCP
         // misconfiguration read as a wifi problem for hours.
         if (resolver is ResolverFact.None) {
             return@withContext Diagnostics(
+                legName = legName,
                 ssid = ssid,
                 dhcpResolver = resolver,
                 captive = DiagnosticState.Failed(DiagnosticFailure.NoResolverOffered),
@@ -99,6 +103,7 @@ class DiagnosticsMeasurer(
         val tailnet = deriveTailnetPath(tailnetAddr, mdm, routerHost ?: "this network's router")
 
         Diagnostics(
+            legName = legName,
             ssid = ssid,
             dhcpResolver = resolver,
             captive = captive,

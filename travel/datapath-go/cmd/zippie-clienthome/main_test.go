@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,12 +53,16 @@ func writeClients(t *testing.T, content string) string {
 }
 
 func TestDocumentedClientRecordLoads(t *testing.T) {
-	_, allowed, names, err := loadClients(writeClients(t, documentedExample(t)))
+	_, allowed, lists, names, err := loadClients(writeClients(t, documentedExample(t)), testHomeKey(t))
 	if err != nil {
 		t.Fatalf("the documented client record does not load: %v", err)
 	}
 	if len(names) != 1 || len(allowed) != 1 {
 		t.Fatalf("want 1 client from the example, got names=%v allowed=%v", names, allowed)
+	}
+	// The example's own `reach`: one page, and not the internet.
+	if r := lists[1]; r.internet || len(r.tcp) != 1 || !r.tcp[netip.MustParseAddrPort("192.0.2.1:443")] {
+		t.Fatalf("the example's list = %+v, want 192.0.2.1:443 alone", r)
 	}
 }
 
@@ -70,7 +75,7 @@ func TestRecordWithoutAllowedIPsIsRefused(t *testing.T) {
 		t.Fatalf("documented example has no allowed_ips field")
 	}
 	stripped := strings.TrimRight(example[:start], " \n,") + "}]"
-	if _, _, _, err := loadClients(writeClients(t, stripped)); err == nil ||
+	if _, _, _, _, err := loadClients(writeClients(t, stripped), testHomeKey(t)); err == nil ||
 		!strings.Contains(err.Error(), "allowed_ips must not be empty") {
 		t.Fatalf("want the empty allowed_ips refusal, got err=%v", err)
 	}

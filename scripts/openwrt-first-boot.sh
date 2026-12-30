@@ -27,11 +27,16 @@
 #   NEXTDNS_PROFILE    resolver profile id (base). Required: unset, `base` refuses
 #                      rather than leave the package default, which names no
 #                      client and lands no query in any profile.
-#   MUSTER_BASE_URL    HTTPS base URL for device refresh (secrets). Unset or
-#                      empty leaves the current setting alone.
-#   DD_API_KEY         telemetry key (secrets). Unset keeps existing telemetry.
-#   DD_SITE            telemetry site, default datadoghq.com.
+#   DD_API_KEY         telemetry key (secrets). Unset: telemetry stays off.
+#   DD_SITE            telemetry site, default datadoghq.com. A site already
+#                      set by hand in /etc/zippie/env is kept when this run
+#                      gives none; the default fills only a file that has
+#                      no site line.
 #   ZIPPIE_TAGS        comma-separated telemetry tags (secrets).
+#   MUSTER_BASE_URL    the muster base URL the router refreshes its secrets
+#                      from (secrets). Written into /etc/zippie/env beside
+#                      the telemetry exports. Unset: any muster line already
+#                      in the file is left alone.
 #   ZIPPIE_SSH_OPTS    extra ssh options, same meaning as for the deploy.
 #   ZIPPIE_EXPECT_RELEASE
 #                      OpenWrt release prefix `base` accepts, default 24.10.
@@ -68,6 +73,13 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+# Before the first connection, so that a refusal leaves the router as it was. Not a
+# fallback: with no profile the resolver client forwards, but no query lands in any
+# profile and no client is named, and nothing says so.
+if [[ "${PHASE}" == "base" && -z "${NEXTDNS_PROFILE:-}" ]]; then
+  die "NEXTDNS_PROFILE is required. The resolver would stay on the package default and report no clients. NOTHING has been changed."
+fi
 
 read -r -a SSH_EXTRA <<< "${ZIPPIE_SSH_OPTS:-}"
 ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTRA[@]}"} "root@${HOST}" "$@"; }
@@ -203,17 +215,11 @@ base() {
   echo "  python3 imports: ssl logging urllib email idna nacl"
 
   say "resolver profile"
-  if [[ -n "${NEXTDNS_PROFILE:-}" ]]; then
-    printf '%s\n' "${NEXTDNS_PROFILE}" \
-      | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci commit nextdns"
-    [[ "$(ssh_run "uci -q get nextdns.main.config")" == "${NEXTDNS_PROFILE}" ]] \
-      || die "the resolver profile did not read back"
-    echo "  nextdns.main.config set (applies when the service restarts; not restarted here)"
-  else
-    # Not a fallback: with no profile the resolver client forwards, but no query
-    # lands in any profile and no client is named, and nothing says so.
-    die "NEXTDNS_PROFILE is required. The resolver would stay on the package default and report no clients. Packages are already installed; the resolver and the tailnet are not changed."
-  fi
+  printf '%s\n' "${NEXTDNS_PROFILE}" \
+    | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci commit nextdns"
+  [[ "$(ssh_run "uci -q get nextdns.main.config")" == "${NEXTDNS_PROFILE}" ]] \
+    || die "the resolver profile did not read back"
+  echo "  nextdns.main.config set (applies when the service restarts; not restarted here)"
 
   say "tailnet"
   ssh_run "/etc/init.d/tailscale enable && /etc/init.d/tailscale start" \
@@ -277,67 +283,63 @@ secrets() {
     echo "  wifi-secrets.json: $(ssh_run "ls -l /etc/zippie/wifi-secrets.json" | cut -c1-10) (mode)"
   fi
 
+  say "telemetry environment and muster URL"
+  # THE MERGE, NOT THE OVERWRITE (#650). /etc/zippie/env also carries
+  # MUSTER_BASE_URL, and this step used to overwrite the file with the
+  # telemetry exports alone, so a router set up with it never refreshed from
+  # muster. The four lines this script owns are replaced when this run gives
+  # a value and left exactly as they are when it does not; every other line
+  # survives. DD_SITE is the one owned line with a default: a site set by
+  # hand on the router is kept, and the default is written only when the
+  # file has no site line at all. The values travel on stdin, one per line,
+  # never on a command line, and the rewrite lands through a same-directory
+  # mv, so a half-read file is never what a boot finds; set -e stands
+  # between the writes and that mv, so a failed write (a full disk) aborts
+  # and leaves the old file in place. The router's busybox ash runs this; no
+  # bashisms beyond what it already ships.
+  env_merge="umask 077
+set -e
+read -r k; read -r s; read -r t; read -r m
+src=/etc/zippie/env; tmp=\"\$src.new\"
+: > \"\$tmp\"
+seen_site=0
+if [ -f \"\$src\" ]; then
+  while IFS= read -r line || [ -n \"\$line\" ]; do
+    case \"\$line\" in
+      \"export DD_API_KEY=\"*) if [ -n \"\$k\" ]; then continue; fi ;;
+      \"export DD_SITE=\"*) if [ -n \"\$s\" ]; then continue; fi; seen_site=1 ;;
+      \"export ZIPPIE_TAGS=\"*) if [ -n \"\$t\" ]; then continue; fi ;;
+      \"export MUSTER_BASE_URL=\"*) if [ -n \"\$m\" ]; then continue; fi ;;
+    esac
+    printf '%s\n' \"\$line\"
+  done < \"\$src\" >> \"\$tmp\"
+fi
+if [ -n \"\$k\" ]; then printf 'export DD_API_KEY=%s\n' \"\$k\" >> \"\$tmp\"; fi
+if [ -n \"\$s\" ]; then printf 'export DD_SITE=%s\n' \"\$s\" >> \"\$tmp\"
+elif [ \"\$seen_site\" -eq 0 ]; then printf 'export DD_SITE=%s\n' \"datadoghq.com\" >> \"\$tmp\"; fi
+if [ -n \"\$t\" ]; then printf 'export ZIPPIE_TAGS=%s\n' \"\$t\" >> \"\$tmp\"; fi
+if [ -n \"\$m\" ]; then printf 'export MUSTER_BASE_URL=%s\n' \"\$m\" >> \"\$tmp\"; fi
+mv \"\$tmp\" \"\$src\""
   if [[ -n "${DD_API_KEY:-}" || -n "${MUSTER_BASE_URL:-}" ]]; then
-    say "router environment"
-    update_router_env
+    printf '%s\n%s\n%s\n%s\n' "${DD_API_KEY-}" "${DD_SITE-}" "${ZIPPIE_TAGS-}" "${MUSTER_BASE_URL-}" \
+      | ssh_run "$env_merge"
+    if [[ -n "${DD_API_KEY:-}" ]]; then
+      ssh_run "grep -c '^export DD_API_KEY=' /etc/zippie/env" >/dev/null \
+        || die "/etc/zippie/env did not read back"
+    fi
+    if [[ -n "${MUSTER_BASE_URL:-}" ]]; then
+      ssh_run "grep -c '^export MUSTER_BASE_URL=' /etc/zippie/env" >/dev/null \
+        || die "the muster URL did not read back"
+    fi
+    echo "  /etc/zippie/env: $(ssh_run "ls -l /etc/zippie/env" | cut -c1-10) (mode), key not shown"
   else
-    echo "  no environment updates requested"
+    echo "  DD_API_KEY and MUSTER_BASE_URL are not set: telemetry stays off."
   fi
 
   say "secrets are done"
   echo "  The agent reads keys at start. Restart it from the router's own cron,"
   echo "  never from this ssh session: the restart drops the route this session rides."
   echo "  /etc/zippie/restart-once.sh does that; the deploy script schedules it the same way."
-}
-
-env_values() {
-  if [[ -n "${DD_API_KEY:-}" ]]; then
-    printf '%s\n%s\n%s\n' "${DD_API_KEY}" "${DD_SITE:-datadoghq.com}" "${ZIPPIE_TAGS:-}" \
-      || return 1
-  else
-    printf '\n\n\n'
-  fi
-  printf '%s\n' "${MUSTER_BASE_URL:-}"
-}
-
-update_router_env() {
-  local merge
-  merge=$(cat <<'REMOTE'
-python3 -c '
-import re, shlex, sys, tempfile
-from pathlib import Path
-
-data = sys.stdin.buffer.read().decode("utf-8")
-if data.count("\n") != 4 or not data.endswith("\n") or "\r" in data:
-    sys.exit("Expected four complete single-line settings")
-key, site, tags, base = data[:-1].split("\n")
-updates = {}
-if key:
-    updates.update(DD_API_KEY=key, DD_SITE=site, ZIPPIE_TAGS=tags)
-if base:
-    updates["MUSTER_BASE_URL"] = base
-
-path = Path("/etc/zippie/env")
-old = path.read_text() if path.exists() else ""
-lines = []
-for line in old.splitlines():
-    match = re.match(r"^\s*(?:export\s+)?(\w+)=", line)
-    if not match or match[1] not in updates:
-        lines.append(line)
-for name, value in updates.items():
-    lines.append(f"export {name}={shlex.quote(value)}")
-content = "\n".join(lines) + "\n"
-with tempfile.TemporaryDirectory(dir=path.parent) as work:
-    tmp = Path(work) / "env"
-    tmp.write_text(content)
-    tmp.chmod(0o600)
-    tmp.replace(path)
-if path.read_text() != content:
-    sys.exit("Environment did not read back")
-'
-REMOTE
-  )
-  env_values | ssh_run "$merge" || die "could not update /etc/zippie/env"
 }
 
 case "${PHASE}" in

@@ -1235,13 +1235,14 @@ def _fmt_impair(row: dict) -> str:
         c = row["leg_frames"][pid]
         lines.append(
             "    leg{pid}: offered {o:,} passed {p:,} dropped {d:,} "
-            "delayed {dl:,} overflowed {ov:,}".format(
+            "delayed {dl:,} overflowed {ov:,} buffer_full {bf:,}".format(
                 pid=pid,
                 o=c["offered"],
                 p=c["passed"],
                 d=c["dropped"],
                 dl=c["delayed"],
                 ov=c["overflowed"],
+                bf=c["buffer_full"],
             )
         )
     return "\n".join(lines)

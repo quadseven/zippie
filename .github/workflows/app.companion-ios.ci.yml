@@ -13,10 +13,10 @@
 # Both run on a GitHub-hosted macOS runner (#538): neither needs a secret,
 # a certificate or our network, and hosted minutes are free on a public repo.
 #
-# TestFlight is deliberately NOT here. That is a separate, manually-triggered
-# workflow on the Mac mini runner, because it signs with the distribution
-# identity in that machine's CI keychain, matching the macchina Companion rule
-# that a human promotes builds rather than a merge doing it.
+# TestFlight is deliberately NOT here. That is a separate workflow on the Mac mini
+# runner, because it signs with the distribution identity in that machine's CI
+# keychain. It checks main daily, so the app job builds
+# from the same inputs as the signing checkout.
 name: zippie companion
 
 # THE `kit` JOB NOW GATES EVERY PR. The `app` job does not - see below.
@@ -34,6 +34,9 @@ on:
   pull_request:
     paths:
       - 'companion/**'
+      # The shared Go core: changes here count in the daily check.
+      - 'travel/datapath-go/**'
+      - '.github/workflows/app.companion-ios.testflight.yml'
       - '.github/workflows/app.companion-ios.ci.yml'
   push:
     branches: [main]
@@ -78,6 +81,34 @@ jobs:
           # a rename or a broken target silently reducing coverage to nothing.
           grep -qE "Executed [1-9][0-9]* test" /tmp/kit-test.log \
             || { echo "::error::no tests actually executed"; exit 1; }
+      # Generated, overlapping calls against the kit's code, 200 runs a test.
+      # The second step plants each test's own bug and replays what it finds:
+      # exit 1 is a found failure, 0 a test that cannot fail, anything else a
+      # broken run.
+      - name: model tests
+        run: companion/scripts/test-models.sh
+      - name: each model test finds its planted bug, and the token replays it
+        run: |
+          set -uo pipefail
+          must_fail() {
+            local code=0
+            companion/scripts/test-models.sh --plant-bug "$@" 2>&1 | tee /tmp/planted.log || code=$?
+            [ "$code" = 1 ] \
+              || { echo "::error::expected exit 1 with the planted bug, got $code"; exit 1; }
+          }
+          for name in relay-toggle tap-during-stop; do
+            must_fail --test "$name"
+            found=$(grep -m1 'failed: assert:' /tmp/planted.log)
+            token=$(grep -oE -m1 'tpbt1_[A-Za-z0-9_-]+' /tmp/planted.log) || true
+            [ -n "$token" ] || { echo "::error::no replay token printed"; exit 1; }
+            # A token that repeats the taps and not their timing fails in
+            # another way now and then, so one replay is not enough.
+            for _ in 1 2 3 4 5; do
+              must_fail --test "$name" --replay "$token"
+              grep -qF "$found" /tmp/planted.log \
+                || { echo "::error::the replay failed in another way than: $found"; exit 1; }
+            done
+          done
 
   app:
     name: app builds
@@ -93,6 +124,25 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v4
+        with:
+          # The release's own list (scripts/test_release_workflows.py).
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            companion/**
+            travel/datapath-go/**
+            .github/workflows/app.companion-ios.testflight.yml
+            !companion/**/*.md
+            !companion/Local.xcconfig.example
+            !companion/ci/test_asc.py
+            !companion/ZippieCompanionKit/Tests/**
+            !companion/ModelTests/**
+            !companion/scripts/test-models.sh
+            !travel/datapath-go/**/*.md
+            !travel/datapath-go/**/*_test.go
+            !travel/datapath-go/cmd/**
+            !travel/datapath-go/Dockerfile.clienthome
+            /.gitignore
+            companion/ZippieCompanionKit/Tests/**
       - name: locate toolchain
         # The hosted image selects a full Xcode by default. xcodegen is not
         # on it, so it is installed here.

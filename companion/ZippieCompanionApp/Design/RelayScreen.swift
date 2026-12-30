@@ -38,11 +38,8 @@ struct RelayScreen: View {
         return (configured.isEmpty ? [""] : configured).map(RouterSSIDRow.init(name:))
     }()
     @State private var currentSSID: String?
-    @State private var allowProbeOnlyStart = false
 
-    @State private var foregroundRelay: CellularRelay?
-    @State private var foregroundStats = CellularRelay.Stats()
-    @State private var foregroundRunning = false
+    private var foregroundRunning: Bool { bond.foregroundRelay != nil }
     @State private var startError: String?
     @State private var showsAdvanced = false
 
@@ -89,6 +86,7 @@ struct RelayScreen: View {
                 routerConsole
                 if editingLocked { routerNetworks }
             }
+            PrivatePagesSection(locked: editingLocked)
             advanced
         }
         .sheet(isPresented: $scanning) {
@@ -154,30 +152,8 @@ struct RelayScreen: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// What the screen may honestly say, decided in the Kit (`RelayVerdict`).
-    ///
-    /// THE VIEW COMPUTES NO TRUTH. It maps `NEVPNStatus` onto the Kit's
-    /// vocabulary and renders the answer. The version that decided for itself
-    /// is the one that shipped "Connected to the router, waiting for traffic to
-    /// carry." on a phone the router had never dialled (#44, seen live
-    /// 2026-08-07) - derived from `cellularReady`, which is a fact about this
-    /// phone's own radio and says nothing whatsoever about the far end.
     private var verdict: RelayVerdict {
-        if foregroundRunning {
-            // In-process counters, so they are current by construction: there
-            // is no second binary here that could have died holding them, which
-            // is the entire reason RelayStatus carries a timestamp at all.
-            return bond.relayVerdict(
-                run: .running,
-                report: RelayStatus(stats: foregroundStats, updatedAt: Date()))
-        }
-        let run: RelayRun
-        switch tunnel.status {
-        case .connected:                run = .running
-        case .connecting, .reasserting: run = .starting
-        case .disconnecting:            run = .stopping
-        default:                        run = .off
-        }
+        let run = bond.screenRelayRun
         return bond.relayVerdict(run: run, report: tunnel.report)
     }
 
@@ -200,8 +176,9 @@ struct RelayScreen: View {
 
             Note(text: "Runs in a Network Extension, so the leg survives the screen "
                + "locking. iOS shows a VPN badge while it runs; the tunnel carries "
-               + "none of this phone's own traffic. Keep the phone charging - "
-               + "relaying over cellular runs the radio hot.")
+               + "none of this phone's own traffic, except to private pages when they "
+               + "are on. Keep the phone charging - relaying over cellular runs the "
+               + "radio hot.")
 
             if let e = startError ?? tunnel.lastError {
                 Note(text: e, tone: .warning)
@@ -225,13 +202,31 @@ struct RelayScreen: View {
 
     // MARK: - what backs it
 
+    private var shownReport: RelayStatus? {
+        guard foregroundRunning || tunnel.status == .connected else { return nil }
+        return bond.latestReport(including: tunnel.report)
+    }
+
     /// The extension's report wins when the tunnel is up; otherwise the
     /// foreground relay's counters. They are never both live - each control
     /// disables the other - because two processes bound to one UDP port is a
     /// bug, not redundancy.
     private var shownStats: CellularRelay.Stats {
-        if tunnel.status == .connected, let r = tunnel.report { return r.stats }
-        return foregroundStats
+        shownReport?.stats ?? bond.foregroundStats
+    }
+
+    private var shownReportDate: Date {
+        shownReport?.updatedAt ?? bond.now
+    }
+
+    private var faultLines: [RelayFaultLines.Line] {
+        let lines = RelayFaultLines.of(shownStats.faults, at: shownReportDate)
+        if !lines.isEmpty { return lines }
+        // Older extension report with no `faults` history: still show its error.
+        if let e = shownStats.lastError {
+            return [RelayFaultLines.Line(text: e, alarming: true)]
+        }
+        return []
     }
 
     /// "nothing yet" rather than "never": the relay may have started a second
@@ -284,8 +279,8 @@ struct RelayScreen: View {
                 Readout(label: "Refused senders", value: "\(shownStats.rejectedSources)",
                         tone: Ink.degraded)
             }
-            if let e = shownStats.lastError {
-                Note(text: e, tone: .warning)
+            ForEach(Array(faultLines.enumerated()), id: \.offset) { _, line in
+                Note(text: line.text, tone: line.alarming ? .warning : .plain)
             }
         }
     }
@@ -364,7 +359,6 @@ struct RelayScreen: View {
             && Settings.console.pin == setup.consoleSpkiSha256
         let names = setup.rejoinNetworks(existing: formRouterSSIDs, sameRouter: sameRouter)
         routerSSIDRows = (names.isEmpty ? [""] : names).map(RouterSSIDRow.init(name:))
-        allowProbeOnlyStart = false
         consoleLANHost = setup.consoleLanHost
         remoteURL = setup.consoleUrl ?? ""
         pin = setup.consoleSpkiSha256
@@ -379,8 +373,9 @@ struct RelayScreen: View {
         return VStack(alignment: .leading, spacing: 0) {
             SectionHead(
                 title: "Router wifi",
-                note: "The contributor tunnel starts on any network listed here. "
-                    + "Add every wifi name the router broadcasts. Matching is exact."
+                note: "Optional. The relay starts on any wifi listed here without asking "
+                    + "the router's console first. If you list one, list every name the "
+                    + "router broadcasts. Matching is exact."
             )
             ForEach($routerSSIDRows) { $row in
                 let index = routerSSIDRows.firstIndex { $0.id == row.id } ?? 0
@@ -407,24 +402,20 @@ struct RelayScreen: View {
                     .padding(.top, Space.tight)
             }
             .buttonStyle(.plain)
-            if !policy.isEnabled {
-                Note(text: "Enter the router's exact wifi names to enable automatic rejoin. "
-                    + "Without names, the system can only try the HTTPS console probe, "
-                    + "which may fail if the console uses a certificate trusted only by this app.",
-                     tone: .warning)
-                if !editingLocked {
-                    Toggle("Start without wifi names", isOn: $allowProbeOnlyStart)
-                }
-            } else {
-                Note(text: policy.explain(currentSSID: currentSSID),
-                     tone: policy.shouldRun(onSSID: currentSSID) ? .plain : .warning)
-            }
+            // Plain when the name is unknown: that is every phone today, and
+            // it is not a fault. A warning is for a wifi known to be another.
+            Note(text: policy.explain(currentSSID: currentSSID, asksConsole: asksConsole),
+                 tone: canStartItself(policy) ? .plain : .warning)
             if tunnel.installed {
-                if tunnel.armedRouterSSIDs.isEmpty {
-                    Note(text: "Automatic wifi rejoin is off. Start with wifi names to arm it.",
+                if !tunnel.onDemandArmed {
+                    Note(text: "Automatic start is off. Start the relay to arm it.",
                          tone: .warning)
+                } else if tunnel.armedRouterSSIDs.isEmpty {
+                    Note(text: "Automatic start is armed for any network where the router's "
+                        + "console answers.",
+                         tone: .plain)
                 } else {
-                    Note(text: "Automatic wifi rejoin is armed for "
+                    Note(text: "Automatic start is armed for "
                         + tunnel.armedRouterSSIDs.joined(separator: " or ") + ".",
                          tone: .plain)
                 }
@@ -432,6 +423,15 @@ struct RelayScreen: View {
         }
         .disabled(editingLocked)
         .opacity(editingLocked ? 0.5 : 1)
+    }
+
+    private var asksConsole: Bool {
+        RelayConfiguration.validConsoleLANHost(consoleLANHost) != nil
+    }
+
+    private func canStartItself(_ policy: OnDemandPolicy) -> Bool {
+        guard policy.isEnabled else { return asksConsole }
+        return currentSSID == nil || policy.shouldRun(onSSID: currentSSID)
     }
 
     private var formRouterSSIDs: [String] {
@@ -470,11 +470,11 @@ struct RelayScreen: View {
                     ActionButton(title: foregroundRunning
                                  ? "Stop foreground relay" : "Start foreground relay",
                                  role: .quiet,
-                                 enabled: !running) {
+                                 enabled: !running && !bond.foregroundChanging) {
                         Observability.relayControlTapped(
                             control: "foreground",
                             action: foregroundRunning ? "stop" : "start")
-                        toggleForeground()
+                        Task { await toggleForeground() }
                     }
                     Note(text: "Runs the relay inside the app, as it did before the "
                        + "Network Extension existed. Only useful on a build whose "
@@ -509,10 +509,6 @@ struct RelayScreen: View {
     private func startBackground() {
         guard let config = configFromForm() else {
             startError = "Check the home host and both ports."
-            return
-        }
-        guard !config.routerSSIDs.isEmpty || allowProbeOnlyStart else {
-            startError = "Enter the router wifi names for automatic rejoin, or choose to start without wifi names."
             return
         }
         hasStoredToken = ConsoleWriteToken.shared.read() != nil
@@ -572,38 +568,27 @@ struct RelayScreen: View {
         Settings.routerSSIDs = config.routerSSIDs
     }
 
-    private func toggleForeground() {
-        if foregroundRunning {
-            Task {
-                await foregroundRelay?.stop()
-                foregroundRelay = nil
-                foregroundRunning = false
-            }
-            return
+    @MainActor
+    private func toggleForeground() async {
+        do {
+            // The kit holds the slot from the first tap until the start or
+            // stop has ended, so a second tap changes nothing.
+            try await bond.toggleForeground { foregroundRelayFromForm() }
+        } catch {
+            startError = "Start failed: \(error.localizedDescription)"
         }
+    }
+
+    @MainActor
+    private func foregroundRelayFromForm() -> CellularRelay? {
         guard let config = configFromForm() else {
             startError = "Check the home host and both ports."
-            return
+            return nil
         }
         // This local diagnostic does not announce or replace router trust.
         persist(config)
         Task { await bond.refresh(forceBond: true) }
         startError = nil
-
-        let r = CellularRelay(config: config.relayConfig)
-        foregroundRelay = r
-        Task {
-            do {
-                try await r.start { s in
-                    Task { @MainActor in foregroundStats = s }
-                }
-                await MainActor.run { foregroundRunning = true }
-            } catch {
-                await MainActor.run {
-                    startError = "Start failed: \(error.localizedDescription)"
-                    foregroundRelay = nil
-                }
-            }
-        }
+        return CellularRelay(config: config.relayConfig)
     }
 }

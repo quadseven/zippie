@@ -70,15 +70,19 @@ _SEQ_MAX = 2**64 - 1
 
 # Sequence bounds mirroring travel/datapath-go/zippie/reassembler.go.
 # MAX_FORWARD_JUMP caps how far ahead of the expected sequence a frame may
-# claim to be, and how far below the anchor triggers mis-anchored detection.
+# claim to be.
 MAX_FORWARD_JUMP = 65536
 # MAX_PLAUSIBLE_ORIGIN bounds the sequence a stream's first frame may claim
 # (~9 years at 1M packets/s), preventing a single spoofed frame near 2**64-1
 # from anchoring the stream above all legitimate traffic.
 MAX_PLAUSIBLE_ORIGIN = 1 << 48
-# Consecutive frames more than MAX_FORWARD_JUMP below a committed anchor
-# before the reassembler concludes the anchor is bogus and re-anchors.
+# This many frames in a row, each more than REANCHOR_BELOW under a committed
+# anchor, and the reassembler concludes the anchor is bogus and re-anchors.
+# REANCHOR_BELOW is twice the reorder buffer, so a stream that lost its place
+# finds it again within a few dozen frames (#877). Any accepted frame starts
+# the count again, so a stream that goes on never re-anchors.
 MAX_MISANCHORED_STREAK = 32
+REANCHOR_BELOW = 4096
 
 # path_id is the single "B" between flags and seq, so the id space a leg can be
 # given is 0..255 and nothing larger can be put on the wire. Named because the
@@ -95,6 +99,10 @@ FLAG_KEEPALIVE = 0x02  # path liveness probe, not tunnel payload
 # stop the two ends answering each other forever: a request is answered, a
 # reply is recorded and dropped.
 FLAG_KEEPALIVE_REPLY = 0x08
+# The same bit on a data frame: a packet of a device that goes first. The receiver
+# hands it up without waiting for older ones. Older ends read the bit only on a
+# keepalive.
+FLAG_FIRST = FLAG_KEEPALIVE_REPLY
 
 
 class SendMode(str, Enum):
@@ -243,6 +251,56 @@ class PathState:
     healthy: bool = True
 
 
+# How far behind the leg heard last a leg may be and still count as answering.
+# Relative, because an idle bond probes less often. A leg that is usually heard more
+# often counts as silent sooner: after QUICKEST_GAPS of its longest usual gaps, but
+# never before QUICKEST_SILENT_MIN_S.
+QUICKEST_SILENT_S = 2.5
+QUICKEST_SILENT_MIN_S = 0.4
+QUICKEST_GAPS = 2.5
+# Above this probe loss a leg is not quick, whatever its answers took: a lost
+# small packet waits for its repair.
+QUICKEST_LOSS_PCT = 10.0
+# How much of the current leg's round trip another may take and still not replace
+# it, so that two similar legs do not trade places.
+QUICKEST_GAIN = 0.8
+
+
+@dataclass(frozen=True)
+class LegReading:
+    """What the choice of the quickest leg looks at."""
+
+    path_id: int
+    rtt_ms: float
+    heard_at: float
+    loss_pct: float | None
+    # The longest pause between two frames of late, or None when not known yet.
+    usual_gap_s: float | None = None
+
+    def silent_after_s(self) -> float:
+        if self.usual_gap_s is None:
+            return QUICKEST_SILENT_S
+        wanted = max(QUICKEST_SILENT_MIN_S, QUICKEST_GAPS * self.usual_gap_s)
+        return min(QUICKEST_SILENT_S, wanted)
+
+
+def quickest_leg(current: int | None, legs: list[LegReading]) -> int | None:
+    """The leg small packets go on, or None when no leg qualifies."""
+    newest = max((leg.heard_at for leg in legs), default=0.0)
+    answering = {
+        leg.path_id: leg.rtt_ms
+        for leg in legs
+        if newest - leg.heard_at <= leg.silent_after_s()
+        and (leg.loss_pct or 0.0) <= QUICKEST_LOSS_PCT
+    }
+    if not answering:
+        return None
+    best = min(answering, key=answering.__getitem__)
+    if current in answering and answering[best] > QUICKEST_GAIN * answering[current]:
+        return current
+    return best
+
+
 class Scheduler:
     """Chooses which path(s) each packet goes on.
 
@@ -271,6 +329,7 @@ class Scheduler:
         self._healthy_cache: tuple[PathState, ...] = ()
         self._carrying_cache: tuple[PathState, ...] = ()
         self._single_target: int | None = None
+        self.quickest: int | None = None
         self._duplicate_targets_cache: tuple[int, ...] = ()
         self._spray_shares: tuple[tuple[int, float], ...] = ()
         self._rebuild_cache()
@@ -286,7 +345,7 @@ class Scheduler:
             self._duplicate_targets_cache = ()
             self._spray_shares = ()
             return
-        self._single_target = max(carrying, key=lambda p: p.weight).path_id
+        self._single_target = self._best(carrying, 1)[0]
         self._duplicate_targets_cache = tuple(self._duplicate_targets(carrying))
         total = sum(p.weight for p in carrying)
         if total > 0:
@@ -307,6 +366,17 @@ class Scheduler:
         self._paths.pop(path_id, None)
         self._credit.pop(path_id, None)
         self._rebuild_cache()
+
+    def set_quickest(self, path_id: int | None) -> None:
+        """Name the leg small packets go on. It counts only while it carries."""
+        if path_id != self.quickest:
+            self.quickest = path_id
+            self._rebuild_cache()
+
+    def _best(self, carrying: tuple[PathState, ...], count: int) -> list[int]:
+        """The quickest leg, then the heaviest of the rest; `count` in all."""
+        ranked = sorted(carrying, key=lambda p: (p.path_id != self.quickest, -p.weight))
+        return [p.path_id for p in ranked[:count]]
 
     def set_healthy(self, path_id: int, healthy: bool) -> None:
         if path_id in self._paths:
@@ -452,8 +522,8 @@ class Scheduler:
         self._rebuild_cache()
 
     def _duplicate_targets(self, carrying: tuple[PathState, ...]) -> list[int]:
-        """The best `duplicate_fanout` legs, so a copy costs the same at 8 legs
-        as at 2. See DEFAULT_DUPLICATE_FANOUT for why the bound exists at all.
+        """The quickest leg and the heaviest of the rest, `duplicate_fanout` in
+        all, so a copy costs the same at 8 legs as at 2. See DEFAULT_DUPLICATE_FANOUT for why the bound exists at all.
 
         WHY WEIGHT AND NOT INDEPENDENCE. Two legs on the same carrier fail
         together, so in principle the second copy is worth most on a leg that
@@ -487,8 +557,7 @@ class Scheduler:
             return [p.path_id for p in carrying]
         if len(carrying) <= self.duplicate_fanout:
             return [p.path_id for p in carrying]
-        ranked = sorted(carrying, key=lambda p: -p.weight)
-        return [p.path_id for p in ranked[: self.duplicate_fanout]]
+        return self._best(carrying, self.duplicate_fanout)
 
     def build(
         self, payload: bytes, mode: SendMode, epoch: int = 0, pack=None
@@ -541,6 +610,7 @@ class Reassembler:
         dedupe_window: int = 8192,
         origin_grace_ms: int | None = None,
         *,
+        overtake_max_bytes: int = 0,
         _clock=time.monotonic,
     ) -> None:
         if reorder_deadline_ms < 0:
@@ -548,6 +618,20 @@ class Reassembler:
         self.reorder_deadline_s = reorder_deadline_ms / 1000.0
         self.max_buffered = max_buffered
         self.dedupe_window = dedupe_window
+        # A packet up to this size is handed up on arrival, whatever is still
+        # missing before it: acknowledgements, pings, name lookups and voice took
+        # the slowest leg's delay behind bulk they had nothing to do with. The
+        # tunnel inside takes packets out of order. 0 holds every packet.
+        self.overtake_max_bytes = overtake_max_bytes
+        # #648. Set by the transport on every received frame and every tick:
+        # with exactly one leg carrying, a gap is a loss rather than a slow
+        # leg, so every packet that arrives behind one is handed up at once
+        # and leaves a marker where it was.
+        self.deliver_at_once = False
+        # Whether a packet may be sitting in the buffer with its payload still
+        # held. Only then does a tick have anything to release, so the scan
+        # below costs nothing while markers are all that is left.
+        self._held_may_exist = False
         self._clock = _clock
         # How long to wait before committing to a stream origin. Defaults to
         # the reorder deadline: the window in which an out-of-order packet is
@@ -571,7 +655,8 @@ class Reassembler:
         self._origin_committed = False
         self._origin_deadline = 0.0
         self._next_seq: int | None = None
-        self._buffer: dict[int, tuple[bytes, float]] = {}
+        # None in place of a payload that was already handed up.
+        self._buffer: dict[int, tuple[bytes | None, float]] = {}
         self._seen: OrderedDict[int, None] = OrderedDict()
         # ARRIVAL ORDER, so `tick` can find the oldest buffered packet without
         # looking at all of them. See `_sweep` for why this is not a
@@ -646,7 +731,7 @@ class Reassembler:
                 self._next_seq = seq
                 return True
             self.stats.too_late_dropped += 1
-            if self._next_seq - seq > MAX_FORWARD_JUMP:
+            if self._next_seq - seq > REANCHOR_BELOW:
                 self._misanchored_streak += 1
                 if self._misanchored_streak >= MAX_MISANCHORED_STREAK:
                     self._reanchor_to(seq)
@@ -681,7 +766,22 @@ class Reassembler:
             return out
 
         arrived = self._clock()
-        self._buffer[frame.seq] = (frame.payload, arrived)
+        early = self._origin_committed and (
+            self.deliver_at_once
+            or (
+                self.overtake_max_bytes > 0
+                and (frame.flags & FLAG_FIRST or len(frame.payload) <= self.overtake_max_bytes)
+            )
+        )
+        out = []
+        if early:
+            self.stats.overtaken += 1
+            self._hand_up(frame.payload, out)
+        else:
+            self._held_may_exist = True
+        # The place stays filled, so the gap in front is still asked for and
+        # still given up at the deadline.
+        self._buffer[frame.seq] = (None if early else frame.payload, arrived)
         self._arrivals.append((frame.seq, arrived))
         heappush(self._seq_heap, frame.seq)
         if not self._origin_committed:
@@ -694,16 +794,35 @@ class Reassembler:
             # Overflow means the gap is not going to close. Give up on the
             # oldest missing seq rather than growing without bound.
             self._force_skip()
-        return self._drain()
+        out.extend(self._drain())
+        return out
+
+    def _hand_up(self, payload: bytes, out: list[bytes]) -> None:
+        out.append(payload)
+        self.stats.delivered += 1
+        self.stats.delivered_bytes += len(payload)
+
+    def _release_held(self) -> list[bytes]:
+        """Hand up every packet still held behind a gap, in sequence order, and
+        leave a marker where each one was: the gap in front is still asked for
+        and still given up at the deadline."""
+        out: list[bytes] = []
+        for seq in sorted(self._buffer):
+            payload, arrived = self._buffer[seq]
+            if payload is None:
+                continue
+            self._buffer[seq] = (None, arrived)
+            self.stats.overtaken += 1
+            self._hand_up(payload, out)
+        return out
 
     def _drain(self) -> list[bytes]:
         out: list[bytes] = []
         while self._next_seq is not None and self._next_seq in self._buffer:
             payload, _ = self._buffer.pop(self._next_seq)
-            out.append(payload)
             self._next_seq += 1
-            self.stats.delivered += 1
-            self.stats.delivered_bytes += len(payload)
+            if payload is not None:
+                self._hand_up(payload, out)
         return out
 
     def _force_skip(self) -> None:
@@ -790,10 +909,16 @@ class Reassembler:
             # `_lowest` is min(buffer): the sweep above already derived it.
             self._next_seq = _lowest
             return self._drain()
+        out: list[bytes] = []
+        if self.deliver_at_once and self._held_may_exist:
+            # One leg is carrying now, so nothing held waits for the deadline.
+            self._held_may_exist = False
+            out.extend(self._release_held())
         if oldest_arrival is None or (self._clock() - oldest_arrival) < self.reorder_deadline_s:
-            return []
+            return out
         self._force_skip()
-        return self._drain()
+        out.extend(self._drain())
+        return out
 
 
 @dataclass
@@ -805,6 +930,8 @@ class ReassemblerStats:
     delivered_bytes: int = 0
     duplicates_dropped: int = 0
     too_late_dropped: int = 0
+    # Small packets handed up while an older one was still missing.
+    overtaken: int = 0
     gaps_abandoned: int = 0
     lost_estimate: int = 0
     stream_restarts: int = 0
@@ -818,6 +945,7 @@ class ReassemblerStats:
             "delivered_bytes": self.delivered_bytes,
             "duplicates_dropped": self.duplicates_dropped,
             "too_late_dropped": self.too_late_dropped,
+            "overtaken": self.overtaken,
             "gaps_abandoned": self.gaps_abandoned,
             "lost_estimate": self.lost_estimate,
             "stream_restarts": self.stream_restarts,

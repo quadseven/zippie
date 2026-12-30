@@ -29,6 +29,12 @@ package app.zippie.companion
  * from traffic instead would be wrong twice over: a genuinely idle bond sends
  * nothing, and a router that has stopped dialling is not this phone's fault.
  *
+ * THE CLOCK STOPS WHEN THE PHONE SLEEPS (#777). The heartbeat waits in
+ * `Thread.sleep`, which does not run while the processor is suspended. By the
+ * wall clock every sleep longer than the threshold read as a freeze, and the
+ * check stopped a healthy relay. So the age is [RelayReport.beatMs] against
+ * `SystemClock.uptimeMillis()`: time in which the thread could have run.
+ *
  * Pure, and takes only a report and a clock, so every branch is provable
  * without an Android runtime - the same split [BootRelayDecision] uses.
  */
@@ -62,15 +68,15 @@ sealed class RelayLiveness {
          */
         const val FROZEN_AFTER_MS: Long = 6 * RelayReport.HEARTBEAT_MS
 
+        /** [nowMs] is `SystemClock.uptimeMillis()`, never the wall clock. */
         fun evaluate(
             report: RelayReport?,
             nowMs: Long,
             frozenAfterMs: Long = FROZEN_AFTER_MS,
         ): RelayLiveness {
             if (report == null) return Absent
-            val quiet = nowMs - report.updatedAtMs
-            // A clock that went backwards (NTP correction, and these phones do
-            // sit unattended for weeks) must never read as frozen. Waiting one
+            val quiet = nowMs - report.beatMs
+            // A clock that went backwards must never read as frozen. Waiting one
             // more cycle costs 15 minutes; a restart loop costs the bond.
             if (quiet < 0) return Healthy
             return if (quiet >= frozenAfterMs) Frozen(quiet) else Healthy

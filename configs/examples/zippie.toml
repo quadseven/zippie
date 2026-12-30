@@ -46,12 +46,18 @@ datapath = "route"
 mode = "prefer"
 min_paths = 1
 probe_interval_ms = 500
-# After a minute without real client data, packet mode reduces its own probes
-# and WireGuard's empty keepalive. The probe value is safety-clamped so a bad
-# setting cannot extend the six-second dead-leg window.
+# After a minute without real client data, packet mode slows WireGuard's
+# empty keepalive. The probes themselves stay at the active rate on purpose
+# (#701), so the route gate always judges fresh evidence.
 idle_after_s = 60
-idle_probe_interval_ms = 2000
 idle_persistent_keepalive = 25
+# Keep a relay phone's Wi-Fi awake while the bond carries client traffic: a phone
+# on this network that has been sent nothing for the interval gets an 8-byte echo
+# request, so its radio does not doze and add 100 to 600 ms to its leg. It stops
+# this many seconds after the last client traffic. Never spends the phone's
+# mobile data. Zero in either turns it off.
+relay_wake_interval_ms = 50
+relay_wake_idle_after_s = 30
 failover_loss_pct = 15
 failover_rtt_ms = 400
 degraded_loss_pct = 5

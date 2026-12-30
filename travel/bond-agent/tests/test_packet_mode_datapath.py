@@ -15,7 +15,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from zippie import net, policy
-from zippie.agent import _HOME_IP_TTL_S, PACKET_IFACE, PACKET_LINK_STALE_S, BondAgent
+from zippie.agent import (
+    _HOME_IP_TTL_S,
+    PACKET_IFACE,
+    PACKET_LINK_STALE_S,
+    PACKET_PROVE_BULK_MISS_STREAK,
+    BondAgent,
+)
 from zippie.config import parse_config
 from zippie.datapath import HEADER_LEN
 from zippie.models import PathState
@@ -852,13 +858,19 @@ def test_no_pin_when_nothing_can_carry(tmp_path, monkeypatch):
 
 
 class _DeliverT:
-    """Transport stand-in exposing only what the route gate reads."""
+    """Transport stand-in exposing what the OLD count gate read: delivered
+    payloads and bytes. The gate reads none of it now (#704) - the counts stay
+    so a test can prove that delivered volume, handshake-sized or flooded, no
+    longer earns the route."""
 
     def __init__(self, delivered=0):
         from zippie.datapath import Reassembler
 
         self.reassembler = Reassembler(reorder_deadline_ms=10)
         self.reassembler.stats.delivered = delivered
+
+    def close(self):
+        pass
 
     def link_rx_age_s(self, pid):
         return 0.0
@@ -878,12 +890,14 @@ def test_a_handshake_alone_does_not_earn_the_route(tmp_path):
     assert a._nexthops() == []
 
 
-def test_delivering_bulk_earns_the_route(tmp_path):
+def test_an_answered_bulk_ping_earns_the_route(tmp_path):
+    """Replaces test_delivering_bulk_earns_the_route, which pinned the count
+    gate this replaces (#704): bulk BYTES earned it then, the ping's ANSWER
+    earns it now."""
     a = _agent(tmp_path)
     a._transport = _DeliverT(delivered=0)
-    a._packet_datapath_delivering()  # prime
-    a._transport.reassembler.stats.delivered = 12
-    a._transport.reassembler.stats.delivered_bytes = 15000
+    assert a._packet_datapath_delivering() is False
+    a._record_bulk_ping(True)
     assert a._packet_datapath_delivering() is True
     assert a._nexthops() == [(PACKET_IFACE, 1)]
 
@@ -892,7 +906,8 @@ def test_the_handshake_exchange_does_not_earn_the_route(tmp_path):
     """THE 2026-08-02 REGRESSION. Delivery-gated was still too easy: the
     handshake exchange alone is ~6 delivered payloads totalling ~350 bytes,
     and that installed the route and dropped the LAN onto a tunnel that then
-    never moved a single full-size frame. Presence is not proof; volume is."""
+    never moved a single full-size frame. Presence is not proof; the large
+    ping's own answer is."""
     a = _agent(tmp_path)
     a._transport = _DeliverT(delivered=0)
     a._packet_datapath_delivering()  # prime
@@ -915,34 +930,33 @@ def test_a_flood_of_tiny_payloads_does_not_earn_the_route(tmp_path):
 
 
 def test_a_transport_restart_re_earns_the_route_from_zero(tmp_path):
-    """Counter reset means a NEW stream; the old stream's proven volume must
-    not vouch for it."""
+    """A stopped stream is a NEW stream; the old stream's answered ping must
+    not vouch for it, exactly as its counted volume never could."""
     a = _agent(tmp_path)
     a._transport = _DeliverT(delivered=0)
-    a._packet_datapath_delivering()  # prime
-    a._transport.reassembler.stats.delivered = 12
-    a._transport.reassembler.stats.delivered_bytes = 15000
+    a._record_bulk_ping(True)
     assert a._packet_datapath_delivering() is True
 
-    a._transport.reassembler.stats.delivered = 2
-    a._transport.reassembler.stats.delivered_bytes = 200
-    assert a._packet_datapath_delivering() is False
+    a.stop_transport()
+    a._transport = _DeliverT(delivered=12)
+    assert a._packet_datapath_delivering() is False, (
+        "the old stream's answered ping vouched for a new one"
+    )
+    a._record_bulk_ping(True)
+    assert a._packet_datapath_delivering() is True
 
 
-def test_the_route_is_withdrawn_when_delivery_stops(tmp_path, monkeypatch):
+def test_the_route_is_withdrawn_when_delivery_stops(tmp_path):
     """A datapath that stops carrying must hand the LAN back to the physical
-    WAN rather than hold a route into a hole."""
-    import zippie.agent as agent_mod
-
+    WAN rather than hold a route into a hole. The stop is seen where the
+    ticket puts it (#704): three large pings in a row go unanswered."""
     a = _agent(tmp_path)
     a._transport = _DeliverT(delivered=0)
-    a._packet_datapath_delivering()  # prime the window baseline
-    a._transport.reassembler.stats.delivered = 12
-    a._transport.reassembler.stats.delivered_bytes = 15000
+    a._record_bulk_ping(True)
     assert a._packet_datapath_delivering() is True
 
-    # Age past the staleness window with no further delivery.
-    a._delivered_at -= agent_mod.PACKET_DELIVER_STALE_S + 1
+    for _ in range(PACKET_PROVE_BULK_MISS_STREAK):
+        a._record_bulk_ping(False)
     assert a._packet_datapath_delivering() is False
     assert a._nexthops() == [], "kept routing into a datapath that stopped"
 

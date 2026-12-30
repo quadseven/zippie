@@ -8,6 +8,7 @@ import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Announcing is what replaces the static leg entry that used to be required -
@@ -284,6 +285,177 @@ class LegAnnouncerTest {
             assertEquals("10.99.0.151", seen[0])
             assertEquals("the router would still be dialling the old address", "10.99.0.152", seen[1])
         }
+    }
+
+    /** Counts what reached the console, by path. */
+    private class Counting : ConsolePost {
+        val announces = java.util.concurrent.atomic.AtomicInteger()
+        val withdrawals = java.util.concurrent.atomic.AtomicInteger()
+        override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
+            if (url.endsWith(LegAnnouncer.WITHDRAW_PATH)) withdrawals.incrementAndGet()
+            else announces.incrementAndGet()
+            return ConsoleReply(200, """{"lease_s":45}""")
+        }
+    }
+
+    private fun waitUntil(what: String, condition: () -> Boolean) {
+        for (i in 0 until 250) {
+            if (condition()) return
+            Thread.sleep(20)
+        }
+        throw AssertionError("timed out waiting for: $what")
+    }
+
+    /**
+     * zippie#603: a relay with no bound cellular socket must not be a leg. With
+     * the gate closed the router is never asked, and the phone says why.
+     */
+    @Test
+    fun `a closed gate announces nothing and reports held`() {
+        val http = Counting()
+        val held = CountDownLatch(3)
+        val reasons = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val announcer = LegAnnouncer(http, renewIntervalMs = 20)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { "cellular not bound" },
+        ) { outcome ->
+            if (outcome is LegAnnouncer.Outcome.Held) {
+                reasons.add(outcome.reason)
+                held.countDown()
+            }
+        }
+        assertTrue("the held outcome was never reported", held.await(5, TimeUnit.SECONDS))
+        announcer.stop()
+        assertEquals("a gated relay announced itself", 0, http.announces.get())
+        assertEquals("nothing was announced, so there is nothing to withdraw", 0, http.withdrawals.get())
+        assertEquals("cellular not bound", reasons[0])
+    }
+
+    /**
+     * The gate opening is announced at once: with a renewal interval of a
+     * minute, only [LegAnnouncer.wake] can explain an announce inside the
+     * test's timeout.
+     */
+    @Test
+    fun `opening the gate and waking announces without waiting out the interval`() {
+        val http = Counting()
+        val bound = java.util.concurrent.atomic.AtomicBoolean(false)
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { if (bound.get()) null else "cellular not bound" },
+        ) {}
+        Thread.sleep(100)
+        assertEquals("announced before cellular bound", 0, http.announces.get())
+
+        bound.set(true)
+        announcer.wake()
+        waitUntil("the announce after the gate opened") { http.announces.get() >= 1 }
+        announcer.stop()
+    }
+
+    /**
+     * Cellular lost after a bind: the leg is withdrawn once, promptly, and not
+     * announced again until the gate reopens.
+     */
+    @Test
+    fun `closing the gate after an announce withdraws once and stays quiet`() {
+        val http = Counting()
+        val bound = java.util.concurrent.atomic.AtomicBoolean(true)
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { if (bound.get()) null else "cellular lost" },
+        ) {}
+        waitUntil("the first announce") { http.announces.get() == 1 }
+
+        bound.set(false)
+        announcer.wake()
+        waitUntil("the withdraw after the gate closed") { http.withdrawals.get() == 1 }
+        announcer.wake()
+        Thread.sleep(100)
+        assertEquals("a closed gate announced again", 1, http.announces.get())
+        assertEquals("a closed gate withdrew twice", 1, http.withdrawals.get())
+
+        announcer.stop()
+        Thread.sleep(100)
+        assertEquals("stopping a withdrawn leg withdrew it again", 1, http.withdrawals.get())
+    }
+
+    /** Every request in order, as "announce" or "withdraw:reason" (#777). */
+    private class Ledger : ConsolePost {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+        override fun post(url: String, token: String, body: String, timeoutMs: Int): ConsoleReply {
+            val reason = JSONObject(body).optString("reason", "none")
+            sent.add(if (url.endsWith(LegAnnouncer.WITHDRAW_PATH)) "withdraw:$reason" else "announce")
+            return ConsoleReply(200, """{"lease_s":45}""")
+        }
+    }
+
+    @Test
+    fun `a gate that closes names the reason in the goodbye`() {
+        val http = Ledger()
+        val open = AtomicBoolean(true)
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = object : LegAnnouncer.Gate {
+                override fun closedBecause() = if (open.get()) null else "cellular lost"
+                override fun goodbyeReason(closed: String) =
+                    if (closed == "cellular lost") "network_lost" else "other"
+            },
+            report = {},
+        )
+        waitUntil("the announce") { http.sent.size == 1 }
+        open.set(false)
+        announcer.wake()
+        waitUntil("the goodbye") { http.sent.size == 2 }
+        assertEquals(listOf("announce", "withdraw:network_lost"), http.sent.toList())
+        announcer.stop()
+    }
+
+    @Test
+    fun `starting again for the same leg sends no goodbye`() {
+        // The goodbye of the replaced worker could land after the new announce
+        // and take the leg away until the next renewal.
+        val http = Ledger()
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(config(), address = { "192.0.2.151" }, report = {})
+        waitUntil("the first announce") { http.sent.size == 1 }
+        announcer.start(config(token = "renewed"), address = { "192.0.2.151" }, report = {})
+        waitUntil("the second announce") { http.sent.size == 2 }
+        announcer.stop(LegAnnouncer.WITHDRAW_USER_STOP)
+        waitUntil("the goodbye") { http.sent.size == 3 }
+        assertEquals(listOf("announce", "announce", "withdraw:user_stop"), http.sent.toList())
+    }
+
+    @Test
+    fun `a replacement that finds the gate closed still says goodbye`() {
+        val http = Ledger()
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(config(), address = { "192.0.2.151" }, report = {})
+        waitUntil("the announce") { http.sent.size == 1 }
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { "cellular lost" },
+            report = {},
+        )
+        waitUntil("the goodbye") { http.sent.size == 2 }
+        assertEquals(listOf("announce", "withdraw:none"), http.sent.toList())
+        announcer.stop()
+    }
+
+    @Test
+    fun `the wait for the next renewal is never longer than the interval`() {
+        assertEquals(15_000L, LegAnnouncer.nextSleepMs(renewIntervalMs = 15_000L, elapsedMs = -3_600_000L))
+        assertEquals(14_950L, LegAnnouncer.nextSleepMs(renewIntervalMs = 15_000L, elapsedMs = 50L))
+        assertEquals(1_000L, LegAnnouncer.nextSleepMs(renewIntervalMs = 15_000L, elapsedMs = 20_000L))
     }
 }
 

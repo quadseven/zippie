@@ -75,6 +75,16 @@ class OptOutWiringTest {
     fun `the switch persists, defaults on, and the screen shows who holds it`() {
         val conf = source(main + "RelayConfiguration.kt")
         assertTrue(conf.contains("getBoolean(KEY_CONTRIBUTE, true)"))
+        assertTrue(
+            "the owner switch must persist in device-protected storage for locked boot",
+            conf.substringAfter("fun setContributeSwitch(").substringBefore("}")
+                .contains("stablePrefs(context)"),
+        )
+        assertTrue(
+            "locked-boot mirroring must migrate legacy KEY_CONTRIBUTE values",
+            conf.substringAfter("fun mirrorForLockedBoot(").substringBefore("fun load(")
+                .contains("KEY_CONTRIBUTE"),
+        )
         val screen = source(main + "RelayScreen.kt")
         assertTrue(screen.contains("ContributeSwitch(onContributeChanged)"))
         assertTrue(screen.contains("optOut = AndroidManagedConfig.optOut(LocalContext.current)"))
@@ -87,5 +97,20 @@ class OptOutWiringTest {
         assertTrue(widget.contains("optOut = AndroidManagedConfig.optOut(context)"))
         val content = source(main + "WidgetContent.kt")
         assertTrue(content.contains("is RelayVerdict.OffByChoice -> Tone.IDLE"))
+    }
+
+    /** #779. Off cancels the check, and only the receiver's own pass armed it, so
+     *  a relay switched on again had nothing to bring it back. */
+    @Test
+    fun `a relay that starts arms its own check, and an opted-out one does not`() {
+        val svc = source(main + "RelayService.kt")
+        val command = svc.substringAfter("override fun onStartCommand(").substringBefore("// ---- announcing")
+        val arm = command.indexOf("BootReceiver.superviseRunningRelay(this)")
+        assertTrue("the start does not arm the check", arm > command.indexOf("running = true"))
+        assertTrue("the opt-out must be answered first", arm > command.indexOf("AndroidManagedConfig.optOut(this)"))
+        assertTrue("a stop must not arm it", arm > command.indexOf("ACTION_STOP"))
+        val boot = source(main + "BootReceiver.kt")
+        assertTrue(boot.substringAfter("fun superviseRunningRelay(").substringBefore("}")
+            .contains("SUPERVISION_ATTEMPT"))
     }
 }

@@ -64,7 +64,13 @@ A missing leg stays in its own node's list as DOWN with zero weight, its last ob
 
 Within a node, use the path name first, then `link-<link_id>`, then the interface, then the relay endpoint. An unnamed path with link ID 4 on interface A that moves to interface B still has one history row, `link-4`. Ignore entries without an interface or relay endpoint.
 
-The hub has no durable state. After a restart the declared paths and relay slots begin DOWN with no observation. A private relay pin must match the announcement name rules and occupy only its own slot. A blank, invalid or conflicting pin leaves the original slot visible.
+**A path never seen is not a fault.** With one uplink plugged in, the page stood under a red "4 DOWN" for four slots that had never been plugged in. The hub now marks a missing path `never_seen` when it has no observation, no report, no goodbye and no sighting on the Wi-Fi. The page keeps those out of the headline, the counts and the bar, and names them behind one closed line, "Not connected (4)". A path that was seen and left, or that gave a reason, stays DOWN as described above.
+
+**One source of names.** The app shows the legs that are present, in the router's order, under the `label` the router sends. The page shows the same legs under the same words, and below them the ones that left. `leg_names` in the deployed `hub.json` gives a plain name to a path only while the router has sent none, so a private relay pin or an internal key such as a radio's band never reaches the reader. To change what a connected leg is called, change the router's label, and the app and the page change together.
+
+**Raw figures stand behind "Details".** The relay's counters and times are for a diagnosis. The hub's lines "Details" and "Not connected" keep their open state and the keyboard focus over a poll, as the nodes do.
+
+The hub has no durable state. After a restart the declared paths and relay slots begin with no observation, so a path that left before the restart reads as not connected until it is seen again. A private relay pin must match the announcement name rules and occupy only its own slot. A blank, invalid or conflicting pin leaves the original slot visible.
 
 ### Roster examples
 
@@ -77,11 +83,11 @@ A pin uses 2 to 32 lowercase ASCII letters or digits with hyphens allowed inside
 
 Three relays report at 100 seconds after the Unix epoch. At 165 seconds only the first reports. The node and first relay advance to `1970-01-01T00:02:45+00:00`. The two omitted relays stay at `1970-01-01T00:01:40+00:00`. If a reporting node gives no reason for an omission and the leg has no recorded error, the leg reads `absent from report`. A leg with no observation reads `awaiting first report`.
 
-## A silent leg is named in the headline (2026-12-20)
+## A silent leg is always named above the list
 
 Degraded-but-carrying still does not raise the headline: a wireless leg that drops a reply or two is normal, and a headline that always alarms stops being read. A leg that has not answered for two minutes is different. On 2026-12-20 the page said "All quiet" for two hours while a phone leg on the travel router had answered nothing, because the headline counted nodes and that router still carried on its other legs. The operator was travelling on that router and reading this page.
 
-So, below "needing attention", the headline names a silent leg by name and for how long ("Phone B silent for 2 h 8 min"), or counts them when there are several. The duration comes from the router's published `no_reply_elapsed_s`, never from parsing its error sentence. The leg's own row says "silent for ...", its bar segment is drawn as down, and its note says what silence on a phone leg usually means instead of the router's probe counter.
+So the page never says "All quiet" over a silent leg. While another leg of the same router carries and answers, nobody has to act: the headline says "Carrying", and the line under it names the silent leg and for how long ("Not answering: Phone B (2 h 8 min)"). When no other leg does, the headline itself names it ("Phone B silent for 2 h 8 min"), or counts them when there are several. The duration comes from the router's published `no_reply_elapsed_s`, never from parsing its error sentence. The leg's own row says "silent for ...", its bar segment is drawn as down, and its note says that the router keeps trying, not the router's probe counter.
 
 Two more words changed for the same reason. A leg the bond holds out for latency, or on a later tier, reads "standby", because it is the bond's choice and not a fault. A router whose address answers while its agent does not reads "agent stopped", not "not answering", because the router is there.
 
@@ -114,11 +120,18 @@ it now says what it sees, per router, on every cycle:
 | --- | --- |
 | `custom.zippie.hub.router.reachable` | anything answered at the router's address at all |
 | `custom.zippie.hub.router.answering` | the agent returned a usable status document |
-| `custom.zippie.hub.router.carrying_legs` | how many legs are carrying |
+| `custom.zippie.hub.router.carrying_legs` | how many legs are carrying, or `unknown` when the router did not answer |
 | `custom.zippie.hub.router.config_error` | the hub had no usable address to poll THIS cycle |
+| `bond` (on `router_health` and `/api/nodes`) | combined verdict with the home end's received-packet witness (`carrying`, `cannot_see_router`, `down`, `parked`, or `unknown`) (#707) |
 
-**The values are always explicit, and zero is a measurement.** A metric that
-merely stops arriving cannot be told from a hub that is itself down or a router
+**The values are always explicit, and zero is a measurement.** So a leg
+count the hub could not take is logged as `unknown`, never as 0 and never left
+out (#707). When the router does not answer (`reachable=0 answering=0`), the
+home end's received-packet witness (`POST /api/home-witness`) separates a blind
+hub (`cannot_see_router` / "cannot see the router") from a dead bond (`down` /
+"the bond is down"); a stale or missing witness leaves `bond=unknown` and says
+neither, and a parked router (`reachable=1 answering=0`) stays `parked` /
+"agent stopped" regardless of the witness. A metric that merely stops arriving cannot be told from a hub that is itself down or a router
 correctly parked in its own driveway - which is precisely why the one existing
 monitor that fired on silence had to be defanged into a status indicator that
 notifies nobody. Nothing here is ever omitted to mean "bad".

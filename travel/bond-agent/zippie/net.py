@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 # Safe, not circular: models imports nothing from this package.
 from zippie.models import LanEndpoint
@@ -455,11 +455,22 @@ def pin_host_route(host_ip: str, dev: str, gw: str | None) -> bool:
     return proc.returncode == 0
 
 
+def _del_route_or_absent(dest: str) -> None:
+    """Delete a host route; succeed if already gone (ESRCH), raise NetError on real failures."""
+    proc = run_or_dry(["ip", "route", "del", dest], check=False)
+    if proc.returncode == 0:
+        return
+    err = (proc.stderr or "").strip()
+    if "no such process" in err.lower():
+        return
+    raise NetError(f"ip route del {dest} failed (rc={proc.returncode}): {err}")
+
+
 def unpin_host_route(host_ip: str) -> None:
-    """Drop the /32. Safe to call when it was never installed."""
+    """Drop the /32. Safe when already absent; raises NetError on other failures."""
     if not host_ip:
         return
-    run(["ip", "route", "del", f"{host_ip}/32"], check=False)
+    _del_route_or_absent(f"{host_ip}/32")
 
 
 _iwinfo_tls = threading.local()
@@ -808,7 +819,7 @@ def del_host_route(dest: str) -> None:
     stale one silently pins all traffic to the home endpoint down whichever
     link happened to write it last.
     """
-    run_or_dry(["ip", "route", "del", dest], check=False)
+    _del_route_or_absent(dest)
 
 
 def wg_tunnel_evidence(iface: str) -> tuple[float | None, int]:
@@ -1122,14 +1133,107 @@ def _iptables(table: str, *args: str, check: bool = False):
     return run_or_dry(["iptables", "-t", table, *args], check=check)
 
 
+def _refuses_into(rule: str, ifaces: list[str]) -> bool:
+    """Does this `iptables -S` rule drop or reject traffic leaving by one of `ifaces`?"""
+    words = rule.split()
+    out = any(
+        word == "-o" and words[i - 1] != "!" and words[i + 1] in ifaces
+        for i, word in enumerate(words[:-1])
+    )
+    refuses = any(
+        word == "-j" and words[i + 1] in ("DROP", "REJECT") for i, word in enumerate(words[:-1])
+    )
+    return out and refuses
+
+
+def _forward_layout(parent: str, ifaces: list[str]) -> tuple[int, int]:
+    """(last refusal into a tunnel, first jump to our chain), 1-based, 0 for none.
+
+    Only rules above the system firewall's own section count. OpenWrt marks that
+    section with a `!fw3` comment and ends it with a catch-all reject, so a jump
+    placed inside or below it would leave every client without the bond.
+    """
+    proc = _iptables("filter", "-S", parent)
+    if proc.returncode != 0:
+        log.warning("firewall: cannot read %s, its refusals are not looked at", parent)
+        return 0, 0
+    refusal = jump = 0
+    rules = [ln for ln in (proc.stdout or "").splitlines() if ln.startswith("-A ")]
+    for number, rule in enumerate(rules, 1):
+        if "!fw3" in rule:
+            break
+        if _refuses_into(rule, ifaces):
+            refusal = number
+        elif not jump and rule == f"-A {parent} -j {_FW_CHAIN}":
+            jump = number
+    return refusal, jump
+
+
+def _place_jump(table: str, parent: str, ifaces: list[str]) -> None:
+    """Have exactly one jump to our chain, at the top but below any refusal.
+
+    Our filter chain ACCEPTS what leaves by a tunnel, and the first match
+    decides. A rule that refuses some of that traffic therefore works only above
+    our jump, so the jump goes below it on every start.
+    """
+    refusal, jump = _forward_layout(parent, ifaces) if table == "filter" else (0, 0)
+    present = _iptables(table, "-C", parent, "-j", _FW_CHAIN).returncode == 0
+    above_a_refusal = 0 < jump < refusal
+    if present and not above_a_refusal:
+        return
+    _iptables(table, "-I", parent, str(refusal + 1), "-j", _FW_CHAIN)
+    if present:
+        # -D takes the first match, the old one above. Insert first, so that
+        # clients are never without the jump.
+        _iptables(table, "-D", parent, "-j", _FW_CHAIN)
+        log.info("firewall: moved our %s jump below a rule that refuses a tunnel", parent)
+
+
 # The iface set ensure_firewall last applied. On this hardware the declarative
 # rebuild costs ~20 forked iptables execs (~1.8s measured live 2026-07-30), so
 # an unchanged set must be a no-op: the rebuild cost was the dominant term in
 # failover latency and in the control-loop period itself.
 _fw_applied: set | None = None
 
+_SPLIT_TABLE = "zippie_split"
+_split_warned = False
 
-def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
+
+def _split_large_udp(limit: int, tunnels: Sequence[str]) -> None:
+    """Let the router split UDP packets the tunnel cannot carry whole.
+
+    A VPN app behind the router sends packets of about 1340 bytes marked "do not
+    fragment", and may ignore the ICMP message that they are too large. TCP has its
+    MSS clamp; this is the same for UDP. The mark has to go before routing, where the
+    kernel drops the packet, and iptables cannot change it. HTTP/3 keeps its mark: it
+    finds its own size, and a split packet is lost when either half is. What comes out
+    of a tunnel has fitted it, so it is left alone.
+    """
+    global _split_warned
+    inward = ", ".join(f'"{name}"' for name in tunnels)
+    rules = f"""table ip {_SPLIT_TABLE}
+delete table ip {_SPLIT_TABLE}
+table ip {_SPLIT_TABLE} {{
+  chain pre {{
+    type filter hook prerouting priority -150; policy accept;
+    iifname != {{ {inward} }} ip protocol udp ip length > {limit} udp dport != 443 ip frag-off & 0x4000 != 0 ip frag-off set 0
+  }}
+}}
+"""
+    done = run_or_dry(["nft", "-f", "-"], check=False, input_text=rules)
+    if done.returncode != 0 and not _split_warned:
+        _split_warned = True
+        reason = (done.stderr or "").strip()
+        log.warning("firewall: large UDP packets that forbid splitting stay lost: %s", reason)
+
+
+def ensure_firewall(
+    ifaces: list[str],
+    *,
+    force: bool = False,
+    first: Sequence[str] = (),
+    split_over: int | None = None,
+) -> None:
     """Let LAN clients actually USE the tunnels.
 
     pb* interfaces belong to no firewall zone. With the router's FORWARD policy
@@ -1149,17 +1253,22 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
     Skips the rebuild entirely when the iface set is unchanged (see
     _fw_applied above). `force=True` rebuilds regardless -- the agent uses it
     periodically as self-heal in case something else flushed the chains.
+
+    `first` names the MAC addresses whose packets go first inside the bond. WireGuard
+    copies only the two ECN bits to the outside, so ECT(1) is the mark the engine can
+    read. It is taken off everybody else's packets first.
+
+    `split_over` is the size above which a UDP packet is split (_split_large_udp).
     """
     global _fw_applied
-    if not force and _fw_applied == set(ifaces):
+    wanted = {*ifaces, *first, split_over}
+    if not force and _fw_applied == wanted:
         return
     for table, parent in _FW_SPECS:
         # Create the chain if absent, then flush so this call is declarative.
         _iptables(table, "-N", _FW_CHAIN)
         _iptables(table, "-F", _FW_CHAIN)
-        # Insert the jump at the top, once. -C is the existence test.
-        if _iptables(table, "-C", parent, "-j", _FW_CHAIN).returncode != 0:
-            _iptables(table, "-I", parent, "1", "-j", _FW_CHAIN)
+        _place_jump(table, parent, ifaces)
 
     for iface in ifaces:
         # Source-NAT client traffic onto the tunnel address.
@@ -1196,6 +1305,13 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
                 "TCPMSS",
                 "--clamp-mss-to-pmtu",
             )
+        to_bond = ("mangle", "-A", _FW_CHAIN, "-o", iface)
+        tos = ("-j", "TOS", "--set-tos")
+        _iptables(*to_bond, "-m", "tos", "--tos", "0x01/0x03", *tos, "0x00/0x03")
+        for mac in first:
+            _iptables(*to_bond, "-m", "mac", "--mac-source", mac, *tos, "0x01/0x03")
+    if split_over is not None:
+        _split_large_udp(split_over, ifaces)
     # LOG THE CHANGE, NOT THE REBUILD (#87). The agent calls this with
     # force=True periodically as self-heal, so the rebuild happens whether or
     # not anything moved - and announcing each one put a line in the router's
@@ -1204,10 +1320,13 @@ def ensure_firewall(ifaces: list[str], *, force: bool = False) -> None:
     #
     # Which tunnels are masqueraded IS worth a line when it changes; that the
     # same set was reapplied is the mechanism working.
-    changed = _fw_applied != set(ifaces)
-    _fw_applied = set(ifaces)
+    changed = _fw_applied != wanted
+    _fw_applied = wanted
     if ifaces and changed:
         log.info("firewall: tunnels %s masqueraded, forwarded and MSS-clamped", ", ".join(ifaces))
+        # Only a CHANGED set: the periodic forced rebuild is self-heal, not a
+        # reload the resolver client's connections can notice.
+        note_reload("firewall tunnels changed")
     elif ifaces:
         log.debug("firewall: rebuilt unchanged (%s)", ", ".join(ifaces))
 
@@ -1216,6 +1335,7 @@ def clear_firewall() -> None:
     """Remove every rule this module added. Only ever deletes."""
     global _fw_applied
     _fw_applied = None
+    run_or_dry(["nft", "delete", "table", "ip", _SPLIT_TABLE], check=False)
     for table, parent in _FW_SPECS:
         # Bounded. A `while rc == 0` loop here never terminates if the delete
         # keeps reporting success, which hangs teardown with the firewall half
@@ -1715,14 +1835,42 @@ class AddressLossMonitor:
                     return
 
 
-def netifd_logical_for(ifname: str) -> str | None:
-    """netifd logical interface name whose l3_device is `ifname`, else None."""
+def _netifd_interfaces() -> list[dict[str, Any]]:
     proc = run(["ubus", "call", "network.interface", "dump"], check=False)
     try:
         data = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError:
-        return None
-    for item in data.get("interface", []):
+        return []
+    return data.get("interface", [])
+
+
+def netifd_status(logical: str) -> dict[str, Any] | None:
+    """What netifd says about one logical interface, or None if it has none."""
+    return next((i for i in _netifd_interfaces() if i.get("interface") == logical), None)
+
+
+def netifd_renew_logical(logical: str) -> None:
+    run_or_dry(["ubus", "call", f"network.interface.{logical}", "renew"], check=False)
+
+
+def netifd_up(logical: str) -> bool:
+    proc = run_or_dry(["ubus", "call", f"network.interface.{logical}", "up"], check=False)
+    return proc.returncode == 0
+
+
+def netifd_restart(logical: str) -> bool:
+    """Down and up. False when the up was refused, which leaves it down.
+
+    One command, so that the up still comes when this process is killed in between.
+    """
+    script = 'ubus call "$1" down >/dev/null 2>&1; exec ubus call "$1" up >/dev/null 2>&1'
+    proc = run_or_dry(["sh", "-c", script, "restart", f"network.interface.{logical}"], check=False)
+    return proc.returncode == 0
+
+
+def netifd_logical_for(ifname: str) -> str | None:
+    """netifd logical interface name whose l3_device is `ifname`, else None."""
+    for item in _netifd_interfaces():
         if item.get("l3_device") == ifname or item.get("device") == ifname:
             name = item.get("interface")
             # loopback / lan are never bond uplinks; refuse rather than renew them
@@ -1775,6 +1923,7 @@ def netifd_bounce(ifname: str) -> bool:
     run_or_dry(["ubus", "call", f"network.interface.{logical}", "down"], check=False)
     run_or_dry(["ubus", "call", f"network.interface.{logical}", "up"], check=False)
     log.warning("route-loss recovery ESCALATED: bounced %s (%s)", logical, ifname)
+    note_reload(f"bounced {logical}")
     return True
 
 
@@ -1818,6 +1967,65 @@ def resolver_port_answers(
                 pass
 
 
+def _dns_question(name: str) -> bytes:
+    labels = [part for part in name.strip(".").split(".") if part]
+    if not labels or any(not 0 < len(part) < 64 for part in labels):
+        raise ValueError(f"not a DNS name: {name!r}")
+    wire = b"".join(bytes([len(part)]) + part.encode("ascii") for part in labels)
+    return wire + b"\x00\x00\x01\x00\x01"
+
+
+def resolver_query_answers(
+    host: str = "127.0.0.1",
+    port: int = 5342,
+    name: str = "example.com",
+    timeout_s: float = 2.0,
+) -> bool:
+    """Does a real lookup through the resolver client's own listener succeed?
+
+    `resolver_port_answers` sends the root name, which a forwarder can answer
+    without asking its upstream, so it passed all three times the client wedged
+    on 2026-12-21 (every forwarded query timing out while the process ran). This
+    asks for a real name and judges the reply: the transaction id must match and
+    the code must be NOERROR or NXDOMAIN. SERVFAIL, REFUSED, a wrong id, or
+    silence is a failure.
+    """
+    import secrets
+    import socket
+
+    question = _dns_question(name)
+    txid = secrets.token_bytes(2)
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout_s)
+        sock.sendto(txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question, (host, port))
+        data, _ = sock.recvfrom(512)
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return (
+        len(data) >= 12 and data[:2] == txid and bool(data[2] & 0x80) and data[3] & 0x0F in (0, 3)
+    )
+
+
+# Bumped whenever the agent itself reloads the network or the firewall. The
+# resolver client's upstream connections do not survive either, so the watchdog
+# kicks it once afterwards instead of waiting for the failure window to fill.
+_reload_events = 0
+
+
+def note_reload(reason: str) -> None:
+    global _reload_events
+    _reload_events += 1
+    log.info("resolver: agent reloaded network or firewall (%s)", reason)
+
+
 class ResolverWatchdog:
     def __init__(
         self,
@@ -1832,6 +2040,15 @@ class ResolverWatchdog:
         clock: Callable[[], float] = time.monotonic,
         service_check: Callable[[], bool] | None = None,
         port_check: Callable[[], bool] | None = None,
+        upstream_check: Callable[[], bool] | None = None,
+        upstream_host: str = "127.0.0.1",
+        upstream_port: int = 5342,
+        upstream_name: str = "example.com",
+        upstream_interval_s: float = 60.0,
+        upstream_window_s: float = 300.0,
+        upstream_failures: int = 3,
+        reload_counter: Callable[[], int] | None = None,
+        reload_kick_min_interval_s: float = 60.0,
     ) -> None:
         if kicker is None and hasattr(kicker_or_service, "kick"):
             kicker = kicker_or_service
@@ -1867,6 +2084,27 @@ class ResolverWatchdog:
 
         self._service_check = service_check
         self._port_check = port_check
+        # The upstream probe: a real query through the client's own listener,
+        # judged over a window because the client has wedged and then cleared
+        # itself within two minutes. Failures in the window, not one probe.
+        self.upstream_interval_s = max(1.0, float(upstream_interval_s))
+        self.upstream_window_s = max(self.upstream_interval_s, float(upstream_window_s))
+        self.upstream_failures = max(1, int(upstream_failures))
+        self._upstream_log: list[tuple[float, bool]] = []
+        self._last_upstream_probe: float | None = None
+        self.upstream_last_ok: bool | None = None
+        if upstream_check is None and upstream_name:
+
+            def upstream_check() -> bool:
+                return resolver_query_answers(
+                    upstream_host, upstream_port, upstream_name, timeout_s=self.query_timeout_s
+                )
+
+        self._upstream_check = upstream_check
+        self._reload_counter = reload_counter or (lambda: _reload_events)
+        self._reloads_acted_on = self._reload_counter()
+        self.reload_kick_min_interval_s = max(0.0, float(reload_kick_min_interval_s))
+        self._last_reload_kick: float | None = None
 
     @property
     def last_check(self) -> bool | None:
@@ -1919,24 +2157,71 @@ class ResolverWatchdog:
         self.failures += 1
         log.warning("resolver watchdog check failed: %s", failed)
         if self._consecutive_failures >= self.threshold:
-            if self._last_restart is None or now - self._last_restart >= self.cooldown_s:
-                self._last_restart = now
-                restarted = False
-                if self.kicker is not None:
-                    try:
-                        restarted = bool(self.kicker.kick(f"watchdog: {failed}"))
-                    except Exception:
-                        log.exception("resolver watchdog kick failed")
-                        restarted = False
-                else:
-                    restarted = True
-                if restarted:
-                    self.restart_count += 1
-                    log.warning("resolver_watchdog_restart: %s", failed)
+            if self._restart(now, failed):
                 self._consecutive_failures = 0
-            else:
-                log.debug("resolver watchdog restart suppressed by cooldown")
         return False
+
+    def _kick(self, reason: str) -> bool:
+        if self.kicker is None:
+            return True
+        try:
+            return bool(self.kicker.kick(f"watchdog: {reason}"))
+        except Exception:
+            log.exception("resolver watchdog kick failed")
+            return False
+
+    def _restart(self, now: float, reason: str) -> bool:
+        """Kick the client unless one was kicked inside the cooldown. True when
+        the cooldown allowed an attempt, whether or not the restart took."""
+        if self._last_restart is not None and now - self._last_restart < self.cooldown_s:
+            log.debug("resolver watchdog restart suppressed by cooldown")
+            return False
+        self._last_restart = now
+        if self._kick(reason):
+            self.restart_count += 1
+            log.warning("resolver_watchdog_restart: %s", reason)
+        return True
+
+    def _upstream_tick(self, now: float) -> None:
+        if self._upstream_check is None:
+            return
+        if (
+            self._last_upstream_probe is not None
+            and now - self._last_upstream_probe < self.upstream_interval_s
+        ):
+            return
+        self._last_upstream_probe = now
+        ok = bool(self._upstream_check())
+        self.upstream_last_ok = ok
+        horizon = now - self.upstream_window_s
+        self._upstream_log = [(t, r) for t, r in self._upstream_log if t > horizon]
+        self._upstream_log.append((now, ok))
+        failed = sum(1 for _, r in self._upstream_log if not r)
+        if ok:
+            return
+        log.warning("resolver upstream query failed (%d in the window)", failed)
+        if failed >= self.upstream_failures and self._restart(
+            now,
+            f"upstream query failed {failed} of {len(self._upstream_log)} probes "
+            f"in {int(self.upstream_window_s)}s",
+        ):
+            self._upstream_log = []
+
+    def _reload_tick(self, now: float) -> None:
+        seen = self._reload_counter()
+        if seen == self._reloads_acted_on:
+            return
+        if (
+            self._last_reload_kick is not None
+            and now - self._last_reload_kick < self.reload_kick_min_interval_s
+        ):
+            return
+        self._reloads_acted_on = seen
+        self._last_reload_kick = now
+        if self._kick("the agent reloaded the network or firewall"):
+            self.restart_count += 1
+            self._last_restart = now
+            log.warning("resolver_watchdog_restart: agent reloaded the network or firewall")
 
     def check(self, now: float | None = None) -> bool:
         if now is None:
@@ -1955,6 +2240,8 @@ class ResolverWatchdog:
         self._last_check_time = now
         before = self.restart_count
         self.check(now=now)
+        self._upstream_tick(now)
+        self._reload_tick(now)
         return self.restart_count > before
 
     def run_once(self, now: float | None = None, force: bool = True) -> bool:

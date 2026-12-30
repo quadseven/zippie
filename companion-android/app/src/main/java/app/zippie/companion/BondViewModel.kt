@@ -93,6 +93,18 @@ data class BondUiState(
         routerReachable = consoleUrl == null || bondReachable,
         optOut = optOut,
     )
+
+    /**
+     * [measured] with its Bond row filled in from [relayVerdict], the judgement
+     * the Relay screen shows, so the two screens cannot disagree about whether
+     * this phone is carrying.
+     *
+     * Taken from this state each time the screen is drawn, not once with the
+     * other measurements: a relay that starts or stops while Diagnostics is open
+     * changes both screens at the same moment.
+     */
+    fun diagnostics(measured: Diagnostics, optOut: OptOut?): Diagnostics =
+        measured.copy(carrying = relayVerdict(optOut) is RelayVerdict.Carrying)
 }
 
 class BondViewModel(app: Application) : AndroidViewModel(app) {
@@ -223,9 +235,7 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
             // READ, never minted here. The relay service mints the name when it
             // first announces; showing a name the service has not used would put
             // a leg on this screen that the router has never heard of.
-            val legName = withContext(Dispatchers.IO) {
-                RelayConfiguration.prefs(context).getString(LegName.KEY, null)
-            }
+            val legName = withContext(Dispatchers.IO) { LegNameStore.read(context) }
             val (result, proximity) = BondStatusClient.probe(
                 config.consoleCandidates,
                 wifi = ConsoleTlsPin.route(SystemWifiRoute(context)) { config.consoleSpkiSha256 },
@@ -422,7 +432,9 @@ class BondViewModel(app: Application) : AndroidViewModel(app) {
                     valid = valid,
                     loadStored = { RelayConfiguration.load(context) },
                     saveConfig = { RelayConfiguration.save(context, it) },
-                    mirrorForLockedBoot = { RelayConfiguration.mirrorForLockedBoot(context) },
+                    // The receiver reads a separate snapshot. Sync also updates
+                    // the device-protected relay configuration from the saved values.
+                    mirrorForLockedBoot = { BootConfigStore.sync(context) },
                     triggerRefresh = {},
                 )
             }

@@ -54,6 +54,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let reporter = RelayStatusReporter(defaults: RelayConfiguration.sharedDefaults)
     private var relay: CellularRelay?
     private var heartbeat: Task<Void, Never>?
+    /// Runs only for a relay with no saved wifi name (see `RouterPresence`).
+    private var presenceWatch: Task<Void, Never>?
+    /// Set before this process cancels its own tunnel. The stop that follows
+    /// is then never stored as the owner's, and the goodbye gives this reason
+    /// and not the system's. Locked: a task writes it, the system's stop reads it.
+    private let endingItselfBecause = OSAllocatedUnfairLock<RelayStopReason?>(initialState: nil)
     /// Set only in client mode. Nil means this is a contributor tunnel, which
     /// is the mode that has been shipping.
     private var clientTunnel: ClientTunnel?
@@ -88,8 +94,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // and drops the ones that no longer resolve. It logs what it admitted.
         Self.log.log("starting CLIENT mode home=\(config.homeEndpoint, privacy: .public) configured legs=\(config.links.count, privacy: .public)")
 
+        startCapturing(config, prepare: { $0.routeStateChanged = { state in
+            if let defaults = RelayConfiguration.sharedDefaults {
+                ClientProtectionStore.write(state, to: defaults)
+            }
+        } }, started: { error in
+            if error == nil, let defaults = RelayConfiguration.sharedDefaults {
+                ClientProtectionStore.clear(from: defaults)
+            }
+            completionHandler(error)
+        })
+    }
+
+    /// Install the routes of `config` and carry what they capture.
+    private func startCapturing(_ config: ClientConfig,
+                                prepare: (ClientTunnel) -> Void,
+                                started: @escaping (Error?) -> Void) {
         let tunnel = ClientTunnel(config: config, packetFlow: packetFlow)
         clientTunnel = tunnel
+        prepare(tunnel)
         // A refused settings change is logged here and handed to `done`.
         // `ClientTunnel.probeHome` then keeps the previous route state, so it
         // does not claim the routes moved, and the next probe tries again.
@@ -110,20 +133,78 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         setTunnelNetworkSettings(ClientTunnel.networkSettings(config, state: .capturing)) { [weak self] error in
             if let error {
                 Self.log.error("client settings refused: \(error.localizedDescription, privacy: .public)")
-                completionHandler(error)
+                self?.clientTunnel = nil
+                started(error)
+                return
+            }
+            // Stopped while the system applied the settings.
+            guard self?.clientTunnel === tunnel else {
+                started(ClientTunnelError.datapathFailed("stopped before the start"))
                 return
             }
             do {
-                if let defaults = RelayConfiguration.sharedDefaults {
-                    ClientProtectionStore.clear(from: defaults)
-                }
                 try tunnel.start()
                 Self.log.log("client mode carrying")
-                completionHandler(nil)
+                started(nil)
             } catch {
                 Self.log.error("client start failed: \(error.localizedDescription, privacy: .public)")
+                tunnel.stop()
                 self?.clientTunnel = nil
-                completionHandler(error)
+                started(error)
+            }
+        }
+    }
+
+    // MARK: - private pages
+
+    /// Carry the private addresses and nothing else. `done` gets the reason
+    /// when it could not start, and the screen gets it from the shared store.
+    private func startPrivateAccess(_ access: PrivateAccess,
+                                    done: @escaping (Error?) -> Void) {
+        func report(_ status: PrivateAccessStatus) {
+            if let defaults = RelayConfiguration.sharedDefaults {
+                PrivateAccessStatus.write(status, to: defaults)
+            }
+        }
+        let config: ClientConfig
+        do {
+            config = access.clientConfig(frameKey: try PhoneKey.load().frameKey(for: access))
+            // Said before home can answer: it proves that this process, which
+            // runs behind a locked screen, can use the key the app made.
+            report(.keyWorks)
+        } catch {
+            Self.log.error("private pages: no key: \(error.localizedDescription, privacy: .public)")
+            report(.failed(error.localizedDescription))
+            done(error)
+            return
+        }
+        startCapturing(config, prepare: { $0.homeStateChanged = { state in
+            report(state == .capturing ? .connected : .homeSilent)
+        } }, started: { error in
+            if let error { report(.failed(error.localizedDescription)) }
+            done(error)
+        })
+    }
+
+    /// Private pages beside a relay that already runs. The relay comes first:
+    /// when this fails, the tunnel goes back to carrying nothing.
+    private func addPrivateAccess(_ access: PrivateAccess) {
+        startPrivateAccess(access) { [weak self] error in
+            guard let error else { return }
+            if (error as? PhoneKey.Failure)?.endsWithTheFirstUnlock == true {
+                // The relay can start by itself before the phone has been
+                // unlocked once after a restart. The key is readable after that.
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard let self, self.relay != nil, self.clientTunnel == nil else { return }
+                    self.addPrivateAccess(access)
+                }
+                return
+            }
+            self?.setTunnelNetworkSettings(Self.inertNetworkSettings()) { error in
+                if let error {
+                    Self.log.error("restoring the relay's settings failed: \(error.localizedDescription, privacy: .public)")
+                }
             }
         }
     }
@@ -141,9 +222,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // `resolveConfiguration`; neither could be reached by any test, and the
         // key the app writes had drifted to not existing at all.
         let installed = resolveInstalledTunnel()
+        if let defaults = RelayConfiguration.sharedDefaults { PrivateAccessStatus.clear(from: defaults) }
         switch installed {
         case let .client(clientConfig):
             startClientMode(clientConfig, completionHandler: completionHandler)
+            return
+        case let .privateOnly(access):
+            startPrivateAccess(access, done: completionHandler)
             return
         case let .refuse(why):
             // Refusing beats guessing. A provider that defaulted its way past a
@@ -173,6 +258,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                   completionHandler: @escaping (Error?) -> Void) {
         if let defaults = RelayConfiguration.sharedDefaults {
             ClientProtectionStore.clear(from: defaults)
+            // A relay that is starting is not stopped by its owner, whoever
+            // started it. That includes the switch in the system settings,
+            // which the app never sees.
+            RelayOwnerStop.clear(from: defaults)
         }
         Self.log.log("""
             starting relay home=\(config.homeHost, privacy: .public):\
@@ -189,13 +278,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let startedAt = Date()
 
         // WHETHER ANYTHING WOULD BRING THE TUNNEL BACK if this process
-        // cancelled itself. Recomputed from the same router SSIDs
-        // `TunnelProfile.onDemandRules` builds its rules from, rather than
-        // carried as a separate flag that could drift out of step with the rule
-        // actually installed. It has to be recomputed because the extension is
-        // handed the provider dictionary and never the NETunnelProviderManager
-        // - `isOnDemandEnabled` is simply not readable from this process.
-        let onDemandArmed = OnDemandPolicy(routerSSIDs: config.routerSSIDs).isEnabled
+        // cancelled itself. Worked out from the configuration the rules were
+        // built from, because the extension is handed the provider dictionary
+        // and never the NETunnelProviderManager - `isOnDemandEnabled` is
+        // simply not readable from this process. Asked on every pass: with no
+        // saved name the answer depends on whether the console is answering.
+        let presence = RouterPresence()
 
         // Heartbeat first, so even a start that fails halfway leaves an
         // observable trail in the app group rather than silence.
@@ -210,7 +298,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // this one has to stop the instant the heartbeat does - a
                 // supervisor still running against a relay that has been torn
                 // down would cancel a tunnel that is already going.
-                await self?.superviseSelf(since: startedAt, onDemandArmed: onDemandArmed)
+                let wouldReconnect = await presence.wouldReconnect(config)
+                await self?.superviseSelf(since: startedAt, onDemandArmed: wouldReconnect)
                 try? await Task.sleep(nanoseconds: UInt64(RelayStatus.heartbeatInterval * 1_000_000_000))
             }
         }
@@ -258,8 +347,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     } else if let issue = config.announcementIssue {
                         Self.log.notice("\(issue.headline, privacy: .public)")
                     }
+                    if RouterPresence.applies(to: config) {
+                        self.presenceWatch = self.watchForRouter(config, presence)
+                    }
                     Self.log.log("relay started")
                     completionHandler(nil)
+                    if let access = config.privateAccess { self.addPrivateAccess(access) }
                 } catch {
                     // Almost always the UDP listener failing to bind. That means
                     // the router can never reach this phone, so the leg is dead
@@ -335,7 +428,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // chosen here is one skipped supervision window if the cancel somehow
         // does not happen.
         if let defaults { RelaySupervisionStore.recordRemedy(at: now, to: defaults) }
-        cancelTunnelWithError(TunnelSupervisionError.wedged(why))
+        endTunnel(.wedged(why), because: .relayFailed)
+    }
+
+    /// End this tunnel from inside. The on-demand rules belong to the app's
+    /// saved profile, which this process cannot reach, so they stay armed and
+    /// start the relay again where one of them matches.
+    private func endTunnel(_ why: TunnelSupervisionError, because reason: RelayStopReason) {
+        endingItselfBecause.withLock { $0 = reason }
+        cancelTunnelWithError(why)
+    }
+
+    /// Ask for the router once a minute, and end the relay when it has been
+    /// gone for the whole of `RouterPresence`'s limit (#691).
+    ///
+    /// NOT PART OF THE HEARTBEAT. A check away from the router waits for its
+    /// timeout, and a heartbeat that waited with it would read as stopped.
+    private func watchForRouter(_ config: RelayConfiguration,
+                                _ presence: RouterPresence) -> Task<Void, Never> {
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(RouterPresence.checkInterval * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                let answered = await RouterPresence.consoleAnswers(config.consoleHost)
+                // A stop during the check fails the check. It is not a miss.
+                guard !Task.isCancelled else { return }
+                if await presence.record(answered: answered) {
+                    Self.log.log("the router has not answered for 10 checks, ending the relay")
+                    self?.endTunnel(.awayFromRouter, because: .wifiChanged)
+                    return
+                }
+            }
+        }
     }
 
     private func note(_ verdict: RelaySupervision, _ why: String) {
@@ -356,14 +480,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
         Self.log.log("stopping, reason=\(reason.rawValue, privacy: .public)")
-        // A COOLDOWN FROM AN AUTOMATIC RESTART MUST NOT SUPPRESS THE FIRST
-        // SUPERVISION OF A RELAY A PERSON JUST STARTED. Only on a deliberate
-        // stop: `.providerFailed` is how a supervision cancel comes back
-        // through here, and clearing on that would erase the marker written
-        // moments ago and turn the cooldown into nothing.
+        let ownEnding = endingItselfBecause.withLock { $0 }
+        var supervisedRestart = false
         if reason == .userInitiated, let shared = RelayConfiguration.sharedDefaults {
-            RelaySupervisionStore.clear(from: shared)
+            supervisedRestart = clientTunnel == nil && ownEnding == nil
+                && RelaySupervisionStore.consumeAppRestart(from: shared)
+            if !supervisedRestart {
+                RelaySupervisionStore.clear(from: shared)
+                if clientTunnel == nil, ownEnding == nil { RelayOwnerStop.record(to: shared) }
+            }
         }
+        presenceWatch?.cancel()
+        presenceWatch = nil
         // Client mode owns sockets and a datapath goroutine; leaving them
         // running after a stop would hold the radio and the loopback port,
         // and the NEXT start would fail to bind for reasons that point
@@ -372,15 +500,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         clientTunnel = nil
         if let defaults = RelayConfiguration.sharedDefaults {
             ClientProtectionStore.clear(from: defaults)
+            PrivateAccessStatus.clear(from: defaults)
         }
         // An explicit goodbye, so a phone that stops relaying on purpose does
         // not sit in the router's leg list for the rest of its lease. Only a
         // contributor ever announced itself as a leg, so only a contributor has
-        // anything to withdraw.
-        if case let .contribute(config, _) = resolveInstalledTunnel(),
-           let announce = config.announceConfig {
-            Task { await announcer.stop(announce) }
+        // anything to withdraw. Sent below, where the stop waits for it.
+        var goodbye: LegAnnouncer.Config?
+        if case let .contribute(config, _) = resolveInstalledTunnel() {
+            goodbye = config.announceConfig
         }
+        let why = ownEnding ?? (supervisedRestart ? .relayFailed : RelayStopReason(reason))
         // Stopped whatever the mode: a resolver left running would keep
         // querying over the radio for a relay that is gone.
         ispResolver.stop()
@@ -389,8 +519,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let relay = self.relay
         self.relay = nil
         let reporter = self.reporter
+        let announcer = self.announcer
         Task {
             await relay?.stop()
+            // BEFORE THE COMPLETION HANDLER, which lets the system end this
+            // process. Bounded, because the router may be gone (#691).
+            if let goodbye { await announcer.stop(goodbye, report: .stopped(why)) }
             // Clear rather than write a zeroed report: absent means "nothing is
             // running", a zeroed report would read as "running and carrying
             // nothing", and those need different fixes.
@@ -548,10 +682,15 @@ enum TunnelStartError: LocalizedError {
 enum TunnelSupervisionError: LocalizedError {
     /// The relay was alive and its datapath was not being serviced.
     case wedged(String)
+    /// The router was gone, and no on-demand rule would have stopped the relay.
+    case awayFromRouter
 
     var errorDescription: String? {
         switch self {
         case let .wedged(why): return why
+        case .awayFromRouter:
+            return "The router has not answered for \(RouterPresence.missesBeforeEnding) minutes, so "
+                 + "the relay ended itself. It starts again on the router's network."
         }
     }
 }

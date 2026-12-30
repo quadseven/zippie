@@ -10,10 +10,18 @@ import ZippieCompanionKit
 /// exists because a sentence computed inside a SwiftUI view shipped wrong and
 /// could not be tested.
 struct DiagnosticsScreen: View {
+    @ObservedObject var bond: BondModel
+    @ObservedObject var tunnel: TunnelController
     @StateObject private var model: DiagnosticsModel
 
-    init(consoleHost: String?) {
+    init(bond: BondModel, tunnel: TunnelController, consoleHost: String?) {
+        self.bond = bond
+        self.tunnel = tunnel
         _model = StateObject(wrappedValue: DiagnosticsModel(consoleHost: consoleHost))
+    }
+
+    private var shown: Diagnostics {
+        bond.diagnostics(from: model.diagnostics)
     }
 
     var body: some View {
@@ -23,12 +31,15 @@ struct DiagnosticsScreen: View {
             tokenSection
             refresh
         }
-        .task { await model.measure() }
+        .task {
+            await tunnel.refresh()
+            await model.measure()
+        }
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: Space.snug) {
-            Text(model.diagnostics.headline)
+            Text(shown.headline)
                 .font(Kind.display())
                 .tracking(-0.8)
                 .foregroundStyle(Ink.primary)
@@ -38,7 +49,7 @@ struct DiagnosticsScreen: View {
             // reachable ONLY because some router forwards for it is one SSID
             // change from unmanageable, and that is exactly how a managed Pixel
             // went dark for half an hour.
-            if case .viaRouter = model.diagnostics.tailnet {
+            if case .viaRouter = shown.tailnet {
                 Note(text: "This phone has no Tailscale of its own. It can reach "
                    + "the MDM only while on this network.")
             }
@@ -49,7 +60,7 @@ struct DiagnosticsScreen: View {
     private var rows: some View {
         VStack(alignment: .leading, spacing: 0) {
             SectionHead(title: "Detail")
-            ForEach(Array(model.diagnostics.rows().enumerated()), id: \.offset) { i, row in
+            ForEach(Array(shown.rows().enumerated()), id: \.offset) { i, row in
                 if i > 0 { Hairline() }
                 VStack(alignment: .leading, spacing: 2) {
                     Readout(label: row.label, value: row.value, tone: tone(row.tone))
@@ -101,7 +112,10 @@ struct DiagnosticsScreen: View {
     private var refresh: some View {
         ActionButton(title: model.measuring ? "Measuring..." : "Refresh",
                      role: .quiet, enabled: !model.measuring) {
-            Task { await model.measure() }
+            Task {
+                await tunnel.refresh()
+                await model.measure()
+            }
         }
         .padding(.top, Space.base)
     }

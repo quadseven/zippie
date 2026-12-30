@@ -334,6 +334,10 @@ class TestDatapathObservability:
                 "malformed": 2,
                 "nacks_received": 1,
                 "no_path": 5,
+                "leg_receive_drops": 6,
+                "local_receive_drops": 0,
+                "send_buffer_full": 0,
+                "local_send_errors": 0,
             },
             "reassembly": {
                 "delivered": 70,
@@ -346,6 +350,7 @@ class TestDatapathObservability:
             "retransmit": {"resent": 4, "expired": 9, "unanswerable": 0, "refused": 0},
             "nacks": {
                 "nacks_sent": 2,
+                "repeated": 0,
                 "abandoned": 0,
                 "dropped": 0,
                 "reordered": 11,
@@ -374,6 +379,12 @@ class TestDatapathObservability:
             "transport.send_errors",
             "transport.malformed",
             "transport.nacks_received",
+            # Packets the bond's own sockets lost, which every other counter
+            # reads as loss on the link (#750).
+            "transport.leg_receive_drops",
+            "transport.local_receive_drops",
+            "transport.send_buffer_full",
+            "transport.local_send_errors",
             "reassembly.delivered",
             "reassembly.duplicates_dropped",
             "reassembly.too_late_dropped",
@@ -385,6 +396,7 @@ class TestDatapathObservability:
             # `dropped` is the only signal that the bond has STOPPED asking
             # for what it lost, rather than asking and not getting it (#22).
             "nacks.nacks_sent",
+            "nacks.repeated",
             "nacks.abandoned",
             "nacks.dropped",
             # The two halves of #108, and each is meaningless without the

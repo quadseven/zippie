@@ -136,7 +136,7 @@ deploy() {
   # PROOF_FAST=1 skips the pre-test while iterating on the later steps. A recorded
   # proof run never sets it.
   bash "${REPO_ROOT}/scripts/deploy-openwrt.sh" 127.0.0.1 --identity "${WORK}/identity.toml" \
-    --allow-dirty ${PROOF_FAST:+--no-pretest-rollback} | tee "${WORK}/deploy.log"
+    --ssh-keys "${WORK}/key.pub" --allow-dirty ${PROOF_FAST:+--no-pretest-rollback} | tee "${WORK}/deploy.log"
   [[ "${PIPESTATUS[0]}" -eq 0 ]] && grep -q "deployed and verified" "${WORK}/deploy.log"
 }
 

@@ -183,6 +183,8 @@ class SupervisionRecoveryTest {
                         "The router refused this phone's announcement: ${outcome.reason}"
                     is LegAnnouncer.Outcome.Unreachable ->
                         "Could not reach the router console to announce: ${outcome.reason}"
+                    is LegAnnouncer.Outcome.Held ->
+                        "Not announcing: ${outcome.reason}"
                 }
                 if (outcome is LegAnnouncer.Outcome.Announced) announcedSignal.countDown()
             }

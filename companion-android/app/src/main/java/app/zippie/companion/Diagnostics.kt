@@ -118,6 +118,8 @@ data class DiagnosticRow(
 /** Everything measured, and when. */
 data class Diagnostics(
     val legName: String? = null,
+    /** Not measured with the rest: [BondUiState.diagnostics] fills it from the
+     *  Relay screen's own verdict. */
     val carrying: Boolean = false,
     val lastAnnounce: DiagnosticState = DiagnosticState.NotChecked,
     val mdm: DiagnosticState = DiagnosticState.NotChecked,

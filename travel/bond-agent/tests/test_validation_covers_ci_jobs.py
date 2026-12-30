@@ -34,9 +34,11 @@ NOT_IN_LANE = {
     "changes": "path filter job; produces outputs only",
     "cadence": "asserts a schedule is firing; needs the GitHub API",
     "leak-scan": "reusable scan of the pull request text; needs the GitHub API",
+    "check.shared-docs.yml:docs": "reusable check in infra-public; needs its templates",
     "app.companion-ios.ci.yml:app": "xcodebuild; open as #421",
     "check.android.yml:unit": "gradle; open as #419",
     "check.android.yml:verdict": "reads the other jobs' results; nothing to run",
+    "check.agent-tests.yml:large-udp": "needs root, network namespaces and WireGuard",
     "check.agent-tests.yml:hubtest": "hub pytest; not yet in the contract",
     "check.agent-tests.yml:hubjs": "hub js; not yet in the contract",
     "check.agent-tests.yml:deploytest": "deploy tooling pytest; not in lane yet",
@@ -45,6 +47,7 @@ NOT_IN_LANE = {
     "deploy.oke-manifests.yml:render": "needs kubectl and kustomize",
     "deploy.oke-manifests.yml:deploy": "needs the cluster; not run on a pull request",
     "build.clienthome-image.yml:build": "publishes an image; needs the registry",
+    "bench.home-install.yml:bench": "needs docker, a one-node cluster and root",
 }
 
 

@@ -27,9 +27,38 @@ name: App - zippie companion - TestFlight (self-hosted mac mini) - build -> sign
 #     goes invalid again, then drop it in ~/Library/MobileDevice/Provisioning
 #     Profiles/<uuid>.mobileprovision.
 
+# Check main once daily. A manual run from main can build immediately.
+# The gate compares the signing checkout's inputs with the last delivery.
+# A successful check alone never advances that comparison.
+#
+# NEVER ON A PULL REQUEST. This job signs with the distribution identity on a
+# persistent machine, so the only code it may run is code that is already on main.
+# `gate` refuses every other event and ref, and the signing job checks again itself.
+#
+# NEWEST WINS, AND NO UPLOAD IS CUT OFF. Runs share one concurrency group with
+# cancel-in-progress off:
+#   - a new run waits for an active upload to finish;
+#   - a newer request replaces a pending request;
+#   - if an upload fails, the next run is not affected: a build number that was
+#     used up is counted by App Store Connect, and the next run gets the one after;
+#   - an old run that is started again is refused once main has newer app changes.
+#
+# THE MAC IS FREE AFTER THE UPLOAD (#719). It also builds the Android app, and Apple
+# takes 20 minutes or more to process a build. So `distribute` waits for Apple on a
+# hosted runner. The queue above still covers the whole run: the next iPhone release
+# starts when this one has reached the testers.
+#
+# WHEN `distribute` FAILS the run is red and the build is uploaded, on no phone.
+# Choose "Re-run failed jobs", not "all jobs": the build number is kept from the
+# first attempt, so the same build is released and none is made. Doing that to a
+# build that is released already changes nothing but its notes.
+#
+# scripts/test_release_workflows.py checks the signing paths against the
+# pull request build. Keep checkout-only extras after /.gitignore.
+
 on:
-  # MANUAL-ONLY, matching macchina and Operator's standing rule that TestFlight
-  # releases are never automatic. Merging to main does NOT upload a build.
+  schedule:
+    - cron: '7 9 * * *'
   workflow_dispatch: {}
 
 permissions:
@@ -43,7 +72,6 @@ env:
   SCHEME: ZippieCompanion
   PROJECT: ZippieCompanion.xcodeproj
   BUNDLE_ID: app.zippie.companion
-  TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
   SIGN_IDENTITY: "Apple Distribution"
   PROFILE_NAME: "zippie companion AppStore"
   # Every embedded extension is a separate bundle id and signs with its own
@@ -66,20 +94,106 @@ env:
   ASC_BETA_GROUP_ID: "8c3f797d-9e0d-4ede-b387-cb8cfa968a5e"  # Zippie Companion / Internal
 
 jobs:
+  # Reject unsafe requests. An unchanged check leaves the delivery jobs skipped.
+  gate:
+    name: Check main for delivery
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      build: ${{ steps.delivery.outputs.build }}
+    timeout-minutes: 10
+    steps:
+      - name: Refuse anything that is not main
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            schedule|workflow_dispatch) ;;
+            *) echo "::error::a release never runs on '$GITHUB_EVENT_NAME'"; exit 1 ;;
+          esac
+          [ "$GITHUB_REF" = "refs/heads/main" ] \
+            || { echo "::error::a release is built from main only, not from $GITHUB_REF"; exit 1; }
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/release_due.py
+            .github/workflows/app.companion-ios.testflight.yml
+
+      - name: Check for changes since the last delivery
+        id: delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_due.py .github/workflows/app.companion-ios.testflight.yml "Release to the internal testers"
+
   testflight:
-    name: Build + upload + distribute to TestFlight
+    name: Build + upload to App Store Connect
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    permissions:
+      contents: read
     timeout-minutes: 60
+    env:
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    outputs:
+      build_number: ${{ steps.build_number.outputs.value }}
     defaults:
       run:
         working-directory: companion
     steps:
-      # fetch-depth: 0 because the release-notes step below filters history by
-      # PATH, and the default shallow checkout is depth 1 - `git log` would see a
-      # single commit and could only ever describe that one, whatever it touched.
+      - name: Refuse anything that is not main
+        # Again, in the job that holds the identity, so it does not rest on `needs`.
+        # Before the checkout, so not in the job's default directory.
+        working-directory: ${{ runner.temp }}
+        run: |
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+            "schedule refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
+            *) echo "::error::this job signs a release and runs for main only"; exit 1 ;;
+          esac
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          fetch-depth: 0
+          # The daily comparison list, so an input it does not name fails the build.
+          # The last two are not inputs. git needs .gitignore to ignore what the
+          # build writes, or the archive is marked dirty and refused. The kit's
+          # package manifest names its test target, which must exist to resolve and
+          # is not linked into the app.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            companion/**
+            travel/datapath-go/**
+            .github/workflows/app.companion-ios.testflight.yml
+            !companion/**/*.md
+            !companion/Local.xcconfig.example
+            !companion/ci/test_asc.py
+            !companion/ZippieCompanionKit/Tests/**
+            !companion/ModelTests/**
+            !companion/scripts/test-models.sh
+            !travel/datapath-go/**/*.md
+            !travel/datapath-go/**/*_test.go
+            !travel/datapath-go/cmd/**
+            !travel/datapath-go/Dockerfile.clienthome
+            /.gitignore
+            companion/ZippieCompanionKit/Tests/**
+
+      # Build numbers come from App Store Connect at build time, so an old commit
+      # built today gets the highest number and the phones would go back to it. A
+      # first attempt uses the queued main revision.
+      - name: Refuse an old release that is started again
+        if: ${{ github.run_attempt > 1 }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main
+          if ! git diff --quiet HEAD FETCH_HEAD -- companion travel/datapath-go; then
+            echo "::error::main has newer changes under the app than this run; release the newest commit, by hand from main if no run for it exists"
+            exit 1
+          fi
 
       - name: Select the installed Xcode
         run: |
@@ -385,20 +499,65 @@ jobs:
           xcrun altool --upload-app -f "$IPA" -t ios \
             --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
 
+      - name: Cleanup staged key
+        if: always()
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: rm -f "$HOME/.private_keys/AuthKey_${ASC_KEY_ID}.p8"
+
+  distribute:
+    name: Release to the internal testers
+    needs: testflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # asc.py waits up to 30 minutes for the processing and 5 for the release.
+    timeout-minutes: 45
+    env:
+      BUILD_NUMBER: ${{ needs.testflight.outputs.build_number }}
+    steps:
+      - name: Refuse anything that is not main
+        # Again, in a job that reads the API key, so it does not rest on `needs`.
+        run: |
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+            "schedule refs/heads/main"|"workflow_dispatch refs/heads/main") ;;
+            *) echo "::error::this job releases a build and runs for main only"; exit 1 ;;
+          esac
+
+      # fetch-depth: 0 because the notes step below filters history by PATH. The
+      # default checkout is one commit deep, and could only describe that one.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout: companion/ci
+
+      # Before the steps that have the key, so an installer never sees it.
+      - name: Python deps for the App Store Connect helper
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/asc"
+          "$RUNNER_TEMP/asc/bin/python" -m pip install --quiet --disable-pip-version-check \
+            -r companion/ci/requirements.txt
+
       - name: Distribute to internal testers (release the build)
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          BUILD_NUMBER: ${{ steps.build_number.outputs.value }}
-        run: /tmp/zippie-asc-venv/bin/python ci/asc.py distribute "$BUILD_NUMBER"
+        run: |
+          set -euo pipefail
+          # Asked with an empty version, App Store Connect could answer with some
+          # other build.
+          [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] \
+            || { echo "::error::the upload job gave no build number"; exit 1; }
+          "$RUNNER_TEMP/asc/bin/python" companion/ci/asc.py distribute "$BUILD_NUMBER"
 
       - name: Set TestFlight "What to Test" notes from the iOS history
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          BUILD_NUMBER: ${{ steps.build_number.outputs.value }}
         run: |
           set -euo pipefail
           # PATH-FILTERED, because this is an iOS build. Taking HEAD's commit
@@ -412,10 +571,5 @@ jobs:
           # cannot pick up either of them.
           NOTES="$(git log -10 --no-merges --pretty=format:'- %s' -- companion/)"
           [ -n "${NOTES//[[:space:]]/}" ] || NOTES="Routine update (build $BUILD_NUMBER)."
-          TESTFLIGHT_NOTES="$NOTES" /tmp/zippie-asc-venv/bin/python ci/asc.py set-notes "$BUILD_NUMBER"
-
-      - name: Cleanup staged key
-        if: always()
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-        run: rm -f "$HOME/.private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          TESTFLIGHT_NOTES="$NOTES" \
+            "$RUNNER_TEMP/asc/bin/python" companion/ci/asc.py set-notes "$BUILD_NUMBER"

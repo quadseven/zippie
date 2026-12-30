@@ -312,6 +312,93 @@ final class TunnelProfileTests: XCTestCase {
         XCTAssertNil(manager.onDemandRules)
     }
 
+    // MARK: - rules that can start the relay, always (#691)
+
+    /// TODAY'S FAILURE. A blank name and a pinned console left one rule that
+    /// could match on wifi, and it stopped the relay on the router's own
+    /// network. The probe has to be one the system can complete, and with no
+    /// name nothing may disconnect.
+    func testAPinnedConsoleAndNoNameCanStartTheRelayAndCannotStopIt() throws {
+        for blank in [[], [""], ["   ", "\n"]] as [[String]] {
+            var cfg = relayWithConsole()
+            cfg.routerSSIDs = RelayConfiguration.normalizedRouterSSIDs(blank)
+            cfg.consolePinned = true
+            let manager = try XCTUnwrap(installed(TunnelPlan.decide(
+                ModeDecision(proximity: .local), relay: cfg, client: nil)))
+            XCTAssertTrue(manager.isOnDemandEnabled)
+            let rules = try XCTUnwrap(manager.onDemandRules)
+
+            let connect = try XCTUnwrap(rules.first as? NEOnDemandRuleConnect)
+            XCTAssertEqual(connect.probeURL?.absoluteString, "http://192.0.2.7:8787/api/status",
+                           "the system refuses the console's own certificate, so an HTTPS "
+                         + "probe of a pinned console can never match")
+            XCTAssertEqual(connect.interfaceTypeMatch, .any)
+            XCTAssertFalse(rules.contains { $0 is NEOnDemandRuleDisconnect },
+                           "this stops the relay each time the router's agent restarts")
+            XCTAssertTrue(rules.last is NEOnDemandRuleIgnore)
+        }
+    }
+
+    /// The rule stated over every combination, so a new branch cannot bring
+    /// the fault back through a case nobody listed.
+    func testNoDisconnectRuleEverExistsWithoutANameRule() throws {
+        for names in [[], ["TravelRouter"], ["TravelRouter", "GL-MT3000-000"]] as [[String]] {
+            for console in ["", "192.0.2.7:8788"] {
+                for pinned in [true, false] {
+                    var cfg = relay(names)
+                    cfg.consoleHost = console
+                    cfg.consolePinned = pinned
+                    let rules = try XCTUnwrap(installed(TunnelPlan.decide(
+                        ModeDecision(proximity: .local), relay: cfg, client: nil))).onDemandRules ?? []
+                    let named = rules.contains {
+                        $0 is NEOnDemandRuleConnect && !($0.ssidMatch ?? []).isEmpty
+                    }
+                    let stops = rules.contains { $0 is NEOnDemandRuleDisconnect }
+                    XCTAssertEqual(stops, named,
+                                   "names=\(names) console=\(console) pinned=\(pinned)")
+                }
+            }
+        }
+    }
+
+    /// Names still come first and still scope the relay. The probe follows
+    /// them, for a network whose name nobody saved.
+    func testSavedNamesStillComeFirstWithAPinnedConsole() throws {
+        var cfg = relayWithConsole()
+        cfg.consolePinned = true
+        let rules = try XCTUnwrap(installed(TunnelPlan.decide(
+            ModeDecision(proximity: .local), relay: cfg, client: nil))?.onDemandRules)
+        XCTAssertEqual(rules.first?.ssidMatch, ["zippie"])
+        XCTAssertEqual(rules[1].probeURL?.scheme, "http")
+        XCTAssertTrue(rules.contains { $0 is NEOnDemandRuleDisconnect && $0.interfaceTypeMatch == .wiFi })
+    }
+
+    /// The plain port replaces whatever HTTPS port was configured. Without a
+    /// pin the certificate is publicly trusted and the probe stays on it.
+    func testTheProbeUsesThePlainPortOnlyForAPinnedConsole() {
+        var cfg = relay()
+        cfg.consoleHost = "192.0.2.7:9443"
+        XCTAssertEqual(TunnelProfile.routerProbeURL(cfg)?.absoluteString,
+                       "https://192.0.2.7:9443/api/status")
+        cfg.consolePinned = true
+        XCTAssertEqual(TunnelProfile.routerProbeURL(cfg)?.absoluteString,
+                       "http://192.0.2.7:8787/api/status")
+        cfg.consoleHost = "[2001:db8::7]:9443"
+        XCTAssertEqual(TunnelProfile.routerProbeURL(cfg)?.absoluteString,
+                       "http://[2001:db8::7]:8787/api/status")
+        cfg.consoleHost = ""
+        XCTAssertNil(TunnelProfile.routerProbeURL(cfg))
+    }
+
+    func testThePinTravelsWithTheProfile() {
+        var cfg = relayWithConsole()
+        cfg.consolePinned = true
+        XCTAssertEqual(RelayConfiguration(providerConfiguration: cfg.providerConfiguration), cfg)
+        var older = cfg.providerConfiguration
+        older.removeValue(forKey: RelayConfiguration.Key.consolePinned)
+        XCTAssertEqual(RelayConfiguration(providerConfiguration: older)?.consolePinned, false)
+    }
+
     func testAConsoleProbeDoesNotReportAnArmedWifiScope() throws {
         var cfg = relayWithConsole()
         cfg.routerSSIDs = []

@@ -156,9 +156,16 @@ data class RelayConfiguration(
          *  phone that has never seen the switch relays exactly as it always has. */
         private const val KEY_CONTRIBUTE = "contribute"
 
-        fun contributeSwitchOn(context: Context): Boolean = prefs(context).getBoolean(KEY_CONTRIBUTE, true)
+        fun contributeSwitchOn(context: Context): Boolean {
+            val stable = stablePrefs(context)
+            if (stable.contains(KEY_CONTRIBUTE)) {
+                return stable.getBoolean(KEY_CONTRIBUTE, true)
+            }
+            return prefs(context).getBoolean(KEY_CONTRIBUTE, true)
+        }
 
         fun setContributeSwitch(context: Context, on: Boolean) {
+            stablePrefs(context).edit().putBoolean(KEY_CONTRIBUTE, on).apply()
             prefs(context).edit().putBoolean(KEY_CONTRIBUTE, on).apply()
         }
         /** LegName.KEY, restated so this file does not depend on that object. */
@@ -250,11 +257,16 @@ data class RelayConfiguration(
                 .putLong(KEY_DAILY_BUDGET, current.dailyBudgetBytes)
                 .putLong(KEY_MONTHLY_BUDGET, current.monthlyBudgetBytes)
                 .apply()
+            val credPrefs = context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (credPrefs.contains(KEY_CONTRIBUTE) && !stablePrefs(context).contains(KEY_CONTRIBUTE)) {
+                stablePrefs(context).edit()
+                    .putBoolean(KEY_CONTRIBUTE, credPrefs.getBoolean(KEY_CONTRIBUTE, true))
+                    .apply()
+            }
             // Carry an already-minted leg name across, once, so applying this
             // fix does not itself cause one final rename.
-            val minted = context.applicationContext
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(LEG_NAME_KEY, null)
+            val minted = credPrefs.getString(LEG_NAME_KEY, null)
             if (!minted.isNullOrBlank()) {
                 stablePrefs(context).edit().putString(LEG_NAME_KEY, minted).apply()
             }

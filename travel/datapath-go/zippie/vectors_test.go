@@ -5,9 +5,8 @@ package zippie
 // travel/bond-agent/tests/fixtures/datapath_wire_vectors.json is generated
 // from and checked against the Python datapath, which is what the home end
 // runs. This test asserts the Go encoder and scheduler produce the same bytes
-// and the same choices. A vector Go cannot meet carries a go_gap reason: it is
-// SKIPPED with that reason, never passed, and the test fails if the gap has
-// quietly closed so the marker cannot outlive the difference it records.
+// and the same choices. There is no way to mark a vector as a known difference:
+// the three that once were (D38) are closed, and a new one must fail.
 
 import (
 	"encoding/hex"
@@ -56,7 +55,6 @@ type buildVector struct {
 	PayloadHex string         `json:"payload_hex"`
 	Paths      []pathVector   `json:"paths"`
 	Packets    []packetVector `json:"packets"`
-	GoGap      string         `json:"go_gap"`
 }
 
 type weightVector struct {
@@ -64,7 +62,6 @@ type weightVector struct {
 	Add    []pathVector `json:"add"`
 	Set    []pathVector `json:"set"`
 	Expect []pathVector `json:"expect"`
-	GoGap  string       `json:"go_gap"`
 }
 
 type wireVectors struct {
@@ -103,16 +100,6 @@ func mustHex(t *testing.T, s string) []byte {
 
 func (v frameVector) frame(t *testing.T) Frame {
 	return Frame{Seq: v.Seq, PathID: v.PathID, Epoch: v.Epoch, Flags: v.Flags, Payload: mustHex(t, v.PayloadHex)}
-}
-
-// gapClosed fails a vector marked as a known gap that Go now meets, and skips
-// one that it still does not.
-func gapClosed(t *testing.T, gap string, matches bool) {
-	t.Helper()
-	if matches {
-		t.Fatalf("go_gap no longer holds, remove it from the vector file: %s", gap)
-	}
-	t.Skipf("known gap, not a pass: %s", gap)
 }
 
 func TestVectorsFramePack(t *testing.T) {
@@ -204,9 +191,6 @@ func TestVectorsSchedulerBuild(t *testing.T) {
 	for _, v := range loadVectors(t).Build {
 		t.Run(v.Why, func(t *testing.T) {
 			ok, diff := buildMatches(t, v)
-			if v.GoGap != "" {
-				gapClosed(t, v.GoGap, ok)
-			}
 			if !ok {
 				t.Fatalf("Go scheduler disagrees with Python: %s", diff)
 			}
@@ -229,9 +213,6 @@ func TestVectorsWeightSemantics(t *testing.T) {
 			for _, e := range v.Expect {
 				ps, found := s.Path(e.PathID)
 				ok = ok && found && ps.Weight == e.Weight
-			}
-			if v.GoGap != "" {
-				gapClosed(t, v.GoGap, ok)
 			}
 			if !ok {
 				t.Fatalf("Go weights disagree with Python: have %+v, want %+v", s.paths, v.Expect)

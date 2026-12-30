@@ -11,6 +11,9 @@ ASC_KEY_P8 = the .p8 PEM contents). Subcommands:
   set-notes <build_number>   Upsert the build's TestFlight "What to Test" notes
                              (whatsNew) from the TESTFLIGHT_NOTES env var so each
                              build tells testers what changed.
+  installed-builds           Print which builds the testers' devices run, and
+                             fail when a device is behind a build that was
+                             uploaded more than a day ago.
 
 The "Internal All Builds" group has hasAccessToAllBuilds=true, but builds
 uploaded outside a distribution step land processed-but-unreleased; adding the
@@ -19,8 +22,11 @@ way: Xcode Cloud archives uploaded fine yet never reached the phone).
 """
 
 import os
+import re
 import sys
 import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 import jwt
 import requests
@@ -33,6 +39,11 @@ GROUP_ID = os.environ.get("ASC_BETA_GROUP_ID", "3fc37752-0cdb-45e7-9fa2-8c753a2b
 NOTES_LOCALE = os.environ.get("ASC_BETA_LOCALE", "en-US")
 # ASC hard-caps whatsNew at 4000 chars.
 NOTES_MAX = 4000
+# How long a phone may take to install a build by itself.
+INSTALL_LIMIT = timedelta(hours=24)
+# One page of testers, at the API's maximum.
+TESTER_PAGE = 200
+TESTER_STATES = ("NOT_INVITED", "INVITED", "ACCEPTED", "INSTALLED", "REVOKED")
 
 
 def _token() -> str:
@@ -52,7 +63,14 @@ def _headers() -> dict:
     return {"Authorization": f"Bearer {_token()}", "Content-Type": "application/json"}
 
 
-def _request(method: str, path: str, **kwargs) -> requests.Response:
+def _request(
+    method: str, path: str, private: bool = False, **kwargs
+) -> requests.Response:
+    """Call the API. `private` keeps the server's own words out of the log.
+
+    The log of a public repository is public, and an error about a tester can
+    quote the tester.
+    """
     headers = _headers()
     response = requests.request(
         method, BASE + path, headers=headers, timeout=60, **kwargs
@@ -79,6 +97,9 @@ def _request(method: str, path: str, **kwargs) -> requests.Response:
 
     message = redact(f"App Store Connect HTTP {response.status_code} {method} {path}")
     print(message, file=sys.stderr)
+    if private:
+        # Not even attached: a traceback or a caller could print the response.
+        raise requests.HTTPError(message)
     try:
         payload = response.json()
     except requests.exceptions.JSONDecodeError:
@@ -231,6 +252,152 @@ def internal_build_state(build_id: str) -> str:
     return d["attributes"].get("internalBuildState", "")
 
 
+def _build_number(value: object) -> int | None:
+    """A build number, or None for anything else, which is never printed.
+
+    A device names its version and then its build, as in "1.2.3 (45)": the run of
+    2026-12-28T22:46Z showed that form for all four. A bare number is read too.
+    """
+    text = value if isinstance(value, str) else ""
+    found = re.fullmatch(
+        r"(?:[0-9]+(?:\.[0-9]+){0,3} \(([0-9]{1,9})\)|([0-9]{1,9}))", text
+    )
+    return int(found[1] or found[2]) if found else None
+
+
+def _form(value: object) -> str:
+    """The shape of a value, every digit shown as 9 and every letter as a:
+    the log can prove what Apple sends without a value, a name, or an
+    address of anyone leaving it."""
+    return "".join(
+        "9" if ch.isdigit() else "a" if ch.isalpha() else ch for ch in str(value)
+    )
+
+
+def _installed() -> tuple[Counter, Counter, int, list[str]]:
+    """What the testers' devices run: devices by build, testers by state, the
+    number of devices whose build could not be read, and one masked line of
+    evidence per unreadable device.
+
+    The devices ride in the tester's attributes. Asks only
+    for the state and the devices, never for a name or an address, and
+    returns only numbers, known states, and masked forms: an unreadable
+    device leaves the shape of its appBuildVersion (digits as 9, letters as
+    a, cut at 20 signs) or "missing", beside its key names - a key name
+    itself shows only when it is letters alone, one to thirty of them, and
+    any other key leaves only as a count - never a value, a model, or a
+    state outside the known ones.
+    """
+    answer = _request(
+        "GET",
+        "/v1/betaTesters",
+        private=True,
+        params={
+            "filter[apps]": APP_ID,
+            "fields[betaTesters]": "state,appDevices",
+            "limit": TESTER_PAGE,
+        },
+    ).json()
+    if answer.get("links", {}).get("next"):
+        sys.exit("installed-builds: more testers than one page, so this is incomplete")
+    builds: Counter = Counter()
+    states: Counter = Counter()
+    unread = 0
+    evidence: list[str] = []
+    for tester in answer["data"]:
+        facts = tester.get("attributes") or {}
+        state = facts.get("state")
+        states[state if state in TESTER_STATES else "UNKNOWN"] += 1
+        devices = facts.get("appDevices") or []
+        for device in devices if isinstance(devices, list) else [None]:
+            # Anything of another shape is a device whose build cannot be read.
+            shape = device if isinstance(device, dict) else {}
+            value = shape.get("appBuildVersion")
+            number = _build_number(value)
+            if number is None:
+                unread += 1
+                # A key name shows only when it is letters alone, one to
+                # thirty of them; anything else could name a device or a
+                # person, so it leaves only as a count.
+                names = [
+                    key
+                    for key in sorted(str(key) for key in shape)
+                    if re.fullmatch(r"[A-Za-z]{1,30}", key)
+                ]
+                others = len(shape) - len(names)
+                parts = names + ([f"other keys: {others}"] if others else [])
+                keys = ",".join(parts) or "none"
+                shown = "missing"
+                if value is not None and value != "":
+                    shown = _form(value)[:20]
+                evidence.append(
+                    f"unread device: appBuildVersion form {shown}, keys {keys}"
+                )
+            else:
+                builds[number] += 1
+    return builds, states, unread, evidence
+
+
+def _store_builds() -> dict[int, dict]:
+    """The newest 200 builds the store lists, by number, whatever their state."""
+    data = _get(
+        "/v1/builds",
+        **{
+            "filter[app]": APP_ID,
+            "sort": "-uploadedDate",
+            "limit": 200,
+            "fields[builds]": "version,uploadedDate,processingState,expired",
+        },
+    )["data"]
+    numbered = ((_build_number(b["attributes"]["version"]), b) for b in data)
+    return {n: b["attributes"] for n, b in numbered if n is not None}
+
+
+def _due_build(store: dict[int, dict], now: datetime) -> int | None:
+    """The newest usable build that every phone has had INSTALL_LIMIT to install."""
+    old_enough = [
+        number
+        for number, build in store.items()
+        if build["processingState"] == "VALID"
+        and build["expired"] is False
+        and datetime.fromisoformat(build["uploadedDate"]) <= now - INSTALL_LIMIT
+    ]
+    return max(old_enough, default=None)
+
+
+def installed_builds(now: datetime | None = None) -> None:
+    """Print the installed builds with one masked evidence line per unreadable
+    device; exit non-zero when a device is behind."""
+    builds, states, unread, evidence = _installed()
+    for state in sorted(states):
+        print(f"testers {state}: {states[state]}")
+    for line in evidence:
+        print(line)
+    store = _store_builds() if builds else {}
+    # A number the store does not list is no build of ours, whatever it looks like.
+    unknown = sum(builds.pop(number) for number in set(builds) - set(store))
+    if unknown:
+        print(f"build not in the store: {unknown} device(s)")
+        unread += unknown
+    for number in sorted(builds, reverse=True):
+        print(f"build {number}: installed on {builds[number]} device(s)")
+    if unread:
+        print(f"build unreadable: {unread} device(s)")
+    if not builds:
+        sys.exit("installed-builds: no device reports a build")
+    due = _due_build(store, now or datetime.now(timezone.utc))
+    if due is None:
+        print("no build is old enough to be due yet")
+        return
+    print(f"build {due} is the newest one that is due")
+    behind = sum(count for number, count in builds.items() if number < due)
+    if behind or unread:
+        sys.exit(
+            f"installed-builds: {behind} device(s) behind build {due}, "
+            f"{unread} device(s) unreadable"
+        )
+
+
 def _clean_notes(raw: str) -> str:
     """Turn a git commit message into something readable on a PHONE.
 
@@ -376,11 +543,14 @@ def set_notes(version: str) -> None:
 def main() -> None:
     if len(sys.argv) < 2:
         sys.exit(
-            "usage: asc.py {next-build-number|distribute <version>|set-notes <version>}"
+            "usage: asc.py {next-build-number|distribute <version>"
+            "|set-notes <version>|installed-builds}"
         )
     cmd = sys.argv[1]
     if cmd == "next-build-number":
         print(next_build_number())
+    elif cmd == "installed-builds":
+        installed_builds()
     elif cmd == "distribute":
         if len(sys.argv) < 3:
             sys.exit("usage: asc.py distribute <version>")

@@ -95,6 +95,10 @@ spec:
       labels:
         app: zippie-home
     spec:
+      # Above the builds that share this node, and it may take a place from one: with no
+      # room for this pod there is no home at all. The class is made outside this
+      # repository and must be there first, or the pod is refused.
+      priorityClassName: zippie-home
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       automountServiceAccountToken: false
@@ -131,7 +135,8 @@ spec:
                 --require-real-endpoint \
                 ${ZIPPIE_HOME_WAN:+--wan-iface "$ZIPPIE_HOME_WAN"}
 
-              zippie-home up
+              # The interface may still be up from the last pod (see the trap below).
+              zippie-home up --bounce-if-changed
               zippie-home show
 
               # The home transport (packet datapath, #2112). Runs ONLY when a
@@ -167,6 +172,11 @@ spec:
                    fi ;;
               esac
 
+              HUB_ARGS=""
+              if [ -n "${ZIPPIE_HUB_WITNESS_URL:-}" ] && [ -r /etc/zippie-hub-token/token ]; then
+                HUB_ARGS="--hub-url ${ZIPPIE_HUB_WITNESS_URL} --hub-token-file /etc/zippie-hub-token/token"
+              fi
+
               if [ -n "${ZIPPIE_TRANSPORT_PORT:-}" ]; then
                 (
                   while :; do
@@ -175,6 +185,7 @@ spec:
                       --listen-port "$ZIPPIE_TRANSPORT_PORT" \
                       --wg-server-port "${ZIPPIE_HOME_PORTS%%,*}" \
                       $AUTH_ARGS \
+                      $HUB_ARGS \
                       || echo "[transport] exited rc=$? - restarting in 5s"
                     sleep 5
                   done
@@ -184,9 +195,14 @@ spec:
               fi
 
               # wg-quick has done its work; hold the pod so the interface and
-              # its NAT rules persist. Tear down cleanly on SIGTERM so the
-              # MASQUERADE and FORWARD rules do not leak across restarts.
-              trap 'zippie-home down || true; exit 0' TERM INT
+              # its NAT rules persist.
+              #
+              # LEAVE BOTH UP ON SIGTERM (#802). They live in the node's kernel
+              # and not in this pod, and the next pod finds them, so a restart
+              # does not take the tunnel away. Nothing piles up: `up` adds the
+              # rules only when it creates the interface. To remove the home end
+              # for good, run `zippie-home down` before deleting the Deployment.
+              trap 'exit 0' TERM INT
               while :; do sleep 3600 & wait $!; done
           env:
             - name: PYTHONUNBUFFERED
@@ -247,6 +263,10 @@ spec:
                   name: zippie-home-config
                   key: auth_peer_id
                   optional: true
+            # Hub witness target (#707). Reached via cluster DNS (this pod has
+            # ClusterFirstWithHostNet); the bearer token is mounted as a file.
+            - name: ZIPPIE_HUB_WITNESS_URL
+              value: http://zippie-hub.zippie.svc.cluster.local/api/home-witness
           volumeMounts:
             - {name: scripts, mountPath: /scripts, readOnly: true}
             # PYTHONPATH=/pkg, so this must land at /pkg/zippie for
@@ -257,12 +277,17 @@ spec:
             # pod spec for anyone with `get pod`. 0400 because auth.py REFUSES
             # to read a key that is group- or world-readable.
             - {name: auth-key, mountPath: /etc/zippie-auth, readOnly: true}
+            - {name: hub-token, mountPath: /etc/zippie-hub-token, readOnly: true}
             - {name: state, mountPath: /var/lib/zippie}
             # wg-quick writes/reads the interface config here. Kept on the same
             # PVC so a restart reuses the existing keys rather than regenerating.
             - {name: state, mountPath: /etc/wireguard, subPath: wireguard}
           resources:
-            requests: {cpu: 50m, memory: 64Mi}
+            # On a busy node the kernel shares time by this number. Every packet of
+            # the bond waits when this process does, and its busiest second takes 0.7
+            # of a core. No cpu limit: it would pause the process inside a burst.
+            # Memory asked for is the limit: a pod over its request is put out first.
+            requests: {cpu: "1", memory: 256Mi}
             limits: {memory: 256Mi}
           securityContext:
             # NET_ADMIN: create the wg interface, write iptables NAT rules.
@@ -323,6 +348,11 @@ spec:
         - name: auth-key
           secret:
             secretName: zippie-bond-auth
+            optional: true
+            defaultMode: 0400
+        - name: hub-token
+          secret:
+            secretName: zippie-hub-token
             optional: true
             defaultMode: 0400
         - name: state

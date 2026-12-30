@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -28,6 +30,11 @@ const epochTakeoverIdle = 5 * time.Second
 // retransmit is a frame bought for nothing. 0.6 leaves 40% of the deadline for
 // the NACK to travel, be answered, and come back on a different leg.
 const NackMaxDelayFraction = 0.6
+
+// nackCeiling is the longest a gap may wait for leg evidence under deadline.
+func nackCeiling(deadline time.Duration) time.Duration {
+	return time.Duration(float64(deadline) * NackMaxDelayFraction)
+}
 
 // DefaultNackDelay is how long a gap is left to close on its own before it is
 // asked for. Shared with the client home (clients.go), so a phone's stream is
@@ -54,16 +61,22 @@ type LinkEndpoint struct {
 	// bond still moves real volume - and on a 5 GB plan, a small share of a lot
 	// is the whole month. Zero means uncapped. See ratelimit.go.
 	MaxKbps int
+	// Reserve is a leg that waits, open and silent, for a takeover (takeover.go).
+	Reserve bool
 	// Listen is set on the HOME side only. The travel side dials out on
 	// ephemeral source ports; home must listen on a known port because the
 	// travel router cannot know an ephemeral one.
 	Listen *net.UDPAddr
+	// JoinPort is the port of this leg in the engine this one joins (colour.go).
+	JoinPort int
 }
 
 type TransportStats struct {
-	Sent          atomic.Uint64
-	Received      atomic.Uint64
-	SendErrors    atomic.Uint64
+	// Client bytes inside the tunnel, estimated by clientBytes.
+	ClientTX, ClientRX atomic.Uint64
+	Sent               atomic.Uint64
+	Received           atomic.Uint64
+	SendErrors         atomic.Uint64
 	// RateLimited counts frames a deliberate per-link cap turned away. A
 	// capped link refusing everything looks identical to one nobody scheduled
 	// onto, so it is counted separately from a send error.
@@ -89,6 +102,15 @@ type TransportStats struct {
 	MACVerified atomic.Uint64
 	MACLegacy   atomic.Uint64
 	MACRejected atomic.Uint64
+
+	// Packets lost inside this machine, which every counter above reads as loss
+	// on the link (#750). SendBufferFull is also in SendErrors.
+	SendBufferFull atomic.Uint64
+	// Takeovers counts how often a reserve stepped in (takeover.go).
+	Takeovers atomic.Uint64
+	// SentFirst counts packets of the named devices that went first (first.go).
+	SentFirst       atomic.Uint64
+	LocalSendErrors atomic.Uint64
 }
 
 type link struct {
@@ -107,6 +129,9 @@ type link struct {
 	// lastRXNano tracks the last linkRX update timestamp (UnixNano) so
 	// creditLink can avoid taking linkMu.Lock on every steady-state packet.
 	lastRXNano atomic.Int64
+	reserve    atomic.Bool
+	// rec is the leg's durable record, reached from the hot path without a map.
+	rec atomic.Pointer[legRecord]
 }
 
 func normalizeAddrPort(ap netip.AddrPort) netip.AddrPort {
@@ -147,7 +172,7 @@ type Config struct {
 	// half-configuration that reads as protection and provides none.
 	Auth AuthLevel
 	// LocalBind is the loopback socket WireGuard is pointed at.
-	LocalBind *net.UDPAddr
+	LocalBind       *net.UDPAddr
 	ReorderDeadline time.Duration
 	NackDelay       time.Duration
 	// Roam makes a link's reply target follow the source of each received
@@ -168,7 +193,40 @@ type Config struct {
 	// existed - which is what lets a Go end keep talking to the Python home end.
 	// Both ends must be Go AND configured before it does anything.
 	FEC FECConfig
+	// AdaptiveRecovery lets the reorder deadline widen under loss and leg skew,
+	// up to MaxReorderDeadline, or a derived ceiling when that is zero. Off by
+	// default: a phone keeps the fixed deadline it has always had.
+	AdaptiveRecovery   bool
+	MaxReorderDeadline time.Duration
+	// DuplicateFanout is how many legs a duplicated packet goes on; anything
+	// below two means two (D4). DuplicateLossPct widens that to every carrying
+	// leg while all of them lose more than this share of their probes, and zero
+	// turns the widening off.
+	DuplicateFanout  int
+	DuplicateLossPct float64
+	// OvertakeMaxBytes is the largest packet handed up without waiting for older
+	// ones (Reassembler.overtakeMaxBytes). Zero holds every packet.
+	OvertakeMaxBytes int
+	// DeliverAtOnceOnOneLeg hands every packet up as it arrives while exactly
+	// one leg carries, instead of holding packets behind a gap (#648). The ZERO
+	// VALUE IS OFF, and it is a travel-role setting: the home role refuses it,
+	// because it listens on one socket and cannot tell how many legs the far
+	// end has. The tunnel inside takes packets out of order while this is on.
+	DeliverAtOnceOnOneLeg bool
+	// TakeoverAfter is how long nothing may come back before a reserve leg
+	// carries. Zero never does (takeover.go).
+	TakeoverAfter time.Duration
+	// FirstMaxKbps is how much of what WireGuard marks as first may go first
+	// (first.go). Zero ignores the mark.
+	FirstMaxKbps int
+	// Join opens every port beside the engine that already holds it (colour.go).
+	Join Colour
 }
+
+// sharesTunnelSide says whether WireGuard's port is one that the other engine holds.
+// Only on the router: there WireGuard has one fixed address to send to. At home each
+// engine has a port of its own, and WireGuard answers the one that delivered last.
+func (c Config) sharesTunnelSide() bool { return c.Join != Alone && !c.Roam }
 
 // Transport owns the sockets and moves the packets.
 //
@@ -179,8 +237,9 @@ type Config struct {
 // and receive halves overlap.
 //
 // State is partitioned into independent lock domains with a strict lock order:
-// syncMu -> rxMu -> linkMu -> retxMu. Crypto (Sealer.Seal, computeMAC), FEC
-// encoding, rate limiting, and UDP socket I/O all execute outside every lock.
+// syncMu -> deliverMu -> rxMu -> linkMu -> retxMu. Crypto (Sealer.Seal,
+// computeMAC), FEC encoding, rate limiting, and UDP socket I/O all execute
+// outside every lock but deliverMu, which exists to order one socket's writes.
 type Transport struct {
 	cfg   Config
 	Stats TransportStats
@@ -196,6 +255,12 @@ type Transport struct {
 	// first in the lock order.
 	syncMu sync.Mutex
 
+	// deliverMu keeps the reassembler's order on the way out. It is held from
+	// the push that releases packets until they are written to WireGuard. With
+	// one reader per leg, a packet released first was otherwise written after
+	// the ones another leg released next, and TCP reads that as loss (#733).
+	deliverMu sync.Mutex
+
 	// rxMu guards receive-only state: reassembler, nacks, fecDec, and peer
 	// epoch tracking. Never held across crypto or socket I/O.
 	rxMu          sync.Mutex
@@ -207,19 +272,39 @@ type Transport struct {
 	// When a frame last passed the epoch check. A restart may only take over
 	// once the current stream has been quiet for epochTakeoverIdle.
 	lastGoodFrame time.Time
+	recovery      *adaptiveRecovery // nil unless Config.AdaptiveRecovery
+	// Reused scratch for the carrying-path scan behind setDeliverAtOnceLocked,
+	// guarded by rxMu like the rest of the receive state.
+	rxCarrying []uint8
 
 	// linkMu guards link membership, scheduler state, and keepalive/RTT maps.
-	linkMu    sync.RWMutex
-	links     map[uint8]*link
-	scheduler *Scheduler
-	linkRX    map[uint8]time.Time
-	linkRTT   map[uint8]time.Duration
+	linkMu sync.RWMutex
+	links  map[uint8]*link
+	// Receive drops of leg sockets that are closed, under linkMu. A leg that
+	// flaps gets a new socket, whose own count starts at zero.
+	closedLegDrops uint64
+	scheduler      *Scheduler
+	linkRX         map[uint8]time.Time
+	linkRTT        map[uint8]time.Duration
+	smoothRTT      map[uint8]time.Duration // for chooseQuickest
 	// path -> probe id -> when it went out. Per PROBE, not per leg: a reply
 	// has to be matched to the probe that caused it, or a DROPPED probe is
 	// indistinguishable from a SLOW one and the leg reports one whole probe
 	// interval of phantom latency (quadseven/zippie#107).
 	kaSent  map[uint8]map[uint64]time.Time
 	kaProbe uint64
+	// legs holds each leg's durable record; peerRTT the round trips the far end
+	// reports, by path. Both are bounded by the one-byte path id.
+	legs             map[uint8]*legRecord
+	peerRTT          map[uint8]peerReading
+	duplicateSampled time.Time
+	first            *firstLane // nil when no packet may go first
+	takeover         takeover
+
+	started        time.Time
+	lastClientNano atomic.Int64
+	// When readLocal last had a packet to send, for the takeover.
+	lastPayloadNano atomic.Int64
 
 	// retxMu guards the retransmit ring buffer.
 	retxMu     sync.Mutex
@@ -233,7 +318,7 @@ type Transport struct {
 	// path, and no way for a half-configured transport to emit parity.
 	fecEnc         *FECEncoder
 	fecWire        []byte        // reused parity datagram buffer, owned by readLocal
-	fecHealthy     []uint8       // reused scratch for healthy-path scan, owned by readLocal
+	fecCarrying    []uint8       // reused scratch for carrying-path scan, owned by readLocal
 	fecParitySent  atomic.Uint64 // mirrors fecEnc.Stats.ParitySent for lock-free stats
 	fecGroupsReset atomic.Uint64 // mirrors fecEnc.Stats.GroupsReset for lock-free stats
 
@@ -243,6 +328,10 @@ type Transport struct {
 	loopUS  atomic.Uint64 // rolling mean of processing time, microseconds x100
 	wake    chan struct{} // 1-buffered wakeup signal for event-driven deadline timer
 	stop    chan struct{}
+	// startMu keeps Start and Close apart. Close waits for the group, and a
+	// Start that added to it once Close had begun waiting would end the
+	// program. Held alone: nothing else is taken under it.
+	startMu sync.Mutex
 	wg      sync.WaitGroup
 	stopped atomic.Bool
 }
@@ -256,21 +345,45 @@ func New(cfg Config) (*Transport, error) {
 	if cfg.Identity == nil && cfg.Auth != AuthOff {
 		return nil, fmt.Errorf("%w: auth level %s needs an Identity", ErrNoAuthKey, cfg.Auth)
 	}
+	// Refused rather than read as one leg: a home end that handed every packet
+	// up across a gap while the far end still had three legs carrying would
+	// take the order out of a bond that is not down to one.
+	if cfg.DeliverAtOnceOnOneLeg && cfg.Roam {
+		return nil, errors.New("deliver-at-once-on-one-leg: the home end cannot tell " +
+			"how many legs the far end has, so it cannot use this setting")
+	}
 	if cfg.ReorderDeadline == 0 {
 		cfg.ReorderDeadline = 150 * time.Millisecond
 	}
 	if cfg.NackDelay == 0 {
 		cfg.NackDelay = DefaultNackDelay
 	}
-	local, err := net.ListenUDP("udp4", cfg.LocalBind)
+	var recovery *adaptiveRecovery
+	if cfg.AdaptiveRecovery {
+		var err error
+		if recovery, err = newAdaptiveRecovery(cfg.ReorderDeadline, cfg.MaxReorderDeadline); err != nil {
+			return nil, err
+		}
+	}
+	var local *net.UDPConn
+	var err error
+	cfg.Epoch = cfg.Join.epoch(cfg.Epoch)
+	if cfg.sharesTunnelSide() {
+		// No share of the packets until somebody gives it one.
+		local, err = joinUDP(cfg.LocalBind, "", shareFilter(0))
+	} else {
+		local, err = net.ListenUDP("udp4", cfg.LocalBind)
+	}
 	if err != nil {
 		return nil, err
 	}
+	SizeSocketBuffers(local, "the WireGuard side")
+	sharePort(local, "the WireGuard side")
 	// See NACK_MAX_DELAY_FRACTION: the ceiling on how long a gap may wait for
 	// leg evidence is a property of the reorder deadline, not an independent
 	// knob - an independent knob is how one number ends up being asked a
 	// question it cannot answer, which is the whole shape of #108.
-	nackMaxDelay := time.Duration(float64(cfg.ReorderDeadline) * NackMaxDelayFraction)
+	nackMaxDelay := nackCeiling(cfg.ReorderDeadline)
 	t := &Transport{
 		cfg:         cfg,
 		identity:    cfg.Identity,
@@ -283,10 +396,31 @@ func New(cfg Config) (*Transport, error) {
 		classifier:  NewClassifier(cfg.Classifier),
 		linkRX:      make(map[uint8]time.Time),
 		linkRTT:     make(map[uint8]time.Duration),
+		smoothRTT:   make(map[uint8]time.Duration),
 		kaSent:      make(map[uint8]map[uint64]time.Time),
 		local:       local,
+		legs:        make(map[uint8]*legRecord),
+		peerRTT:     make(map[uint8]peerReading),
+		recovery:    recovery,
+		started:     time.Now(),
 		wake:        make(chan struct{}, 1),
 		stop:        make(chan struct{}),
+	}
+	// Parity repairs a loss a few frames later. A quick request would buy the
+	// same packet twice, so FEC keeps the ordinary wait.
+	if !cfg.FEC.Enabled() {
+		t.nacks.quickDelay = QuickNackDelay
+	}
+	t.lastClientNano.Store(t.started.UnixNano())
+	t.takeover.notices = make(map[uint8]int)
+	t.scheduler.SetDuplicateFanout(cfg.DuplicateFanout)
+	t.reassembler.overtakeMaxBytes = cfg.OvertakeMaxBytes
+	if cfg.FirstMaxKbps > 0 {
+		if err := receiveTOS(local); err != nil {
+			log.Printf("no packet goes first: the socket does not show its marks: %v", err)
+		} else {
+			t.first = newFirstLane(cfg.FirstMaxKbps, time.Now)
+		}
 	}
 	if cfg.WGPeer != nil {
 		t.wgPeer.Store(cfg.WGPeer)
@@ -352,15 +486,36 @@ var writeToUDPFn = func(conn *net.UDPConn, b []byte, addr *net.UDPAddr) (int, er
 	return conn.WriteToUDP(b, addr)
 }
 
+// joinLeg opens the port the other engine uses for this leg, or listens on at home.
+func (t *Transport) joinLeg(ep LinkEndpoint) (*net.UDPConn, error) {
+	addr := &net.UDPAddr{IP: net.IPv4zero, Port: ep.JoinPort}
+	if ep.Listen != nil {
+		addr = ep.Listen
+	}
+	if addr.Port == 0 {
+		return nil, fmt.Errorf("no port of the other engine to join")
+	}
+	return joinUDP(addr, ep.Device, colourFilter(t.cfg.Join))
+}
+
 func (t *Transport) AddLink(ep LinkEndpoint) error {
-	conn, err := dialFn(ep)
+	var conn *net.UDPConn
+	var err error
+	if t.cfg.Join == Alone {
+		conn, err = dialFn(ep)
+	} else {
+		conn, err = t.joinLeg(ep)
+	}
 	if err != nil {
 		log.Printf("link %s: cannot open socket (%v); skipping", ep.Name, err)
 		return err
 	}
+	SizeSocketBuffers(conn, ep.Name)
+	sharePort(conn, ep.Name)
 	l := &link{ep: ep, conn: conn, lastRemote: udpAddrToAddrPort(ep.Remote)}
 	l.remote.Store(ep.Remote)
 	l.limiter.Store(NewRateLimiter(ep.MaxKbps))
+	l.reserve.Store(ep.Reserve)
 
 	var oldConn *net.UDPConn
 	t.linkMu.Lock()
@@ -371,9 +526,18 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 	}
 	if old, exists := t.links[ep.PathID]; exists {
 		oldConn = old.conn
+		t.closedLegDrops += receiveDrops(oldConn)
 	}
+	rec := t.recordLocked(ep.PathID)
+	rec.clearEvidence()
+	// A socket that has just been opened has measured nothing: the times kept
+	// for this path id belong to the leg this one replaces.
+	t.forgetRTTLocked(ep.PathID)
+	l.rec.Store(rec)
 	t.links[ep.PathID] = l
-	t.scheduler.AddPath(PathState{PathID: ep.PathID, Name: ep.Name, Weight: ep.Weight, Healthy: true})
+	t.restUsedLocked(l)
+	t.scheduler.AddPath(PathState{PathID: ep.PathID, Name: ep.Name, Weight: ep.Weight,
+		Healthy: t.mayCarryLocked(ep.PathID)})
 	// Seed the clock so a brand-new link does not read as "stale since the
 	// epoch" for the one tick before its first keepalive is answered, which
 	// would evict it before it ever had a chance to prove itself.
@@ -381,6 +545,7 @@ func (t *Transport) AddLink(ep LinkEndpoint) error {
 	// Register the reader before Close can take the lock and wait for it.
 	t.wg.Add(1)
 	t.linkMu.Unlock()
+	t.wakeOnCarryingChange()
 	if oldConn != nil {
 		oldConn.Close()
 	}
@@ -393,35 +558,110 @@ func (t *Transport) RemoveLink(id uint8) {
 	t.linkMu.Lock()
 	l, ok := t.links[id]
 	if ok {
+		t.closedLegDrops += receiveDrops(l.conn)
 		delete(t.links, id)
 		t.scheduler.RemovePath(id)
 		delete(t.linkRX, id)
 		delete(t.linkRTT, id)
+		delete(t.smoothRTT, id)
 		delete(t.kaSent, id)
+		// Loss and bytes stay, see legRecord.
+		rec := t.recordLocked(id)
+		rec.hasReply = false
+		rec.clearEvidence()
 	}
 	t.linkMu.Unlock()
 	if ok {
+		t.wakeOnCarryingChange()
 		l.conn.Close() // unblocks its reader goroutine
+	}
+}
+
+// wakeOnCarryingChange makes the event-driven ticker run a tick now, because
+// the set of carrying legs just changed: with the setting on, a leg going down
+// to one releases what was held on the next tick rather than at the deadline.
+func (t *Transport) wakeOnCarryingChange() {
+	if t.cfg.DeliverAtOnceOnOneLeg {
+		t.signalWake()
+	}
+}
+
+// setDeliverAtOnceLocked tells the reassembler whether a gap is a loss rather
+// than a slow leg: the setting is on and exactly one leg carries, so there is
+// no slower leg a missing packet could still be on (#648). Requires rxMu.
+func (t *Transport) setDeliverAtOnceLocked() {
+	if !t.cfg.DeliverAtOnceOnOneLeg {
+		return
+	}
+	t.linkMu.RLock()
+	t.rxCarrying = t.scheduler.carryingPaths(t.rxCarrying[:0])
+	t.linkMu.RUnlock()
+	t.reassembler.deliverAtOnce = len(t.rxCarrying) == 1
+}
+
+// RestSilentLinks takes every link out of the spray that has had no answer for
+// longer than limit. The router's agent makes that call for the router; a phone
+// has no agent. SendKeepalives goes on probing such a link, and its first answer
+// puts it back (creditLink).
+//
+// It never leaves the phone without a link. When none is in, all go back in:
+// there is nothing to choose between, and an older home answers no probe at all,
+// so only a packet can bring an answer. That holds for links a send error took
+// out, too.
+//
+// A silent link's round trip goes in any case. A probe that carries one tells
+// home that answers arrive here (confirmsLeg), and that is no longer known.
+func (t *Transport) RestSilentLinks(limit time.Duration) {
+	now := time.Now()
+	t.linkMu.Lock()
+	defer t.linkMu.Unlock()
+	for id := range t.links {
+		if now.Sub(t.linkRX[id]) > limit {
+			t.setHealthLocked(id, false)
+			delete(t.linkRTT, id)
+		}
+	}
+	if t.scheduler.HealthyCount() > 0 {
+		return
+	}
+	for id := range t.links {
+		t.setHealthLocked(id, true)
 	}
 }
 
 func (t *Transport) SetLinkHealth(id uint8, healthy bool) {
 	t.linkMu.Lock()
-	t.scheduler.SetHealthy(id, healthy)
+	t.setHealthLocked(id, healthy)
 	t.linkMu.Unlock()
 }
 
-// Run starts the local reader and the periodic tick. Blocks until Close.
 // LocalAddr is the loopback socket callers send plaintext to. Needed because
 // a port of 0 means "pick one", and the caller cannot otherwise learn which.
 func (t *Transport) LocalAddr() *net.UDPAddr {
 	return t.local.LocalAddr().(*net.UDPAddr)
 }
 
-func (t *Transport) Run() {
+// Start starts the local reader and the periodic tick, and returns. Close ends
+// them. Call it once, or Run instead. A Close that has already begun wins:
+// this starts nothing.
+func (t *Transport) Start() {
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+	if t.stopped.Load() {
+		return
+	}
 	t.wg.Add(2)
 	go t.readLocal()
 	go t.ticker()
+	if t.cfg.TakeoverAfter > 0 {
+		t.wg.Add(1)
+		go t.watchTakeover()
+	}
+}
+
+// Run is Start for a caller that has nothing else to do. Blocks until Close.
+func (t *Transport) Run() {
+	t.Start()
 	t.wg.Wait()
 }
 
@@ -429,6 +669,11 @@ func (t *Transport) Close() {
 	if t.stopped.Swap(true) {
 		return
 	}
+	// A Start under way has finished adding its goroutines by the time this
+	// returns; a Start that begins after the swap finds the transport stopped
+	// and adds nothing. Neither can add while Wait below is waiting.
+	t.startMu.Lock()
+	t.startMu.Unlock()
 	close(t.stop)
 	t.local.Close()
 	t.linkMu.Lock()
@@ -447,12 +692,13 @@ func (t *Transport) Close() {
 func (t *Transport) readLocal() {
 	defer t.wg.Done()
 	buf := make([]byte, 65535)
+	oob := make([]byte, 64)
 	wire := make([]byte, 0, 65535)
 	var ids []uint8
 	var frames [][]byte
 	lastPeer := udpAddrToAddrPort(t.cfg.WGPeer)
 	for {
-		n, rawAddr, err := t.local.ReadFromUDPAddrPort(buf)
+		n, first, rawAddr, err := t.readWireGuard(buf, oob)
 		if err != nil {
 			select {
 			case <-t.stop:
@@ -469,15 +715,32 @@ func (t *Transport) readLocal() {
 			t.wgPeer.Store(net.UDPAddrFromAddrPort(addr))
 		}
 
+		// The tunnel's own overhead goes once and does not wake an idle bond.
+		// Home sees the far side of the same handshake and leaves it alone.
+		load, isClient := clientBytes(buf[:n])
+		if isClient {
+			t.lastClientNano.Store(start.UnixNano())
+		}
+
 		t.linkMu.Lock()
-		mode := t.classifier.ModeFor(n, t.scheduler.HealthyCount())
+		size := n
+		if first {
+			size = 0 // whatever its size, like the smallest: at once, on the quickest leg
+		}
+		mode := t.classifier.ModeFor(size, t.scheduler.HealthyCount(), !isClient && !t.cfg.Roam, t.scheduler.hasQuickest)
 		var seq uint64
 		var flags uint8
 		ids, seq, flags = t.scheduler.Plan(mode, ids[:0])
 		t.linkMu.Unlock()
+		// Also when no leg would take it: that is silence too.
+		t.lastPayloadNano.Store(start.UnixNano())
 		if len(ids) == 0 {
 			t.Stats.NoPath.Add(1)
 			continue
+		}
+		if first {
+			flags |= FlagFirst
+			t.Stats.SentFirst.Add(1)
 		}
 
 		// Frame and encrypt/sign completely outside all locks.
@@ -490,7 +753,9 @@ func (t *Transport) readLocal() {
 				AppendAs(wire, ident)
 			frames = append(frames, wire[startOff:])
 		}
-		t.sendBuiltFrames(buf[:n], ids, frames)
+		if t.sendBuiltFrames(buf[:n], ids, frames) {
+			t.Stats.ClientTX.Add(uint64(load))
+		}
 		t.noteLoop(start)
 	}
 }
@@ -506,8 +771,8 @@ func containsPathID(ids []uint8, target uint8) bool {
 
 // sendBuiltFrames forwards the framed packets, fails over to backup links on
 // send failure, records retransmit state, and emits FEC parity if enabled.
-// Called unlocked from readLocal.
-func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte) {
+// Called unlocked from readLocal. Reports whether any copy left.
+func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte) bool {
 	firstEncoded, firstSent := -1, -1
 	for i, id := range ids {
 		wire := frames[i]
@@ -519,10 +784,11 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 		}
 	}
 	if firstEncoded < 0 {
-		return
+		return false
 	}
 	seq := frameSeq(frames[firstEncoded])
 	recordedPath := ids[firstEncoded]
+	sent := firstSent >= 0
 	sentIDs := ids
 	if firstSent >= 0 {
 		recordedPath = ids[firstSent]
@@ -539,11 +805,12 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 				Seq:     seq,
 				PathID:  backupID,
 				Payload: payload,
-				Flags:   0,
+				Flags:   frames[firstEncoded][3] & FlagFirst,
 				Epoch:   t.cfg.Epoch,
 			}.PackAuth(ident, t.auth)
 			if t.sendOn(backupID, wire) {
 				recordedPath = backupID
+				sent = true
 				sentIDs = []uint8{backupID}
 				break
 			}
@@ -561,16 +828,28 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 		// This keeps the group consecutive and lets parity recover that frame.
 		t.sendParity(seq, payload, sentIDs)
 	}
+	return sent
 }
 
 // acceptEpochLocked enforces peer epoch tracking and stream-restart takeover.
+//
+// Only data may claim a restart, or the answer to a probe still outstanding on
+// this leg (#334): a restarted home only answers, and the agent has withdrawn
+// the route by then, so no data would ever come to prove it. The answer is no
+// blind forgery, since its sender has to know the probe.
+//
 // Requires t.rxMu. Any pooled buffers discarded by ResetStream are appended to
 // owned so the caller can return them to oooBufPool after releasing t.rxMu.
-func (t *Transport) acceptEpochLocked(f Frame, owned *[]*[]byte) bool {
+func (t *Transport) acceptEpochLocked(f Frame, l *link, owned *[]*[]byte) bool {
+	if t.cfg.Join.foreign(f.Epoch) {
+		return false
+	}
 	known := t.havePeerEpoch && f.Epoch == t.peerEpoch
 	if !known {
 		idle := t.lastGoodFrame.IsZero() || time.Since(t.lastGoodFrame) > epochTakeoverIdle
-		if !t.havePeerEpoch || (!f.IsKeepalive() && !f.IsNack() && !f.IsParity() && idle) {
+		answered := idle && t.answersProbe(f, l)
+		data := !f.IsKeepalive() && !f.IsNack() && !f.IsParity()
+		if !t.havePeerEpoch || (idle && (data || answered)) {
 			if t.havePeerEpoch {
 				log.Printf("peer restarted (epoch %d -> %d); resetting stream",
 					t.peerEpoch, f.Epoch)
@@ -581,6 +860,7 @@ func (t *Transport) acceptEpochLocked(f Frame, owned *[]*[]byte) bool {
 				// forward a stale one would sit above every sequence of
 				// the new stream and wave every gap through (#108).
 				t.nacks.ResetStream()
+				t.resetProbes(f, l, answered)
 				if t.fecDec != nil {
 					t.fecDec.ResetStream()
 				}
@@ -640,24 +920,24 @@ func (t *Transport) creditLink(l *link, addr netip.AddrPort, kaReplySeq uint64, 
 	// again, so one transient send error would otherwise be permanent.
 	t.linkRX[l.ep.PathID] = now
 	l.lastRXNano.Store(nowNano)
-	t.scheduler.SetHealthy(l.ep.PathID, true)
+	t.heardLocked(l.ep.PathID)
+	// Not for a leg the agent holds at zero: that one is out on purpose.
+	if ps, ok := t.scheduler.Path(l.ep.PathID); ok && (ps.Weight > 0 || l.reserve.Load()) {
+		t.setHealthLocked(l.ep.PathID, true)
+	}
 	if isKAReply {
-		outstanding := t.kaSent[l.ep.PathID]
-		if at, ok := outstanding[kaReplySeq]; ok {
-			t.linkRTT[l.ep.PathID] = now.Sub(at)
-			delete(outstanding, kaReplySeq)
-			// Anything older than the probe just answered is LOST,
-			// not merely slow - a leg answers in order. Dropping them
-			// stops a stale timestamp matching later and reporting a
-			// huge round trip.
-			for id := range outstanding {
-				if id < kaReplySeq {
-					delete(outstanding, id)
-				}
-			}
-		}
+		t.settleReplyLocked(l.ep.PathID, kaReplySeq, now)
 	}
 	t.linkMu.Unlock()
+	return true
+}
+
+// creditFrame is creditLink for a frame of wireLen bytes off the socket.
+func (t *Transport) creditFrame(l *link, addr netip.AddrPort, f Frame, wireLen int) bool {
+	if !t.creditLink(l, addr, f.Seq, f.IsKeepalive() && f.IsKeepaliveReply()) {
+		return false
+	}
+	l.rec.Load().rx.Add(uint64(wireLen + ipv4UDPHeaderBytes))
 	return true
 }
 
@@ -744,14 +1024,14 @@ func (t *Transport) readLink(l *link) {
 		switch {
 		case f.IsNack():
 			t.rxMu.Lock()
-			ok := t.acceptEpochLocked(f, nil)
+			ok := t.acceptEpochLocked(f, l, nil)
 			t.rxMu.Unlock()
 			if !ok {
 				// Wrong epoch on a live tunnel: someone else's packet.
 				t.Stats.Unauthenticated.Add(1)
 				continue
 			}
-			if !t.creditLink(l, addr, 0, false) {
+			if !t.creditFrame(l, addr, f, n) {
 				continue
 			}
 			t.Stats.NacksReceived.Add(1)
@@ -759,22 +1039,23 @@ func (t *Transport) readLink(l *link) {
 
 		case f.IsKeepalive():
 			t.rxMu.Lock()
-			ok := t.acceptEpochLocked(f, nil)
+			ok := t.acceptEpochLocked(f, l, nil)
 			t.rxMu.Unlock()
 			if !ok {
 				t.Stats.Unauthenticated.Add(1)
 				continue
 			}
-			if !t.creditLink(l, addr, f.Seq, f.IsKeepaliveReply()) {
+			if !t.creditFrame(l, addr, f, n) {
 				continue
 			}
-			if !f.IsKeepaliveReply() {
+			t.notePeerRTT(f)
+			if !f.IsKeepaliveReply() && !t.resting(l) {
 				// Answer on the SAME leg it arrived on. Replying over whichever
 				// link the scheduler likes would measure that link instead.
 				reply := Frame{Seq: f.Seq, PathID: l.ep.PathID,
 					Flags: FlagKeepalive | FlagKeepaliveReply,
 					Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
-				t.sendOn(l.ep.PathID, reply)
+				t.sendControlOn(l.ep.PathID, reply)
 			}
 
 		case f.IsParity():
@@ -783,13 +1064,16 @@ func (t *Transport) readLink(l *link) {
 			// This case fires even when FEC is off here, because a frame this
 			// build cannot interpret is exactly the frame that must not be
 			// forwarded - see recoverLocked.
+			t.deliverMu.Lock()
 			t.rxMu.Lock()
-			if !t.acceptEpochLocked(f, nil) {
+			if !t.acceptEpochLocked(f, l, nil) {
 				t.rxMu.Unlock()
+				t.deliverMu.Unlock()
 				t.Stats.Unauthenticated.Add(1)
 				continue
 			}
 			seq, payload, ok := t.recoverLocked(f)
+			t.setDeliverAtOnceLocked()
 			needWake := false
 			if ok {
 				// Copy out of t.fecDec.scratch before Push: on the in-order
@@ -821,22 +1105,23 @@ func (t *Transport) readLink(l *link) {
 			if needWake {
 				t.signalWake()
 			}
-			if !t.creditLink(l, addr, 0, false) {
-				releasePayloads(owned)
-				owned = owned[:0]
-				continue
-			}
+			// Credit the leg only if still registered (#389), but always deliver
+			// payloads the reassembler already drained and advanced nextSeq past.
+			t.creditFrame(l, addr, f, n)
 			if ok {
 				t.deliver(t.wgPeer.Load(), out)
-				releasePayloads(owned)
-				owned = owned[:0]
 			}
+			t.deliverMu.Unlock()
+			releasePayloads(owned)
+			owned = owned[:0]
 
 		default:
 			owned = owned[:0]
+			t.deliverMu.Lock()
 			t.rxMu.Lock()
-			if !t.acceptEpochLocked(f, &owned) {
+			if !t.acceptEpochLocked(f, l, &owned) {
 				t.rxMu.Unlock()
+				t.deliverMu.Unlock()
 				t.Stats.Unauthenticated.Add(1)
 				continue
 			}
@@ -851,17 +1136,15 @@ func (t *Transport) readLink(l *link) {
 			// arrived on (#108, FlagRetransmit), and a re-anchor inside Push
 			// moves the NACK tracker into the new sequence space with it.
 			var needWake bool
+			t.setDeliverAtOnceLocked()
 			out, needWake = pushAndTrackWithWakeOwned(t.reassembler, t.nacks, f, out[:0], &owned)
 			t.rxMu.Unlock()
 			if needWake {
 				t.signalWake()
 			}
-			if !t.creditLink(l, addr, 0, false) {
-				releasePayloads(owned)
-				owned = owned[:0]
-				continue
-			}
+			t.creditFrame(l, addr, f, n)
 			t.deliver(t.wgPeer.Load(), out)
+			t.deliverMu.Unlock()
 			releasePayloads(owned)
 			owned = owned[:0]
 		}
@@ -876,13 +1159,26 @@ func (t *Transport) deliver(peer *net.UDPAddr, payloads [][]byte) {
 	for _, p := range payloads {
 		if _, err := t.local.WriteToUDP(p, peer); err != nil {
 			// Local delivery failing is not fatal; wg may simply be restarting.
+			t.Stats.LocalSendErrors.Add(1)
 			continue
+		}
+		if load, isClient := clientBytes(p); isClient {
+			t.Stats.ClientRX.Add(uint64(load))
+			t.lastClientNano.Store(time.Now().UnixNano())
 		}
 	}
 }
 
 // sendOn looks up link id under linkMu.RLock and sends wire unlocked.
 func (t *Transport) sendOn(id uint8, wire []byte) bool {
+	return t.sendOnMode(id, wire, false)
+}
+
+func (t *Transport) sendControlOn(id uint8, wire []byte) bool {
+	return t.sendOnMode(id, wire, true)
+}
+
+func (t *Transport) sendOnMode(id uint8, wire []byte, control bool) bool {
 	// A failed encoding never spends link budget or reaches the socket.
 	if len(wire) == 0 {
 		return false
@@ -893,12 +1189,20 @@ func (t *Transport) sendOn(id uint8, wire []byte) bool {
 	if !ok {
 		return false
 	}
-	return t.sendOnLink(l, wire)
+	return t.sendOnLinkMode(l, wire, control)
 }
 
 // sendOnLink enforces the link rate limit and writes wire to the link's UDP
 // socket with no Transport lock held.
 func (t *Transport) sendOnLink(l *link, wire []byte) bool {
+	return t.sendOnLinkMode(l, wire, false)
+}
+
+func (t *Transport) sendControlOnLink(l *link, wire []byte) bool {
+	return t.sendOnLinkMode(l, wire, true)
+}
+
+func (t *Transport) sendOnLinkMode(l *link, wire []byte, control bool) bool {
 	if len(wire) == 0 {
 		return false
 	}
@@ -911,24 +1215,40 @@ func (t *Transport) sendOnLink(l *link, wire []byte) bool {
 	// nothing can route around it. A refused frame is not queued and not
 	// retried on this link: the caller has other legs, and delaying a frame on
 	// a deliberately-tiny link would add latency to a bond whose whole purpose
-	// is to avoid it.
-	if !l.limiter.Load().Allow(len(wire)) {
+	// is to avoid it. Control frames pinned to this leg may borrow briefly from
+	// controlOverdraftBytes while still debiting the link's budget.
+	lim := l.limiter.Load()
+	allowed := false
+	if control {
+		allowed = lim.AllowControl(len(wire))
+	} else {
+		allowed = lim.Allow(len(wire))
+	}
+	if !allowed {
 		t.Stats.RateLimited.Add(1)
 		return false
 	}
-	if _, err := writeToUDPFn(l.conn, wire, remote); err != nil {
+	write := writeToUDPFn
+	if goesFirst(wire) {
+		write = writeFirst
+	}
+	if _, err := write(l.conn, wire, remote); err != nil {
 		// Expected whenever a link drops mid-flight. Mark it unhealthy so the
 		// scheduler stops choosing it and carry on - one dead link is the
 		// situation this whole system exists to survive.
 		t.Stats.SendErrors.Add(1)
+		if errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) {
+			t.Stats.SendBufferFull.Add(1)
+		}
 		t.linkMu.Lock()
 		if t.links[l.ep.PathID] == l {
-			t.scheduler.SetHealthy(l.ep.PathID, false)
+			t.setHealthLocked(l.ep.PathID, false)
 		}
 		t.linkMu.Unlock()
 		return false
 	}
 	t.Stats.Sent.Add(1)
+	l.rec.Load().tx.Add(uint64(len(wire) + ipv4UDPHeaderBytes))
 	return true
 }
 
@@ -1034,9 +1354,9 @@ func (t *Transport) sendParity(seq uint64, payload []byte, ids []uint8) {
 		return
 	}
 	t.linkMu.RLock()
-	t.fecHealthy = t.scheduler.HealthyPaths(t.fecHealthy[:0])
+	t.fecCarrying = t.scheduler.carryingPaths(t.fecCarrying[:0])
 	t.linkMu.RUnlock()
-	target, found := pickParityPath(t.fecHealthy, par.Paths)
+	target, found := pickParityPath(t.fecCarrying, par.Paths)
 	if !found {
 		return // total outage: the data did not go out either
 	}
@@ -1076,17 +1396,21 @@ const kaOutstandingMax = 8
 
 func (t *Transport) SendKeepalives() {
 	type kaTarget struct {
-		l     *link
-		id    uint8
-		probe uint64
+		l       *link
+		id      uint8
+		probe   uint64
+		payload []byte
 	}
 	now := time.Now()
 	t.linkMu.Lock()
 	targets := make([]kaTarget, 0, len(t.links))
 	for id, l := range t.links {
+		if l.reserve.Load() && !t.takeover.active {
+			continue // it stays silent
+		}
 		t.kaProbe++
 		probe := t.kaProbe
-		targets = append(targets, kaTarget{l: l, id: id, probe: probe})
+		targets = append(targets, kaTarget{l: l, id: id, probe: probe, payload: t.probePayloadLocked(id)})
 		// Record the send timestamp before WriteToUDP so a fast loopback reply
 		// cannot arrive before kaSent holds the probe entry.
 		outstanding := t.kaSent[id]
@@ -1095,18 +1419,7 @@ func (t *Transport) SendKeepalives() {
 			t.kaSent[id] = outstanding
 		}
 		outstanding[probe] = now
-		// A leg that never answers must not keep a timestamp per probe for
-		// the months this runs on a phone. Drop the oldest, which are the
-		// least likely to still be in flight.
-		for len(outstanding) > kaOutstandingMax {
-			oldest := uint64(0)
-			for p := range outstanding {
-				if oldest == 0 || p < oldest {
-					oldest = p
-				}
-			}
-			delete(outstanding, oldest)
-		}
+		t.recordLocked(id).current[probe] = struct{}{}
 	}
 	t.linkMu.Unlock()
 
@@ -1117,16 +1430,21 @@ func (t *Transport) SendKeepalives() {
 		// nothing new on the wire and an old peer still interoperates. A
 		// keepalive returns before the reassembler, so a non-zero Seq here
 		// never reaches the data stream.
-		wire := Frame{Seq: tgt.probe, PathID: tgt.id, Flags: FlagKeepalive,
+		wire := Frame{Seq: tgt.probe, PathID: tgt.id, Flags: FlagKeepalive, Payload: tgt.payload,
 			Epoch: t.cfg.Epoch}.PackAuth(ident, t.auth)
-		if !t.sendOnLink(tgt.l, wire) {
-			t.linkMu.Lock()
-			if t.links[tgt.id] == tgt.l {
+		sent := t.sendControlOnLink(tgt.l, wire)
+		t.linkMu.Lock()
+		if t.links[tgt.id] == tgt.l {
+			if sent {
+				t.expireProbesLocked(tgt.id, now)
+			} else {
 				delete(t.kaSent[tgt.id], tgt.probe)
+				delete(t.recordLocked(tgt.id).current, tgt.probe)
 			}
-			t.linkMu.Unlock()
 		}
+		t.linkMu.Unlock()
 	}
+	t.adapt(now)
 }
 
 // signalWake notifies the event-driven deadline timer goroutine without
@@ -1174,6 +1492,7 @@ func (t *Transport) tickOnce(out [][]byte, due []uint64) ([][]byte, []uint64) {
 
 func (t *Transport) tickOnceDeadline(out [][]byte, due []uint64, owned *[]*[]byte) ([][]byte, []uint64, time.Time, bool) {
 	t.rxMu.Lock()
+	t.setDeliverAtOnceLocked()
 	out = t.reassembler.tickWithOwned(out[:0], owned)
 	// A gap the deadline just gave up on is not worth a NACK any more.
 	t.nacks.ForgetBefore(t.reassembler.nextSeq)
@@ -1219,14 +1538,17 @@ func (t *Transport) ticker() {
 		var deadline time.Time
 		var hasDeadline bool
 		owned = owned[:0]
+		t.deliverMu.Lock()
 		out, due, deadline, hasDeadline = t.tickOnceDeadline(out, due, &owned)
+		t.deliver(t.wgPeer.Load(), out)
+		t.deliverMu.Unlock()
 
 		for _, seq := range due {
 			t.sendNack(seq)
 		}
-		t.deliver(t.wgPeer.Load(), out)
 		releasePayloads(owned)
 		owned = owned[:0]
+		t.adapt(time.Now())
 
 		stopTimer(tm, &armed)
 		if hasDeadline {
@@ -1244,17 +1566,16 @@ func (t *Transport) ticker() {
 	}
 }
 
-// sendNack asks the far end for a missing sequence, on any HEALTHY link.
-// It used to walk t.links, which meant asking down legs already known dead
-// while a working one sat idle - and in randomised map order, so which one was
-// tried first varied per run.
+// sendNack asks the far end for a missing sequence, on a leg that carries. A leg
+// held out at weight zero counts as healthy but may lead nowhere. The frame names
+// the leg it leaves on: home answers and accounts by that number.
 func (t *Transport) sendNack(seq uint64) {
-	wire := Frame{Seq: seq, PathID: 0, Flags: FlagNack,
-		Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
 	t.linkMu.RLock()
-	healthy := t.scheduler.HealthyPaths(nil)
+	carrying := t.scheduler.carryingPaths(nil)
 	t.linkMu.RUnlock()
-	for _, id := range healthy {
+	for _, id := range carrying {
+		wire := Frame{Seq: seq, PathID: id, Flags: FlagNack,
+			Epoch: t.cfg.Epoch}.PackAuth(t.signIdent(), t.auth)
 		if t.sendOn(id, wire) {
 			return
 		}
@@ -1292,6 +1613,7 @@ func (t *Transport) StatsSnapshot() map[string]any {
 		snap["auth"] = map[string]any{
 			"level":    t.auth.String(),
 			"key_id":   t.identity.KeyID(), // one-way; never the key itself
+			"key":      t.identity.KeyID(), // the name the Python document uses
 			"verified": t.Stats.MACVerified.Load(),
 			"legacy":   t.Stats.MACLegacy.Load(),
 			"rejected": t.Stats.MACRejected.Load(),
@@ -1316,21 +1638,53 @@ func (t *Transport) StatsSnapshot() map[string]any {
 // statsSnapshotLocked is the section set both roles have always reported.
 // Requires rxMu, linkMu.RLock, and retxMu.
 func (t *Transport) statsSnapshotLocked() map[string]any {
+	now := time.Now()
+	clientTX, clientRX := t.Stats.ClientTX.Load(), t.Stats.ClientRX.Load()
+	var heard time.Time
+	healthy := 0
+	legDrops := t.closedLegDrops
+	for id, l := range t.links {
+		legDrops += receiveDrops(l.conn)
+		if at, ok := t.linkRX[id]; ok && at.After(heard) {
+			heard = at
+		}
+		// A peer that vanishes causes no send error, so the scheduler's flag
+		// alone would call its leg healthy for ever (#4).
+		if ps, ok := t.scheduler.Path(id); ok && ps.Healthy && t.reachedLocked(id, now) {
+			healthy++
+		}
+	}
+	if heard.IsZero() {
+		heard = t.started // nothing heard yet, but still a number to alert on
+	}
 	return map[string]any{
+		"client_payload_bytes": clientTX + clientRX,
+		"client_idle_s":        tenths(t.clientIdle(now)),
+		"peer_silent_s":        tenths(now.Sub(heard)),
+		"recovery":             t.recoverySnapshotLocked(),
 		"transport": map[string]uint64{
 			"sent": t.Stats.Sent.Load(), "received": t.Stats.Received.Load(),
 			"send_errors": t.Stats.SendErrors.Load(), "malformed": t.Stats.Malformed.Load(),
 			"nacks_received": t.Stats.NacksReceived.Load(), "no_path": t.Stats.NoPath.Load(),
 			"rate_limited": t.Stats.RateLimited.Load(), "unauthenticated": t.Stats.Unauthenticated.Load(),
+			"client_payload_tx_bytes": clientTX, "client_payload_rx_bytes": clientRX,
+			"leg_receive_drops": legDrops, "local_receive_drops": receiveDrops(t.local),
+			"send_buffer_full":  t.Stats.SendBufferFull.Load(),
+			"takeovers":         t.Stats.Takeovers.Load(),
+			"sent_first":        t.Stats.SentFirst.Load(),
+			"local_send_errors": t.Stats.LocalSendErrors.Load(),
 		},
 		"reassembly": map[string]uint64{
-			"delivered": t.reassembler.Stats.Delivered,
-			"delivered_bytes":   t.reassembler.Stats.DeliveredBytes,
+			"delivered":          t.reassembler.Stats.Delivered,
+			"delivered_bytes":    t.reassembler.Stats.DeliveredBytes,
 			"duplicates_dropped": t.reassembler.Stats.DuplicatesDropped,
-			"too_late_dropped":  t.reassembler.Stats.TooLateDropped,
-			"gaps_abandoned":    t.reassembler.Stats.GapsAbandoned,
-			"lost_estimate":     t.reassembler.Stats.LostEstimate,
-			"stream_restarts":   t.reassembler.Stats.StreamRestarts,
+			"too_late_dropped":   t.reassembler.Stats.TooLateDropped,
+			"overtaken":          t.reassembler.Stats.Overtaken,
+			"gaps_abandoned":     t.reassembler.Stats.GapsAbandoned,
+			"lost_estimate":      t.reassembler.Stats.LostEstimate,
+			"stream_restarts":    t.reassembler.Stats.StreamRestarts,
+			"implausible_seq":    t.reassembler.Stats.ImplausibleSeq,
+			"reanchors":          t.reassembler.Stats.Reanchors,
 		},
 		"retransmit": map[string]uint64{
 			"resent": t.retransmit.Stats.Resent, "expired": t.retransmit.Stats.Expired,
@@ -1339,20 +1693,41 @@ func (t *Transport) statsSnapshotLocked() map[string]any {
 		},
 		"nacks": map[string]uint64{
 			"nacks_sent": t.nacks.NacksSent, "abandoned": t.nacks.Abandoned,
+			"repeated": t.nacks.Repeated,
 			// reordered/capped are what make the #108 fix visible from
 			// outside: reordered is skew absorbed for free, capped is a NACK
 			// sent without proof because the wait ran out. Mirrors Python's
 			// nacks.reordered / nacks.capped in the same stats dict.
 			"reordered": t.nacks.Reordered, "capped": t.nacks.Capped,
+			// Python refuses gaps past a ceiling and counts them; this tracker
+			// takes every gap the reassembler admits, so it never drops one.
+			"dropped":        0,
+			"recovery_count": t.nacks.RecoveryCount, "recovery_total_ms": t.nacks.RecoveryTotalMs,
+			"recovery_max_ms": t.nacks.RecoveryMaxMs,
 		},
 		"classifier": t.classifier.Stats(),
 		"links":      len(t.links),
-		"healthy":    t.scheduler.HealthyCount(),
+		"healthy":    healthy,
 		"gap_depth":  t.reassembler.GapDepth(),
 		"buffered":   t.reassembler.Buffered(),
 		"loop_us":    float64(t.loopUS.Load()) / 100.0,
 		"paths":      t.pathsSnapshotLocked(),
 	}
+}
+
+func tenths(d time.Duration) float64 { return math.Round(d.Seconds()*10) / 10 }
+
+// recoverySnapshotLocked reports the deadline in force, which without adaptive
+// recovery is the configured one. Requires rxMu.
+func (t *Transport) recoverySnapshotLocked() map[string]uint64 {
+	out := map[string]uint64{
+		"increases": 0, "decreases": 0,
+		"reorder_deadline_ms": uint64(t.reassembler.reorderDeadline.Milliseconds()),
+	}
+	if t.recovery != nil {
+		out["increases"], out["decreases"] = t.recovery.increases, t.recovery.decreases
+	}
+	return out
 }
 
 // pathsSnapshotLocked reports per-leg health. In-process, the agent asked for

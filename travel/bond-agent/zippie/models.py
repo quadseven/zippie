@@ -170,12 +170,20 @@ class PolicyConfig:
     # Packet mode's economy state starts after this long without a real
     # WireGuard data packet. Handshakes and empty keepalives do not reset it.
     idle_after_s: float = 60.0
-    # Per-leg zippie probes back off while idle, but the agent clamps this to a
-    # cadence that cannot extend PACKET_LINK_STALE_S.
-    idle_probe_interval_ms: int = 2000
     # WireGuard's own empty keepalive is also slowed while idle. Real traffic
     # still leaves immediately and restores the active value on the next tick.
     idle_persistent_keepalive: int = 25
+    # KEEP A RELAY PHONE'S WI-FI AWAKE (#699). How long a relay phone on the
+    # local network may go without a packet before the router sends it a small
+    # one of its own, and how long after the last client traffic that stops, so
+    # a phone on battery is not kept awake for a bond nobody uses. Zero in
+    # either turns it off; anything else out of range is clamped. Read these
+    # through relay_wake.wake_settings, never directly.
+    relay_wake_interval_ms: int = 50
+    relay_wake_idle_after_s: float = 30.0
+    # Independent LAN echo for announced reserves, even when idle. Zero
+    # disables standby grace. One to ten seconds between passes.
+    relay_standby_interval_s: float = 3.0
     failover_loss_pct: float = 15.0
     failover_rtt_ms: float = 400.0
     degraded_loss_pct: float = 5.0
@@ -303,6 +311,26 @@ class PolicyConfig:
     # bufferbloated by this measure"), which falls back to the cross-leg ratio
     # alone rather than the reverse.
     bufferbloat_spread_ratio: float = 1.5
+    # HOW MANY SLOW KEEPALIVE ANSWERS, INSIDE HOW MANY CONTROL PASSES, SHED A
+    # LEG (#697). The two ratios above judge the tail, and the tail rises to a
+    # single sample at once, so on their own one slow answer is enough. Measured
+    # 2026-12-22: single answers of 210 to 513 ms among 53 to 85 ms ones shed
+    # two phone legs 22 times in about 150 s on an almost idle bond.
+    #
+    # 3 IN 12 sits between two bounds. A leg slow on one answer in five
+    # (test_bufferbloat_leg_is_shed.py) must still be shed, and three of those
+    # span 11 passes, 5 s at the default probe. The measured sheds came about
+    # one per leg every 27 passes, so three stray answers rarely share a window.
+    #
+    # ANSWERS, NOT PASSES: the transport repeats its last answer until the next
+    # one arrives. See policy._note_slow_probes.
+    #
+    # OUT-OF-RANGE VALUES CLAMP. A count below 1 means 1, the least evidence
+    # there is. A window shorter than the count is widened to fit it, so a typo
+    # cannot make shedding impossible; bufferbloat_shed_ratio = 0 is the off
+    # switch. Neither field has any say in when a shed leg rejoins.
+    shed_slow_probes: int = 3
+    shed_window_passes: int = 12
     # How much better than the threshold a path must get before it is allowed
     # to climb back out of DEGRADED or DOWN. 0.8 = "20% clear of the line".
     # See policy.classify_state; without it a leg whose average sits near a
@@ -375,6 +403,16 @@ class PolicyConfig:
     # forever" would be the exact defect this exists to end. To lengthen the
     # hold, lengthen it - there is no value that removes the bound.
     probation_after_ms: int = 30_000
+    # DEAD-LEG EVICTION. A leg the far end has answered before, whose wire loss
+    # reads at least `evict_loss_pct` for `evict_after_ms` without a break, is
+    # evicted: weight 0, no probation by timer, readmitted only through the
+    # join streak or sustained packet progress. The probation timer above
+    # stays the answer for a leg that is merely lossy. Read these through
+    # policy.evict_after_ms_for / evict_loss_pct_for, never directly: both clamp
+    # out-of-range values toward evicting SOONER, so a typo cannot switch the
+    # guard off.
+    evict_after_ms: int = 120_000
+    evict_loss_pct: float = 100.0
     # ADAPTIVE CAKE RATE (#41). #42 put a shaper on the bond and had to guess
     # its rate, because nothing set it from what the legs actually carry.
     # `True` computes and applies a rate from each carrying leg's own
@@ -419,19 +457,15 @@ class PolicyConfig:
     # `tc qdisc change`, not a config rewrite, so this bounds churn rather
     # than a real cost - see agent.py's _update_bond_shaper_rate.
     shaper_reapply_hysteresis_pct: float = 20.0
-    # How long a leg's peak-hold capacity estimate takes to decay toward its
-    # currently observed throughput once that throughput drops - see
-    # shaper.py's own module docstring for why a rise is trusted at once and
-    # only a fall needs a time constant. Five minutes, reasoned rather than
-    # measured: long enough that an ordinary pause between bursts does not
-    # erase a peak that is still real, short enough that a peak measured on
-    # one road does not linger for hours into a much worse one.
+    # How fast a leg's capacity estimate falls toward what it carries, and only
+    # while its round trip shows a queue (#756) - see shaper.py's own module
+    # docstring. Idle time lowers nothing. Reasoned rather than measured.
     #
     # ZERO OR NEGATIVE DISABLES THE DECAY, i.e. the estimate always reads as
     # this pass's observed throughput with no memory of anything higher - the
     # least adaptive-in-the-generous-direction setting, same rule every other
     # knob in this file follows.
-    shaper_capacity_decay_s: float = 300.0
+    shaper_capacity_decay_s: float = 30.0
     # THE ROUTER'S OWN RESOLVER, restarted whenever the default route MOVES
     # (#21). On 2026-08-02 installing `default dev pbz0` on the travel router killed the
     # router's DNS outright while the tunnel underneath it was perfectly
@@ -450,6 +484,13 @@ class PolicyConfig:
     # restarts a minute in the worst case. Zero means every flip kicks - to
     # turn the mechanism off, empty the service path above rather than this.
     resolver_kick_min_interval_s: float = 10.0
+    # The resolver watchdog's upstream probe: a real query through the client's
+    # own local listener (the dnsmasq upstream), once a minute. The client wedged
+    # three times on 2026-12-21 with its process up and port 53 answering, which
+    # no other check saw. An empty name turns the probe off. See
+    # net.resolver_query_answers.
+    resolver_probe_port: int = 5342
+    resolver_probe_name: str = "example.com"
     # Which datapath carries traffic. See Datapath. Default keeps the kernel
     # ECMP behaviour, so enabling the per-packet transport is a deliberate act.
     datapath: Datapath = Datapath.ROUTE
@@ -483,14 +524,34 @@ class PolicyConfig:
     # reaches this value at all - it only matters once evidence says the
     # baseline window is too short for what the path is doing right now.
     max_reorder_deadline_ms: int | None = None
+    # The largest tunnel packet the receiver hands up on arrival, without waiting
+    # for older ones on a slower leg. Same size as duplicate_max_bytes, for the
+    # same traffic. 0 holds every packet, as before.
+    overtake_max_bytes: int = 250
+    # #648. With exactly one leg carrying, a gap is a loss rather than a slow
+    # leg, so the receiver may hand every packet up as it arrives and keep only
+    # a marker where it was. Off unless written: the tunnel inside takes
+    # packets out of order while this is on.
+    deliver_at_once_on_one_leg: bool = False
+    # When nothing at all has come back for this long, although packets went out and
+    # the legs were asked, the Go engine lets the next reserve tier carry without
+    # waiting for the agent (PACKET_LINK_STALE_S, 6 s). Longer on a slow leg. Until
+    # then the reserve costs no data. 0 leaves the takeover to the agent.
+    takeover_after_ms: int = 500
+    # The MAC addresses of devices whose packets go first inside the bond, in both
+    # directions: on the quickest leg, before what waits at home, and without waiting
+    # for older ones, whatever their size. Together at most first_max_kbps. Above it
+    # they are treated like any other device's.
+    first_devices: list[str] = field(default_factory=list)
+    first_max_kbps: int = 2000
     # Home-side transport roams each link's reply target to the last source it
     # heard from, so replies follow whichever ISP delivered last with zero
     # routing churn. Travel side keeps fixed remotes (it dials out), so this is
     # off there and on at home. Harmless in route mode.
     transport_roam: bool = False
     # Which adapter behind the datapath seam (datapath_port.py, #376) carries
-    # packet mode. "python" is the only one built; the Go control-socket
-    # adapter stays out of this list until it has carried traffic (see
+    # packet mode: "python", the default, or "go", which runs zippie-datapath as
+    # a child process and falls back to Python when it keeps failing (see
     # DECISIONS.md D38). Validated at load, like auth_level. Unused in route
     # mode.
     datapath_impl: str = "python"
@@ -721,6 +782,14 @@ class PathRuntime:
     # which is worse than never shedding it - every membership change re-hashes
     # client flows. Same reasoning as classify_state's `previous` argument.
     shed_for_latency: bool = False
+    # Which keepalive answer `rtt_ms` came from. None when the datapath does not
+    # number them, as route mode's ping does not, and then every pass is a
+    # measurement of its own.
+    rtt_probe_id: int | None = None
+    # The evidence for shedding (#697): the last answer judged, and how many
+    # control passes ago each slow one arrived. policy._note_slow_probes writes both.
+    judged_probe_id: int | None = None
+    slow_probe_ages: list[int] = field(default_factory=list)
     # HAS THIS LEG EVER BEEN ANSWERED, ONCE, SINCE THE AGENT STARTED.
     #
     # Sticky on purpose. `rtt_ms` is the CURRENT measurement and goes back to
@@ -791,6 +860,20 @@ class PathRuntime:
     # indistinguishable from the number alone, and they mean opposite things:
     # one is still being judged, the other has been judged.
     on_probation: bool = False
+    # DEAD-LEG EVICTION. `evicted` is True from the moment the leg has read
+    # total loss for the eviction window until it earns readmission on the
+    # proving ladder; the probation timer cannot clear it. `evicted_since_ms`
+    # dates the eviction; `dead_since_ms` is the start of the current unbroken
+    # run of total loss (None while the leg is answering).
+    evicted: bool = False
+    evicted_since_ms: int | None = None
+    dead_since_ms: int | None = None
+    # THE LAST LEG (#781). True on a pass where this leg is DOWN for loss, still
+    # answers probes, and carries because nothing else can. `state` stays DOWN, since
+    # the tier gate must still bring a reserve in; readers see `shown_state`.
+    last_leg: bool = False
+    # When the newest answered probe was first seen, on the agent's clock.
+    answered_at_ms: int | None = None
     # Wall clock and transport totals for this hold only.
     hold_sample: tuple[int, int, int, str] | None = None
     hold_reply: int | None = None
@@ -919,6 +1002,11 @@ class PathRuntime:
         """
         return self.auto_cost_class or self.config.cost_class
 
+    @property
+    def shown_state(self) -> PathState:
+        """The state for a reader: a last leg that carries is degraded, not down."""
+        return PathState.DEGRADED if self.last_leg and self.effective_weight else self.state
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -927,7 +1015,7 @@ class PathRuntime:
             "wg_iface": self.wg_iface,
             "port": self.port,
             "address": self.config.address_cidr,
-            "state": self.state.value,
+            "state": self.shown_state.value,
             "rtt_ms": self.rtt_ms,
             # The tail and the shed verdict travel WITH the raw RTT, because a
             # leg held out for latency reads as an ordinary healthy row without
@@ -953,6 +1041,8 @@ class PathRuntime:
             # weight_rises_in_window is: a weight that is deliberately being
             # held reads as a weight with nothing to say.
             "on_probation": self.on_probation,
+            "evicted": self.evicted,
+            "evicted_since_ms": self.evicted_since_ms,
             "config_weight": self.config.weight,
             # auto_label wins over the configured/overridden label -
             # see its own docstring on why it is a separate field - but only

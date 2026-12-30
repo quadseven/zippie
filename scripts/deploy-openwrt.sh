@@ -56,6 +56,8 @@ STAMP=/etc/zippie/build.json
 # and zippie#5, where a rollback that worked perfectly was diagnosed as broken
 # because the only evidence it left was a file in /tmp.
 FIRED_MARKER=/etc/zippie/state/deploy-rollback.fired
+# What the rehearsal of the rollback found. The same script writes it.
+REHEARSED=/etc/zippie/state/deploy-rollback.rehearsed
 CONFIG_SRC="${REPO_ROOT}/travel/gl-mt3000/zippie.toml"
 REMOTE_CONFIG=/etc/zippie/zippie.toml
 STATUS_URL=http://127.0.0.1:8787/api/status
@@ -76,6 +78,10 @@ PRETEST=1
 # shape as the live config (server_public_key, endpoint, optional lan_endpoints).
 IDENTITY_FILE=""
 CLIENT_BUNDLE_FILE=""
+# The router's complete login key set: an authorized_keys file kept in the
+# operator's secret store, never in this repository (the comments name the
+# estate's machines). ZIPPIE_AUTHORIZED_KEYS_FILE is the same thing for CI.
+SSH_KEYS_FILE="${ZIPPIE_AUTHORIZED_KEYS_FILE:-}"
 
 while [[ $# -gt 0 ]]; do
   arg="$1"; shift
@@ -84,6 +90,8 @@ while [[ $# -gt 0 ]]; do
                 IDENTITY_FILE="$1"; shift ;;
     --client-bundle) [[ $# -gt 0 ]] || { echo "--client-bundle needs a file" >&2; exit 2; }
                      CLIENT_BUNDLE_FILE="$1"; shift ;;
+    --ssh-keys) [[ $# -gt 0 ]] || { echo "--ssh-keys needs a file" >&2; exit 2; }
+                SSH_KEYS_FILE="$1"; shift ;;
     --dry-run)     DRY_RUN=1 ;;
     --prune)       PRUNE=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
@@ -99,7 +107,7 @@ if [[ -n "${IDENTITY_FILE}" && -n "${CLIENT_BUNDLE_FILE}" ]]; then
 fi
 
 if [[ -z "${HOST}" ]]; then
-  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE | --client-bundle FILE]" >&2
+  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE | --client-bundle FILE] [--ssh-keys FILE]" >&2
   exit 2
 fi
 
@@ -129,7 +137,7 @@ fi
 HELPER_SCRIPTS=(watchdog.sh lan-guard.sh lan-health.sh config-snapshot.sh
                 m2000-join.sh carrying.sh
                 autotest.sh autotest-arm.sh coldboot-trace.sh drift-check.sh
-                muster-refresh.sh)
+                muster-refresh.sh identity-check.sh)
 
 # md5 is spelled differently on macOS and Linux, and this script is run from
 # both a laptop and a CI runner.
@@ -159,6 +167,12 @@ die() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
 read -r -a SSH_EXTRA <<< "${ZIPPIE_SSH_OPTS:-}"
 ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTRA[@]}"} "root@${HOST}" "$@"; }
 
+# The Go packet engine: engine_arch, build_engine, check_engine_space, ship_engine.
+. "${REPO_ROOT}/scripts/lib/ship-engine.sh"
+
+# The bond's shaper script: ship_bond_qos, start_and_check_bond_shaper.
+. "${REPO_ROOT}/scripts/lib/ship-bond-qos.sh"
+
 # --------------------------------------------------------------- identify it
 # A deploy you cannot name later is how the drift started. The commit is
 # recorded in the stamp on the router, so `matches_deploy` can be traced back to
@@ -168,7 +182,7 @@ COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unkno
 # deployed too. Leaving it out would mean an uncommitted `zippie.toml` could
 # reshape the live bond while the stamp recorded a clean commit - the drift this
 # whole change exists to make impossible.
-if git -C "${REPO_ROOT}" diff --quiet HEAD -- "${PKG_SRC}" "${CONFIG_SRC}" 2>/dev/null; then
+if git -C "${REPO_ROOT}" diff --quiet HEAD -- "${PKG_SRC}" "${ENGINE_SRC}" "${CONFIG_SRC}" 2>/dev/null; then
   DIRTY=0
 else
   DIRTY=1
@@ -176,7 +190,7 @@ else
 fi
 
 if [[ "${DIRTY}" -eq 1 && "${ALLOW_DIRTY}" -eq 0 && "${DRY_RUN}" -eq 0 ]]; then
-  die "the agent package or its config has uncommitted changes. Commit them, or
+  die "the agent package, its engine or its config has uncommitted changes. Commit them, or
   pass --allow-dirty to deploy anyway (the stamp will record '${COMMIT}')."
 fi
 
@@ -224,7 +238,8 @@ PY
 # 192.0.2.0/24. `.invalid` is a reserved TLD that can never resolve (RFC 2606)
 # and 192.0.2.0/24 is documentation space (RFC 5737) - so a deploy would have
 # pointed the bond at a name with no answer. Identical outage, different field,
-# and `deploy.travel-router.yml` runs this on every push to main that touches travel/.
+# and at that time `deploy.travel-router.yml` ran this on every push to main that
+# touched travel/. Since #824 a person starts it.
 #
 # The previous guard could not have caught it, because it looked for the SHAPE
 # of one placeholder - `= "<...>"` - and `"dns-e.example-home.invalid"` is not
@@ -258,7 +273,7 @@ INSTALLED_CONFIG="$(mktemp)"
 # The stamp is composed locally too, so its bytes can be hashed before and
 # after the trip over the pipe - see "record what we did" at the bottom.
 STAMP_LOCAL="$(mktemp)"
-trap 'rm -f "${RENDERED_CONFIG}" "${LIVE_CONFIG}" "${INSTALLED_CONFIG}" "${STAMP_LOCAL}"' EXIT
+trap 'rm -f "${RENDERED_CONFIG}" "${LIVE_CONFIG}" "${INSTALLED_CONFIG}" "${STAMP_LOCAL}"; rm -rf "${ENGINE_DIR:-}"' EXIT
 
 # What the router is running now, which is the only place the real values exist.
 # An empty file is legitimate - a router that has never had a config - and the
@@ -506,6 +521,24 @@ if theirs_home_port is not None and mine_home_port:
             sys.exit("could not substitute home_port")
         print("  home_port: preserved the router's value")
 
+# The devices that go first inside the bond (D46). The repo is public, so their
+# addresses are on the router alone. The agent refuses to start on a wrong entry,
+# so one stops the deploy here. The output names none of them.
+first_devices = live_policy.get("first_devices")
+if first_devices:
+    mac = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.I)
+    if not isinstance(first_devices, list) or not all(
+        isinstance(device, str) and mac.fullmatch(device) for device in first_devices
+    ):
+        sys.exit("[policy] first_devices on the router must be a list of MAC addresses. "
+                 "NOTHING was sent - the router is untouched.")
+    line = f"first_devices = {json.dumps(first_devices)}"
+    repo, count = re.subn(r"^\[policy\][ \t]*$", lambda m: m[0] + "\n" + line,
+                          repo, count=1, flags=re.M)
+    if not count:
+        sys.exit("missing [policy] in the router template")
+    print(f"  first_devices: preserved {len(first_devices)} from the router")
+
 # A home identity refresh must not drop the phone console or its client policy.
 agent = live_parsed.get("agent", {})
 tls_fields = ("dashboard_tls_port", "dashboard_tls_cert", "dashboard_tls_key")
@@ -656,8 +689,12 @@ ssh_run "PYTHONPATH=${REMOTE_ROOT} python3 -c \
 # operator most wants to know in advance.
 CONFIG_WAS="$(ssh_run "sha256sum ${REMOTE_CONFIG} 2>/dev/null | cut -d' ' -f1" || true)"
 
+ENGINE_ARCH="$(engine_arch)"
+ENGINE_SHA=""
+
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   say "dry run - nothing was changed"
+  echo "  would build and install the Go engine for ${ENGINE_ARCH:-no known processor, so none}"
   echo "  would install fingerprint ${LOCAL_FP} (${LOCAL_COUNT} modules)"
   if [[ -z "${CONFIG_WAS}" ]]; then
     echo "  would install ${REMOTE_CONFIG} (there is none)"
@@ -669,6 +706,18 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   fi
   [[ -n "${EXTRA//[[:space:]]/}" ]] && echo "  would prune: ${EXTRA}"
   exit 0
+fi
+
+# ----------------------------------------------------------- build the engine
+# BEFORE ANYTHING IS ARMED OR CHANGED, so a build that fails costs nothing.
+if [[ -n "${ENGINE_ARCH}" ]]; then
+  say "building the Go engine (linux/${ENGINE_ARCH})"
+  ENGINE_DIR="$(mktemp -d)"
+  build_engine "${ENGINE_ARCH}" "${ENGINE_DIR}"
+  echo "  sha256 ${ENGINE_SHA}"
+  check_engine_space
+else
+  echo "  no Go engine is built for this router's processor; it keeps the Python one"
 fi
 
 # ------------------------------------------------------- arm the dead man switch
@@ -699,6 +748,89 @@ ssh_run "command -v python3 >/dev/null" \
   the vendor firmware has no usable Python and needs scripts/install-runtime.sh <host>.
   NOTHING has been changed."
 
+# ------------------------------------- what the identity steps below can refuse
+# EVERY KEY AND PROFILE INPUT IS JUDGED HERE, before the rollback is armed. The
+# steps that use them run after the agent has been restarted, so a refusal there
+# costs the bond two restarts: the deploy's own, and the rollback's ten minutes
+# later. A CI deploy passes neither input, so it would have paid that every time.
+#
+# Only counts and line numbers are printed. This output can land in a public CI
+# log, the key comments name the estate's machines and the profile id is an
+# account secret.
+IDENTITY_LIB="${REPO_ROOT}/travel/gl-mt3000/identity-check.sh"
+say "checking the login keys and the resolver profile"
+for src in identity-check.sh client-names.sh guest-deny.sh guest-deny.hotplug; do
+  [[ -f "${REPO_ROOT}/travel/gl-mt3000/${src}" ]] || die "missing travel/gl-mt3000/${src}. NOTHING was sent."
+done
+# This tree's helper, run on the router from standard input: the installed copy
+# may be older or absent, and nothing may be written there yet.
+probe_idc() { { cat "${IDENTITY_LIB}"; printf '%s\n' "$1"; } | ssh_run "sh -s"; }
+
+if [[ -n "${SSH_KEYS_FILE}" ]]; then
+  problem=$(sh -c '. "$1"; key_set_problem "$2"' _ "${IDENTITY_LIB}" "${SSH_KEYS_FILE}") \
+    || die "--ssh-keys ${SSH_KEYS_FILE} ${problem:-could not be checked}. NOTHING was sent."
+  KEYS_MODE=install
+  echo "  login keys: the supplied set will be installed"
+else
+  recorded=$(ssh_run "[ -s /etc/zippie/ssh-key-comments ] && echo yes || echo no") \
+    || die "could not read which login keys the router records. NOTHING was sent."
+  if [[ "${recorded}" == "yes" ]]; then
+    drift_lines=$(probe_idc "ssh_keys_drift_count /etc/zippie/ssh-key-comments /etc/dropbear/authorized_keys") \
+      || die "could not check the router's login keys. NOTHING was sent."
+    [[ "${drift_lines//[[:space:]]/}" == "0" ]] \
+      || die "the login keys on the router are not the set it records (${drift_lines//[[:space:]]/} differ).
+  /etc/zippie/drift-check.sh on the router names them. Pass --ssh-keys FILE with the
+  complete set to put it right. NOTHING was sent."
+    KEYS_MODE=recorded
+    echo "  login keys: the router still holds the set it records"
+  else
+    problem=$(probe_idc "key_set_problem /etc/dropbear/authorized_keys") \
+      || die "no --ssh-keys was given, the router records no set, and its own
+  /etc/dropbear/authorized_keys ${problem:-could not be checked}, so there is nothing to
+  adopt. Pass --ssh-keys FILE with the complete set. NOTHING was sent."
+    KEYS_MODE=adopt
+    echo "  login keys: none supplied or recorded; the router's own set will be adopted"
+  fi
+fi
+
+live_profile=$(ssh_run "uci -q get nextdns.main.config || true") \
+  || die "could not read the router's resolver profile. NOTHING was sent."
+want_profile="${NEXTDNS_PROFILE:-${live_profile}}"
+[[ -n "${want_profile}" ]] \
+  || die "no resolver profile. Set NEXTDNS_PROFILE from the secret store: without one no
+  query lands in any profile and no client is named. NOTHING was sent."
+[[ "${want_profile}" =~ ^[A-Za-z0-9]+$ ]] \
+  || die "the resolver profile (NEXTDNS_PROFILE, else the router's own) is not a plain profile id. NOTHING was sent."
+if [[ -n "${NEXTDNS_PROFILE:-}" ]]; then
+  echo "  resolver profile: supplied"
+else
+  echo "  resolver profile: NEXTDNS_PROFILE is not set, keeping the router's own"
+fi
+
+# WHAT DNSMASQ ALREADY FORWARDS TO. The deploy sets the resolver client's
+# options, and restarting the client then writes its own dnsmasq drop-in. It
+# removes nobody else's upstream, so a second one is refused whatever happens
+# below. When every option is already as wanted the client is not restarted at
+# all, so any other drift would still be there after the restart too.
+ports=$(probe_idc "second_upstream_ports") \
+  || die "could not read what dnsmasq forwards to. NOTHING was sent."
+[[ -z "${ports}" ]] \
+  || die "dnsmasq already has another upstream (port ${ports//$'\n'/, }), so some queries would
+  go around the resolver client. This deploy does not remove it: take it out of
+  dhcp.@dnsmasq[0].server or the dnsmasq drop-in that sets it. NOTHING was sent."
+options=$(ssh_run "for o in enabled setup_router report_client_info; do uci -q get nextdns.main.\$o || echo unset; done") \
+  || die "could not read the resolver client's options. NOTHING was sent."
+if [[ "${want_profile}" == "${live_profile}" && "${options}" == $'1\n1\n1' ]]; then
+  already=$(probe_idc "resolver_drift || true") \
+    || die "could not check the resolver client. NOTHING was sent."
+  [[ -z "${already}" ]] || die "the resolver is already not as wanted, and this deploy would not fix it:
+${already}
+  NOTHING was sent."
+  echo "  resolver client: already as wanted"
+else
+  echo "  resolver client: its options will be set and it will be restarted"
+fi
+
 ROLLBACK_MIN="${ZIPPIE_ROLLBACK_MINUTES:-10}"
 # How far ahead the PRE-TEST schedules its deliberate firing. Two minutes, not
 # one: an entry written at hh:mm:59 for hh:mm+1 is a race, and losing it would
@@ -718,9 +850,8 @@ PRETEST_MIN="${ZIPPIE_ROLLBACK_PRETEST_MINUTES:-2}"
 # from what is RUNNING, which is what makes the pre-test safe: restoring this
 # snapshot puts the router back into the state it is already in.
 snapshot_for_rollback() {
-  ssh_run "rm -rf ${REMOTE_ROOT}/zippie.deploy-rollback; \
-           [ -d ${REMOTE_PKG} ] && cp -a ${REMOTE_PKG} ${REMOTE_ROOT}/zippie.deploy-rollback || true"
-  ssh_run "[ -f ${REMOTE_CONFIG} ] && cp ${REMOTE_CONFIG} ${REMOTE_CONFIG}.deploy-rollback || true"
+  ssh_run "/etc/zippie/deploy-rollback.sh snapshot" \
+    || die "could not verify a replacement rollback snapshot; stopping before cutover"
 }
 
 # How many times the rollback has EVER fired, from the append-only marker on
@@ -742,21 +873,24 @@ rollback_firings() {
 # `date -d "+N minutes"`; it fails, and a crontab line built from the empty
 # result comes out malformed - the real example was `2: * * * /tmp/rollback.sh`,
 # which cron accepts silently and never fires.
+#
+# A second argument `rehearse` arms a firing that leaves the agent alone. The read-back
+# compares the whole command, so the real rollback can never be armed as a rehearsal.
 arm_rollback() {
-  local minutes="$1" when armed
+  local minutes="$1" when armed command="/etc/zippie/deploy-rollback.sh${2:+ $2}"
   when="$(ssh_run "python3 -c 'import time; t=time.localtime(time.time()+${minutes}*60); print(\"%d %d\" % (t.tm_min, t.tm_hour))'" || true)"
   case "${when}" in
     [0-9]*\ [0-9]*) : ;;
     *) die "could not compute a rollback time on the router (got '${when}'). NOTHING has been changed." ;;
   esac
   ssh_run "crontab -l 2>/dev/null | grep -v deploy-rollback > /tmp/ct.\$\$; \
-           echo '${when} * * * /etc/zippie/deploy-rollback.sh' >> /tmp/ct.\$\$; \
+           echo '${when} * * * ${command}' >> /tmp/ct.\$\$; \
            crontab /tmp/ct.\$\$; rm -f /tmp/ct.\$\$; /etc/init.d/cron reload"
 
   # READ IT BACK. A failsafe you have not read back is not a failsafe.
   armed="$(ssh_run "crontab -l 2>/dev/null | grep deploy-rollback" || true)"
   case "${armed}" in
-    [0-9]*\ [0-9]*\ \*\ \*\ \*\ /etc/zippie/deploy-rollback.sh) : ;;
+    [0-9]*\ [0-9]*\ \*\ \*\ \*\ "${command}") : ;;
     *) die "the rollback line did not read back as a valid crontab entry (got '${armed}').
      NOTHING has been changed. Fix the arming before deploying." ;;
   esac
@@ -795,7 +929,6 @@ disarm_rollback() {
 say "arming the rollback"
 
 ssh_run "mkdir -p /etc/zippie /etc/zippie/state ${REMOTE_ROOT}"
-snapshot_for_rollback
 
 # The rollback script itself, from the repo, so it is reviewable and not a heredoc.
 # OWNED BY root AFTER EXTRACTION. busybox tar keeps the uid from the archive, so
@@ -809,6 +942,7 @@ snapshot_for_rollback
 COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh \
   | ssh_run "tar -C /etc/zippie -xf - && chmod +x /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh && chown root:root /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh" \
   || die "could not install the rollback script. NOTHING has been changed."
+snapshot_for_rollback
 
 # ------------------------------------------------------ PRE-TEST THE ROLLBACK
 # "ARMED" IS A CLAIM. THIS IS THE STEP THAT MAKES IT A FACT.
@@ -822,18 +956,21 @@ COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.
 #
 # So it is fired DELIBERATELY, NOW, while nothing is broken.
 #
-# IT IS SAFE BY CONSTRUCTION, which is why it can run before every deploy. The
-# snapshot it restores was taken seconds ago from the RUNNING package and config,
-# so the restore copies a directory onto itself and restarts the agent. The cost
-# is one restart of the bond - the same restart this deploy is about to perform
-# anyway, a couple of minutes earlier - and the worst state it can leave behind
-# is the state the router was already in.
+# IT DOES NOT TOUCH THE RUNNING AGENT, which is why it can run before every deploy.
+# It used to be a full rollback, so every deploy restarted the agent twice within a
+# minute and every restart takes the bond down (#783). The rehearsal restores into a
+# folder beside the live one and checks the copy there.
 #
 # WHAT IT PROVES, none of which is provable by reading the crontab:
 #   * cron on this box really does fire a one-shot at a Python-computed minute,
 #   * the line that read back as well-formed is a line cron will run,
-#   * the restore commands work against the real filesystem,
-#   * the agent comes back afterwards and the router still answers.
+#   * the snapshot can be copied back on the real filesystem, imports, and reads the
+#     saved config,
+#   * the agent was not disturbed.
+#
+# WHAT IT DOES NOT PROVE is that `stop` and `start` bring an agent back from cron. The
+# restart below runs exactly those two commands, with the real rollback armed. The old
+# rehearsal proved it through the previous boot service, which this deploy replaces.
 #
 # Measured 2026-08-29 06:20:00 and 06:22:00 EDT on the travel router with a throwaway copy of
 # this mechanism, on a path that could not touch the bond: fired on the minute
@@ -842,7 +979,8 @@ COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.
 if [[ "${PRETEST}" -eq 1 ]]; then
   say "pre-testing the rollback - firing it deliberately, with nothing broken"
   fired_before="$(rollback_firings)"; fired_before="${fired_before:-0}"
-  arm_rollback "${PRETEST_MIN}"
+  ssh_run "rm -f ${REHEARSED}"
+  arm_rollback "${PRETEST_MIN}" rehearse
   echo "  armed for the pre-test: ${ARMED_LINE}"
   echo "  waiting for cron to fire it (marker is at ${FIRED_MARKER}, currently ${fired_before} firings)"
 
@@ -858,8 +996,7 @@ if [[ "${PRETEST}" -eq 1 ]]; then
 
   if [[ "${pretest_fired}" -ne 1 ]]; then
     # DISARM BEFORE DYING. A one-shot left armed by a failed pre-test fires
-    # later, at a minute nobody is expecting, and restarts the agent under
-    # whoever is driving behind this router.
+    # later, at a minute nobody is expecting, in the middle of something else.
     disarm_rollback || true
     die "the rollback did NOT fire within $((PRETEST_MIN + 2)) minutes, so this deploy
   has no working fallback and will not proceed. NOTHING has been changed - the
@@ -888,17 +1025,24 @@ if [[ "${PRETEST}" -eq 1 ]]; then
   been changed."
   echo "  self-disarmed"
 
-  # AND THE ROUTER IS STILL THERE. This is the claim the whole pre-test exists
-  # to support: not "the script exited", but "the agent came back and the box is
-  # still on the network". It is asked over the same ssh path the deploy uses,
-  # so a router that answers this answers the deploy too.
-  # A FIRST INSTALL HAS NO AGENT TO COME BACK. A freshly flashed router has no
-  # package and no init script, so the restore has nothing to restart and
-  # "the agent answered" can never be true. Found by running this script
-  # against stock OpenWrt (zippie rebuild proof): everything above - cron
-  # firing, the marker, logread, the self-disarm - passed, and this one check
-  # then refused a deploy that had nothing wrong with it. Skipped only when
-  # there was demonstrably no agent to restore, and said out loud.
+  # THE REHEARSAL'S OWN ANSWER. "The marker grew" only says that it started. Importing
+  # the package takes a few seconds on this processor, so the answer comes later.
+  rehearsed=""
+  for _poll in $(seq 1 20); do
+    rehearsed="$(ssh_run "cat ${REHEARSED} 2>/dev/null" || true)"
+    [[ -n "${rehearsed}" ]] && break
+    sleep 3
+  done
+  case "${rehearsed}" in
+    ok\ *) echo "  ${rehearsed}" ;;
+    *) die "the rollback rehearsal did not pass (${rehearsed:-no answer within 60s}). The
+  fallback this deploy depends on is the thing that is broken, so NOTHING has been
+  changed and the agent was not restarted. See /tmp/zippie-deploy-rollback.log and
+  logread on the router." ;;
+  esac
+
+  # AND THE AGENT WAS LEFT ALONE. Asked over the same ssh path the deploy uses, so a
+  # router that answers this answers the deploy too. A first install has no agent.
   if ssh_run "[ -x /etc/init.d/zippie ] && [ -d ${REMOTE_PKG} ]"; then
     back=""
     for _attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -907,21 +1051,18 @@ if [[ "${PRETEST}" -eq 1 ]]; then
       sleep 3
     done
     [[ -n "${back}" ]] \
-      || die "the rollback fired and the agent did not come back within 30s. The
-  fallback this deploy depends on is the thing that is broken, so NOTHING has
-  been changed. Recover the agent by hand before deploying:
+      || die "the agent does not answer after the rehearsal, which does not restart it.
+  NOTHING has been changed. Look at the agent before deploying:
       ssh root@${HOST} '/etc/init.d/zippie status; logread | tail -40'"
-    echo "  agent answered after the restore - the rollback path works on this router"
+    echo "  the agent still answers - it was not restarted"
   else
-    echo "  first install: there is no agent on this router to restore, so the"
-    echo "  restart half of the pre-test is skipped (cron, marker, logread and"
-    echo "  self-disarm above were still proven)"
+    echo "  first install: there is no agent on this router to restore"
   fi
 
   # ------------------------------------------------------------------ RE-ARM
-  # The firing disarmed the cron line and the restore is done, so from here the
-  # router has no fallback again. Re-snapshot first: the pre-test restarted the
-  # agent, and the snapshot must describe what is running NOW.
+  # The firing disarmed the cron line, so from here the router has no fallback again.
+  # Re-snapshot first: minutes have passed, and the snapshot must describe what is
+  # installed NOW.
   say "re-arming the rollback for the real change"
   snapshot_for_rollback
   arm_rollback "${ROLLBACK_MIN}"
@@ -984,6 +1125,11 @@ echo "  match"
 ssh_run "PYTHONPATH=${REMOTE_ROOT} python3 -c 'import zippie.agent, zippie.telemetry'" \
   || die "the deployed package does not import. Agent NOT restarted."
 
+if [[ -n "${ENGINE_ARCH}" ]]; then
+  say "installing the Go engine"
+  ship_engine
+fi
+
 # THE BOOT SERVICE AND THE WRAPPER GO IN BEFORE THE RESTART, NOT AFTER IT. A
 # router that already runs the agent has both, so installing them late looked
 # harmless for as long as every deploy was an update. On a freshly flashed router
@@ -1009,6 +1155,21 @@ if [[ -f "${REPO_ROOT}/travel/gl-mt3000/zippie.wrapper" ]]; then
     < "${REPO_ROOT}/travel/gl-mt3000/zippie.wrapper" || die "could not write /usr/bin/zippie"
   echo "  /usr/bin/zippie installed"
 fi
+
+# THE KEEP LIST. A firmware upgrade that keeps settings keeps only what
+# /etc/sysupgrade.conf and /lib/upgrade/keep.d/* name. Nothing named the agent,
+# so the 2026-12-19 upgrade on the travel router dropped all of it: package,
+# config, keys, runtime, boot service. The crontab survived and kept calling
+# scripts that were gone. Installed with the boot service because it is the
+# same promise: the agent comes back after the router restarts.
+KEEP_SRC="${REPO_ROOT}/travel/gl-mt3000/zippie.keep"
+[[ -f "${KEEP_SRC}" ]] || die "missing ${KEEP_SRC}"
+ssh_run "mkdir -p /lib/upgrade/keep.d && cat > /lib/upgrade/keep.d/zippie" < "${KEEP_SRC}" \
+  || die "could not write /lib/upgrade/keep.d/zippie"
+want=$(md5_of "${KEEP_SRC}")
+got=$(ssh_run "md5sum /lib/upgrade/keep.d/zippie 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] || die "/lib/upgrade/keep.d/zippie differs after copy"
+echo "  upgrade keep list: ${got}"
 
 # ------------------------------------------------------------ the config file
 # THE CONFIG IS PART OF THE DEPLOY. It was not until #228, and that cost was not
@@ -1243,6 +1404,148 @@ for f in "${HELPER_SCRIPTS[@]}"; do
   echo "  ${f}: ${got}"
 done
 
+# The time-server stamp. The client's hotplug runs every executable in
+# /etc/hotplug.d/ntp. A copy that stayed under /etc/zippie would never see the
+# event, the stamp file would never appear, and a future usage period would
+# keep waiting. A merge does not run this step; the travel-router deploy does.
+say "installing the time-server stamp"
+NTP_STAMP_SRC="${REPO_ROOT}/travel/gl-mt3000/ntp-stamp.sh"
+[[ -f "${NTP_STAMP_SRC}" ]] || die "missing ${NTP_STAMP_SRC}"
+ssh_run "mkdir -p /etc/hotplug.d/ntp && cat > /etc/hotplug.d/ntp/20-zippie-ntp-stamp && chmod 755 /etc/hotplug.d/ntp/20-zippie-ntp-stamp" \
+  < "${NTP_STAMP_SRC}" \
+  || die "could not write /etc/hotplug.d/ntp/20-zippie-ntp-stamp"
+want=$(md5_of "${NTP_STAMP_SRC}")
+got=$(ssh_run "md5sum /etc/hotplug.d/ntp/20-zippie-ntp-stamp 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] \
+  || die "the time-server stamp differs after copy (want ${want}, got ${got})"
+echo "  ntp-stamp.sh: ${got}"
+
+
+# ------------------------------------------------- who may log in, and DNS names
+# Both of these used to vanish on a flash: /etc/sysupgrade.conf kept neither the
+# login keys nor the resolver client's config, so a flashed router had no key
+# for the operator and a resolver with no profile, and every query landed in no
+# profile. The keep list now carries both; this block WRITES them from a secret
+# source and READS THEM BACK, and refuses to finish if either is not as wanted.
+# With no key set supplied or recorded it adopts the router's own, and says so.
+# The values never come from this repository: the key comments name the
+# estate's machines and the profile id is an account secret. Both inputs, and
+# KEYS_MODE, were settled before the rollback was armed.
+remote_idc() { ssh_run ". /etc/zippie/identity-check.sh; $1"; }
+
+say "ssh login keys"
+if [[ "${KEYS_MODE}" == "install" ]]; then
+  want_comments=$(sh -c '. "$1"; key_comments "$2"' _ "${IDENTITY_LIB}" "${SSH_KEYS_FILE}")
+  # Staged beside the live file and checked by comment BEFORE it replaces it, so
+  # a short write on the pipe cannot become the router's only login file.
+  ssh_run "umask 077; mkdir -p /etc/dropbear && cat > /etc/dropbear/authorized_keys.new" < "${SSH_KEYS_FILE}" \
+    || die "could not stage the login keys"
+  staged=$(remote_idc "key_comments /etc/dropbear/authorized_keys.new")
+  [[ "${staged}" == "${want_comments}" ]] \
+    || die "the staged login keys differ from ${SSH_KEYS_FILE} by comment. The live file was not touched."
+  # The router puts the old file back by itself unless a NEW login, made with
+  # the new file in place, says to keep it. ControlPath=none: a reused
+  # connection would authenticate nothing and prove nothing.
+  remote_idc "keys_swap /etc/dropbear/authorized_keys 60" || die "could not install the login keys"
+  ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=15 -o BatchMode=yes \
+    ${SSH_EXTRA[@]+"${SSH_EXTRA[@]}"} "root@${HOST}" \
+    ". /etc/zippie/identity-check.sh; keys_confirm /etc/dropbear/authorized_keys" \
+    || die "a fresh login with ${SSH_KEYS_FILE} in place failed. The router restores the previous keys within 60 s."
+  printf '%s\n' "${want_comments}" | ssh_run "umask 077; cat > /etc/zippie/ssh-key-comments" \
+    || die "could not record the key set"
+elif [[ "${KEYS_MODE}" == "adopt" ]]; then
+  remote_idc "keys_adopt /etc/dropbear/authorized_keys /etc/zippie/ssh-key-comments" \
+    || die "could not record the router's own login keys"
+  echo "  WARNING: the router's own login key set was adopted, not supplied. Nothing has"
+  echo "  checked that it is complete or that every key belongs there. Pass --ssh-keys FILE"
+  echo "  (or ZIPPIE_AUTHORIZED_KEYS_FILE) once to install and record the intended set."
+else
+  echo "  no --ssh-keys: keeping the key set this router already records"
+fi
+key_drift=$(remote_idc "ssh_keys_drift_count /etc/zippie/ssh-key-comments /etc/dropbear/authorized_keys") \
+  || die "could not read the login keys back"
+[[ "${key_drift//[[:space:]]/}" == "0" ]] \
+  || die "the login keys differ from the recorded set (${key_drift//[[:space:]]/} by comment). /etc/zippie/drift-check.sh on the router names them."
+echo "  login keys: $(ssh_run "wc -l < /etc/zippie/ssh-key-comments" | tr -d ' ') recorded and present, by comment"
+
+say "resolver client: profile, client names, sole dnsmasq upstream"
+before=$(ssh_run "uci show nextdns.main 2>/dev/null | md5sum | cut -d' ' -f1")
+printf '%s\n' "${want_profile}" \
+  | ssh_run "read -r p && uci set nextdns.main.config=\"\$p\" && uci set nextdns.main.enabled=1 \
+             && uci set nextdns.main.setup_router=1 && uci set nextdns.main.report_client_info=1 \
+             && uci commit nextdns" \
+  || die "could not set the resolver client's options"
+[[ "$(ssh_run "uci -q get nextdns.main.config")" == "${want_profile}" ]] \
+  || die "the resolver profile did not read back"
+after=$(ssh_run "uci show nextdns.main 2>/dev/null | md5sum | cut -d' ' -f1")
+if [[ "${before}" != "${after}" ]]; then
+  ssh_run "/etc/init.d/nextdns restart" || die "could not restart the resolver client to apply its options"
+  echo "  resolver client options changed: restarted"
+fi
+resolver_drift=""
+resolver_ok=0
+# Judged on the exit code, not on empty output: a connection that drops prints
+# nothing either, and that is not a resolver as wanted.
+for _ in $(seq 1 15); do
+  if resolver_drift=$(remote_idc "resolver_drift"); then resolver_ok=1; break; fi
+  sleep 2
+done
+[[ "${resolver_ok}" -eq 1 || -n "${resolver_drift}" ]] || die "could not check the resolver client"
+# An upstream is shown by its port only: this can land in a public CI log.
+[[ "${resolver_ok}" -eq 1 ]] || die "the resolver is not as wanted:
+$(sed -E 's/(second upstream) .*#/\1 on port /; s/(second upstream) [^ ]+$/\1 on port 53/' <<<"${resolver_drift}")"
+echo "  profile set, report_client_info=1, dnsmasq forwards only to the client with add-mac"
+
+# CLIENT NAMES. The resolver client names clients only from the dnsmasq lease
+# file, so a device that sends no DHCP hostname leases as "*" and reports with
+# no name, while the panel's alias for it sits in the gl-client config the client
+# never reads. This mirrors each alias into a dhcp host section (cron, every 10
+# minutes), is run once here, and the lease file is read back.
+say "client names"
+NAMES_SRC="${REPO_ROOT}/travel/gl-mt3000/client-names.sh"
+ssh_run "cat > /usr/bin/zippie-client-names && chmod +x /usr/bin/zippie-client-names" < "${NAMES_SRC}" \
+  || die "could not write /usr/bin/zippie-client-names"
+want=$(md5_of "${NAMES_SRC}")
+got=$(ssh_run "md5sum /usr/bin/zippie-client-names 2>/dev/null | cut -d' ' -f1")
+[[ "${want}" == "${got}" ]] || die "/usr/bin/zippie-client-names differs after copy"
+ssh_run "crontab -l 2>/dev/null | grep -v 'zippie-client-names' > /tmp/ct.names || true
+         { cat /tmp/ct.names; echo '*/10 * * * * /usr/bin/zippie-client-names >/dev/null 2>&1 # zippie-client-names'; } | grep -v '^\$' > /tmp/ct.names.new
+         crontab /tmp/ct.names.new; rm -f /tmp/ct.names /tmp/ct.names.new" \
+  || die "could not schedule zippie-client-names"
+ssh_run "crontab -l | grep -q 'zippie-client-names'" || die "the client names cron entry did not stick"
+ssh_run "/usr/bin/zippie-client-names" || die "zippie-client-names failed on its first run"
+
+# Guest radio deny list (row 52 follow-up). The vendor Wi-Fi driver's config
+# path has no MAC filter, so the hook re-applies the driver's runtime access
+# list whenever a guest radio appears. The list itself is router-local state
+# in /etc/zippie/guest-deny.list and is never committed.
+for pair in "guest-deny.sh:/usr/bin/zippie-guest-deny:755" "guest-deny.hotplug:/etc/hotplug.d/net/90-zippie-guest-deny:644"; do
+  IFS=: read -r src dst mode <<<"${pair}"
+  ssh_run "mkdir -p \"\$(dirname ${dst})\" && cat > ${dst} && chmod ${mode} ${dst}" < "${REPO_ROOT}/travel/gl-mt3000/${src}" \
+    || die "could not write ${dst}"
+  want=$(md5_of "${REPO_ROOT}/travel/gl-mt3000/${src}")
+  got=$(ssh_run "md5sum ${dst} 2>/dev/null | cut -d' ' -f1")
+  [[ "${want}" == "${got}" ]] || die "${dst} differs after copy"
+done
+ssh_run "/usr/bin/zippie-guest-deny" || die "zippie-guest-deny failed on its first run"
+names_drift=""
+names_ok=0
+for _ in $(seq 1 15); do
+  if names_drift=$(remote_idc "client_names_drift"); then names_ok=1; break; fi
+  sleep 2
+done
+# NOT A FAILURE. A device keeps its old lease until it renews, and one unnamed
+# client is no reason to roll the router back. It is said at the very end, where
+# it is read, and drift-check.sh keeps reporting it until it clears.
+UNNAMED=0
+if [[ -n "${names_drift}" ]]; then
+  UNNAMED=$(wc -l <<<"${names_drift}" | tr -d ' ')
+  echo "  client names mirrored; ${UNNAMED} aliased client(s) not named yet"
+elif [[ "${names_ok}" -eq 0 ]]; then
+  echo "  client names mirrored; the leases could not be checked"
+else
+  echo "  client names mirrored; no aliased client's lease reads '*'"
+fi
 
 # Web root guard against TESTKEY / throwaway APKs (zippie#241).
 # A TESTKEY APK in /www previously reached production handsets over HTTP.
@@ -1349,6 +1652,7 @@ done
 # laptop that has no idea where the router is. Absent means "leave it alone",
 # the same rule legs.json follows.
 say "queue management on the bond"
+ship_bond_qos "${REPO_ROOT}/travel/gl-mt3000/zippie_bond.qos"
 if ssh_run "uci -q get sqm.pbz0 >/dev/null"; then
   sqm_rate="$(ssh_run "uci -q get sqm.pbz0.download" || echo "?")"
   echo "  sqm.pbz0 already configured (download ${sqm_rate} kbit) - not touched"
@@ -1356,30 +1660,17 @@ else
   ssh_run "uci set sqm.pbz0=queue
            uci set sqm.pbz0.interface=pbz0
            uci set sqm.pbz0.qdisc=cake
-           uci set sqm.pbz0.script=piece_of_cake.qos
+           uci set sqm.pbz0.script=${BOND_QOS}
            uci set sqm.pbz0.linklayer=none
            uci set sqm.pbz0.download=5000
            uci set sqm.pbz0.upload=1200
-           uci set sqm.pbz0.enabled=1
+           uci set sqm.pbz0.enabled=0
            uci commit sqm
-           /etc/init.d/sqm enable >/dev/null 2>&1
-           /etc/init.d/sqm restart >/dev/null 2>&1" \
+           /etc/init.d/sqm enable >/dev/null 2>&1" \
     || die "could not configure sqm on pbz0"
-  echo "  sqm.pbz0 created at 5000/1200 kbit - RETUNE IT for wherever this router is"
+  echo "  sqm.pbz0 created at 5000/1200 kbit, switched off"
 fi
-# Read back the QDISC, not the config. `uci get` proves a file was written;
-# only the qdisc proves the shaper is on the interface. sqm silently does
-# nothing when the interface is missing at start - which on this box is every
-# boot where the bond comes up after the init script.
-sqm_qdisc="$(ssh_run "tc qdisc show dev pbz0 2>/dev/null | head -1" || true)"
-case "${sqm_qdisc}" in
-  *cake*) echo "  pbz0 qdisc: cake" ;;
-  *) echo "
-   WARNING: pbz0 has no cake qdisc (got '${sqm_qdisc:-nothing}'). SQM is
-   configured and is not running, which looks identical to working until a
-   download makes everything else crawl. On the router:
-     /etc/init.d/sqm restart; tc qdisc show dev pbz0" ;;
-esac
+start_and_check_bond_shaper
 
 # Cron. Written as a whole table rather than appended, so re-running cannot
 # accumulate duplicates - and read back, because busybox crontab accepts a file
@@ -1566,9 +1857,9 @@ fi
 if [[ "${DISARMED}" -eq 1 ]]; then
   ROLLBACKS_NOW="$(ssh_run "wc -l < ${FIRED_MARKER} 2>/dev/null | tr -d ' '" 2>/dev/null || true)"
   ROLLBACKS_NOW="${ROLLBACKS_NOW:-0}"
-  printf '{"commit":"%s","deployed_at":"%s","fingerprint":"%s","modules":%s,"config_sha256":"%s","rollbacks_fired":%s}\n' \
+  printf '{"commit":"%s","deployed_at":"%s","fingerprint":"%s","modules":%s,"config_sha256":"%s","engine_sha256":"%s","rollbacks_fired":%s}\n' \
     "${COMMIT}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${LOCAL_FP}" "${LOCAL_COUNT}" \
-    "${CONFIG_SHA}" "${ROLLBACKS_NOW}" > "${STAMP_LOCAL}"
+    "${CONFIG_SHA}" "${ENGINE_SHA}" "${ROLLBACKS_NOW}" > "${STAMP_LOCAL}"
   ssh_run "cat > ${STAMP}.new" < "${STAMP_LOCAL}" \
     || die "could not write ${STAMP}.new. The router IS running ${LOCAL_FP} and the
   rollback is disarmed; only the record of it failed. The previous stamp is
@@ -1603,3 +1894,8 @@ echo
 echo "Deploy stamp on the router: ${STAMP}"
 echo "matches_deploy is absent when no stamp exists yet, and false when the"
 echo "running copy was edited after this deploy."
+if [[ "${UNNAMED}" -gt 0 ]]; then
+  echo
+  echo "WARNING: ${UNNAMED} aliased client(s) still lease as '*', so the resolver reports"
+  echo "them with no name until they renew. /etc/zippie/drift-check.sh lists them."
+fi
