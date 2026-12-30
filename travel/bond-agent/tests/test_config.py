@@ -175,7 +175,7 @@ def test_multipath_client_bundle(tmp_path: Path):
                     "name": "starlink",
                     "private_key": "K1",
                     "public_key": "P1",
-                    "address_cidr": "10.66.0.2/32",
+                    "address_cidr": "198.51.100.2/32",
                     "port": 51820,
                     "weight": 100,
                     "priority": 10,
@@ -216,7 +216,7 @@ def test_legacy_client_bundle(tmp_path: Path):
             "name": "pi",
             "private_key": "CPRIV",
             "public_key": "CPUB",
-            "address_cidr": "10.66.0.2/32",
+            "address_cidr": "198.51.100.2/32",
         },
         "config": {
             "policy": {"mode": "failover"},

@@ -475,7 +475,7 @@ class TestDatapathObservability:
 class TestHijackAndWatchdogVisibility:
     """Every one of these exists because a real failure was INVISIBLE.
 
-    On 2026-08-02 a dead Fi dongle at 192.168.1.1 kept answering DNS, handing
+    On 2026-08-02 a dead Fi dongle at 192.0.2.1 kept answering DNS, handing
     out a sequential fake address for every query including domains that do not
     exist. WireGuard resolved home to 192.168.3.95 and dialled it. The bond sat
     at 0 bytes received while every metric being collected read normal, and the

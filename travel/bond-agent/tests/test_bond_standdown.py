@@ -5,7 +5,7 @@ MEASURED LIVE ON THE TRAVEL ROUTER 2026-08-11. The ethernet leg dropped; the bon
 and carried on the hotspot alone at 661ms. The routing table read:
 
     default dev pbz0 scope link metric 1            <- the bond
-    default via 192.168.1.1 dev apclix0 metric 20   <- physical WAN, HEALTHY, UNUSED
+    default via 192.0.2.1 dev apclix0 metric 20   <- physical WAN, HEALTHY, UNUSED
 
 Every LAN client routes through pbz0, so a laptop on the wifi could load
 nothing - not slow, unusable - while a working WAN sat one metric down,

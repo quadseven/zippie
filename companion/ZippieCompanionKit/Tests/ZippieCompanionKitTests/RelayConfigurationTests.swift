@@ -174,8 +174,8 @@ final class RelayConfigurationTests: XCTestCase {
             "192.168.99.1:8787" // leak-guard-allow: made-up LAN address
         )
         XCTAssertEqual(
-            RelayConfiguration.validConsoleLANHost("192.168.1.1:8787"), // leak-guard-allow: standard OpenWrt LAN test literal
-            "192.168.1.1:8787" // leak-guard-allow: standard OpenWrt LAN test literal
+            RelayConfiguration.validConsoleLANHost("192.168.98.1:8787"), // leak-guard-allow: made-up LAN address
+            "192.168.98.1:8787" // leak-guard-allow: made-up LAN address
         )
         XCTAssertEqual(RelayConfiguration.validConsoleLANHost("localhost:8787"), "localhost:8787")
         XCTAssertEqual(RelayConfiguration.validConsoleLANHost("127.0.0.1:8787"), "127.0.0.1:8787")

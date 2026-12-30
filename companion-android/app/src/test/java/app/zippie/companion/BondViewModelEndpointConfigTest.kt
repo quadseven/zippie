@@ -80,13 +80,13 @@ class BondViewModelEndpointConfigTest {
         val openwrt = validateEndpointSettings(
             homeHost = "home.example",
             homePortRaw = "51903",
-            consoleLanHost = "192.168.1.1:8787", // leak-guard-allow: standard OpenWrt LAN test literal
+            consoleLanHost = "192.168.98.1:8787", // leak-guard-allow: made-up LAN address
         )
         assertEquals(
             EndpointValidation.Valid(
                 homeHost = "home.example",
                 homePort = 51903,
-                consoleLanHost = "192.168.1.1:8787", // leak-guard-allow: standard OpenWrt LAN test literal
+                consoleLanHost = "192.168.98.1:8787", // leak-guard-allow: made-up LAN address
             ),
             openwrt,
         )
@@ -152,11 +152,11 @@ class BondViewModelEndpointConfigTest {
             local,
             mapOf(
                 ManagedConfig.KEY_HOME_HOST to "managed.example",
-                ManagedConfig.KEY_CONSOLE_LAN_HOST to "192.168.1.1:8787", // leak-guard-allow: standard OpenWrt LAN test literal
+                ManagedConfig.KEY_CONSOLE_LAN_HOST to "192.168.98.1:8787", // leak-guard-allow: made-up LAN address
             ),
         )
         assertEquals("managed.example", merged.homeHost)
-        assertEquals("192.168.1.1:8787", merged.consoleLanHost) // leak-guard-allow: standard OpenWrt LAN test literal
+        assertEquals("192.168.98.1:8787", merged.consoleLanHost) // leak-guard-allow: made-up LAN address
         assertEquals(51902, merged.homePort)
         assertEquals("local-token", merged.announceToken)
     }

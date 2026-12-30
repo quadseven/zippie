@@ -30,9 +30,9 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 HOME_SCRIPT = REPO / "home/bond-server/zippie_home.py"
 MANIFEST = REPO / "deploy/oke/zippie-home/zippie-home.yaml"
-ROUTER = "10.66.0.2"  # leak-guard-allow: test address, no real host
-BOND = "10.66.0.0/24"  # leak-guard-allow: test address, no real host
-SERVER = "10.66.0.1"  # leak-guard-allow: test address, no real host
+ROUTER = "10.99.30.11"  # leak-guard-allow: test address, no real host
+BOND = "10.99.30.0/24"  # leak-guard-allow: test address, no real host
+SERVER = "10.99.30.1"  # leak-guard-allow: test address, no real host
 INTERNET = "198.51.100.10"  # RFC 5737
 CGNAT = str(ipaddress.ip_address("100.64.0.0") + 10)  # leak-guard-allow: test address, no real host
 # The special-purpose ranges of RFC 6890, and multicast and above (RFC 5771).
@@ -78,7 +78,8 @@ def up(tmp_path, monkeypatch):
 
     mod.run = fake_run
     parse = mod.build_parser().parse_args
-    init = parse(["init", "--public-endpoint", "home.zippie.test", "--ports", "51900"])
+    net = ["--network", BOND, "--server-address", f"{SERVER}/24"]
+    init = parse(["init", "--public-endpoint", "home.zippie.test", "--ports", "51900", *net])
     assert init.func(init) == 0
 
     def go(cmd: str = "up", fail: str | None = None):
@@ -216,7 +217,7 @@ import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("uut", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-mod._refuse_private("10.66.0.1/24")  # leak-guard-allow: test address, no real host
+mod._refuse_private("10.99.30.1/24")  # leak-guard-allow: test address, no real host
 """
 _LISTEN = """
 import socket, sys, threading
