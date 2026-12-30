@@ -75,7 +75,10 @@ def home(tmp_path, monkeypatch):
     mod.run = fake_run
     mod.which = lambda name: None
 
-    rc = _cmd(mod, ["init", "--public-endpoint", "home.zippie.test", "--ports", "51900,51901"])
+    net = ["--network", "198.51.100.0/24", "--server-address", "198.51.100.1/24"]
+    rc = _cmd(
+        mod, ["init", "--public-endpoint", "home.zippie.test", "--ports", "51900,51901", *net]
+    )
     assert rc == 0
     calls.clear()
 
@@ -111,7 +114,7 @@ def test_init_writes_the_interface_it_was_asked_for(home):
 
     assert conf.startswith("[Interface]\n")
     assert f"PrivateKey = {meta['private_key']}\n" in conf
-    assert "Address = 10.66.0.1/24\n" in conf
+    assert "Address = 198.51.100.1/24\n" in conf
     assert "ListenPort = 51900\n" in conf
     assert "SaveConfig = false\n" in conf
     # `|| true`: wg-quick ABORTS bring-up on a failing PostUp, and /proc/sys is

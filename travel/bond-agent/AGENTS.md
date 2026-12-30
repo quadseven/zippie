@@ -16,8 +16,20 @@ Read the root `AGENTS.md` and `../AGENTS.md` first: eight of these modules also 
 
 - It is **off** until somebody sets `sqm.pbz0.enabled=1`: on 2026-12-26 it cost up to half of a download's speed. The deploy writes that switch once and never again.
 - What passed through a limit cannot show that the limit is too low. The rate rises in steps while the shaper is the limit and the round trip is flat (#756).
+- After a restart the rate starts at its floor. Until the first queue the steps are large and go past the link on purpose, and the first queue on any leg drops the guesses of all legs (#767). One rate holds for all legs, so a guess left on a quiet or absent leg would lift it for the full one. Slow answers from a leg that carries nothing are no queue: test a rule about the round trip also without any load.
 - The package's own scripts ask the network daemon about `pbz0`, which it does not know, so they never start. `zippie_bond.qos` does not ask (#763).
 - A start that is tried only once hides why it failed: the next check was planned only after a success, so the shaper was configured, enabled and missing (#763). Plan the next try before the first one, and test the case where every try fails (`test_bond_shaper_survives_a_boot.py`).
+
+## An engine that outlives the agent
+
+With `engine_outlives_agent` a new agent finds a bond that works, and it knows nothing yet (#806). Whatever it says before it has measured is wrong for that bond.
+
+- An empty or a partial leg list takes the running legs away. Nothing is sent before `pass_complete()`, and legs nobody asked for stay until the hold ends.
+- Its first verdict on every leg is weight 0, and its first verdict on the route is to withdraw it. Both wait, for a fixed time and only on the engine's own word.
+- A new process has empty memos, so its first pass rebuilds what is right: the firewall was flushed under running clients, and the resolver restarted. Look at what is there first (`ensure_firewall(adopt=True)`).
+- Test the way back too: with the setting turned off, the engine that was left held the port, and the new agent had none for 3 minutes.
+- "Somebody answers on the socket" is not "left behind": a clean-up that ran at every start ended the engine of the agent that was running. An engine is left only if it was started to stay and the agent named in its record is gone.
+- `stop` in `zippie.init` ends the engine, not `zippie down`: a rollback puts the old package back before it stops, and that one knows of no engine left behind.
 
 ## Pitfalls
 

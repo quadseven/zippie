@@ -19,6 +19,15 @@ Read the root `AGENTS.md` first. This file covers `gl-mt3000/`, `datapath-go/` a
 - **Never reboot the router gracefully.** A shutdown once hung for 76 minutes and needed a hand on the plug, and no watchdog runs during one. `docs/runbook.md` has the way to do it.
 - **A placeholder in the router's config fails silently.** A `.invalid` home address reached the router once: at home a leg on the house network hides it, and away nothing can be dialed. The deploy refuses reserved values. Take the value as a parameter; leave the refusal in place.
 
+## The keeper and the previous agent
+
+With `engine_outlives_agent` procd starts `gl-mt3000/agent-keeper.sh`, and that starts the agent (#806). It goes back to the snapshot of the last deploy when an agent does not answer.
+
+- It runs the snapshot where it lies. `deploy-rollback.sh` moves it, and stays the one that restores.
+- `stop_service` leaves `keeper.stop` first. Without it the keeper starts another agent as soon as the stop has ended this one, and that one builds the tunnel up again.
+- "It answers" is not "it runs well": the agent opens its page before it starts the transport, and the previous agent answers too. Look at how long it has lived, and at `config_path` on the page.
+- The agent's command line stays `python3 -m zippie up`: the watchdog, the rollback and the deploy look for it. The config goes in by `ZIPPIE_CONFIG`.
+
 ## The engine exists in two languages
 
 The router runs the Go engine (`datapath_impl = "go"` in `gl-mt3000/zippie.toml`); the home end runs `bond-agent/zippie/transport.py`. They speak one wire. So a change to `retransmit.py` or another Python packet module does not move packets on the router; `datapath_engine` in `/api/status` says which engine does.

@@ -325,7 +325,7 @@ final class TailnetAddressTests: XCTestCase {
     }
 
     func testUnrelatedAddressesAreRejected() {
-        for ip in ["192.168.1.1", "10.99.0.1", "192.0.2.2", "", "100", "not.an.ip.x"] {
+        for ip in ["192.168.98.1", "10.99.0.1", "192.0.2.2", "", "100", "not.an.ip.x"] { // leak-guard-allow: made-up LAN address
             XCTAssertFalse(TailnetAddress.isTailnetV4(ip), "\(ip) is not a tailnet address")
         }
     }

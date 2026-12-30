@@ -143,7 +143,7 @@ fi
 HELPER_SCRIPTS=(watchdog.sh lan-guard.sh lan-health.sh config-snapshot.sh
                 m2000-join.sh carrying.sh
                 autotest.sh autotest-arm.sh coldboot-trace.sh drift-check.sh
-                muster-refresh.sh identity-check.sh)
+                muster-refresh.sh identity-check.sh agent-keeper.sh)
 
 # OUR CRON LINES, ONCE. The table is written from this list and compared with it, so
 # a new line needs no second place. CRON_OURS finds every line that names one of our
@@ -1388,6 +1388,29 @@ if [[ "${RUNNING_FP}" != "${LOCAL_FP}" ]]; then
   whether an older copy shadows ${REMOTE_PKG}."
 fi
 
+# The keeper starts the PREVIOUS agent when the new one does not answer, and only the
+# config tells the two apart when the package did not change: a new config that stops the
+# agent would pass as a good deploy, and the rollback would be disarmed. The rollback
+# itself need not ask, because it has moved the snapshot by then.
+# BEGIN refuse_previous_agent
+refuse_previous_agent() {
+  local path
+  path="$(ssh_run "wget -q -O - ${STATUS_URL} 2>/dev/null" \
+    | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("config_path") or "")
+except Exception:
+    print("")' 2>/dev/null || true)"
+  case "${path}" in
+    "${REMOTE_ROOT}"/zippie.deploy-rollback-set/*)
+      die "the new agent did not stay up, and the PREVIOUS one answers in its place, with
+  the config ${path}. The rollback is STILL ARMED and will restore it. On the router:
+  logread | grep zippie-keeper" ;;
+  esac
+}
+# END
+refuse_previous_agent
+
 # ---------------------------------------------------------------- provision it
 #
 # EVERYTHING ABOVE THIS LINE DEPLOYS THE PYTHON PACKAGE. That was the whole of
@@ -1818,6 +1841,7 @@ done <<< "${LEG_IFACES}"
 # ONLY HERE. Everything above has proven the running agent is the one just
 # installed; until that is true the router should still be able to rescue itself
 # without anybody connected.
+refuse_previous_agent
 say "disarming the rollback"
 if disarm_rollback; then
   DISARMED=1

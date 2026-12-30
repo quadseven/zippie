@@ -280,7 +280,7 @@ def test_adopted_identity_is_a_pair_never_two_halves(tmp_path, monkeypatch):
     At home that is peer X speaking with peer Y's inner source, and cryptokey
     routing silently drops every data packet while handshakes and keepalives
     (no inner IP) sail through - live on the travel router 2026-08-02:
-    'Packet has unallowed src IP (10.66.0.2) from peer ... (127.0.0.1:51831)'.
+    'Packet has unallowed src IP (198.51.100.2) from peer ... (127.0.0.1:51831)'.
     The tunnel LOOKED established and moved nothing, in both directions."""
     written = {}
     monkeypatch.setattr(net, "write_wg_config", lambda path, **kw: written.update(kw))
@@ -805,7 +805,7 @@ def test_the_home_endpoint_is_pinned_off_the_tunnel(tmp_path, monkeypatch):
     PUBLIC home address - resolve into the tunnel it is supposed to carry.
     Measured live 2026-08-02:
 
-        ip route get 203.0.113.33             -> dev pbz0 src 10.66.0.2
+        ip route get 203.0.113.33             -> dev pbz0 src 198.51.100.2
         ip route get 203.0.113.33 oif apclix0 -> via 192.0.2.3 dev apclix0
 
     `_ensure_packet_tunnel` asserted this could not happen because "the

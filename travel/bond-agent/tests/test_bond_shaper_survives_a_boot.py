@@ -263,7 +263,14 @@ def test_a_failed_restart_warns_and_the_bring_up_continues(tmp_path, monkeypatch
     assert warned, "a failed restart was silent"
     assert "sch_cake" in warned[0], f"the command's output was not quoted: {warned}"
     # The bring-up carried on past the shaper: the tunnel-inside /32 went in.
-    assert ["ip", "route", "replace", "10.66.0.1/32", "dev", PACKET_IFACE] in host.calls
+    assert [
+        "ip",
+        "route",
+        "replace",
+        f"{agent.config.home.tunnel_ip}/32",
+        "dev",
+        PACKET_IFACE,
+    ] in host.calls
     assert agent._packet_nexthop is not None, "the bring-up did not finish"
 
 

@@ -134,7 +134,7 @@ class TestTheOutageItself:
                     (),
                     {
                         "endpoint": "home.example:51820",
-                        "tunnel_ip": "10.66.0.1",
+                        "tunnel_ip": "198.51.100.1",
                     },
                 )(),
             },
@@ -583,7 +583,7 @@ class TestTheChaosTestScenario:
                     (),
                     {
                         "endpoint": "home.example:51901",
-                        "tunnel_ip": "10.66.0.1",
+                        "tunnel_ip": "198.51.100.1",
                     },
                 )(),
             },
@@ -770,7 +770,7 @@ class TestConsecutiveProbeFailures:
                     (),
                     {
                         "endpoint": "home.example:51901",
-                        "tunnel_ip": "10.66.0.1",
+                        "tunnel_ip": "198.51.100.1",
                     },
                 )(),
             },
@@ -837,7 +837,7 @@ class TestConsecutiveProbeFailures:
                     (),
                     {
                         "endpoint": "home.example:51901",
-                        "tunnel_ip": "10.66.0.1",
+                        "tunnel_ip": "198.51.100.1",
                     },
                 )(),
             },
@@ -851,7 +851,7 @@ class TestConsecutiveProbeFailures:
 
         monkeypatch.setattr(net, "ping_rtt_ms", ping)
         BondAgent.probe_paths(agent)
-        assert seen == ["10.66.0.1"], f"probed {seen}, must be the tunnel far end"
+        assert seen == ["198.51.100.1"], f"probed {seen}, must be the tunnel far end"
 
 
 class TestConfigActuallyReachesTheModel:
