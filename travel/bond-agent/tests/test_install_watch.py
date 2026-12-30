@@ -16,7 +16,7 @@ OTHER = "* * * * * /etc/zippie/watchdog.sh"
 class Router:
     def __init__(self, root: Path):
         self.root, self.tab = root, root / "tab"
-        self.agent = self.route = self.internet = True
+        self.agent = self.route = self.internet = self.bond = self.restarted = True
         self.live = root / "opt/zippie-agent/zippie"
         self.kept = root / "opt/zippie-agent/zippie.deploy-rollback"
         for folder, text in ((self.live, "new"), (self.kept, "old")):
@@ -30,11 +30,17 @@ class Router:
         self.program("etc/zippie/deploy-rollback.sh", f"echo $ZIPPIE_ROLLBACK_REASON > {root}/back")
         self.program(
             "bin/crontab",
-            f'if [ "$1" = -l ]; then cat {self.tab}; else cat > {self.tab}.n; mv {self.tab}.n {self.tab}; fi',
+            f'if [ "$1" = -l ]; then test ! -e {root}/unread && cat {self.tab}; else cat > {self.tab}.n; mv {self.tab}.n {self.tab}; fi',
         )
         self.program("bin/logger", "exit 0")
-        self.program("bin/pgrep", f"test -e {root}/agent")
-        self.program("bin/ping", f"test -e {root}/internet")
+        # Two processes that really run, so that each has a start time.
+        self.program("bin/pgrep", f"cat {root}/agent")
+        # With -I it goes over the uplink itself, without it over the bond if that has the route.
+        self.program(
+            "bin/ping",
+            f'case "$*" in *"-I wlan0"*) test -e {root}/internet;; '
+            f"*) test -e {root}/internet && test -e {root}/bond;; esac",
+        )
         self.program("bin/ip", f"cat {root}/route")
 
     def program(self, name, text):
@@ -43,11 +49,13 @@ class Router:
         path.chmod(0o755)
 
     def run(self, *args, status_age=0):
-        for name, there in (("agent", self.agent), ("internet", self.internet)):
+        for name, there in (("bond", self.bond), ("internet", self.internet)):
             (self.root / name).touch() if there else (self.root / name).unlink(missing_ok=True)
-        (self.root / "route").write_text(
-            "default dev pbz0 scope link metric 1\n" if self.route else ""
-        )
+        pid = os.getpid() if self.restarted else os.getppid()
+        (self.root / "agent").write_text(f"{pid}\n" if self.agent else "")
+        uplink = "default via 192.0.2.1 dev wlan0 metric 20\n"
+        bond = "default dev pbz0 scope link metric 1\n"
+        (self.root / "route").write_text((bond if self.route else "") + uplink)
         status = self.root / "run/zippie/status.json"
         status.touch()
         os.utime(status, (time.time() - status_age,) * 2)
@@ -56,6 +64,7 @@ class Router:
             env={
                 "PATH": f"{self.root}/bin:{os.environ['PATH']}",
                 "ZIPPIE_TEST_ROOT": str(self.root),
+                "ZIPPIE_WATCH_WAIT": "0",
             },
             capture_output=True,
             text=True,
@@ -70,12 +79,14 @@ class Router:
 @pytest.fixture()
 def router(tmp_path):
     found = Router(tmp_path)
+    found.restarted = False
     assert found.run("arm").stdout.startswith("ok ")
+    found.restarted = True
     assert WATCH in found.tab.read_text()
     return found
 
 
-@pytest.mark.parametrize("fault", ["agent", "route", "stuck"])
+@pytest.mark.parametrize("fault", ["agent", "route", "bond", "stuck"])
 def test_three_bad_minutes_go_back_without_anybody(router, fault):
     if fault != "stuck":
         setattr(router, fault, False)
@@ -156,3 +167,26 @@ def test_without_a_whole_copy_it_does_not_arm(tmp_path):
     done = found.run("arm")
     assert done.returncode == 1 and done.stdout.startswith("failed")
     assert WATCH not in found.tab.read_text()
+
+
+def test_the_process_from_before_the_install_is_no_proof(router):
+    # The line to the router went between the watch and the restart.
+    router.restarted = False
+    for _ in range(8):
+        router.run()
+    assert CLOCK in router.tab.read_text(), "the old process over the new files counted as good"
+    router.restarted = True
+    for _ in range(4):
+        router.run()
+    assert CLOCK not in router.tab.read_text()
+
+
+def test_a_cron_table_that_cannot_be_read_is_not_emptied(router):
+    before = router.tab.read_text()
+    (router.root / "unread").touch()
+    (router.root / "etc/zippie/state/install-watch").unlink()  # it wants to leave now
+    router.run()
+    assert router.tab.read_text() == before
+    (router.root / "unread").unlink()
+    router.run()
+    assert router.tab.read_text().splitlines() == [OTHER, CLOCK], "it left at the next minute"

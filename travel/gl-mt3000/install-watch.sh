@@ -11,8 +11,9 @@
 #   install-watch.sh       from cron, once a minute
 #
 # A minute is BAD when no agent runs, when the agent has written nothing for 90 seconds,
-# or when the bond has no route although the internet answers without it. When nothing
-# answers at all, the uplink is away and the minute says nothing about the install.
+# or when the internet answers over the uplink itself and not the way the devices go. When
+# nothing answers at all, the uplink is away and the minute says nothing about the install.
+# Nothing counts while the process from before the install still runs.
 # Three bad minutes in a row, or eight in the hour, go back. Four good ones in a row
 # take the ten minute clock away.
 #
@@ -33,17 +34,35 @@ say() {
   echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "${LOG}"
 }
 
+# The agent's number with its start time, because a number is given out again.
+agent() {
+  _pid=$(pgrep -f '[p]ython3 -m zippie' | head -n 1)
+  [ -n "${_pid}" ] && echo "${_pid}:$(cut -d' ' -f22 "/proc/${_pid}/stat" 2>/dev/null)"
+}
+
 sum() {
   (cd "$1" 2>/dev/null && find . -name '*.py' -exec md5sum {} \; | sort -k2 | md5sum | cut -d' ' -f1)
 }
 
-# One write, so a lost line or a pulled plug leaves the old table or the new one.
-table() {
-  crontab - && "${R}/etc/init.d/cron" reload
+# without PATTERN [LINE]: takes lines out of the cron table and may add one. The watchdog
+# stands in that table too: one that cannot be read, or reads empty, is left as it is.
+# Read back, because other scripts write it as well and the last one wins.
+without() {
+  for _try in 1 2 3; do
+    _table=$(crontab -l 2>/dev/null) && [ -n "${_table}" ] || { sleep 1; continue; }
+    { printf '%s\n' "${_table}" | grep -v "$1"; [ -z "${2:-}" ] || echo "$2"; } > "${STATE}.cron"
+    crontab - < "${STATE}.cron" && "${R}/etc/init.d/cron" reload
+    rm -f "${STATE}.cron"
+    [ "$(crontab -l 2>/dev/null | grep "$1")" = "${2:-}" ] && return 0
+    sleep 1
+  done
+  say "the cron table could not be changed ($1)"
+  return 1
 }
 
+# When the line stays, the next minute finds no state and tries again.
 leave() {
-  crontab -l 2>/dev/null | grep -v install-watch | table
+  without install-watch
   rm -rf "${STATE}" "${COPY}" "${COPY}.toml"
 }
 
@@ -57,32 +76,54 @@ if [ "${1:-}" = arm ]; then
     exit 1
   fi
   mkdir -p "${BASE}/state"
-  # minutes seen, good in a row, bad in a row, bad in all
-  echo "$(sum "${LIVE}/zippie") 0 0 0 0" > "${STATE}"
+  # the new files, the process that runs now, minutes seen, good and bad in a row, bad in all
+  before=$(agent)
+  echo "$(sum "${LIVE}/zippie") ${before:-none} 0 0 0 0" > "${STATE}"
   : > "${LOG}"
-  { crontab -l 2>/dev/null | grep -v install-watch; echo "* * * * * ${ME}"; } | table
-  crontab -l | grep -qF "* * * * * ${ME}" || { echo "failed: the watch is not in cron"; exit 1; }
+  without install-watch "* * * * * ${ME}" || { echo "failed: the watch is not in cron"; exit 1; }
   say "armed for ${MINUTES} minutes"
   echo "ok the router watches this install by itself"
   exit 0
 fi
 
-read -r new seen good bad all < "${STATE}" 2>/dev/null || { leave; exit 0; }
-# The restart has not happened yet.
-crontab -l | grep -q restart-once && exit 0
+# The other scripts that write the cron table start with the minute too.
+sleep "${ZIPPIE_WATCH_WAIT:-20}"
+read -r new before seen good bad all < "${STATE}" 2>/dev/null || { leave; exit 0; }
 if [ "$(sum "${LIVE}/zippie")" != "${new}" ]; then
   say "another version is in place, so the watch ends"
   leave
   exit 0
 fi
 
+# THE FILES ARE NEW AND THE PROCESS IS OLD until the restart. Taking that one for a good
+# install would take the clock away, and the new files would start unwatched some day.
+runs=$(agent)
+crontab -l | grep -q restart-once && exit 0
+[ -n "${runs}" ] && [ "${runs}" = "${before}" ] && exit 0
+
+# Several tries: the line this is for is slow, and loses packets, when it is not dead.
+answers() {
+  for _try in 1 2 3; do
+    for _host in 1.1.1.1 9.9.9.9; do
+      # shellcheck disable=SC2086  # nothing, or an option and its value
+      ping -c 1 -W 3 ${1:+-I $1} "${_host}" > /dev/null 2>&1 && return 0
+    done
+  done
+  return 1
+}
+
 judge() {
-  pgrep -f '[p]ython3 -m zippie' > /dev/null || { echo "bad no agent runs"; return; }
+  [ -n "${runs}" ] || { echo "bad no agent runs"; return; }
   _wrote=$(date -r "${STATUS}" +%s 2>/dev/null || echo 0)
   [ $(($(date +%s) - _wrote)) -lt 90 ] || { echo "bad the agent has written nothing for 90 seconds"; return; }
-  ip route show default | grep -q ' dev pb' && { echo "good"; return; }
-  for _host in 1.1.1.1 9.9.9.9 8.8.8.8; do
-    ping -c 1 -W 3 "${_host}" > /dev/null 2>&1 && { echo "bad the internet answers, but the bond has no route"; return; }
+  # A route on the bond is no proof that the bond carries.
+  _bond=$(ip route show default | grep -c ' dev pb')
+  [ "${_bond}" -gt 0 ] && answers && { echo "good"; return; }
+  for _uplink in $(ip route show default | grep -v ' dev pb' | sed -n 's/.* dev \([^ ]*\).*/\1/p'); do
+    answers "${_uplink}" || continue
+    [ "${_bond}" -gt 0 ] && echo "bad the uplink answers, but nothing comes back over the bond"
+    [ "${_bond}" -gt 0 ] || echo "bad the uplink answers, but the bond has no route"
+    return
   done
   echo "none"
 }
@@ -94,7 +135,7 @@ case "${verdict}" in
   bad*) good=0 bad=$((bad + 1)) all=$((all + 1)); say "minute ${seen}: ${verdict#bad }" ;;
   *) good=0; say "minute ${seen}: nothing answers, the uplink is away" ;;
 esac
-echo "${new} ${seen} ${good} ${bad} ${all}" > "${STATE}.new" && mv "${STATE}.new" "${STATE}"
+echo "${new} ${before} ${seen} ${good} ${bad} ${all}" > "${STATE}.new" && mv "${STATE}.new" "${STATE}"
 
 if [ "${bad}" -ge 3 ] || [ "${all}" -ge 8 ]; then
   say "GOING BACK after ${seen} minutes: ${bad} bad in a row, ${all} in all"
@@ -105,9 +146,8 @@ if [ "${bad}" -ge 3 ] || [ "${all}" -ge 8 ]; then
   leave
   ZIPPIE_ROLLBACK_REASON=install-watch exec "${BASE}/deploy-rollback.sh"
 fi
-if [ "${good}" -eq 4 ] && crontab -l | grep -q deploy-rollback; then
-  crontab -l | grep -v deploy-rollback | table
-  say "four good minutes, so the ten minute clock is taken away"
+if [ "${good}" -ge 4 ] && crontab -l | grep -q deploy-rollback; then
+  without deploy-rollback && say "four good minutes, so the ten minute clock is taken away"
 fi
 if [ "${seen}" -ge "${MINUTES}" ]; then
   say "the install stays: ${all} bad minutes in ${seen}"
