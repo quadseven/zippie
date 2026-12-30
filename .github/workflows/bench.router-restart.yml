@@ -48,7 +48,7 @@ jobs:
         part: [restart, cap]
     env:
       OLD: ${{ inputs.old || 'b269cf723fbd8af419b3fbbae46f5e19db814d2e' }}
-      NEW: ${{ inputs.new || '30a75d3b26cc8a53e5c5149996080e31d66fd03b' }}
+      NEW: ${{ inputs.new || 'e979076daf4d8b270610458e80c0c0de82986717' }}
       LOAD: ${{ inputs.load || '1.5' }}
       PART: ${{ matrix.part }}
     steps:
