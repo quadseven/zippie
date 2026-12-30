@@ -40,7 +40,7 @@ jobs:
     timeout-minutes: 40
     env:
       OLD: ${{ inputs.old || 'b269cf723fbd8af419b3fbbae46f5e19db814d2e' }}
-      NEW: ${{ inputs.new || '870701372a19987551c5628963bf041bca3fa78e' }}
+      NEW: ${{ inputs.new || '6fbf047ee03675c80c045c4f12456938ef9d528b' }}
       LOAD: ${{ inputs.load || '1.5' }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5

@@ -96,7 +96,7 @@ OPENWRT = r"""
 set -e
 mkdir -p /etc/init.d /etc/zippie/state /run/zippie /opt/zippie-agent /var/lock
 # These are links to busybox, and a write would go through them.
-rm -f /usr/bin/logger /usr/bin/crontab
+rm -f /usr/bin/logger
 cat > /etc/rc.common <<'E'
 #!/bin/sh
 procd_open_instance() { :; }
@@ -118,14 +118,16 @@ echo $$ > /run/supervise.pid
 while :; do "$@" >> /run/agent.log 2>&1 & p=$!; echo $p > /run/agent.pid; wait $p; sleep 5; done
 E
 printf '#!/bin/sh\nshift; shift; [ $# -gt 0 ] || set -- "$(cat)"; echo "$(date +%%T) $*" >> /run/log\n' > /usr/bin/logger
-printf '#!/bin/sh\n[ "$1" = -l ] || cat >/dev/null\nexit 0\n' > /usr/bin/crontab
 printf '#!/bin/sh\nexit 0\n' > /etc/init.d/cron
 printf '#!/bin/sh\nexec busybox ps -o pid,args\n' > /usr/local/bin/ps
-chmod +x /etc/rc.common /usr/bin/supervise /usr/bin/logger /usr/bin/crontab /etc/init.d/cron /usr/local/bin/ps
+chmod +x /etc/rc.common /usr/bin/supervise /usr/bin/logger /etc/init.d/cron /usr/local/bin/ps
 cp /old/travel/gl-mt3000/zippie.init /etc/init.d/zippie
 cp /old/travel/gl-mt3000/zippie.wrapper /usr/bin/zippie
 cp /old/travel/gl-mt3000/restart-once.sh /old/travel/gl-mt3000/deploy-rollback.sh /etc/zippie/
 chmod +x /etc/init.d/zippie /usr/bin/zippie /etc/zippie/*.sh
+cp /new/travel/gl-mt3000/install-watch.sh /etc/zippie/ && chmod +x /etc/zippie/install-watch.sh
+: | crontab -
+crond
 """
 
 SETTINGS = """
@@ -230,7 +232,7 @@ class Bench:
     def far(self):
         on(
             "far",
-            f"ip addr add {FAR}/32 dev lo; sysctl -qw net.ipv4.conf.all.send_redirects=0 "
+            f"ip addr add {FAR}/32 dev lo; ip addr add 1.1.1.1/32 dev lo; sysctl -qw net.ipv4.conf.all.send_redirects=0 "
             "net.ipv4.conf.eth0.send_redirects=0",
         )
         behind("far", "python3", "-c", HOST)
@@ -269,7 +271,7 @@ class Bench:
         on("router", "cat > /etc/zippie/zippie.toml", stdin=settings)
         on(
             "router",
-            f"""ip route replace default via {WAN["far"]} dev {wan}
+            f"""ip route del default; ip route add default via {WAN["far"]} dev {wan} metric 20
             iptables -t nat -A POSTROUTING -o {wan} -j MASQUERADE
             tc qdisc replace dev {wan} root netem delay 100ms || echo no delay""",
         )
@@ -394,17 +396,56 @@ class Bench:
             self.fresh_device()
             time.sleep(3)
             say("way back", n, self.measured("sh /etc/zippie/deploy-rollback.sh"))
-        # An agent that does not start at all, for 40 seconds, and then the way back.
+
+    def by_itself(self, say, broken):
+        """An install as the deploy leaves it, and then nobody touches the router."""
         self.fresh_device()
         self.snapshot()
-        on("router", f"echo 'raise SystemExit(1)' > {LIVE}/agent.py")
+        self.at(600, "/etc/zippie/deploy-rollback.sh")
+        self.put("/new", "")
+        if broken:
+            on("router", f"echo 'raise SystemExit(1)' > {LIVE}/agent.py")
+        print(on("router", "/etc/zippie/install-watch.sh arm"), flush=True)
+        self.at(70, "/etc/zippie/restart-once.sh")
         since = time.time()
-        on("router", "sh /etc/zippie/restart-once.sh")
-        time.sleep(40)
-        say("a broken agent, 40 s", 1, self.read(since, time.time()))
-        self.fresh_device()
-        time.sleep(3)
-        say("way back from it", 1, self.measured("sh /etc/zippie/deploy-rollback.sh"))
+        while "restart-once" in on("router", "crontab -l"):
+            time.sleep(0.5)
+        since = time.time()
+        if broken:
+            log = "/etc/zippie/state/install-watch.log"
+            self.until(since, 480, f"grep -q 'GOING BACK' {log}")
+            self.settled(time.time(), 120)
+        else:
+            self.until(since, 480, "! crontab -l | grep -q deploy-rollback")
+        say(
+            "nobody there, " + ("broken agent" if broken else "good install"),
+            1,
+            self.read(since, time.time()),
+        )
+        print(
+            on("router", "cat /etc/zippie/state/install-watch.log; crontab -l"),
+            flush=True,
+        )
+        if not broken:
+            on(
+                "router",
+                "crontab -l | grep -v install-watch | crontab -; sh /etc/zippie/deploy-rollback.sh",
+            )
+            self.settled(time.time(), 120)
+
+    def at(self, seconds, command):
+        when = time.gmtime(time.time() + seconds)
+        on(
+            "router",
+            f"(crontab -l; echo '{when.tm_min} {when.tm_hour} * * * {command}') | crontab -",
+        )
+
+    def until(self, since, within, test):
+        while time.time() - since < within:
+            if on("router", f"if {test}; then echo yes; fi").strip():
+                return
+            time.sleep(2)
+        raise SystemExit(f"not within {within} s: {test}")
 
 
 def main():
@@ -441,7 +482,8 @@ def main():
         cores, took = bench.as_slow_as(float(load))
         slow = f"{cores:.2f} cores, agent loads in {took:.1f} s"
         bench.rounds(int(rounds), say(slow))
-        bench.look()
+        bench.by_itself(say(slow), broken=False)
+        bench.by_itself(say(slow), broken=True)
     except BaseException:
         bench.look()
         raise
