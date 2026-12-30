@@ -196,7 +196,7 @@ def test_a_leg_that_never_answered_is_not_called_healthy(tmp_path, monkeypatch):
                 "home": {
                     "endpoint": "h:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "join_streak_min": 8},
@@ -232,7 +232,7 @@ def test_a_leg_that_has_answered_keeps_the_healthy_wording(tmp_path):
                 "home": {
                     "endpoint": "h:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "join_streak_min": 8},
@@ -276,7 +276,7 @@ def test_a_stale_current_sample_does_not_undo_a_real_answer(tmp_path):
                 "home": {
                     "endpoint": "h:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "join_streak_min": 8},
@@ -314,7 +314,7 @@ def _gate_agent(tmp_path, names):
                 "home": {
                     "endpoint": "h:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "join_streak_min": 8},
@@ -388,7 +388,7 @@ def test_the_release_respects_the_tier_gate(tmp_path):
                 "home": {
                     "endpoint": "h:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "join_streak_min": 8},

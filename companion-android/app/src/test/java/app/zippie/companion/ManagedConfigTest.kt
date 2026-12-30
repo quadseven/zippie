@@ -175,13 +175,13 @@ class ManagedConfigTest {
             blank,
             mapOf(
                 ManagedConfig.KEY_HOME_HOST to "home.example",
-                ManagedConfig.KEY_CONSOLE_LAN_HOST to "192.168.8.1:8787",
+                ManagedConfig.KEY_CONSOLE_LAN_HOST to "192.168.99.1:8787", // leak-guard-allow: made up, the test needs a private one
                 ManagedConfig.KEY_CONSOLE_URL to "https://console.example/api/status",
                 ManagedConfig.KEY_TOKEN to "from-mdm",
             ),
         )
         assertEquals("home.example", out.homeHost)
-        assertEquals("192.168.8.1:8787", out.consoleLanHost)
+        assertEquals("192.168.99.1:8787", out.consoleLanHost) // leak-guard-allow: made up, the test needs a private one
         assertEquals("https://console.example/api/status", out.consoleUrl)
         assertEquals("from-mdm", out.announceToken)
     }
@@ -217,7 +217,7 @@ class ManagedConfigTest {
     fun `private console addresses are accepted across every RFC1918 range`() {
         for (good in listOf(
             "10.99.0.1:8787", "172.16.0.1:8787", "172.31.255.254:8787",
-            "192.168.8.1:8787", "127.0.0.1:8787", "localhost:8787",
+            "192.168.99.1:8787", "127.0.0.1:8787", "localhost:8787", // leak-guard-allow: made up, the test needs a private one
         )) {
             val out = ManagedConfig.merge(stored, mapOf(ManagedConfig.KEY_CONSOLE_LAN_HOST to good))
             assertEquals("$good is a legitimate console address", good, out.consoleLanHost)

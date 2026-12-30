@@ -279,7 +279,7 @@ def test_lan_endpoints_present_vs_absent_does_not_count_as_drift(tmp_path):
         text=_BASE_TOML.replace(
             "persistent_keepalive = 3",
             "persistent_keepalive = 3\n"
-            'lan_endpoints = [{ network = "10.0.0.0/24", address = "10.0.0.5", port = 51931 }]',
+            'lan_endpoints = [{ network = "192.0.2.0/24", address = "192.0.2.5", port = 51931 }]',
         ),
         name="present.toml",
     )

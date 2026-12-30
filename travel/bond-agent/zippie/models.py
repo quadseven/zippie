@@ -555,6 +555,11 @@ class PolicyConfig:
     # DECISIONS.md D38). Validated at load, like auth_level. Unused in route
     # mode.
     datapath_impl: str = "python"
+    # The Go engine and the default route stay when the agent restarts, and the
+    # next agent takes them over (#806). OFF until zippie.init on the router ends
+    # the engine at a stop, and until it is read there that procd ends only the
+    # agent's own process: see docs/setup-reference.md.
+    engine_outlives_agent: bool = False
     # HEADER MAC (auth.py, #2172). Which rung of the rollout ladder this end
     # stands on, the file holding the shared secret, and the bond id both ends
     # put on the wire.

@@ -49,7 +49,7 @@ def _agent(tmp_path, **policy):
         "home": {
             "endpoint": "h:51900",
             "server_public_key": "c2VydmVy",
-            "address_cidr": "10.66.0.10/24",
+            "address_cidr": "198.51.100.10/24",
             "ports": [51900],
         },
         # join_streak_min=0 so the anti-flap gate never holds a leg out here -

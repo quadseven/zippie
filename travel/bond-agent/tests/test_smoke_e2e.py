@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ipaddress
 import json
 import os
 import shutil
@@ -59,7 +60,7 @@ class FakeWorld:
     def __init__(self) -> None:
         self.links: list[FakeLink] = [
             FakeLink(
-                "wlan0", ssid="STARLINK", addr_info=[{"family": "inet", "local": "192.168.1.50"}]
+                "wlan0", ssid="STARLINK", addr_info=[{"family": "inet", "local": "198.51.100.50"}]
             ),
             FakeLink(
                 "wlan1", ssid="PHONE-TMO", addr_info=[{"family": "inet", "local": "192.168.43.2"}]
@@ -212,6 +213,7 @@ def provisioned(tmp_path: Path, _provisioned_template: dict):
         "bundle": copy.deepcopy(_provisioned_template["bundle"]),
         "client_dir": client_dir,
         "cfg": cfg,
+        "home_state": home_state,
         "home_wg": home_wg,
         "run_dir": run_dir,
     }
@@ -274,7 +276,7 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch, world: FakeWorld, agent: Bon
                 0,
                 stdout=json.dumps(
                     [
-                        {"dev": "wlan0", "gateway": "192.168.1.1", "dst": "default"},
+                        {"dev": "wlan0", "gateway": "192.0.2.1", "dst": "default"},
                         {"dev": "wlan1", "gateway": "192.168.43.1", "dst": "default"},
                         {"dev": "wlan2", "gateway": "192.168.42.1", "dst": "default"},
                     ]
@@ -314,9 +316,10 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch, world: FakeWorld, agent: Bon
 def test_home_wg_conf_has_three_peers(provisioned):
     conf = (provisioned["home_wg"] / "pb-home0.conf").read_text(encoding="utf-8")
     assert conf.count("[Peer]") == 3
-    assert "10.66.0.2/32" in conf
-    assert "10.66.0.3/32" in conf
-    assert "10.66.0.4/32" in conf
+    meta = json.loads((provisioned["home_state"] / "server.json").read_text(encoding="utf-8"))
+    handed_out = ipaddress.ip_network(meta["network"])
+    for host in (2, 3, 4):
+        assert f"{handed_out[host]}/32" in conf
 
 
 def test_import_keys_per_path(provisioned):
@@ -843,7 +846,7 @@ def test_flapped_leg_is_held_out_until_streak_proves_it(provisioned, monkeypatch
 
     # Link comes back healthy - but it must now prove itself.
     world.links.append(
-        FakeLink("wlan0", ssid="STARLINK", addr_info=[{"family": "inet", "local": "192.168.1.50"}])
+        FakeLink("wlan0", ssid="STARLINK", addr_info=[{"family": "inet", "local": "198.51.100.50"}])
     )
     world.path_health["starlink"] = (45.0, 0.0)
     for expected_held in (True, True, False):  # passes 1,2 held; pass 3 admits
@@ -873,7 +876,7 @@ def test_degraded_passes_build_streak_at_half_rate(provisioned, monkeypatch):
     agent.probe_paths()
     agent.apply_policy()
     world.links.append(
-        FakeLink("wlan0", ssid="STARLINK", addr_info=[{"family": "inet", "local": "192.168.1.50"}])
+        FakeLink("wlan0", ssid="STARLINK", addr_info=[{"family": "inet", "local": "198.51.100.50"}])
     )
     # Degraded revival: rtt unknown but carrying (ICMP-filtered class) - must
     # still be able to rejoin, just slower (0.5/pass -> 4 passes for 2.0).

@@ -441,7 +441,7 @@ def test_apply_policy_advances_the_budget(tmp_path, monkeypatch) -> None:
                 "home": {
                     "endpoint": "h:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"mode": "aggregate"},

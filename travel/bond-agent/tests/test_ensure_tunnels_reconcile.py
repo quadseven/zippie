@@ -39,7 +39,7 @@ def _cfg(
         raw = {"name": f"leg{i}", "interface": f"eth{i}", "mtu": 1280 + i}
         if leg_keys:
             raw["private_key"] = f"bGVne2l9{i}"
-            raw["address_cidr"] = f"10.66.0.{10 + i}/32"
+            raw["address_cidr"] = f"198.51.100.{10 + i}/32"
         paths.append(raw)
     return parse_config(
         {
@@ -51,7 +51,7 @@ def _cfg(
             "home": {
                 "endpoint": endpoint,
                 "server_public_key": "c2VydmVy",
-                "address_cidr": "10.66.0.99/24",
+                "address_cidr": "198.51.100.99/24",
                 "ports": list(ports),
                 "dns": ["1.1.1.1"],
             },
@@ -498,7 +498,7 @@ def test_bring_up_passes_the_legs_own_address_not_the_home_fallback(tmp_path, mo
     world = _World()
     a = _agent(tmp_path, monkeypatch, world, leg_keys=False)
     a.ensure_tunnels()
-    assert world.confs["pb0"]["address"] == "10.66.0.99/24", "conf lost the fallback"
+    assert world.confs["pb0"]["address"] == "198.51.100.99/24", "conf lost the fallback"
     assert world.ups[0][1] is None, "bring-up borrowed the home address"
 
 

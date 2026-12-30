@@ -9,19 +9,29 @@ THE DESIRED LINK SET LIVES HERE. The engine is sent the whole set each time, so
 an engine that restarts is told everything again by the next call, and nobody
 has to know what it had before.
 
-THE ENGINE NEVER OUTLIVES THE AGENT. It holds the read end of a pipe whose write
-end only this process has, and stops when that closes, so even an agent that is
-killed leaves no second engine holding the port.
+THE ENGINE ENDS WITH THE AGENT, unless `outlive_agent` is set. It holds the read
+end of a pipe whose write end only this process has, and stops when that closes,
+so even an agent that is killed leaves no second engine holding the port.
+
+WITH `outlive_agent` IT STAYS (#806), so that an agent restart does not cut the
+bond. A record beside the socket says which process it is and how it was started,
+and the next agent takes it over with take_over() if everything fits. Its legs are
+the bond's only legs, so nothing is sent that would take one away before the new
+agent has made up its mind: see pass_complete(). `stop` in zippie.init ends it by
+the same record.
 """
 
 from __future__ import annotations
 
 import collections
+import hashlib
 import ipaddress
 import json
 import logging
 import os
+import signal
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -31,6 +41,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 from zippie.classify import ClassifierConfig
+from zippie.net import dry_run
 from zippie.transport import LinkEndpoint
 
 log = logging.getLogger("zippie.go_datapath")
@@ -40,6 +51,8 @@ log = logging.getLogger("zippie.go_datapath")
 DEFAULT_BINARY = Path(__file__).resolve().parent / "bin" / "zippie-datapath"
 
 _MIB = 1024 * 1024
+# Legs that stay silent for this long after a takeover have nothing to lose.
+_DEAF_AFTER_S = 3.0
 # What the agent reads of every leg without a default.
 _LEG_FIELDS = {"linked", "tx_bytes", "rx_bytes"}
 
@@ -67,6 +80,12 @@ class GoEngine:
     # This many failures inside the window and Python takes over.
     max_failures: int = 3
     failure_window_s: float = 600.0
+    # The engine stays when the agent goes, and the next agent takes it over.
+    outlive_agent: bool = False
+    # An engine that no agent speaks to for this long ends by itself.
+    alone_s: float = 180.0
+    # How long legs of an engine that was taken over stay without being asked for.
+    takeover_hold_s: float = 30.0
 
 
 class EngineError(Exception):
@@ -111,11 +130,164 @@ class _Control:
         line, _, self._pending = self._pending.partition(b"\n")
         return line
 
+    def peer(self) -> int:
+        """The process at the other end, by the kernel's word. After a call."""
+        return struct.unpack(
+            "3i", self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        )[0]
+
     def close(self) -> None:
         if self._sock is not None:
             self._sock.close()
         self._sock = None
         self._pending = b""
+
+
+def _stat_of(pid: int) -> list[str]:
+    """The kernel's words on a process behind its name, or nothing."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rpartition(")")[2].split()
+    except (OSError, ValueError):
+        return []
+
+
+def _born(pid: int) -> str:
+    """When the process started, in ticks since the boot. A number is given out
+    again, the two together are not. Empty for one that is gone or a zombie."""
+    stat = _stat_of(pid)
+    return stat[19] if len(stat) > 19 and stat[0] != "Z" else ""
+
+
+class _Taken:
+    """An engine that another agent started: not a child, so it cannot be waited for.
+
+    The part of Popen that the supervisor uses.
+    """
+
+    stdin = stderr = None
+
+    def __init__(self, pid: int, born: str) -> None:
+        self.pid = pid
+        self._born = born
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is None and _born(self.pid) != self._born:
+            self.returncode = -1  # how it ended is told to its parent alone
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired("zippie-datapath", timeout or 0)
+            time.sleep(0.02)
+        return self.returncode or 0
+
+    def _signal(self, number: int) -> None:
+        if self.poll() is None:
+            try:
+                os.kill(self.pid, number)
+            except ProcessLookupError:
+                pass
+
+    def terminate(self) -> None:
+        self._signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self._signal(signal.SIGKILL)
+
+
+def _end(proc: subprocess.Popen | _Taken, socket_path: Path) -> None:
+    """End one engine and clear away what it leaves."""
+    proc.terminate()
+    if proc.stdin is not None:
+        proc.stdin.close()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            # Not for ever: one that hangs in the kernel would hold up the
+            # agent, and with it the bond's way back to Python.
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            log.error("go datapath: engine %d does not end", proc.pid)
+    # A killed engine leaves its socket behind.
+    socket_path.unlink(missing_ok=True)
+    record = socket_path.with_suffix(".engine")
+    if record.exists():
+        record.unlink(missing_ok=True)
+
+
+def _first_line(socket_path: Path) -> list[str]:
+    """Number and start time of the engine, then the same of the agent that holds it."""
+    try:
+        text = socket_path.with_suffix(".engine").read_text(encoding="utf-8")
+        words = text.splitlines()[0].split()
+        int(words[0]), int(words[2])
+        return words if len(words) == 4 else []
+    except (OSError, ValueError, IndexError):
+        return []
+
+
+def _held_by_another(socket_path: Path) -> bool:
+    """Whether an agent that still runs holds the engine: `zippie once` beside the
+    service must not take it, end it or write over its record."""
+    line = _first_line(socket_path)
+    return bool(line) and int(line[2]) != os.getpid() and _born(int(line[2])) == line[3]
+
+
+def _was_to_stay(proc: _Taken) -> bool:
+    """One that was not started to stay ends with its agent, so nobody left it."""
+    try:
+        words = Path(f"/proc/{proc.pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return any(word.startswith(b"-exit-when-alone-for") for word in words)
+
+
+def _left_engine(socket_path: Path) -> _Taken | None:
+    """The engine an earlier agent left running, or None.
+
+    The record's first line names it. Where that cannot be read, the kernel does,
+    for whoever answers on the socket as a router's engine.
+    """
+    if _held_by_another(socket_path):
+        return None
+    line = _first_line(socket_path)
+    if line:
+        proc = _Taken(int(line[0]), line[1])
+        if proc.poll() is None:
+            return proc if _was_to_stay(proc) else None
+    if not hasattr(socket, "SO_PEERCRED") or not socket_path.exists():
+        return None
+    control = _Control(socket_path, 1.0)
+    try:
+        if control.call("ping").get("role") != "travel":
+            return None
+        peer = control.peer()
+    except (EngineError, OSError):
+        return None
+    finally:
+        control.close()
+    proc = _Taken(peer, _born(peer))
+    return proc if proc.poll() is None and _was_to_stay(proc) else None
+
+
+def end_left_engine(socket_path: Path) -> None:
+    """For an agent that takes nothing over: end what one before it left (#806).
+
+    The setting is turned off when something is wrong, and an engine that goes on
+    holds the port against the new one.
+    """
+    if dry_run():
+        return
+    proc = _left_engine(socket_path)
+    if proc is None:
+        return
+    log.warning("go datapath: ending engine %d, left by an earlier agent", proc.pid)
+    _end(proc, socket_path)
 
 
 def _is_address(host: str) -> bool:
@@ -175,7 +347,23 @@ class GoDatapath:
         self._reserves: dict[int, dict[str, Any]] = {}
         self._reserve_left_out = False
         self._applied = True  # whether the engine took the last list
-        self._proc: subprocess.Popen | None = None
+        self._proc: subprocess.Popen | _Taken | None = None
+        self.record = engine.socket_path.with_suffix(".engine")
+        self._log_path = engine.socket_path.with_suffix(".log")
+        self._log_at = 0
+        # The legs of an engine that was taken over, until the hold ends, and
+        # whether this agent has yet to say which legs it wants.
+        self._kept: dict[int, dict[str, Any]] = {}
+        self._undecided = False
+        self._hold_until = 0.0
+        self._taken_at = 0.0
+        self._refused_leg = False
+        # How the engine that runs was started. Kept, not read again: a deploy may
+        # have put another program or key in place since.
+        self._started_as: dict[str, Any] = {}
+        # Whether the agent may leave the clients' route in place after a takeover:
+        # not after a takeover that no answer followed. See proven().
+        self.may_hold = False
         self._up = False
         self._closed = threading.Event()
         self._python: Any = None
@@ -216,7 +404,9 @@ class GoDatapath:
             f"-adaptive-duplicate-loss-pct={loss_pct}",
             f"-memory-limit-mib={self._engine.memory_limit_mib}",
             "-stats-interval=0",
-            "-exit-on-stdin-close",
+            f"-exit-when-alone-for={self._engine.alone_s}s"
+            if self._engine.outlive_agent
+            else "-exit-on-stdin-close",
         ]
         if max_reorder_ms is not None:
             argv.append(f"-max-reorder-deadline={max_reorder_ms}ms")
@@ -246,6 +436,18 @@ class GoDatapath:
                 # The engine takes addresses alone. A name would hold up the links
                 # that need none, for as long as the resolver takes (#844).
                 return False
+            if self._undecided:
+                # Its own leg is adopted without a word to the engine. Another one
+                # waits until pass_complete().
+                kept = self._kept.get(link.path_id)
+                if kept is None or any(
+                    kept[key] != self._spec(link)[key] for key in ("name", "device", "remote")
+                ):
+                    self._refused_leg = True
+                    return False
+                self._endpoints[link.path_id] = link
+                self._links[link.path_id] = self._spec(link)
+                return True
             self._endpoints[link.path_id] = link
             self._links[link.path_id] = self._spec(link)
             # A leg that did not come up is not kept: the agent believes the
@@ -281,7 +483,39 @@ class GoDatapath:
                 if self._python is None:
                     self._sync(refresh=False)
 
+    def pass_complete(self) -> None:
+        """The agent has gone through all its legs.
+
+        After a takeover this is where its word begins to count, once a leg it
+        wants carries: a new agent has measured nothing yet, and its first answer
+        for every leg may be "no". Two things leave nothing to wait for: every leg
+        it named is another one than the engine has, or the engine hears none.
+        """
+        with self._lock:
+            if not self._undecided:
+                return
+            carries = any(spec["weight"] > 0 and spec["healthy"] for spec in self._links.values())
+            moved = self._refused_leg and not self._links
+            if carries or moved or self._is_deaf():
+                self._undecided = False
+                self._sync(refresh=False)
+
+    def _is_deaf(self) -> bool:
+        """Asked at the takeover, no leg has answered since. Requires the lock."""
+        since = time.monotonic() - self._taken_at
+        if since < _DEAF_AFTER_S:
+            return False
+        heard = self.last_heard_s()
+        return heard is None or heard > since
+
+    def _wanted(self) -> list[dict[str, Any]]:
+        """Every leg the engine should have. Requires the lock."""
+        if self._kept and time.monotonic() > self._hold_until:
+            self._kept = {}
+        return list({**self._kept, **self._reserves, **self._links}.values())
+
     def _discard(self, path_id: int) -> None:
+        self._kept.pop(path_id, None)
         self._links.pop(path_id, None)
         self._endpoints.pop(path_id, None)
 
@@ -355,8 +589,14 @@ class GoDatapath:
         self._applied = False
         if not self._up:
             return False
+        if self._undecided and time.monotonic() < self._hold_until:
+            # The engine still runs the legs it had, and a list from here would
+            # be shorter than those (see pass_complete).
+            self._applied = True
+            return not refresh or self._refresh()
+        self._undecided = False
         try:
-            self._control.call("sync_links", links=list({**self._reserves, **self._links}.values()))
+            self._control.call("sync_links", links=self._wanted())
         except EngineError as exc:
             # A refusal (one bad address refuses the whole set) is not a dead
             # engine, so the engine stays up and the next pass tries again.
@@ -472,6 +712,166 @@ class GoDatapath:
 
     # ---- lifecycle -------------------------------------------------------
 
+    def take_over(self) -> dict[str, int]:
+        """Take over the engine that the agent before this one left running.
+
+        Returns its legs, each name with its number, which the agent has to use
+        again: another number is another leg. Empty when there is none, or when
+        it was started with other settings, another key or another program; that
+        one is ended. To be called before run(), and only once the agent's own
+        settings are read and good.
+        """
+        with self._lock:
+            if self._proc is not None:
+                return {}
+            if not self._engine.outlive_agent:
+                end_left_engine(self._engine.socket_path)
+                return {}
+            proc = _left_engine(self._engine.socket_path)
+            if proc is None:
+                return {}
+            # From here on it is taken over or ended, never left where it is.
+            self._proc = proc
+            try:
+                _, second, third = self.record.read_text(encoding="utf-8").splitlines()
+                self._started_as = self._identity()
+                unproven = int(third)
+                if json.loads(second) != self._started_as:
+                    raise EngineError("it was started in another way")
+                if self._control.call("ping").get("role") != "travel":
+                    raise EngineError("it is not a router's engine")
+                legs = self._control.call("links").get("links", [])
+                self._kept = {leg["path_id"]: leg for leg in legs}
+                names = {leg["name"]: leg["path_id"] for leg in legs}
+            except (EngineError, OSError, ValueError, KeyError, TypeError) as exc:
+                log.warning("go datapath: engine %d is not taken over: %s", proc.pid, exc)
+                self._end_engine()
+                return {}
+            self.may_hold = unproven == 0
+            try:
+                self._write_record(proc.pid, _born(proc.pid), unproven + 1)
+            except OSError as exc:
+                # Uncounted, a hold could repeat without an end.
+                log.warning("go datapath: the takeover is not counted: %s", exc)
+                self.may_hold = False
+            self._up = self._undecided = True
+            self._refused_leg = False
+            self._taken_at = time.monotonic()
+            self._hold_until = time.monotonic() + self._engine.takeover_hold_s
+            self._log_at = self._log_size()
+            log.info("go datapath: took over engine %d with %d leg(s)", proc.pid, len(legs))
+            # Nobody asked the legs while no agent ran, so an idle one is long unheard.
+            self._try("keepalives")
+            return names
+
+    def proven(self) -> None:
+        """The tunnel answered under this agent, so a next takeover may hold again."""
+        with self._lock:
+            if self._proc is not None:
+                try:
+                    self._write_record(self._proc.pid, _born(self._proc.pid), 0)
+                except OSError as exc:
+                    log.warning("go datapath: %s", exc)
+
+    def last_heard_s(self) -> float | None:
+        """How long ago any leg was heard, by the engine's own clock."""
+        with self._lock:
+            reply, since = self._facts()
+            ages = [leg.get("rx_age_s") for leg in reply.get("legs", {}).values()]
+        known = [age for age in ages if age is not None]
+        return min(known) + since if known else None
+
+    def _write_record(self, pid: int, born: str, unproven: int) -> None:
+        """Who the engine is and which agent holds it, how it was started, and how many takeovers no answer
+        followed. The first line is for the shell: `stop` in zippie.init reads it."""
+        written = self.record.with_suffix(".new")
+        written.write_text(
+            f"{pid} {born} {os.getpid()} {_born(os.getpid())}\n{json.dumps(self._started_as)}\n{unproven}\n",
+            encoding="utf-8",
+        )
+        written.replace(self.record)
+
+    def _identity(self) -> dict[str, Any]:
+        """What makes a running engine the one this agent would start."""
+        key = None
+        if self._engine.auth_key_file:
+            # Never a digest of the key: the record is not a secret.
+            stat = os.stat(self._engine.auth_key_file)
+            key = [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+        return {
+            # Without the program's own path: a package that was moved is the same.
+            "arguments": self._argv[1:],
+            "program": hashlib.sha256(self._engine.binary.read_bytes()).hexdigest(),
+            "key": key,
+        }
+
+    def _start_engine(self) -> subprocess.Popen:
+        """Requires the lock."""
+        if _held_by_another(self._engine.socket_path):
+            # Its end would clear away the socket and the record of the one that runs.
+            raise OSError("another agent runs with its engine")
+        if not self._engine.outlive_agent:
+            # Fixed arguments and no shell; the binary is the one shipped with
+            # this package.
+            return subprocess.Popen(  # noqa: S603
+                self._argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        self._started_as = self._identity()
+        self._log_path.unlink(missing_ok=True)
+        self._log_at = 0
+        # A file and not a pipe: a Go program that writes to a pipe nobody reads any
+        # more is ended by the signal, at its first line after the agent has gone.
+        # Its own session, so that a signal to the agent's group passes it by.
+        with open(self._log_path, "ab") as out:
+            proc = subprocess.Popen(  # noqa: S603
+                self._argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=out,
+                start_new_session=True,
+            )
+        try:
+            self._write_record(proc.pid, _born(proc.pid), 0)
+        except OSError:
+            # Without a record nobody could end it later.
+            proc.kill()
+            proc.wait()
+            raise
+        return proc
+
+    def _log_size(self) -> int:
+        try:
+            return self._log_path.stat().st_size
+        except OSError:
+            return 0
+
+    def _read_log(self) -> None:
+        """Pass on what the engine wrote to its file, and keep the file small."""
+        try:
+            self._read_log_file()
+        except OSError as exc:
+            # Out of _watch it would read as an engine that cannot start.
+            log.debug("go datapath: its log: %s", exc)
+
+    def _read_log_file(self) -> None:
+        size = self._log_size()
+        if size < self._log_at:
+            self._log_at = 0
+        if size == self._log_at:
+            return
+        with open(self._log_path, "rb") as log_file:
+            log_file.seek(self._log_at)
+            for line in log_file.read(_MIB).splitlines():
+                log.info("engine: %s", line.decode("utf-8", "replace"))
+            self._log_at = log_file.tell()
+        if self._log_at > _MIB:
+            # The engine appends, so it goes on at the start.
+            os.truncate(self._log_path, 0)
+            self._log_at = 0
+
     def run(self) -> None:
         """Keep the engine running until close(), or until Python takes over."""
         failures: collections.deque[float] = collections.deque()
@@ -498,22 +898,20 @@ class GoDatapath:
             self._closed.wait(self._engine.restart_delay_s)
 
     def _run_engine(self) -> str:
-        """Start one engine and watch it. Returns why it is no longer usable."""
+        """Watch an engine, a new one or the one that was taken over.
+
+        Returns why it is no longer usable.
+        """
         with self._lock:
             if self._closed.is_set():
                 return "closed"
-            # Fixed arguments and no shell; the binary is the one shipped with
-            # this package.
-            proc = subprocess.Popen(  # noqa: S603
-                self._argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            self._proc = proc
-        threading.Thread(
-            target=self._forward_log, args=(proc.stderr,), name="zippie-go-log", daemon=True
-        ).start()
+            proc = self._proc  # one that was taken over
+            if proc is None:
+                proc = self._proc = self._start_engine()
+        if proc.stderr is not None:
+            threading.Thread(
+                target=self._forward_log, args=(proc.stderr,), name="zippie-go-log", daemon=True
+            ).start()
 
         # Its own connection, so a hung engine blocks this thread and not the
         # control loop, which waits on the lock.
@@ -523,7 +921,7 @@ class GoDatapath:
         finally:
             pinger.close()
 
-    def _watch(self, proc: subprocess.Popen, pinger: _Control) -> str:
+    def _watch(self, proc: subprocess.Popen | _Taken, pinger: _Control) -> str:
         deadline = time.monotonic() + self._engine.start_timeout_s
         while not self._answers(pinger):
             if proc.poll() is not None:
@@ -538,6 +936,8 @@ class GoDatapath:
         while not self._closed.wait(self._engine.poll_s):
             if proc.poll() is not None:
                 return f"exited with status {proc.returncode}"
+            if self._engine.outlive_agent:
+                self._read_log()
             missed = 0 if self._answers(pinger) else missed + 1
             if missed >= self._engine.max_missed_polls:
                 return "stopped answering its control socket"
@@ -594,20 +994,27 @@ class GoDatapath:
 
     def _stop_engine(self) -> None:
         with self._lock:
-            proc, self._proc = self._proc, None
-            self._up = False
-            self._control.close()
-            if proc is None:
+            if (
+                self._engine.outlive_agent
+                and self._closed.is_set()
+                and self._proc is not None
+                and self._proc.poll() is None
+            ):
+                # This agent goes and the engine stays, for the next one.
+                self._proc, self._up = None, False
+                self._control.close()
                 return
-            proc.terminate()
-            proc.stdin.close()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            # A killed engine leaves its socket behind.
-            self._engine.socket_path.unlink(missing_ok=True)
+            self._end_engine()
+
+    def _end_engine(self) -> None:
+        """Requires the lock."""
+        proc, self._proc = self._proc, None
+        self._up = self._undecided = False
+        self._kept = {}
+        self._control.close()
+        if proc is None:
+            return
+        _end(proc, self._engine.socket_path)
 
     def close(self) -> None:
         self._closed.set()

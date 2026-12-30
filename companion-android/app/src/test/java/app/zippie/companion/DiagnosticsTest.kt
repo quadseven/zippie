@@ -322,7 +322,7 @@ class TailnetRangeTest {
 
     @Test
     fun `unrelated and malformed addresses are rejected`() {
-        listOf("192.168.1.1", "10.99.0.1", "192.0.2.2", "", "100", "not.an.ip.x", "100.64.0.300")
+        listOf("192.168.98.1", "10.99.0.1", "192.0.2.2", "", "100", "not.an.ip.x", "100.64.0.300") // leak-guard-allow: made up
             .forEach { assertFalse("$it is not a tailnet address", DiagnosticsMeasurer.isTailnetV4(it)) }
     }
 

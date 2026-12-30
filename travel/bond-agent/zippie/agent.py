@@ -187,6 +187,12 @@ PACKET_PROVE_IDLE_S = 15.0
 # after 5 seconds. Created before any leg can send, that first one is always lost. So
 # after a start the tunnel waits for a carrying leg, but never longer than this.
 PACKET_TUNNEL_HOLD_S = 10.0
+# How long the default route of the agent before this one stays after a takeover of
+# its engine, while the prover asks for the first answer (#806). Three misses at the
+# hurry pace take about as long, so a tunnel that carries nothing loses it either way.
+ROUTE_HOLD_S = 12.0
+# The legs are asked at the takeover, and have this long to be heard.
+ROUTE_HOLD_ASK_S = 3.0
 # A stopping agent waits this long for a running uplink repair. The router's service
 # manager kills what is still there after five seconds.
 UPLINK_REPAIR_STOP_S = 3.0
@@ -657,6 +663,8 @@ class BondAgent:
         # The gate's last answer, for the prover's pace.
         self._route_earned = False
         self._hold_tunnel_until = 0.0
+        self._route_held_until = 0.0
+        self._takeover_unproven = False
         # What each transport link is currently dialling and bound to, so a
         # changed home address or interface swap can be detected and the link
         # rebuilt.
@@ -734,6 +742,7 @@ class BondAgent:
         self._probation_logged: set[str] = set()
         # apply_policy passes: every 30th forces a firewall rebuild (self-heal).
         self._fw_pass = 0
+        self._adopt_firewall = False
         # Last nexthop set actually installed. Guards the route replace so an
         # unchanged bond stops re-hashing flows twice a second. None means "no
         # zippie default route is installed", which is a DIFFERENT state from
@@ -1135,6 +1144,40 @@ class BondAgent:
         self._route_earned = self._bulk_route_earned()
         return self._route_earned
 
+    def _route_is_held(self) -> bool:
+        """Whether the route of the agent before this one may stay without proof.
+
+        A new agent has proven nothing, and withdrawing the route would throw every
+        client off a tunnel that never stopped (#806). So for ROUTE_HOLD_S after a
+        takeover the engine's word counts instead: one of its legs is heard. Not the
+        agent's own legs, because a phone it does not know yet may be the only one.
+        """
+        if time.monotonic() >= self._route_held_until:
+            return False
+        if self._bulk_ping_miss_streak >= PACKET_PROVE_BULK_MISS_STREAK:
+            return False
+        if self._route_held_until - time.monotonic() > ROUTE_HOLD_S - ROUTE_HOLD_ASK_S:
+            return True
+        transport = getattr(self, "_transport", None)
+        heard = None if transport is None else transport.last_heard_s()
+        return heard is not None and heard < PACKET_LINK_STALE_S
+
+    def _hold_route_after_takeover(self) -> None:
+        """Keep the route that is there. One that is not there is not made."""
+        if not self._transport.may_hold:
+            log.warning("no answer since the last takeover: the default route is not held")
+            return
+        for route in net.default_routes() or []:
+            if route.get("dev") == PACKET_IFACE and route.get("metric") == net.ZIPPIE_ROUTE_METRIC:
+                self._route_held_until = time.monotonic() + ROUTE_HOLD_S
+                # As installed: the same route is no move, so no resolver restart.
+                self._last_hops = [(PACKET_IFACE, 1)]
+
+    def _end_route_hold_without_a_leg(self) -> None:
+        """An uplink is gone. With no other leg left, the hold is over at once."""
+        if not any(p.interface and p.state is not PathState.DOWN for p in self.paths):
+            self._route_held_until = 0.0
+
     def _bulk_route_earned(self) -> bool:
         """The route gate's whole evidence, as one boolean (#704): one large
         ping answered on this stream, not three misses in a row since, and
@@ -1178,6 +1221,9 @@ class BondAgent:
             # live and the home address already resolves into it, which is the
             # exact recursion the pin exists to prevent.
             self._pin_packet_endpoint(allow_resolve=False)
+            delivering = self._packet_datapath_delivering()
+            if not delivering and self._route_is_held():
+                return [(PACKET_IFACE, 1)]
             # The route waits for the TUNNEL, not for the legs. Legs bootstrap
             # on physical availability so the transport can start at all (see
             # policy.packet_mode_legs); if the route trusted that same signal
@@ -1186,7 +1232,7 @@ class BondAgent:
             return policy.packet_nexthop(
                 self.paths,
                 PACKET_IFACE,
-                tunnel_carrying=self._packet_datapath_delivering(),
+                tunnel_carrying=delivering,
             )
         return policy.multipath_nexthops(self.paths, self.config.policy.mode)
 
@@ -1767,6 +1813,7 @@ class BondAgent:
                 self.config.policy,
                 current_primary=self.primary,
             )
+            self._end_route_hold_without_a_leg()
             hops = self._nexthops()
             try:
                 self._install_default_route(hops)
@@ -2643,7 +2690,9 @@ class BondAgent:
                         force=self._fw_pass % 30 == 1,
                         first=self.config.policy.first_devices,
                         split_over=self._packet_mtu() if packet else None,
+                        **({"adopt": True} if self._adopt_firewall else {}),
                     )
+                    self._adopt_firewall = False
                     # ONLY replace the route when the nexthop set actually
                     # changed. This used to run unconditionally on every pass:
                     # at probe_interval_ms=500 that is a multipath route
@@ -3704,7 +3753,16 @@ class BondAgent:
         reads it. That keeps the locking trivial, and there is no path where a
         probe result and a packet send race for the same state.
         """
-        if self.config.policy.datapath is not Datapath.PACKET:
+        from zippie import go_datapath
+
+        outlives = self.config.policy.engine_outlives_agent
+        engine_socket = self._state_paths()[1] / "datapath.sock"
+        packet = self.config.policy.datapath is Datapath.PACKET
+        if not (packet and outlives and self.config.policy.datapath_impl == "go"):
+            # With the setting off, or another datapath, one that was left behind
+            # would hold the port for minutes.
+            go_datapath.end_left_engine(engine_socket)
+        if not packet:
             return
         from zippie.auth import build_identity, parse_auth_level
         from zippie.classify import ClassifierConfig
@@ -3763,16 +3821,27 @@ class BondAgent:
             auth_level=auth_level,
             identity=identity,
             go_engine=GoEngine(
-                socket_path=self._state_paths()[1] / "datapath.sock",
+                socket_path=engine_socket,
                 auth_key_file=self.config.policy.auth_key_file,
                 takeover_after_ms=self.config.policy.takeover_after_ms,
+                outlive_agent=outlives,
             ),
         )
+        # Before the first pass: a leg that got another number would be another leg.
+        taken = self._transport.take_over() if outlives else {}
+        self._takeover_unproven = self._adopt_firewall = bool(taken)
+        for name, pid in taken.items():
+            self._transport_ids[name] = pid
+            self._pid_owner[pid] = name
         self._transport_thread = threading.Thread(
             target=self._transport.run, name="zippie-transport", daemon=True
         )
         self._transport_thread.start()
         self._hold_tunnel_until = time.monotonic() + PACKET_TUNNEL_HOLD_S
+        self._route_held_until = 0.0
+        if taken:
+            self._hold_tunnel_until = 0.0  # it is up
+            self._hold_route_after_takeover()
         log.info(
             "per-packet datapath ACTIVE on 127.0.0.1:%s - point WireGuard here",
             self.config.policy.transport_port,
@@ -3957,6 +4026,13 @@ class BondAgent:
         if stream is not None and stream != self._prover_stream:
             return
         if answered:
+            transport = getattr(self, "_transport", None)
+            if self._takeover_unproven and transport is not None:
+                # Whether the route was held or not, or the count would never go
+                # back and every later restart would throw the clients off.
+                self._takeover_unproven = False
+                transport.proven()
+            self._route_held_until = 0.0
             self._bulk_ping_miss_streak = 0
             self._bulk_ping_answered = True
             # When it landed, on the monotonic clock (see the field): the
@@ -3982,6 +4058,7 @@ class BondAgent:
         # count and a late answer for the old stream marking the new one.
         self._prover_stream += 1
         self._prover_stop.set()
+        self._takeover_unproven = False
         # A stopped stream has proven nothing; the next one re-earns the route
         # from zero, the same restart rule the delivered counters used to give.
         self._bulk_ping_answered = False
@@ -4590,6 +4667,9 @@ class BondAgent:
             self._links_behind_since = None
         elif self._links_behind_since is None:
             self._links_behind_since = time.monotonic()
+
+        if self.config.policy.engine_outlives_agent:
+            self._transport.pass_complete()
 
         # AFTER membership is reconciled, so a leg adopted this pass is probed
         # this pass instead of waiting a full tick to start proving itself.
