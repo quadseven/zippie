@@ -37,6 +37,7 @@ type Client struct {
 	transport *zippie.Transport
 	started   bool
 	sealed    bool
+	tunnel    *bridge
 }
 
 // Sealed reports whether this client authenticates and encrypts its frames.
@@ -186,6 +187,10 @@ func (c *Client) Start() {
 func (c *Client) Stop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.tunnel != nil {
+		c.tunnel.close()
+		c.tunnel = nil
+	}
 	if c.transport != nil {
 		c.transport.Close()
 	}
