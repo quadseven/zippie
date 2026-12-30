@@ -75,5 +75,5 @@ done
 # and has stranded this router before.
 say "rebooting the router (sysrq)"
 ssh -o ConnectTimeout=10 -o BatchMode=yes root@$ROUTER \
-  'sync; sync; (sleep 1; echo b > /proc/sysrq-trigger) >/dev/null 2>&1 &' 2>/dev/null
+  '/etc/zippie/boot-record.sh asked "cold boot test"; sync; sync; (sleep 1; echo b > /proc/sysrq-trigger) >/dev/null 2>&1 &' 2>/dev/null
 say "BOTH are now cold. The router-side harness and its failsafe own this."

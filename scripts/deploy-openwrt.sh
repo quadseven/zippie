@@ -143,18 +143,19 @@ fi
 HELPER_SCRIPTS=(watchdog.sh lan-guard.sh lan-health.sh config-snapshot.sh
                 m2000-join.sh carrying.sh
                 autotest.sh autotest-arm.sh coldboot-trace.sh drift-check.sh
-                muster-refresh.sh identity-check.sh agent-keeper.sh)
+                muster-refresh.sh identity-check.sh agent-keeper.sh boot-record.sh)
 
 # OUR CRON LINES, ONCE. The table is written from this list and compared with it, so
 # a new line needs no second place. CRON_OURS finds every line that names one of our
 # scripts: the write replaces them all, and other people's lines stay as they are.
-CRON_OURS='zippie/(watchdog|lan-guard|drift-check|muster-refresh)\.sh|zippie-client-names'
+CRON_OURS='zippie/(watchdog|lan-guard|drift-check|muster-refresh|boot-record)\.sh|zippie-client-names'
 cron_lines() {
   echo '*/10 * * * * /usr/bin/zippie-client-names >/dev/null 2>&1 # zippie-client-names'
   echo '* * * * * /etc/zippie/watchdog.sh >/dev/null 2>&1 # zippie-watchdog'
   echo '*/2 * * * * /etc/zippie/lan-guard.sh'
   echo '17 4 * * * /etc/zippie/drift-check.sh >/dev/null 2>&1 # zippie-drift'
   echo '1,6,11,16,21,26,31,36,41,46,51,56 * * * * /etc/zippie/muster-refresh.sh --if-requested >/dev/null 2>&1 # relay-repair'
+  echo '4,14,24,34,44,54 * * * * /etc/zippie/boot-record.sh tick >/dev/null 2>&1 # zippie-boot-record'
   echo '23 * * * * /etc/zippie/muster-refresh.sh >/dev/null 2>&1 # zippie-muster'
 }
 
