@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from zippie import agent as agent_module
+from zippie import tunnel as tunnel_module
 from zippie.agent import (
     PACKET_PROVE_BULK_MISS_STREAK,
     PACKET_PROVE_HURRY_ROUNDS,
@@ -163,7 +164,7 @@ def _tunnel_starts(bond, monkeypatch):
     monkeypatch.setattr(BondAgent, "_ensure_bond_shaped", lambda _self: None)
     monkeypatch.setattr(BondAgent, "_packet_identity", lambda _self: ("key", "192.0.2.9/32"))
     monkeypatch.setattr(
-        agent_module.tunnel,
+        tunnel_module,
         "bring_up_if_needed",
         lambda *_a, **_k: starts.append(bond._stop.now) or True,
     )

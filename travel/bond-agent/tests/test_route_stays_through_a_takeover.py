@@ -19,6 +19,7 @@ from zippie.agent import (
     BondAgent,
 )
 from zippie.config import parse_config
+from zippie.models import PathState
 
 OURS = {"dst": "default", "dev": PACKET_IFACE, "metric": net.ZIPPIE_ROUTE_METRIC}
 
@@ -169,6 +170,19 @@ def test_the_last_leg_that_goes_ends_the_hold(begin):
     agent.paths[0].interface = None
     agent._end_route_hold_without_a_leg()
     one_pass(agent)
+    assert agent.calls == [[]]
+
+
+@pytest.mark.parametrize("lost", ["_on_uplink_addr_loss", "_on_uplink_route_loss"])
+def test_an_uplink_that_is_lost_ends_the_hold_at_once(begin, monkeypatch, lost):
+    """By the monitor's own way in, without waiting for a pass."""
+    agent = begin(Engine())
+    monkeypatch.setattr(agent._tunnels.uplink, "renew", lambda ifname: None)
+    agent.paths[0].interface = "eth0"
+    agent.paths[0].state = PathState.UP
+    one_pass(agent)
+    assert agent.calls == []
+    getattr(agent, lost)("eth0")
     assert agent.calls == [[]]
 
 

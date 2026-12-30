@@ -316,9 +316,9 @@ def _tick(agent):
     with (
         mock.patch.object(type(agent), "match_interfaces", lambda self: None),
         mock.patch.object(type(agent), "ensure_tunnels", lambda self: None),
-        mock.patch.object(type(agent), "probe_paths", lambda self: None),
-        mock.patch.object(type(agent), "sample_counters", lambda self: None),
-        mock.patch.object(type(agent), "apply_policy", lambda self: None),
+        mock.patch.object(type(agent), "probe_paths", lambda self, *_tunnels: None),
+        mock.patch.object(type(agent), "sample_counters", lambda self, *_tunnels: None),
+        mock.patch.object(type(agent), "apply_policy", lambda self, *_tunnels: None),
     ):
         agent.loop_once()
 

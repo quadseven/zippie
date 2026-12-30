@@ -220,7 +220,7 @@ def test_nothing_else_appends_to_the_series():
     assert "self._series.append" in inspect.getsource(agent_mod.BondAgent.sample_counters), (
         "the append moved out of sample_counters; re-check what calls it"
     )
-    assert "self.sample_counters()" in inspect.getsource(agent_mod.BondAgent.loop_once), (
+    assert "self.sample_counters(tunnels)" in inspect.getsource(agent_mod.BondAgent.loop_once), (
         "sample_counters is no longer called from the control loop"
     )
 
