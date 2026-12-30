@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""How long an install on the router cuts a device behind it, measured with the real agent.
+
+Four containers on one machine: a device, the router, the home end and a host on the
+internet that is also the uplink's gateway. The router runs the real agent, the real Go
+engine and the real tunnel, and is stopped and started by its own service file and its own
+`restart-once.sh`. The way back is its own `deploy-rollback.sh`.
+
+The device asks the host ten times a second, each time over a new connection, and once
+more over one connection that stays open. The host answers with the address it sees, so
+each answer says whether the bond or the plain uplink carried it.
+
+It cannot show radios, a phone leg, or what a vendor's firmware adds to the firewall.
+
+Usage: sudo python3 router-restart-bench.py OLD_TREE NEW_TREE ENGINE LOAD_SECONDS ROUNDS
+LOAD_SECONDS is how long the agent takes to load on the real router; the router container
+gets so little processor time that it takes as long. BENCH_SUMMARY names a file for the table.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+FAR = "198.51.100.10"
+# The networks are RFC 5737 documentation ranges.
+WAN = {"far": "203.0.113.2", "home": "203.0.113.3", "router": "203.0.113.4"}
+LAN = {"router": "192.0.2.4", "device": "192.0.2.5"}
+IMAGE = "zippie-restart-bench"
+LIVE = "/opt/zippie-agent/zippie"
+
+HOST = """
+import socket, threading
+def lines(c):
+    try:
+        while data := c.recv(4096): c.sendall(data)
+    except OSError: pass
+def tcp():
+    s = socket.create_server(("", 7000))
+    while True: threading.Thread(target=lines, args=(s.accept()[0],), daemon=True).start()
+threading.Thread(target=tcp, daemon=True).start()
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("", 7000))
+while True:
+    data, who = u.recvfrom(100); u.sendto(data + b" " + who[0].encode(), who)
+"""
+
+DEVICE = """
+import selectors, socket, sys, time
+far = (sys.argv[1], 7000)
+sel, out, sent = selectors.DefaultSelector(), open("/run/answers", "a", buffering=1), {}
+kept, n, due = None, 0, time.time()
+def keep():
+    global kept
+    try:
+        kept = socket.create_connection(far, 2); kept.setblocking(False)
+        sel.register(kept, selectors.EVENT_READ, "kept")
+    except OSError: kept = None
+keep()
+def lose():
+    global kept
+    sel.unregister(kept); kept.close(); kept = None
+    out.write(f"lost {time.time():.3f}\\n")
+while True:
+    now = time.time()
+    if now >= due:
+        due += 0.1; n += 1
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setblocking(False)
+        sel.register(s, selectors.EVENT_READ, now); sent[s] = now
+        try: s.sendto(str(n).encode(), far)
+        except OSError: pass
+        if kept:
+            try: kept.send(b"x")
+            except BlockingIOError: pass
+            except OSError: lose()
+        for s, at in list(sent.items()):
+            if now - at > 3: sel.unregister(s); s.close(); del sent[s]
+    for key, _ in sel.select(max(0, due - time.time())):
+        try: data = key.fileobj.recv(4096)
+        except OSError: data = b""
+        if key.data == "kept":
+            if data: out.write(f"open {time.time():.3f}\\n")
+            else: lose()
+        elif data:
+            out.write(f"new {key.data:.3f} {data.decode().split()[1]}\\n")
+            sel.unregister(key.fileobj); del sent[key.fileobj]; key.fileobj.close()
+"""
+
+# The parts of OpenWrt that the router's own scripts call.
+OPENWRT = r"""
+set -e
+mkdir -p /etc/init.d /etc/zippie/state /run/zippie /opt/zippie-agent /var/lock
+cat > /etc/rc.common <<'E'
+#!/bin/sh
+procd_open_instance() { :; }
+procd_close_instance() { :; }
+procd_set_param() { [ "$1" = command ] && { shift; setsid /usr/bin/supervise "$@" </dev/null >/dev/null 2>&1 & }; return 0; }
+script=$1; act=$2; . "$script"
+case $act in
+  start) start_service ;;
+  stop) stop_service
+    # procd: ask, wait five seconds, then end it.
+    [ -s /run/agent.pid ] || exit 0
+    kill $(cat /run/supervise.pid) 2>/dev/null || :; p=$(cat /run/agent.pid); kill $p 2>/dev/null || :
+    for i in $(seq 50); do [ -e /proc/$p ] || break; sleep 0.1; done; kill -9 $p 2>/dev/null || :; rm -f /run/agent.pid ;;
+esac
+E
+cat > /usr/bin/supervise <<'E'
+#!/bin/sh
+echo $$ > /run/supervise.pid
+while :; do "$@" >> /run/agent.log 2>&1 & p=$!; echo $p > /run/agent.pid; wait $p; sleep 5; done
+E
+printf '#!/bin/sh\nshift; shift; [ $# -gt 0 ] || set -- "$(cat)"; echo "$(date +%%T) $*" >> /run/log\n' > /usr/bin/logger
+printf '#!/bin/sh\n[ "$1" = -l ] || cat >/dev/null\nexit 0\n' > /usr/bin/crontab
+printf '#!/bin/sh\nexit 0\n' > /etc/init.d/cron
+printf '#!/bin/sh\nexec busybox ps -o pid,args\n' > /usr/local/bin/ps
+chmod +x /etc/rc.common /usr/bin/supervise /usr/bin/logger /usr/bin/crontab /etc/init.d/cron /usr/local/bin/ps
+cp /old/travel/gl-mt3000/zippie.init /etc/init.d/zippie
+cp /old/travel/gl-mt3000/zippie.wrapper /usr/bin/zippie
+cp /old/travel/gl-mt3000/restart-once.sh /old/travel/gl-mt3000/deploy-rollback.sh /etc/zippie/
+chmod +x /etc/init.d/zippie /usr/bin/zippie /etc/zippie/*.sh
+"""
+
+SETTINGS = """
+[policy]
+mode = "aggregate"
+datapath = "packet"
+datapath_impl = "go"
+transport_port = 51830
+home_port = 51902
+probe_interval_ms = 1000
+
+[agent]
+state_dir = "/etc/zippie/state"
+run_dir = "/run/zippie"
+
+[[paths]]
+name = "ethernet"
+tier = 1
+match = { type = "interface", interface = "WANDEV" }
+"""
+
+
+def sh(*args, check=True, timeout=300, stdin=None):
+    done = subprocess.run(
+        args, capture_output=True, text=True, timeout=timeout, input=stdin
+    )
+    if check and done.returncode:
+        raise SystemExit(
+            f"{args[:6]} failed\n{done.stdout[-1500:]}\n{done.stderr[-2500:]}"
+        )
+    return done.stdout
+
+
+def on(name, script, **kw):
+    return sh("docker", "exec", "-i", f"rb-{name}", "sh", "-c", script, **kw)
+
+
+def behind(name, *command):
+    sh("docker", "exec", "-d", f"rb-{name}", *command)
+
+
+def device_of(name, address):
+    return re.search(
+        rf"^\d+: (\S+)\s+inet {address}/", on(name, "ip -o -4 addr"), re.M
+    ).group(1)
+
+
+class Bench:
+    def __init__(self, old, new, engine):
+        self.old, self.new, self.engine = (
+            str(Path(p).resolve()) for p in (old, new, engine)
+        )
+
+    def containers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "Dockerfile").write_text(
+                "FROM alpine:3.15\nRUN apk add --no-cache wireguard-tools python3 iputils "
+                "iproute2 iptables nftables bash\n"
+            )
+            sh("docker", "build", "-q", "-t", IMAGE, folder)
+        sh("docker", "network", "create", "--subnet", "203.0.113.0/24", "rb-wan")
+        sh("docker", "network", "create", "--subnet", "192.0.2.0/24", "rb-lan")
+        for name in ("far", "home", "router", "device"):
+            net, address = (
+                ("rb-wan", WAN[name]) if name in WAN else ("rb-lan", LAN[name])
+            )
+            sh(
+                *(
+                    "docker",
+                    "run",
+                    "-d",
+                    "--init",
+                    "--name",
+                    f"rb-{name}",
+                    "--privileged",
+                ),
+                *(
+                    "--network",
+                    net,
+                    "--ip",
+                    address,
+                    "--sysctl",
+                    "net.ipv4.ip_forward=1",
+                ),
+                *("-v", f"{self.old}:/old:ro", "-v", f"{self.new}:/new:ro"),
+                *("-v", f"{self.engine}:/engine:ro", IMAGE, "sleep", "7200"),
+            )
+        sh("docker", "network", "connect", "--ip", LAN["router"], "rb-lan", "rb-router")
+
+    def far(self):
+        on(
+            "far",
+            f"ip addr add {FAR}/32 dev lo; sysctl -qw net.ipv4.conf.all.send_redirects=0 "
+            "net.ipv4.conf.eth0.send_redirects=0",
+        )
+        behind("far", "python3", "-c", HOST)
+
+    def home(self):
+        on(
+            "home",
+            f"""set -e
+            ip route add {FAR}/32 via {WAN["far"]}
+            install -m 0755 /old/deploy/oke/zippie-home/zippie_home.py /usr/local/bin/zippie-home
+            export ZIPPIE_HOME_STATE=/var/lib/zippie ZIPPIE_TRANSPORT_PORT=51931 ZIPPIE_TRANSPORT_PUBLIC_PORTS=51902
+            zippie-home init --public-endpoint {WAN["home"]} --ports 51900,51901,51902,51903
+            zippie-home add-client car --paths ethernet
+            zippie-home up""",
+        )
+        behind(
+            "home",
+            "sh",
+            "-c",
+            "PYTHONPATH=/old/deploy/oke/zippie-home/zippie-pkg:/old/travel/bond-agent exec python3 -B "
+            "-m zippie.home_transport --listen-port 51931 --wg-server-port 51900 > /run/transport 2>&1",
+        )
+
+    def router(self):
+        bundle = on("home", "cat /var/lib/zippie/clients/car.client.json")
+        wan = device_of("router", WAN["router"])
+        on("router", OPENWRT)
+        self.put("/old", "")
+        on("router", "umask 077; cat > /etc/zippie/car.json", stdin=bundle)
+        on("router", "zippie import /etc/zippie/car.json --force")
+        home = json.loads(bundle)["home"]
+        settings = (
+            f'[home]\nendpoint = "{WAN["home"]}"\nports = [51900, 51901, 51902, 51903]\n'
+            f'server_public_key = "{home["server_public_key"]}"\npersistent_keepalive = 3\n'
+        ) + SETTINGS.replace("WANDEV", wan)
+        on("router", "cat > /etc/zippie/zippie.toml", stdin=settings)
+        on(
+            "router",
+            f"""ip route replace default via {WAN["far"]} dev {wan}
+            iptables -t nat -A POSTROUTING -o {wan} -j MASQUERADE
+            tc qdisc replace dev {wan} root netem delay 100ms || echo no delay""",
+        )
+        on("device", f"ip route add {FAR}/32 via {LAN['router']}")
+
+    def put(self, tree, name):
+        """The files of an install, and the import check that leaves them compiled."""
+        on(
+            "router",
+            f"""set -e; mkdir -p {LIVE}{name}/bin
+            cp {tree}/travel/bond-agent/zippie/*.py {LIVE}{name}/
+            [ -e {LIVE}{name}/bin/zippie-datapath ] || cp /engine {LIVE}{name}/bin/zippie-datapath
+            rm -rf {LIVE}{name}/__pycache__""",
+        )
+        if not name:
+            on(
+                "router",
+                "PYTHONPATH=/opt/zippie-agent python3 -c 'import zippie.agent, zippie.telemetry'",
+            )
+
+    def load(self):
+        text = on(
+            "router",
+            "cd /opt/zippie-agent; python3 -B -c 'import time; a=time.time(); import zippie.cli, "
+            "zippie.agent; print(time.time()-a)'",
+        )
+        return float(text)
+
+    def as_slow_as(self, seconds):
+        cores = 1.0
+        for _ in range(4):
+            sh("docker", "update", "--cpus", f"{cores:.3f}", "rb-router")
+            took = min(self.load() for _ in range(3))
+            if abs(took - seconds) < 0.15 * seconds:
+                break
+            cores = min(2.0, max(0.03, cores * took / seconds))
+        return cores, took
+
+    def answers(self):
+        rows = [ln.split() for ln in on("device", "cat /run/answers").splitlines()]
+        return [r for r in rows if len(r) == (3 if r[0] == "new" else 2)]
+
+    def settled(self, since, within, over="bond"):
+        """Until new connections go over the bond (or anything) for five seconds without a gap."""
+        end = time.time() + within
+        while time.time() < end:
+            time.sleep(1)
+            last = [
+                r
+                for r in self.answers()
+                if r[0] == "new" and float(r[1]) > time.time() - 6.5
+            ]
+            good = [r for r in last if over == "any" or r[2] == WAN["home"]]
+            if time.time() - since > 12 and len(good) == len(last) >= 48:
+                return
+        self.look()
+        raise SystemExit(
+            f"new connections did not settle over {over} within {within} s"
+        )
+
+    def look(self):
+        print(
+            on(
+                "router",
+                "tail -60 /run/agent.log; echo; tail -20 /run/log; ip route; ip rule; wg show | grep -v key",
+                check=False,
+            )
+        )
+        print(on("home", "tail -5 /run/transport; wg show | grep -v key", check=False))
+        print(on("device", "tail -4 /run/answers", check=False))
+
+    def read(self, since, until):
+        rows = [r for r in self.answers() if since - 0.5 <= float(r[1]) <= until]
+        new = [(float(r[1]), r[2]) for r in rows if r[0] == "new"]
+        kept = [float(r[1]) for r in rows if r[0] == "open"]
+        gap = max(
+            (b[0] - a[0], a[0] - since) for a, b in zip(new, new[1:], strict=False)
+        )
+        out = sum(
+            b[0] - a[0]
+            for a, b in zip(new, new[1:], strict=False)
+            if b[0] - a[0] > 0.35
+        )
+        plain = sum(0.1 for _, who in new if who != WAN["home"])
+        back = [t for t, who in new if who != WAN["home"]]
+        pause = max(
+            (b - a for a, b in zip(kept, kept[1:], strict=False)), default=float("nan")
+        )
+        return {
+            "longest gap": gap[0],
+            "all gaps": out,
+            "on the plain uplink": plain,
+            "bond back after": (max(back) if back else since + gap[1] + gap[0]) - since,
+            "open connection": "lost"
+            if any(r[0] == "lost" for r in rows)
+            else f"{pause:.1f} s pause",
+        }
+
+    def measured(self, script, over="bond", within=120):
+        since = time.time()
+        on("router", script)
+        self.settled(since, within, over)
+        return self.read(since, time.time())
+
+    def snapshot(self):
+        on(
+            "router",
+            f"rm -rf {LIVE}.deploy-rollback; cp -a {LIVE} {LIVE}.deploy-rollback; "
+            "cp /etc/zippie/zippie.toml /etc/zippie/zippie.toml.deploy-rollback",
+        )
+
+    def fresh_device(self):
+        on("device", "pkill -f [s]electors; rm -f /run/answers; true")
+        behind("device", "python3", "-c", DEVICE, FAR)
+
+    def rounds(self, rounds, say):
+        for n in range(1, rounds + 1):
+            self.fresh_device()
+            self.snapshot()
+            self.put("/new", "")
+            say("install", n, self.measured("sh /etc/zippie/restart-once.sh"))
+            self.fresh_device()
+            time.sleep(3)
+            say("way back", n, self.measured("sh /etc/zippie/deploy-rollback.sh"))
+        # An agent that does not start at all, for 40 seconds, and then the way back.
+        self.fresh_device()
+        self.snapshot()
+        on("router", f"echo 'raise SystemExit(1)' > {LIVE}/agent.py")
+        since = time.time()
+        on("router", "sh /etc/zippie/restart-once.sh")
+        time.sleep(40)
+        say("a broken agent, 40 s", 1, self.read(since, time.time()))
+        self.fresh_device()
+        time.sleep(3)
+        say("way back from it", 1, self.measured("sh /etc/zippie/deploy-rollback.sh"))
+
+
+def main():
+    old, new, engine, load, rounds = sys.argv[1:6]
+    bench, table = Bench(old, new, engine), []
+
+    def say(speed):
+        def row(what, n, found):
+            cells = [
+                f"{v:.1f} s" if isinstance(v, float) else v for v in found.values()
+            ]
+            if not table:
+                table.extend(
+                    [
+                        "| router | step | round | " + " | ".join(found) + " |",
+                        "|---" * 8 + "|",
+                    ]
+                )
+            table.append(f"| {speed} | {what} | {n} | " + " | ".join(cells) + " |")
+            print(table[-1], flush=True)
+
+        return row
+
+    try:
+        bench.containers()
+        bench.far()
+        bench.home()
+        bench.router()
+        bench.fresh_device()
+        on("router", "/etc/init.d/zippie start")
+        bench.settled(time.time(), 90)
+        print("the bond carries", flush=True)
+        bench.rounds(1, say("full speed"))
+        cores, took = bench.as_slow_as(float(load))
+        slow = f"{cores:.2f} cores, agent loads in {took:.1f} s"
+        bench.rounds(int(rounds), say(slow))
+        bench.look()
+    finally:
+        print("\n".join(table))
+        if os.environ.get("BENCH_SUMMARY"):
+            Path(os.environ["BENCH_SUMMARY"]).write_text("\n".join(table) + "\n")
+
+
+if __name__ == "__main__":
+    main()
