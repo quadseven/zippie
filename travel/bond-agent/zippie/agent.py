@@ -2581,9 +2581,10 @@ class BondAgent:
             streak = self._join_streak.get(p.name, 0.0)
             streak += 1.0 if p.state is PathState.UP else 0.5
             self._join_streak[p.name] = streak
-            if p.name in self._flapped and threshold > 0 and streak < threshold:
-                self._hold_out(p, streak, threshold)
-            elif p.name in self._flapped and (threshold <= 0 or streak >= threshold):
+            waits = threshold > 0 and (streak < threshold or self._proves_nothing(p))
+            if p.name in self._flapped and waits:
+                self._hold_out(p, min(streak, threshold), threshold)
+            elif p.name in self._flapped:
                 self._flapped.discard(p.name)
                 p.no_reply_probes = 0
                 p.no_reply_since_ms = None
@@ -2647,6 +2648,26 @@ class BondAgent:
 
         self._never_starve_the_bond()
 
+    def _proves_nothing(self, p: PathRuntime) -> bool:
+        """No answer yet on the link this leg has now, while another leg does answer.
+
+        A LINK THAT WAS JUST OPENED IS NOT DOWN: it counts as heard for six seconds
+        without one answer. Taken as evidence, that let a stalled leg back in every few
+        seconds, and each time it took the link from the reserve that worked. Some
+        seconds of stall became 45 without internet. With no other leg to lose, the leg
+        is judged as before.
+        """
+        return (
+            self.config.policy.datapath is Datapath.PACKET
+            and p.rtt_ms is None
+            and any(
+                q is not p
+                and q.rtt_ms is not None
+                and (q.effective_weight > 0 or self._still_delivers(q))
+                for q in self.paths
+            )
+        )
+
     def _never_starve_the_bond(self) -> None:
         """THE GATE MUST NEVER STARVE THE BOND.
 
@@ -2668,8 +2689,9 @@ class BondAgent:
         if any(p.effective_weight > 0 for p in self.paths):
             self._keep_last_leg([])
             return
-        candidates = [p for p in self.paths if p.state is not PathState.DOWN and p.interface]
-        if not candidates:
+        usable = [p for p in self.paths if p.config.enabled]
+        candidates = [p for p in usable if p.state is not PathState.DOWN and p.interface]
+        if all(self._proves_nothing(p) for p in candidates):
             self._keep_last_leg([p for p in self.paths if self._still_delivers(p)])
             return
         self._keep_last_leg([])
@@ -2719,6 +2741,7 @@ class BondAgent:
         cfg = self.config.policy
         if (
             cfg.datapath is not Datapath.PACKET
+            or not p.config.enabled
             or not p.interface
             or p.answered_at_ms is None
             or not self._withdrawn_for_loss(p)
@@ -2975,7 +2998,9 @@ class BondAgent:
         ever_answered = p.has_ever_answered
         progress = self._sustained_progress(p, now)
         # THE TIMER DOES NOT READMIT AN EVICTED LEG: only evidence does.
+        # Nor one that has not answered on the link it has now.
         timer_due = held_ms >= self.config.policy.probation_after_ms and not p.evicted
+        timer_due = timer_due and not self._proves_nothing(p)
         if ever_answered and (progress or timer_due):
             if p.evicted:
                 self._readmit_evicted(p, "sustained packet progress")
@@ -3981,6 +4006,7 @@ class BondAgent:
             p.name
             for p in self.paths
             if p.interface
+            and p.config.enabled
             and p.state is not PathState.DOWN
             and not (policy.on_trial(p) and p.config.tier < tier)
         }
@@ -4231,6 +4257,7 @@ class BondAgent:
             # itself on probes, while the reserve carries (#775).
             better = tier is not None and path.config.tier < tier
             live = path.interface is not None and path.state is not PathState.DOWN
+            live = live and path.config.enabled
             trial = better and live and policy.on_trial(path)
             self._reconcile_link(
                 path,
