@@ -250,7 +250,7 @@ def test_no_80_shaped_fight_with_apply_leg_overrides(tmp_path, monkeypatch):
                 "home": {
                     "endpoint": "home.example:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"mode": "aggregate"},

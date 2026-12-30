@@ -116,8 +116,8 @@ class TestAddressLossMonitor:
 
 
 # Captured live on the GL-MT3000, 2026-07-30 (#2106).
-ROUTE_DELETED_LINE = "Deleted default via 10.4.0.1 dev eth0 proto static metric 10"
-ROUTE_DELETED_NONDEFAULT = "Deleted 10.99.99.0/30 via 10.4.0.1 dev eth0 metric 99"
+ROUTE_DELETED_LINE = "Deleted default via 192.0.2.1 dev eth0 proto static metric 10"
+ROUTE_DELETED_NONDEFAULT = "Deleted 198.51.100.0/30 via 192.0.2.1 dev eth0 metric 99"
 
 
 class TestParseDefaultRouteDeleted:
@@ -128,7 +128,7 @@ class TestParseDefaultRouteDeleted:
         assert net.parse_default_route_deleted(ROUTE_DELETED_NONDEFAULT) is None
 
     def test_addition_is_ignored(self):
-        line = "default via 10.4.0.1 dev eth0 proto static metric 10"
+        line = "default via 192.0.2.1 dev eth0 proto static metric 10"
         assert net.parse_default_route_deleted(line) is None
 
     def test_our_own_metric1_withdrawal_still_parses_but_names_the_tunnel(self):

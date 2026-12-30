@@ -44,7 +44,7 @@ class RouterGuardTest {
 
     @Test
     fun `every private range the router can legitimately sit in is accepted`() {
-        for (host in listOf("10.0.0.1", "192.168.8.1", "172.16.0.1", "172.31.255.1",
+        for (host in listOf("10.99.0.5", "192.168.99.1", "172.16.0.1", "172.31.255.1", // leak-guard-allow: made up, the test needs a private one
                 "169.254.1.1", "127.0.0.1")) {
             assertTrue(host, RouterGuard.isPlausibleRouter(addr(host)))
         }

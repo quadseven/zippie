@@ -136,13 +136,13 @@ part_two() {
 # the failure mode this whole file exists to refuse.
 if [ "${1:-}" = "--self-test" ]; then
     ok=0
-    for probe in 10.13.0.7 100.93.210.210; do
+    for probe in 10.200.0.7 100.127.255.253; do  # leak-guard-allow: probes, no host
         if is_permitted_address "$probe"; then
             echo "SELF-TEST FAILED: $probe was treated as permitted"; exit 1
         fi
         ok=$((ok + 1))
     done
-    for permitted in 10.99.0.151 10.66.0.10 100.64.100.1 100.100.100.100; do
+    for permitted in 10.99.0.151 10.66.0.1 100.64.100.1 100.100.100.100; do  # leak-guard-allow: probes, no host
         if ! is_permitted_address "$permitted"; then
             echo "SELF-TEST FAILED: $permitted should be permitted"; exit 1
         fi

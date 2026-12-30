@@ -309,7 +309,7 @@ def test_fake_leg_write_refusals(fake):
 
 # A made-up router-LAN address. It has to be private, because only a private
 # source is one the router can dial and so only then does it beat the claim.
-LAN_SOURCE = "192.168.8.20"  # leak-guard-allow
+LAN_SOURCE = "192.168.99.20"  # leak-guard-allow
 
 
 def test_announce_host_prefers_the_lan_source_and_warns_once(caplog):

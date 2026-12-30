@@ -48,7 +48,7 @@ final class LegEditTests: XCTestCase {
     private let liveStatus = """
     {"mode": "bond", "datapath": "packet", "primary": "hotspot", "paths": [
       {"name": "companion-iphone", "interface": "br-lan", "wg_iface": null,
-       "port": 51901, "address": "10.66.0.13/32", "state": "up",
+       "port": 51901, "address": "198.51.100.13/32", "state": "up",
        "rtt_ms": 41.2, "loss_pct": 0.0, "tx_bytes": 0, "rx_bytes": 0,
        "tx_bps": null, "rx_bps": null,
        "effective_weight": 16, "config_weight": 60,

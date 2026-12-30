@@ -61,7 +61,7 @@ class FakeSocket:
             raise BlockingIOError()
         return self._inbox.pop(0)
 
-    def deliver(self, data, addr=("10.0.0.9", 51900)):
+    def deliver(self, data, addr=("192.0.2.9", 51900)):
         self._inbox.append((data, addr))
 
     def setblocking(self, _):
@@ -118,9 +118,12 @@ class _Clock:
 def _one_leg():
     clock = _Clock()
     t = Transport(
-        ("10.0.0.9", 51900), socket_factory=FakeSocket, selector_factory=_FakeSelector, _clock=clock
+        ("192.0.2.9", 51900),
+        socket_factory=FakeSocket,
+        selector_factory=_FakeSelector,
+        _clock=clock,
     )
-    t.add_link(LinkEndpoint(path_id=0, name="wan", device=None, remote=("10.0.0.9", 51900)))
+    t.add_link(LinkEndpoint(path_id=0, name="wan", device=None, remote=("192.0.2.9", 51900)))
     return t, t._socks[0], clock
 
 
@@ -280,10 +283,13 @@ def test_two_legs_do_not_share_a_loss_window():
     isolation _ka_sent already gives RTT, just for loss."""
     clock = _Clock()
     t = Transport(
-        ("10.0.0.9", 51900), socket_factory=FakeSocket, selector_factory=_FakeSelector, _clock=clock
+        ("192.0.2.9", 51900),
+        socket_factory=FakeSocket,
+        selector_factory=_FakeSelector,
+        _clock=clock,
     )
-    t.add_link(LinkEndpoint(path_id=0, name="wan0", device=None, remote=("10.0.0.9", 51900)))
-    t.add_link(LinkEndpoint(path_id=1, name="wan1", device=None, remote=("10.0.0.9", 51901)))
+    t.add_link(LinkEndpoint(path_id=0, name="wan0", device=None, remote=("192.0.2.9", 51900)))
+    t.add_link(LinkEndpoint(path_id=1, name="wan1", device=None, remote=("192.0.2.9", 51901)))
     sock0, sock1 = t._socks[0], t._socks[1]
 
     for _ in range(6):
@@ -331,7 +337,7 @@ def test_removing_a_leg_KEEPS_its_loss_history():
     assert 0 not in t._ka_sent, "in-flight probes must still be dropped"
     assert 0 not in t._link_rx, "rx-age must still be dropped"
 
-    t.add_link(LinkEndpoint(path_id=0, name="wan", device=None, remote=("10.0.0.9", 51900)))
+    t.add_link(LinkEndpoint(path_id=0, name="wan", device=None, remote=("192.0.2.9", 51900)))
     assert t.link_loss_pct(0) == 100.0, (
         "a leg's loss history was erased by a brief withdrawal, hiding "
         "exactly the leg the thresholds exist to catch"

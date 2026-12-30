@@ -388,7 +388,7 @@ def _real_agent(tmp_path, paths_raw):
                 "home": {
                     "endpoint": "home.example:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"mode": "aggregate"},
@@ -434,7 +434,7 @@ def test_name_and_wireguard_identity_survive_a_label_change(tmp_path, monkeypatc
     leg.rx_bytes = 111
 
     monkeypatch.setattr(agent_mod.net, "list_links", lambda: [_Link("apclix0")])
-    monkeypatch.setattr(agent_mod.net, "wan_gateways", lambda: {"apclix0": "10.3.0.1"})
+    monkeypatch.setattr(agent_mod.net, "wan_gateways", lambda: {"apclix0": "192.0.2.3"})
     monkeypatch.setattr(agent_mod.wifi_uci, "station_info", lambda i: _station("UpstreamAP"))
 
     agent.match_interfaces()
@@ -479,7 +479,7 @@ def test_console_set_label_beats_the_automatic_one_immediately(tmp_path, monkeyp
     )
     leg = agent.paths[0]
     monkeypatch.setattr(agent_mod.net, "list_links", lambda: [_Link("apclix0")])
-    monkeypatch.setattr(agent_mod.net, "wan_gateways", lambda: {"apclix0": "10.3.0.1"})
+    monkeypatch.setattr(agent_mod.net, "wan_gateways", lambda: {"apclix0": "192.0.2.3"})
     monkeypatch.setattr(agent_mod.wifi_uci, "station_info", lambda i: _station("UpstreamAP"))
 
     agent.match_interfaces()
@@ -509,7 +509,7 @@ def test_unassociated_leg_never_shows_unknown_or_a_stale_ssid_end_to_end(tmp_pat
     )
     leg = agent.paths[0]
     monkeypatch.setattr(agent_mod.net, "list_links", lambda: [_Link("apcli0")])
-    monkeypatch.setattr(agent_mod.net, "wan_gateways", lambda: {"apcli0": "10.3.0.1"})
+    monkeypatch.setattr(agent_mod.net, "wan_gateways", lambda: {"apcli0": "192.0.2.3"})
     monkeypatch.setattr(agent_mod.wifi_uci, "station_info", lambda i: _station("UpstreamAP"))
 
     agent.match_interfaces()

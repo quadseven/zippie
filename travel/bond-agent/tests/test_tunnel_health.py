@@ -366,7 +366,7 @@ class TestEachTunnelGetsItsOwnLink:
         net.write_wg_config(
             str(conf),
             private_key="k",
-            address="10.66.0.8/32",
+            address="198.51.100.8/32",
             dns=[],
             peer_public_key="p",
             endpoint="home:51900",
@@ -383,7 +383,7 @@ class TestEachTunnelGetsItsOwnLink:
         net.write_wg_config(
             str(conf),
             private_key="k",
-            address="10.66.0.8/32",
+            address="198.51.100.8/32",
             dns=[],
             peer_public_key="p",
             endpoint="home:51900",
@@ -702,10 +702,10 @@ class TestGatewayLookupIsScopedToTheInterface:
             self._ip(
                 defaults=[],
                 dev_routes=[],
-                addrs=[{"addr_info": [{"local": "10.0.0.5", "prefixlen": 31}]}],
+                addrs=[{"addr_info": [{"local": "192.0.2.5", "prefixlen": 31}]}],
             ),
         )
-        assert net.link_gateway("eth2") == "10.0.0.4"
+        assert net.link_gateway("eth2") == "192.0.2.4"
 
     def test_a_normal_subnet_is_not_guessed_at(self, monkeypatch):
         """Only /30 and /31 have an unambiguous peer. Guessing on a /24 would
@@ -716,7 +716,7 @@ class TestGatewayLookupIsScopedToTheInterface:
             self._ip(
                 defaults=[],
                 dev_routes=[],
-                addrs=[{"addr_info": [{"local": "192.168.8.50", "prefixlen": 24}]}],
+                addrs=[{"addr_info": [{"local": "198.51.100.50", "prefixlen": 24}]}],
             ),
         )
         assert net.link_gateway("eth2") is None

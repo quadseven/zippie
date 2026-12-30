@@ -26,7 +26,7 @@ def _agent(tmp_path):
                 "home": {
                     "endpoint": "home.example:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "transport_port": 51830, "mode": "aggregate"},
@@ -70,7 +70,7 @@ def test_start_dashboard_creates_console_token_eagerly_with_0600_mode(tmp_path):
                 "home": {
                     "endpoint": "home.example:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",  # leak-guard-allow: test WG tunnel CIDR
+                    "address_cidr": "198.51.100.10/24",  # leak-guard-allow: test WG tunnel CIDR
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "transport_port": 51830, "mode": "aggregate"},

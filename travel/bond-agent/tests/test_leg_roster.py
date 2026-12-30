@@ -34,7 +34,7 @@ PHONE_A = "10.99.0.151"  # leak-guard-allow
 PHONE_B = "10.99.0.152"  # leak-guard-allow
 PHONE_A_MOVED = "10.99.0.188"  # leak-guard-allow
 PHONE_A_ENDPOINT = f"{PHONE_A}:51999"
-TUNNEL_CIDR = "10.66.0.10/24"  # leak-guard-allow
+TUNNEL_CIDR = "198.51.100.10/24"  # leak-guard-allow
 AP_BSSID = "00:00:00:00:00:03"  # leak-guard-allow
 
 
