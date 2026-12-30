@@ -148,7 +148,27 @@ jobs:
       # temp dir sidesteps the shared path instead of accepting it. pytest
       # cleans and recreates this directory itself, so it must NOT be a path
       # anything else writes to.
-      test-cmd: "uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\""
+      #
+      # The files left out here run in the next job, beside this one.
+      test-cmd: "uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\" --ignore=tests/test_engine_outlives_agent.py --ignore=tests/test_go_travel_python_home.py --ignore=tests/test_previous_agent_takes_over.py"
+      timeout-minutes: 6
+
+  # The files that start real engines and agents and wait for them. With them the
+  # suite took all of its 6 minutes and was cancelled (#806). Name a file in both
+  # jobs or in neither: test_agent_suite_split.py holds the two lists together.
+  pytest-engines:
+    needs: changes
+    if: ${{ needs.changes.outputs.agent == 'true' }}
+    name: zippie agent pytest with real engines
+    permissions:
+      contents: read
+    uses: quadseven/infra-public/.github/workflows/check.python.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
+    with:
+      runner: ubuntu-latest
+      working-directory: travel/bond-agent
+      install-cmd: "true"
+      ruff: false
+      test-cmd: "uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\" tests/test_engine_outlives_agent.py tests/test_go_travel_python_home.py tests/test_previous_agent_takes_over.py"
       timeout-minutes: 6
 
   # The kernel of ubuntu-latest does not let a rule take the "do not fragment" mark
