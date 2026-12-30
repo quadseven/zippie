@@ -25,6 +25,7 @@ class Router:
         for folder in ("bin", "etc/zippie/state", "etc/init.d", "run/zippie"):
             (root / folder).mkdir(parents=True)
         (root / "etc/zippie/zippie.toml.deploy-rollback").write_text("old settings")
+        (root / "etc/zippie/build.json").write_text("old name")
         self.tab.write_text(f"{OTHER}\n{CLOCK}\n")
         self.program("etc/init.d/cron", "exit 0")
         self.program("etc/zippie/deploy-rollback.sh", f"echo $ZIPPIE_ROLLBACK_REASON > {root}/back")
@@ -102,7 +103,8 @@ def test_three_bad_minutes_go_back_without_anybody(router, fault):
 def test_a_fault_that_comes_later_goes_back_too(router):
     for _ in range(20):
         router.run()
-    # By then the deploy has removed its own copy.
+    # By then the deploy has removed its own copy and written the new name.
+    (router.root / "etc/zippie/build.json").write_text("new name")
     subprocess.run(["rm", "-r", router.kept], check=True)
     (router.root / "etc/zippie/zippie.toml.deploy-rollback").unlink()
     router.agent = False
@@ -111,6 +113,7 @@ def test_a_fault_that_comes_later_goes_back_too(router):
     assert router.went_back
     assert (router.kept / "agent.py").read_text() == "old"
     assert (router.root / "etc/zippie/zippie.toml.deploy-rollback").read_text() == "old settings"
+    assert (router.root / "etc/zippie/build.json").read_text() == "old name"
 
 
 def test_faults_that_come_and_go_go_back_at_the_eighth(router):
@@ -190,3 +193,8 @@ def test_a_cron_table_that_cannot_be_read_is_not_emptied(router):
     (router.root / "unread").unlink()
     router.run()
     assert router.tab.read_text().splitlines() == [OTHER, CLOCK], "it left at the next minute"
+
+
+def test_the_release_changes_no_setting_of_the_radios():
+    deploy = SCRIPT.parents[2] / "scripts/deploy-openwrt.sh"
+    assert "uci set wireless" not in deploy.read_text(encoding="utf-8")

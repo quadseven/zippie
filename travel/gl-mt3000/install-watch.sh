@@ -63,11 +63,11 @@ without() {
 # When the line stays, the next minute finds no state and tries again.
 leave() {
   without install-watch
-  rm -rf "${STATE}" "${COPY}" "${COPY}.toml"
+  rm -rf "${STATE}" "${COPY}" "${COPY}.toml" "${COPY}.build"
 }
 
 if [ "${1:-}" = arm ]; then
-  rm -rf "${COPY}" "${STATE}"
+  rm -rf "${COPY}" "${COPY}.build" "${STATE}"
   if ! { [ -d "${KEPT}" ] && cp -a "${KEPT}" "${COPY}" &&
     [ "$(sum "${KEPT}")" = "$(sum "${COPY}")" ] &&
     cp "${BASE}/zippie.toml.deploy-rollback" "${COPY}.toml"; }; then
@@ -75,6 +75,10 @@ if [ "${1:-}" = arm ]; then
     echo "failed: no whole copy to go back to"
     exit 1
   fi
+  # The status takes the name of the version from this file, and the deploy writes it at
+  # its end. A router without one has nothing to put back.
+  [ ! -f "${BASE}/build.json" ] || cp "${BASE}/build.json" "${COPY}.build" ||
+    { echo "failed: no copy of build.json"; exit 1; }
   mkdir -p "${BASE}/state"
   # the new files, the process that runs now, minutes seen, good and bad in a row, bad in all
   before=$(agent)
@@ -142,6 +146,10 @@ if [ "${bad}" -ge 3 ] || [ "${all}" -ge 8 ]; then
   if [ ! -d "${KEPT}" ]; then
     mv "${COPY}" "${KEPT}"
     mv "${COPY}.toml" "${BASE}/zippie.toml.deploy-rollback"
+  fi
+  # Before the restart, because the agent reads it when it starts.
+  if [ -f "${COPY}.build" ]; then
+    cp "${COPY}.build" "${BASE}/build.json.new" && mv "${BASE}/build.json.new" "${BASE}/build.json"
   fi
   leave
   ZIPPIE_ROLLBACK_REASON=install-watch exec "${BASE}/deploy-rollback.sh"

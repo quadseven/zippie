@@ -1333,58 +1333,9 @@ rcd=$(ssh_run "ls /etc/rc.d/ 2>/dev/null | grep -c '^S[0-9]*zippie\$' || true")
     bond can never form. This is the 2026-08-16 outage exactly."
 echo "  $(ssh_run "ls /etc/rc.d/ | grep zippie | tr '\n' ' '")"
 
-# Wireless identity. The radios shipped with `random_bssid=1`, so the box took a
-# NEW BSSID on every boot while keeping the SSID - a stable name over an unstable
-# radio identity.
-#
-# THE OUTAGE THAT FOUND IT (#293). Both relay phones sat on cellular for eight
-# hours beside a working "TravelRouter" beacon they had joined the day before, and the
-# household had no internet for all of it. Android keys per-BSSID connection and
-# validation history in WifiScoreCard, so every reboot handed auto-join what
-# looked like an unfamiliar AP - and one that had failed validation before.
-#
-# Measured after setting it to 0, across a real sysrq reboot on 2026-08-25:
-#
-#   before  ra0 00:00:00:00:00:01   rax0 00:00:00:00:00:02
-#   after   ra0 00:00:00:00:00:01   rax0 00:00:00:00:00:02
-#
-# and all three phones plus a watch rejoined unaided inside three minutes, where
-# the same reboot had cost eight hours the day before. Not proof - both handsets
-# had been joined by hand shortly beforehand, which may itself matter - but the
-# setting is a strict improvement either way.
-#
-# IT TAKES EFFECT AT THE NEXT RADIO RESTART, NOT THIS ONE. Verified: the reload
-# that commits the setting still rotates, and the one after it holds.
-#
-# SET AND VERIFIED, NEVER RELOADED HERE. `wifi reload` would drop the wifi, which
-# drops the bond, which drops the ssh this deploy is running over - the exact
-# self-severing shape that took the router down twice on 2026-08-24. The setting
-# waits for a restart that somebody else causes.
-say "pinning the wireless BSSID (no reload - it applies at the next radio restart)"
-# ONLY THE RADIOS THAT EXIST. The names below are the vendor firmware's. A router
-# running stock OpenWrt names its radios differently and, on that firmware, has
-# no wireless config at all until the radios are first configured, so setting
-# the option blind died with "uci: Entry not found" (found by running this
-# script against stock OpenWrt, where there are no radios whatever). A radio
-# that is not there is reported and skipped; the BSSID question is then a live
-# check on the real hardware, listed in docs/rebuild-from-clean-openwrt.md.
-bssid_radios=0
-for radio in mt798111 mt798112; do
-  if ! ssh_run "uci -q get wireless.${radio} >/dev/null"; then
-    echo "  ${radio}: no such radio on this router, skipped"
-    continue
-  fi
-  ssh_run "uci set wireless.${radio}.random_bssid=0 && uci commit wireless" \
-    || die "could not set wireless.${radio}.random_bssid"
-  got="$(ssh_run "uci -q get wireless.${radio}.random_bssid" || true)"
-  [[ "${got}" == "0" ]] \
-    || die "wireless.${radio}.random_bssid is '${got}', not 0 - the radio will take a
-    new BSSID on every boot and the relay phones may not auto-rejoin (#293)."
-  echo "  ${radio}.random_bssid: 0"
-  bssid_radios=$((bssid_radios + 1))
-done
-[[ "${bssid_radios}" -gt 0 ]] \
-  || echo "  no radio matched: the BSSID is NOT pinned on this router (see the rebuild runbook)"
+# THIS RELEASE LEAVES THE RADIOS' SETTINGS ALONE. main sets random_bssid=0 here (#293).
+# That is another change than the one this release is for, and the way back would not
+# undo it. The next install of main does it again.
 
 # SQM. A shaper on the bond, so a download cannot bury a DNS lookup.
 #
