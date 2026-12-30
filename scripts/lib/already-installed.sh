@@ -37,14 +37,7 @@ router_state() {
   ssh_run "
     no() { echo \"\$1\"; exit 0; }
     ls /etc/rc.d/ 2>/dev/null | grep -q '^S[0-9]*zippie\$' || no 'the agent does not start at boot'
-    table=\$(crontab -l 2>/dev/null)
-    has() { [ \"\$(echo \"\$table\" | grep -c \"^[0-9*].*\$1\")\" -ge \"\$2\" ] || no \"a cron entry is missing: \$3\"; }
-    has 'zippie/watchdog\\.sh' 1 watchdog
-    has 'zippie/lan-guard\\.sh' 1 lan-guard
-    has 'zippie/drift-check\\.sh' 1 drift-check
-    has 'zippie/muster-refresh\\.sh' 2 muster-refresh
-    has 'zippie-client-names' 1 client-names
-    echo \"\$table\" | grep -qE 'deploy-rollback|restart-once' && no 'a rollback or a restart is still scheduled'
+    crontab -l 2>/dev/null | grep -qE 'deploy-rollback|restart-once' && no 'a rollback or a restart is still scheduled'
     pinned=no
     [ -x /opt/python/bin/python3 ] && [ \"\$(readlink /usr/bin/python3)\" = /opt/python/bin/python3 ] && pinned=yes
     have=\$(opkg list-installed 2>/dev/null)
@@ -57,25 +50,45 @@ router_state() {
       [ \"\$(uci -q get wireless.\$r.random_bssid)\" = 0 ] || no 'a radio changes its BSSID at every boot'
     done
     uci -q get sqm.pbz0 >/dev/null || no 'the bond has no shaper section'
+    # Any other name was chosen by hand, and ship_bond_qos leaves it alone.
     case \"\$(uci -q get sqm.pbz0.script)\" in ''|piece_of_cake.qos) no 'the shaper names the old script' ;; esac
     ls /www/*TESTKEY*.apk /www/*throwaway*.apk 2>/dev/null | grep -q . && no 'a test build is in the web root'
     echo 'as deployed'"
 }
 
+# Prints how our part of the router's cron table differs from cron_lines, or
+# nothing. Each line must be there whole and exactly once, with no other line that
+# names one of our scripts. A table that cannot be read differs.
+cron_differs() {
+  local have line
+  have="$(ssh_run "crontab -l 2>/dev/null | grep -E '${CRON_OURS}'" || true)"
+  while IFS= read -r line; do
+    [[ "$(grep -cFx -e "${line}" <<< "${have}")" == 1 ]] \
+      || { echo "not in the cron table exactly once: ${line}"; return; }
+  done < <(cron_lines)
+  [[ "$(grep -c '' <<< "${have}")" -eq "$(cron_lines | grep -c '')" ]] \
+    || echo "the cron table has another line that names one of our scripts"
+}
+
 # What the running agent and the stamp say, judged here. Prints the first
-# difference, or nothing.
+# difference, or nothing. The page counts the sums from the files on the disk, so a
+# process older than its files is not seen here. The stamp covers that: a deploy
+# writes it only after it saw the process change.
 running_agent_differs() {
   local status stamp
   status="$(ssh_run "wget -q -O - ${STATUS_URL} 2>/dev/null" || true)"
   stamp="$(ssh_run "cat ${STAMP} 2>/dev/null" || true)"
-  python3 - "${status}" "${stamp}" "${COMMIT}" "${LOCAL_FP}" "${CONFIG_SHA}" "${ENGINE_SHA}" <<'PY'
+  python3 - "${status}" "${stamp}" "${COMMIT}" "${LOCAL_FP}" "${CONFIG_SHA}" "${ENGINE_SHA}" "${REMOTE_CONFIG}" <<'PY'
 import json
 import sys
 
-commit, fingerprint, config, engine = sys.argv[3:]
+commit, fingerprint, config, engine, config_path = sys.argv[3:]
 try:
-    build = json.loads(sys.argv[1])["build"]
+    page = json.loads(sys.argv[1])
+    build = page["build"]
     running = (build["fingerprint"], build["config_matches_deploy"], build["matches_deploy"])
+    # The agent of a snapshot can have the same bytes, and runs on its own config.
+    installed = page["config_path"] == config_path
     same_engine = not engine or build["engine_sha256"] == engine
 except (KeyError, TypeError, ValueError):
     sys.exit(print("the running agent does not say what it runs"))
@@ -86,14 +99,14 @@ except (KeyError, TypeError, ValueError):
     sys.exit(print("no finished deploy is recorded on the router"))
 if stamped != (commit, fingerprint, config) or (stamp.get("engine_sha256") or "") != engine:
     print("the last finished deploy was of something else")
-elif running != (fingerprint, True, True) or not same_engine:
+elif running != (fingerprint, True, True) or not same_engine or not installed:
     print("the running agent is not the one that was deployed")
 PY
 }
 
 # Prints why an install is needed, or nothing when there is nothing to install.
 why_install() {
-  local sums src path mode want got answer
+  local sums src path mode want answer
   [[ "${COMMIT}" != *-dirty && "${COMMIT}" != unknown ]] || { echo "this tree is not a commit"; return; }
   [[ -z "${EXTRA//[[:space:]]/}" ]] || { echo "the router has modules to prune"; return; }
   [[ "${KEYS_MODE}" == recorded ]] || { echo "the login key set is to be written"; return; }
@@ -105,18 +118,22 @@ why_install() {
   answer="$(running_agent_differs)" || answer="the running agent could not be judged"
   [[ -z "${answer}" ]] || { echo "${answer}"; return; }
 
-  # One read for all of them: "path sum x" per file, x only when executable.
+  # One read for all of them: "path sum x" per file, "-" when not executable.
   sums="$(ssh_run "for f in $(installed_files | cut -d' ' -f2 | tr '\n' ' '); do
     [ -f \$f ] || continue
     x=-; [ -x \$f ] && x=x
-    echo \"\${f##*/} \$(md5sum \$f | cut -d' ' -f1) \$x\"
+    echo \"\$f \$(md5sum \$f | cut -d' ' -f1) \$x\"
   done" || true)"
   while read -r src path mode; do
     want="$(md5_of "${REPO_ROOT}/travel/gl-mt3000/${src}")"
-    got="$(grep -F "${path##*/} ${want} " <<< "${sums}" || true)"
-    [[ -n "${got}" && ( "${mode}" == - || "${got}" == *" x" ) ]] \
+    # The whole path: three of them end in the same word.
+    grep -qFx -e "${path} ${want} x" <<< "${sums}" \
+      || { [[ "${mode}" == - ]] && grep -qFx -e "${path} ${want} -" <<< "${sums}"; } \
       || { echo "${path} is not the file of this commit"; return; }
   done < <(installed_files)
+
+  answer="$(cron_differs)" || answer="the cron table could not be compared"
+  [[ -z "${answer}" ]] || { echo "${answer}"; return; }
 
   answer="$(router_state || true)"
   [[ "${answer}" == "as deployed" ]] || echo "${answer:-its settings could not be read}"

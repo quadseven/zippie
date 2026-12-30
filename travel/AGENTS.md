@@ -9,7 +9,7 @@ Read the root `AGENTS.md` first. This file covers `gl-mt3000/`, `datapath-go/` a
 `scripts/deploy-openwrt.sh` is the only way onto the router. It restarts the bond.
 
 - It arms `gl-mt3000/deploy-rollback.sh` in the router's own cron, rehearses it, and disarms it after the running agent has reported the new fingerprint. Keep that order.
-- A second deploy of the same commit to a router nobody changed ends at "nothing to install" and restarts nothing (#170). `scripts/lib/already-installed.sh` compares the live router, and anything that differs or cannot be read installs. A new install path goes in its list; `test_deploying_twice_is_a_no_op.py` fails without it. `--reinstall` skips the comparison.
+- A second deploy of the same commit to a router nobody changed ends at "nothing to install" and restarts nothing (#170). `scripts/lib/already-installed.sh` compares the live router, and anything that differs or cannot be read installs. A new install path goes in its list; `test_deploying_twice_is_a_no_op.py` fails without it. A new cron line goes in `cron_lines` of the deploy and nowhere else. `--reinstall`, or the `reinstall` box of the deploy workflow, skips the comparison, for example to restart a sick agent.
 - On this hardware `setsid`, `nohup &` and long sleeps in the background do not survive, and busybox `date` has no `-d "+N min"`. What works is a cron line for a fixed minute that removes itself. **Read the crontab line back**: a malformed one is accepted without a word and never fires.
 - An ssh session cannot restart the link it runs over. Hand the restart to the router's cron.
 - `scp` does not work (no SFTP server on the router), and a short write through a pipe is silent. Pipe `tar` and compare a hash.

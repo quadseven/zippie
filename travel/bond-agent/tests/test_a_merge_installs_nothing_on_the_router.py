@@ -40,9 +40,49 @@ def _step(text: str, name: str) -> str:
 def test_the_router_install_has_no_trigger_but_a_start_by_hand():
     triggers = _block(DEPLOY.read_text(encoding="utf-8"), "on:")
     assert re.findall(r"^  (\w+):", triggers, re.MULTILINE) == ["workflow_dispatch"]
-    commit = triggers[triggers.index("      commit:") :]
+    commit = triggers[triggers.index("      commit:") : triggers.index("      reinstall:")]
     assert "required: true" in commit
     assert "default:" not in commit
+    assert "default: false" in triggers[triggers.index("      reinstall:") :]
+
+
+@pytest.mark.parametrize("reinstall", ["false", "true"])
+@pytest.mark.parametrize("said", ["== nothing to install", "== arming the rollback"])
+def test_a_run_that_installed_nothing_says_so_and_can_be_made_to_install(tmp_path, reinstall, said):
+    (tmp_path / "scripts").mkdir()
+    script = tmp_path / "scripts/deploy-openwrt.sh"
+    script.write_text(f'#!/bin/sh\necho "asked: $*"\necho "{said}"\n')
+    script.chmod(0o755)
+    done = subprocess.run(
+        [
+            "bash",
+            "-c",
+            _step(DEPLOY.read_text(encoding="utf-8"), "Deploy, and let the script prove it"),
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "ROUTER_HOST": "router",
+            "REINSTALL": reinstall,
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stderr
+    assert ("asked: router --reinstall" in done.stdout) == (reinstall == "true")
+    assert ("::notice::NOTHING WAS INSTALLED" in done.stdout) == ("nothing" in said)
+
+
+def test_a_failed_install_fails_the_run(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    script = tmp_path / "scripts/deploy-openwrt.sh"
+    script.write_text("#!/bin/sh\nexit 1\n")
+    script.chmod(0o755)
+    step = _step(DEPLOY.read_text(encoding="utf-8"), "Deploy, and let the script prove it")
+    env = {**os.environ, "ROUTER_HOST": "r", "REINSTALL": "false", "RUNNER_TEMP": str(tmp_path)}
+    assert subprocess.run(["bash", "-c", step], cwd=tmp_path, env=env, timeout=30).returncode == 1
 
 
 def test_no_other_workflow_runs_the_router_install():

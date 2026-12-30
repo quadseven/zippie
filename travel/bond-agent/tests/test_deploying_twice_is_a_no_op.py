@@ -22,6 +22,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[3]
 LIB = "scripts/lib/already-installed.sh"
+CONFIG = "/etc/zippie/zippie.toml"
 NOTHING_TO_DO = "nothing to install"
 INSTALLING = "== arming the rollback"
 
@@ -44,7 +45,11 @@ if command.startswith("mkdir -p /etc/zippie /etc/zippie/state"):
     sys.exit("the stand-in router takes no install")
 stdin = here(sys.stdin.read()) if command == "sh -s" else ""
 env = dict(os.environ, PATH={stubs!r} + ":" + os.environ["PATH"])
-sys.exit(subprocess.run(["sh", "-c", here(command)], input=stdin, text=True, env=env).returncode)
+done = subprocess.run(
+    ["sh", "-c", here(command)], input=stdin, text=True, env=env, stdout=subprocess.PIPE
+)
+print(done.stdout.replace(root, ""), end="")
+sys.exit(done.returncode)
 """
 
 UCI = {
@@ -61,14 +66,14 @@ UCI = {
     "sqm.pbz0.script": "zippie_bond.qos",
 }
 
-CRONTAB = """\
-*/10 * * * * /usr/bin/zippie-client-names >/dev/null 2>&1 # zippie-client-names
-* * * * * /etc/zippie/watchdog.sh >/dev/null 2>&1 # zippie-watchdog
-*/2 * * * * /etc/zippie/lan-guard.sh
-17 4 * * * /etc/zippie/drift-check.sh >/dev/null 2>&1 # zippie-drift
-1,31 * * * * /etc/zippie/muster-refresh.sh --if-requested >/dev/null 2>&1 # relay-repair
-23 * * * * /etc/zippie/muster-refresh.sh >/dev/null 2>&1 # zippie-muster
-"""
+SCRIPT = (REPO / "scripts/deploy-openwrt.sh").read_text()
+CRON_LIST = re.search(r"^CRON_OURS=.*?^}$", SCRIPT, re.M | re.S)[0]
+OURS = subprocess.run(
+    ["bash", "-c", CRON_LIST + "\ncron_lines"], check=True, capture_output=True, text=True
+).stdout
+THEIRS = "0 5 * * * /usr/bin/somebody-elses-job\n"
+CRONTAB = THEIRS + OURS
+WATCHDOG = "* * * * * /etc/zippie/watchdog.sh"
 
 
 def executable(path: Path, text: str) -> None:
@@ -212,7 +217,7 @@ class Bench:
         (self.stubs / "opkg.txt").write_text("".join(f"{n} - 1.0\n" for n in names))
         executable(self.stubs / "opkg", f"#!/bin/sh\ncat {self.stubs / 'opkg.txt'}\n")
 
-    def agent_runs(self, config_sha: str) -> None:
+    def agent_runs(self, config_sha: str, config_path: str = CONFIG) -> None:
         """The status page of an agent that loaded a config with this sum."""
         executable(
             self.stubs / "wget",
@@ -220,7 +225,7 @@ class Bench:
             f"sys.dont_write_bytecode = True\n"
             f"sys.path.insert(0, {str(self.repo / 'travel/bond-agent')!r})\n"
             "from zippie import build\n"
-            f"print(json.dumps({{'build': build.build_info("
+            f"print(json.dumps({{'config_path': {config_path!r}, 'build': build.build_info("
             f"Path({str(self.file('/opt/zippie-agent/zippie'))!r}), "
             f"Path({str(self.file('/etc/zippie/build.json'))!r}), {config_sha!r})}}))\n",
         )
@@ -252,6 +257,8 @@ class Bench:
         stamp = self.recorded
         body = f"""
         . {REPO / "scripts/lib/ship-bond-qos.sh"}; . {self.repo / LIB}
+        {CRON_LIST}
+        REMOTE_CONFIG={CONFIG}
         md5_of() {{ md5sum "$1" | cut -d' ' -f1; }}
         ssh_run() {{ ssh root@router "$@"; }}
         REPO_ROOT={self.repo} STAMP=/etc/zippie/build.json STATUS_URL=unused EXTRA=
@@ -322,6 +329,16 @@ def cron(old, new):
     return lambda b: b.cron(CRONTAB.replace(old, new, 1))
 
 
+def swap(one, other):
+    def change(b):
+        first, second = b.file(one), b.file(other)
+        kept = first.read_bytes()
+        first.write_bytes(second.read_bytes())
+        second.write_bytes(kept)
+
+    return change
+
+
 def uci(key, value):
     return lambda b: b.uci(**{key: value})
 
@@ -342,8 +359,18 @@ LEFT = {
     "no stamp": (remove("/etc/zippie/build.json"), "no finished deploy is recorded"),
     "another commit": (lambda b: b.stamp(commit="0000000"), "was of something else"),
     "no boot link": (remove("/etc/rc.d/S99zippie"), "does not start at boot"),
-    "cron line off": (cron("*/2 * * * *", "# */2 * * * *"), "cron entry is missing: lan-guard"),
-    "one of two off": (cron("23 * * * *", "# 23 * * * *"), "cron entry is missing: muster-refresh"),
+    "cron line off": (cron("*/2 * * * *", "# */2 * * * *"), "exactly once: */2 * * * * /etc/"),
+    "one of two off": (cron("23 * * * *", "# 23 * * * *"), "exactly once: 23 * * * *"),
+    "watchdog once a day": (cron(WATCHDOG, WATCHDOG.replace("* * *", "0 3 *", 1)), WATCHDOG),
+    "watchdog with an argument": (cron(WATCHDOG, WATCHDOG + " --off"), WATCHDOG),
+    "guard never run": (cron("/etc/zippie/lan-guard", "true /etc/zippie/lan-guard"), "lan-guard"),
+    "watchdog twice": (cron("", OURS.splitlines(True)[1]), WATCHDOG),
+    "watchdog a second way": (cron("", "0 3 * * * /etc/zippie/watchdog.sh\n"), "another line"),
+    "two files swapped": (swap("/etc/init.d/zippie", "/usr/bin/zippie"), "/etc/init.d/zippie is"),
+    "agent of the snapshot": (
+        lambda b: b.agent_runs(b.config_sha, "/etc/zippie/rollback/zippie.toml"),
+        AGENT,
+    ),
     "rollback armed": (cron("", "5 5 * * * /etc/zippie/deploy-rollback.sh\n"), "still scheduled"),
     "restart armed": (cron("", "5 5 * * * /etc/zippie/restart-once.sh\n"), "still scheduled"),
     "package missing": (lambda b: b.packages(["curl"]), "a package is missing: python3-light"),
@@ -370,13 +397,46 @@ def test_the_router_as_deployed_gives_no_reason(bench):
     assert bench.reason() == ""
 
 
+def test_a_shaper_chosen_by_hand_is_no_reason(bench):
+    """A deploy leaves it alone, so an install would restart the bond for nothing."""
+    uci("sqm.pbz0.script", "simple.qos")(bench)
+    assert bench.reason() == ""
+
+
+@pytest.mark.parametrize("before", ["", CRONTAB, "17 3 * * * /etc/zippie/watchdog.sh --old\n"])
+def test_the_table_that_the_deploy_writes_is_the_one_it_compares_with(tmp_path, before):
+    armed = "5 5 * * * /etc/zippie/deploy-rollback.sh\n"
+    table = tmp_path / "table"
+    table.write_text(THEIRS + armed + before.replace(THEIRS, ""))
+    executable(
+        tmp_path / "crontab", f'#!/bin/sh\n[ "$1" = -l ] && exec cat {table}\ncat "$1" > {table}\n'
+    )
+    write = re.search(r'^say "installing cron entries"$.*?^echo "  cron: .*?$', SCRIPT, re.M | re.S)
+    new = re.search(r"crontab (\S+); rm", write[0])[1]
+    body = f"""
+    say() {{ :; }}; die() {{ echo "$*"; exit 1; }}
+    ssh_run() {{ sh -c "$1"; }}
+    . {REPO / LIB}
+    {CRON_LIST}
+    """ + write[0].replace(new, str(tmp_path / "ct.new"))
+    done = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", body],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert table.read_text() == THEIRS + armed + OURS
+
+
 def test_a_connection_that_drops_is_never_read_as_nothing_to_install(bench):
     """Each read in turn is the one that fails."""
     assert bench.reason() == ""
     ssh = bench.local / "ssh"
     whole = ssh.read_text()
     try:
-        for lost in ("wget", "cat ", "for f in", "\n"):
+        for lost in ("wget", "cat ", "for f in", "crontab", "\n"):
             executable(
                 ssh,
                 whole.replace(
