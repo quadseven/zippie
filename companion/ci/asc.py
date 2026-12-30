@@ -253,17 +253,40 @@ def internal_build_state(build_id: str) -> str:
 
 
 def _build_number(value: object) -> int | None:
-    """A build number, or None for anything else, which is never printed."""
+    """A build number, or None for anything else, which is never printed.
+
+    A device names its version and then its build, as in "1.2.3 (45)": the run of
+    2026-12-28T22:46Z showed that form for all four. A bare number is read too.
+    """
     text = value if isinstance(value, str) else ""
-    return int(text) if re.fullmatch(r"[0-9]{1,9}", text) else None
+    found = re.fullmatch(
+        r"(?:[0-9]+(?:\.[0-9]+){0,3} \(([0-9]{1,9})\)|([0-9]{1,9}))", text
+    )
+    return int(found[1] or found[2]) if found else None
 
 
-def _installed() -> tuple[Counter, Counter, int]:
-    """What the testers' devices run: devices by build, testers by state, and the
-    number of devices whose build could not be read.
+def _form(value: object) -> str:
+    """The shape of a value, every digit shown as 9 and every letter as a:
+    the log can prove what Apple sends without a value, a name, or an
+    address of anyone leaving it."""
+    return "".join(
+        "9" if ch.isdigit() else "a" if ch.isalpha() else ch for ch in str(value)
+    )
 
-    Asks only for the state and the devices, never for a name or an address, and
-    returns only numbers and known states. A device's model is dropped here.
+
+def _installed() -> tuple[Counter, Counter, int, list[str]]:
+    """What the testers' devices run: devices by build, testers by state, the
+    number of devices whose build could not be read, and one masked line of
+    evidence per unreadable device.
+
+    The devices ride in the tester's attributes. Asks only
+    for the state and the devices, never for a name or an address, and
+    returns only numbers, known states, and masked forms: an unreadable
+    device leaves the shape of its appBuildVersion (digits as 9, letters as
+    a, cut at 20 signs) or "missing", beside its key names - a key name
+    itself shows only when it is letters alone, one to thirty of them, and
+    any other key leaves only as a count - never a value, a model, or a
+    state outside the known ones.
     """
     answer = _request(
         "GET",
@@ -280,6 +303,7 @@ def _installed() -> tuple[Counter, Counter, int]:
     builds: Counter = Counter()
     states: Counter = Counter()
     unread = 0
+    evidence: list[str] = []
     for tester in answer["data"]:
         facts = tester.get("attributes") or {}
         state = facts.get("state")
@@ -288,48 +312,80 @@ def _installed() -> tuple[Counter, Counter, int]:
         for device in devices if isinstance(devices, list) else [None]:
             # Anything of another shape is a device whose build cannot be read.
             shape = device if isinstance(device, dict) else {}
-            number = _build_number(shape.get("appBuildVersion"))
+            value = shape.get("appBuildVersion")
+            number = _build_number(value)
             if number is None:
                 unread += 1
+                # A key name shows only when it is letters alone, one to
+                # thirty of them; anything else could name a device or a
+                # person, so it leaves only as a count.
+                names = [
+                    key
+                    for key in sorted(str(key) for key in shape)
+                    if re.fullmatch(r"[A-Za-z]{1,30}", key)
+                ]
+                others = len(shape) - len(names)
+                parts = names + ([f"other keys: {others}"] if others else [])
+                keys = ",".join(parts) or "none"
+                shown = "missing"
+                if value is not None and value != "":
+                    shown = _form(value)[:20]
+                evidence.append(
+                    f"unread device: appBuildVersion form {shown}, keys {keys}"
+                )
             else:
                 builds[number] += 1
-    return builds, states, unread
+    return builds, states, unread, evidence
 
 
-def _due_build(now: datetime) -> int | None:
-    """The newest usable build that every phone has had INSTALL_LIMIT to install."""
+def _store_builds() -> dict[int, dict]:
+    """The newest 200 builds the store lists, by number, whatever their state."""
     data = _get(
         "/v1/builds",
         **{
             "filter[app]": APP_ID,
-            "filter[processingState]": "VALID",
-            "filter[expired]": "false",
             "sort": "-uploadedDate",
-            "limit": 50,
-            "fields[builds]": "version,uploadedDate",
+            "limit": 200,
+            "fields[builds]": "version,uploadedDate,processingState,expired",
         },
     )["data"]
+    numbered = ((_build_number(b["attributes"]["version"]), b) for b in data)
+    return {n: b["attributes"] for n, b in numbered if n is not None}
+
+
+def _due_build(store: dict[int, dict], now: datetime) -> int | None:
+    """The newest usable build that every phone has had INSTALL_LIMIT to install."""
     old_enough = [
-        int(build["attributes"]["version"])
-        for build in data
-        if datetime.fromisoformat(build["attributes"]["uploadedDate"])
-        <= now - INSTALL_LIMIT
+        number
+        for number, build in store.items()
+        if build["processingState"] == "VALID"
+        and build["expired"] is False
+        and datetime.fromisoformat(build["uploadedDate"]) <= now - INSTALL_LIMIT
     ]
     return max(old_enough, default=None)
 
 
 def installed_builds(now: datetime | None = None) -> None:
-    """Print the installed builds; exit non-zero when a device is behind."""
-    builds, states, unread = _installed()
+    """Print the installed builds with one masked evidence line per unreadable
+    device; exit non-zero when a device is behind."""
+    builds, states, unread, evidence = _installed()
     for state in sorted(states):
         print(f"testers {state}: {states[state]}")
+    for line in evidence:
+        print(line)
+    store = _store_builds() if builds else {}
+    # A number the store does not list is no build of ours, whatever it looks like.
+    unknown = sum(builds.pop(number) for number in set(builds) - set(store))
+    if unknown:
+        print(f"build not in the store: {unknown} device(s)")
+        unread += unknown
     for number in sorted(builds, reverse=True):
         print(f"build {number}: installed on {builds[number]} device(s)")
     if unread:
         print(f"build unreadable: {unread} device(s)")
     if not builds:
         sys.exit("installed-builds: no device reports a build")
-    due = _due_build(now or datetime.now(timezone.utc))
+    due = _due_build(store, now or datetime.now(timezone.utc))
     if due is None:
         print("no build is old enough to be due yet")
         return

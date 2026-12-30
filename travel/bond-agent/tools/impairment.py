@@ -35,6 +35,15 @@ DELAY   a fixed added latency on one leg, FIFO. That is what bufferbloat is - a
         standing queue - and it is the #81 condition exactly: the measured
         episode had latency at 1297 ms with ZERO packet loss, which is why every
         loss-keyed mechanism missed it.
+BOTTLENECK (#750)   a wire of fixed RATE with a fixed propagation DELAY and a
+        finite buffer in front of it - the shape of the satellite link in the
+        #750 measurement. Datagrams queue and are released at the wire rate in
+        arrival order; when the buffer is full the wrapper RAISES EAGAIN,
+        exactly what the kernel does to a non-blocking UDP sendto into a full
+        send buffer, so the sender experiences its own buffer filling rather
+        than a queue that quietly absorbs everything. The buffer is accounted
+        in payload bytes; the kernel charges roughly double (D41), so a
+        capacity taken from a kernel limit is generous by up to that factor.
 
 It does NOT model jitter, reordering, duplication or corruption. Each of those
 is a second independent variable, and a run with two variables in it settles
@@ -55,6 +64,7 @@ claiming a single run is the answer.
 
 from __future__ import annotations
 
+import errno
 import os
 import random
 import shutil
@@ -93,18 +103,36 @@ _LEG_SALT = 0x9E3779B1
 
 @dataclass(frozen=True)
 class Impairment:
-    """What one leg suffers. Both may apply at once."""
+    """What one leg suffers. Any of the three may apply at once."""
 
     # Fraction of datagrams to drop, 0.0 to 1.0.
     loss: float = 0.0
     # Fixed added one-way latency, milliseconds. FIFO: bufferbloat is a queue.
     delay_ms: float = 0.0
+    # Wire rate in BYTES per second; 0.0 means no bottleneck (the leg is
+    # wrapped exactly as before). Bytes rather than bits because every other
+    # quantity here is bytes, and a kbit figure divided by 8 in the wrong
+    # place is an 8x error that still looks like a working limiter.
+    rate_bytes_s: float = 0.0
+    # Bytes the leg may hold in front of the wire while a datagram waits for
+    # its wire time. Ignored unless rate_bytes_s is set.
+    buffer_bytes: int = 0
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.loss <= 1.0:
             raise ValueError(f"loss must be a fraction 0..1, got {self.loss}")
         if self.delay_ms < 0.0:
             raise ValueError(f"delay_ms must not be negative, got {self.delay_ms}")
+        if self.rate_bytes_s < 0.0:
+            raise ValueError(f"rate_bytes_s must not be negative, got {self.rate_bytes_s}")
+        if self.buffer_bytes < 0:
+            raise ValueError(f"buffer_bytes must not be negative, got {self.buffer_bytes}")
+        if self.rate_bytes_s > 0.0 and self.buffer_bytes <= 0:
+            # A rate with no buffer would EAGAIN on the very first datagram:
+            # a leg-dead experiment mistaken for a bottleneck.
+            raise ValueError(
+                f"rate_bytes_s {self.rate_bytes_s} needs a buffer_bytes above 0, got {self.buffer_bytes}"
+            )
 
 
 class ImpairedSocket:
@@ -134,11 +162,15 @@ class ImpairedSocket:
 
 class _LegState:
     __slots__ = (
+        "buffer_full",
         "delayed",
         "dropped",
         "imp",
+        "inflight",
         "inner",
+        "next_release",
         "offered",
+        "outstanding",
         "overflowed",
         "passed",
         "queue",
@@ -154,11 +186,22 @@ class _LegState:
         # draw on leg 1 and the seed would stop reproducing anything.
         self.rng = random.Random((seed * 1000003 + path_id * _LEG_SALT) & 0xFFFFFFFF)
         self.queue: deque = deque()
+        # Bottleneck only: datagrams whose wire turn has come and that are on
+        # the path, not in the sender's buffer any more.
+        self.inflight: deque = deque()
         self.offered = 0
         self.dropped = 0
         self.delayed = 0
         self.overflowed = 0
+        self.buffer_full = 0
         self.passed = 0
+        # Bottleneck bookkeeping: bytes still held IN THE BUFFER (awaiting
+        # their wire turn - the path beyond the wire is not the sender's to
+        # hold), and the service time the wire will finish the current queue
+        # at. A wire carries one datagram at a time, so the next one is due
+        # only after everything ahead of it has had its own wire time.
+        self.outstanding = 0
+        self.next_release = 0.0
 
 
 class Impairer:
@@ -216,6 +259,33 @@ class Impairer:
             # drop, which is a link-death experiment rather than a loss one.
             return len(data)
 
+        if leg.imp.rate_bytes_s > 0.0:
+            # THE BOTTLENECK. Queue in front of a wire of fixed rate; when the
+            # buffer is full, raise EAGAIN like the kernel would. The raise is
+            # the whole point: `_send_on` drops the frame, counts
+            # send_buffer_full and marks the leg unhealthy - the sender
+            # experiences its own buffer, instead of the harness absorbing
+            # the burst on its behalf.
+            now = self._clock()
+            self._release(leg, now)
+            if leg.outstanding + len(data) > leg.imp.buffer_bytes:
+                leg.buffer_full += 1
+                raise BlockingIOError(errno.EAGAIN, "modelled send buffer full")
+            leg.outstanding += len(data)
+            # The wire serialises at the RATE alone; the propagation delay is
+            # an offset on top of each datagram's own departure, never part of
+            # the serial clock - folding it in here would serve one datagram
+            # per (wire time + delay), a queue that drains at four frames a
+            # second on a satellite figure, caught by the first composed run.
+            serve = max(now, leg.next_release) + len(data) / leg.imp.rate_bytes_s
+            leg.next_release = serve
+            # (arrive, depart, data, addr): depart is when its wire turn comes
+            # and it leaves the modelled buffer; arrive is one path-delay
+            # later, when the far socket receives it.
+            leg.queue.append((serve + leg.imp.delay_ms / 1000.0, serve, bytes(data), addr))
+            leg.delayed += 1
+            return len(data)
+
         if leg.imp.delay_ms > 0.0:
             now = self._clock()
             self._release(leg, now)
@@ -240,9 +310,28 @@ class Impairer:
         return n
 
     def _release(self, leg: _LegState, now: float) -> None:
+        if leg.imp.rate_bytes_s > 0.0:
+            self._release_bottleneck(leg, now)
+            return
         q = leg.queue
         while q and q[0][0] <= now:
             _due, data, addr = q.popleft()
+            self._put(leg, data, addr)
+
+    def _release_bottleneck(self, leg: _LegState, now: float) -> None:
+        q = leg.queue
+        # A datagram whose wire turn has come leaves the modelled buffer: the
+        # kernel send buffer holds datagrams only until the wire takes them,
+        # and the propagation delay of the path beyond is not the sender's to
+        # hold. Charging it here would fill the buffer with bytes in flight
+        # and EAGAIN a feed well below the wire rate.
+        while q and q[0][1] <= now:
+            _arrive, _depart, data, addr = q.popleft()
+            leg.outstanding -= len(data)
+            leg.inflight.append((_arrive, data, addr))
+        f = leg.inflight
+        while f and f[0][0] <= now:
+            _arrive, data, addr = f.popleft()
             self._put(leg, data, addr)
 
     def pump(self, now: float | None = None) -> None:
@@ -255,11 +344,12 @@ class Impairer:
         if now is None:
             now = self._clock()
         for leg in self._legs.values():
-            if leg.queue:
+            if leg.queue or leg.inflight:
                 self._release(leg, now)
 
     def pending(self, path_id: int) -> int:
-        return len(self._legs[path_id].queue)
+        leg = self._legs[path_id]
+        return len(leg.queue) + len(leg.inflight)
 
     def counters(self) -> dict:
         return {
@@ -268,6 +358,7 @@ class Impairer:
                 "dropped": leg.dropped,
                 "delayed": leg.delayed,
                 "overflowed": leg.overflowed,
+                "buffer_full": leg.buffer_full,
                 "passed": leg.passed,
             }
             for pid, leg in self._legs.items()

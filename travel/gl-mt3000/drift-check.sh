@@ -44,10 +44,34 @@ dd_event() {   # title, text, alert_type
 }
 
 [ -f "$PERSIST/env" ] && . "$PERSIST/env" 2>/dev/null
+
+# LOCAL STATE FIRST, AND WITHOUT A TOKEN. Who may log in and whether DNS names
+# its clients are facts about this box alone, so they are judged before the
+# optional fetch below and survive its early exits. Each problem is one line:
+# a key is named by its comment, the profile is never printed (identity-check.sh).
+identity_rc=0
+if [ -f "$PERSIST/identity-check.sh" ]; then
+    . "$PERSIST/identity-check.sh"
+    identity_drift=$( {
+        resolver_drift
+        client_names_drift
+        ssh_keys_drift "$PERSIST/ssh-key-comments" "${ZIPPIE_AUTHORIZED_KEYS:-/etc/dropbear/authorized_keys}"
+    } 2>/dev/null )
+    if [ -n "$identity_drift" ]; then
+        identity_rc=2
+        echo "$identity_drift" | while IFS= read -r line; do log "DRIFT: $line"; done
+        dd_event "Zippie router login keys or resolver drifted" \
+            "drift-check.sh found: $(echo "$identity_drift" | tr '\n' ';'). Re-run scripts/deploy-openwrt.sh with --ssh-keys and NEXTDNS_PROFILE from the secret store." \
+            "warning"
+    fi
+fi
+# No helper means a router the deploy has not reached since this check existed:
+# nothing to compare, and the optional self-report below stays one quiet line.
+
 GH_TOKEN="${ZIPPIE_GH_TOKEN:-}"
 if [ -z "$GH_TOKEN" ]; then
     log "token absent; skipping optional router drift self-report"
-    exit 0
+    exit "$identity_rc"
 fi
 WORK="$(mktemp -d 2>/dev/null || echo /tmp/drift.$$)"
 trap cleanup EXIT
@@ -109,12 +133,14 @@ case "${http_code:-000}" in
     # absent uplink; reporting drift because github was unreachable would make
     # the check untrustworthy exactly when the bond is unhealthy.
     log "could not fetch $REPO@$REF (curl said '${http_code:-no response}') - skipping (this is not a drift result)"
+    [ "$identity_rc" -eq 0 ] || exit "$identity_rc"
     exit 0
     ;;
 esac
 
 if ! tar -xzf "$WORK/src.tar.gz" -C "$WORK/src" 2>/dev/null; then
     log "fetched $REPO@$REF but could not untar it - skipping (this is not a drift result)"
+    [ "$identity_rc" -eq 0 ] || exit "$identity_rc"
     exit 0
 fi
 
@@ -173,7 +199,7 @@ code_drifted=0
 
 if [ "$code_drifted" -eq 0 ] && [ "$config_drifted" -eq 0 ]; then
     log "no drift: router and $REF both $local_fp$config_note"
-    exit 0
+    exit "$identity_rc"
 fi
 
 if [ "$code_drifted" -eq 1 ]; then

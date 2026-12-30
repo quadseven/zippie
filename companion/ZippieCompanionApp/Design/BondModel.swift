@@ -14,7 +14,7 @@ import ZippieCompanionKit
 /// exists, and a stale report says so rather than showing its last good value
 /// as if it were current.
 @MainActor
-final class BondModel: ObservableObject {
+final class BondModel: ObservableObject, ForegroundRelaySlot {
 
     // Staleness is NOT redefined here. RelayStatus already owns that rule and
     // the reasoning behind its threshold (a phone under memory pressure can

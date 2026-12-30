@@ -10,6 +10,8 @@ ZIPPIE_SAFE_MODE_FILE="${ZIPPIE_SAFE_MODE_FILE:-/etc/zippie/safe-mode}"
 EXTRA_COMMANDS="${EXTRA_COMMANDS:-} boot_rollback"
 BOOT_ROLLBACK_GRACE_S=90
 ROLLBACK_SCRIPT=/etc/zippie/deploy-rollback.sh
+IDENTITY_CHECK="${ZIPPIE_IDENTITY_CHECK:-/etc/zippie/identity-check.sh}"
+AUTHORIZED_KEYS="${ZIPPIE_AUTHORIZED_KEYS:-/etc/dropbear/authorized_keys}"
 # Keep the rollback helper's path in the cron entry: its existing disarm and
 # retry logic recognizes that path. This entry belongs only to boot catch-up.
 BOOT_ROLLBACK_CRON="* * * * * /etc/init.d/zippie boot_rollback ${ROLLBACK_SCRIPT}"
@@ -30,7 +32,16 @@ schedule_boot_rollback() {
   /etc/init.d/cron reload
 }
 
+# A login key swap that was never confirmed is undone here: its timer runs in
+# memory and does not outlive a power cut. In safe mode too, because it decides
+# who can still log in.
+undo_key_swap() {
+  [ -f "$IDENTITY_CHECK" ] || return 0
+  ( . "$IDENTITY_CHECK"; keys_undo "$AUTHORIZED_KEYS" )
+}
+
 boot() {
+  undo_key_swap || logger -t zippie "could not undo an unconfirmed login key swap"
   if [ ! -e "$ZIPPIE_SAFE_MODE_FILE" ]; then
     schedule_boot_rollback || logger -t zippie "could not schedule boot rollback catch-up"
   fi

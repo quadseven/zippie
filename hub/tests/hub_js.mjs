@@ -271,22 +271,43 @@ await settle();
 check('degraded alone does not raise the headline', byId.headline.textContent, 'All quiet');
 
 // 2026-12-20: "All quiet" sat over a phone leg that had not answered for two
-// hours. A silent leg is named in the headline, by name and for how long.
+// hours. The page never says that over a silent leg. While another leg carries
+// and answers, the line under the headline names the silent one; when none does,
+// the headline does.
 const fiSilent = { name: 'phone-b', label: 'Phone B', relay_endpoint: '192.0.2.36:51999',
   state: 'degraded', in_bond: true, effective_weight: 0, rtt_ms: null, rx_bytes: 0, no_reply_elapsed_s: 7668 };
 const starlink = { name: 'hotspot', label: 'Wi-Fi Repeater', state: 'up', in_bond: true, effective_weight: 160, rtt_ms: 27 };
 render([node('travel-router', { degraded: true, legs: [starlink, fiSilent] })]);
 await settle();
-check('a silent leg is named in the headline, with how long',
+check('a silent leg beside one that answers takes no headline, and it is not all quiet',
+      byId.headline.textContent, 'Carrying');
+check('the line below names it, with how long',
+      byId.subhead.textContent, '1 node carrying. Not answering: Phone B (2 h 8 min).');
+render([node('travel-router', { degraded: true, legs: [{ ...fiSilent, effective_weight: 160 }] })]);
+await settle();
+check('a silent leg with no other leg to carry is named in the headline, with how long',
       byId.headline.textContent, 'Phone B silent for 2 h 8 min');
-check('the subhead says the node still carries on its other legs',
-      byId.subhead.textContent.startsWith('1 node carrying on its other legs.'), true);
+check('the subhead says what the router does',
+      byId.subhead.textContent, 'No other leg carries. The router keeps sending to Phone B and nothing comes back.');
+render([node('travel-router', { legs: [{ ...starlink, in_bond: false }, fiSilent] })]);
+await settle();
+check('a leg held out of the bond does not carry for it',
+      byId.headline.textContent, 'Phone B silent for 2 h 8 min');
+render([node('home', { legs: [starlink] }), node('travel-router', { legs: [fiSilent] })]);
+await settle();
+check('a leg of another node does not carry for it either',
+      byId.headline.textContent, 'Phone B silent for 2 h 8 min');
 render([node('travel-router', { legs: [starlink, { ...fiSilent, no_reply_elapsed_s: 30 }] })]);
 await settle();
 check('a leg that missed a few replies does not raise the headline', byId.headline.textContent, 'All quiet');
 render([node('travel-router', { legs: [starlink, fiSilent, { ...fiSilent, name: 'p2', label: 'P2', no_reply_elapsed_s: 600 }] })]);
 await settle();
-check('two silent legs are counted', byId.headline.textContent, '2 legs silent');
+check('two silent legs beside one that answers take no headline', byId.headline.textContent, 'Carrying');
+check('both are named below, longest first',
+      byId.subhead.textContent, '1 node carrying. Not answering: Phone B (2 h 8 min), P2 (10 min).');
+render([node('travel-router', { legs: [fiSilent, { ...fiSilent, name: 'p2', label: 'P2', no_reply_elapsed_s: 600 }] })]);
+await settle();
+check('two silent legs and no other are counted', byId.headline.textContent, '2 legs silent');
 render([node('dead', { unreachable: true }), node('travel-router', { legs: [starlink, fiSilent] })]);
 await settle();
 check('a node that cannot be seen outranks a silent leg', byId.headline.textContent, '1 needing attention');
@@ -342,6 +363,10 @@ check('a measured reply is not overridden by the relay\'s account',
 check('a relay claiming to carry does not hide router silence',
       wordOf({ ...fiSilent, leg_report: { v: 1, state: 'carrying', age_s: 2 } }), 'silent for 2 h 8 min');
 render([node('travel-router', { degraded: true, legs: [starlink, { ...fiSilent, leg_report: cellularDown }] })]);
+await settle();
+check('the line below gives the relay\'s reason instead of the time',
+      byId.subhead.textContent, '1 node carrying. Not answering: Phone B (cellular not ready).');
+render([node('travel-router', { degraded: true, legs: [{ ...fiSilent, leg_report: cellularDown }] })]);
 await settle();
 check('the headline names the relay\'s reason instead of silence',
       byId.headline.textContent, 'Phone B cellular not ready');
@@ -667,6 +692,53 @@ check('missing leg needs attention', document.getElementById('headline').textCon
 check('missing leg is DOWN', legRow(missing).querySelector('.word').textContent, 'DOWN');
 check('never reported is explicit', legRow(missing).querySelector('.age').textContent, 'never seen');
 check('missing leg keeps the reported reason', legRow(missing).querySelector('.note').textContent, 'no signal');
+// A router with one uplink plugged in stood under a red "4 DOWN" for four
+// slots that had never been plugged in. What was never there is
+// not a fault: it is one closed line. What was there and left stays DOWN.
+const never = (name, label) => ({ name, label, missing: true, never_seen: true, state: 'down', in_bond: false,
+  effective_weight: 0, lastSeen: null, last_error: 'awaiting first report' });
+const spares = [never('wan', 'Ethernet'), never('phone-1', 'Android phone')];
+const detailOf = (name) => byId.nodes.children.find((li) => li.dataset.node === name).querySelector('.detail');
+render([node('one-uplink', { legs: [sibling, ...spares], carrying: 1 })]);
+check('a path never seen does not raise the headline', byId.headline.textContent, 'All quiet');
+check('a path never seen is not counted DOWN', summaryFor('one-uplink').querySelector('.word').textContent, 'carrying');
+check('a path never seen has no segment in the bar', summaryFor('one-uplink').querySelector('.legs').children.length, 1);
+check('only the real leg and one closed line are listed', detailOf('one-uplink').children.length, 2);
+const spareLine = () => detailOf('one-uplink').querySelector('.absent');
+check('the closed line counts what is not connected',
+      [spareLine().open, spareLine().querySelector('summary').textContent, spareLine().querySelector('.note').textContent],
+      [false, 'Not connected (2)', 'Ethernet, Android phone']);
+check('nothing on that line is drawn as bad', spareLine().querySelector('.bad'), null);
+spareLine().open = true;
+await settle();
+spareLine().querySelector('summary').focus();
+render([node('one-uplink', { legs: [sibling, ...spares], carrying: 1 })]);
+await settle();
+check('the line stays open and keeps the focus over a poll',
+      [spareLine().open, document.activeElement === spareLine().querySelector('summary')], [true, true]);
+render([node('one-uplink', { legs: [sibling, missing, ...spares], carrying: 1 })]);
+check('a leg that left is still DOWN beside them', summaryFor('one-uplink').querySelector('.word').textContent, 'carrying · 1 DOWN');
+check('and it alone is named', byId.subhead.textContent, 'DOWN · backup');
+check('a leg that left is drawn as a fault', legRow(missing).querySelector('.word').className, 'word fault');
+check('a silent leg is a fault, and its note says what the router does',
+      [legRow(fiSilent).querySelector('.word').className, legRow(fiSilent).querySelector('.note').textContent],
+      ['word fault', 'The router keeps trying.']);
+render([node('one-uplink', { legs: [sibling], carrying: 1 })]);
+check('no line when nothing is missing', spareLine(), null);
+render([node('one-uplink', { legs: spares, carrying: 0 })]);
+check('a router with nothing but empty slots still needs attention', byId.headline.textContent, '1 needing attention');
+check('and its bar says so', summaryFor('one-uplink').querySelector('.legs').getAttribute('aria-label'), 'No legs');
+render([node('named', { label: 'Travel router', legs: [sibling] }), node('other', { label: 'Van', legs: [sibling] })]);
+check('the kind is not said twice',
+      [summaryFor('named').querySelector('.kind').textContent, summaryFor('other').querySelector('.kind').textContent], ['', 'router']);
+const counters = legRow({ ...fiSilent, relay_stats: received });
+check('raw counters stand behind a closed "Details"',
+      [counters.querySelector('.raw').open, counters.querySelector('.raw').querySelector('summary').textContent,
+       !!counters.querySelector('.raw').querySelector('.relay-stats')], [false, 'Details', true]);
+document.body.focus();
+render([]);
+await settle();
+
 const optedOut = {
   name: 'phone', missing: true, state: 'down', last_error: 'off_by_choice',
   relay_state: 'off_by_choice',
@@ -712,9 +784,12 @@ check('blank reason on a missing leg', legRow({ ...missing, last_error: '' }).qu
       'awaiting first report');
 check('unknown reason before first report', legRow({ ...missing, last_error: null }).querySelector('.note').textContent,
       'awaiting first report');
-check('unknown reason on previously reported leg',
+check('a leg the router stopped listing says so in plain words',
       legRow({ ...missing, lastSeen: '2026-01-01T00:00:00Z', last_error: undefined }).querySelector('.note').textContent,
-      'absent from report');
+      'The router no longer lists it.');
+check('the hub\'s own word for that is put in plain words too',
+      legRow({ ...missing, lastSeen: '2026-01-01T00:00:00Z', last_error: 'absent from report' }).querySelector('.note').textContent,
+      'The router no longer lists it.');
 check('lost node is DOWN', stateWord({state: 'down', unreachable: true}), 'DOWN · not answering');
 render([node('cold', { state: 'down', reason: 'not answering', unreachable: true,
   lastSeen: null, staleMs: null, carrying: 0, legs: [missing] })]);

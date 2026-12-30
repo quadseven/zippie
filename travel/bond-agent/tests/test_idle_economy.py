@@ -246,6 +246,58 @@ def test_idle_projection_docstring_matches_accounted_packet_bytes():
     assert "accounted separately" in documentation
 
 
+def test_the_idle_floor_counts_the_delivery_check():
+    """#704: the console's idle floor bills the agent's own delivery check.
+    The projection gains a term for it when the caller passes the check's
+    idle pace - its measured wire bytes per round, at that pace - and with
+    no interval passed, every existing caller keeps the probes-plus-keepalive
+    floor it has always had."""
+    probes_only = projected_idle_mb_per_day(metered_legs=2, probe_interval_s=5.0, keepalive_s=25)
+
+    # Two metered legs: the round asks the small ping on both (two asks, one
+    # reply) and the large ping once for the tunnel, ask and reply - three
+    # small frames and two large ones, at the measured wire sizes.
+    with_check = projected_idle_mb_per_day(
+        metered_legs=2, probe_interval_s=5.0, keepalive_s=25, delivery_check_interval_s=15.0
+    )
+    check_term = (3 * 173 + 2 * 1293) * 86400 / 15.0 / 1_000_000
+    assert with_check > probes_only, "the floor ignored the delivery check"
+    assert round(with_check - probes_only, 9) == round(check_term, 9)
+
+    # One metered leg asks the small ping once, against its own floor.
+    one_leg_probes_only = projected_idle_mb_per_day(
+        metered_legs=1, probe_interval_s=5.0, keepalive_s=25
+    )
+    one_leg = projected_idle_mb_per_day(
+        metered_legs=1, probe_interval_s=5.0, keepalive_s=25, delivery_check_interval_s=15.0
+    )
+    one_leg_term = (2 * 173 + 2 * 1293) * 86400 / 15.0 / 1_000_000
+    assert round(one_leg - one_leg_probes_only, 9) == round(one_leg_term, 9)
+
+    # At the working pace the same term costs three times as much, which is
+    # the number the floor would have had to carry all along at 5 s - the
+    # quiet the ticket buys is exactly this factor of three.
+    at_working_pace = projected_idle_mb_per_day(
+        metered_legs=2, probe_interval_s=5.0, keepalive_s=25, delivery_check_interval_s=5.0
+    )
+    assert round(at_working_pace - probes_only, 9) == round(check_term * 3, 9)
+
+    # No interval, no term: the old three-argument callers keep the old floor.
+    assert probes_only == projected_idle_mb_per_day(2, 5.0, 25)
+
+
+def test_the_economy_block_names_the_checks_idle_interval(tmp_path):
+    """#704: the snapshot's economy facts carry the delivery check's idle
+    pace, so the status document's floor can bill the check at the pace this
+    bond actually lives at while idle."""
+    bond = _agent(tmp_path)
+    bond._transport = _IdleTransport()
+    facts = bond._economy_facts(bond._transport.stats_dict())
+    assert facts is not None
+    assert facts.delivery_check_idle_interval_s == agent_mod.PACKET_PROVE_IDLE_S
+    assert facts.delivery_check_idle_interval_s == 15.0
+
+
 _ROUTER_TOML = Path(__file__).resolve().parents[2] / "gl-mt3000" / "zippie.toml"
 
 

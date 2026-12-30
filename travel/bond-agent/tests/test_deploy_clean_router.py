@@ -197,12 +197,33 @@ def _write_vendor_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
     return bin_dir, argv_log, stdin_capture
 
 
+def test_first_boot_without_a_resolver_profile_never_reaches_the_router(tmp_path: Path) -> None:
+    bin_dir, argv_log, _ = _write_vendor_ssh_stub(tmp_path)
+    key = tmp_path / "key.pub"
+    key.write_text("ssh-ed25519 AAAA fixture\n")
+    env = {k: v for k, v in os.environ.items() if k != "NEXTDNS_PROFILE"}
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+    out = subprocess.run(
+        ["bash", str(FIRST_BOOT), "base", "198.51.100.10", "--authorized-key", str(key)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+    assert out.returncode == 1
+    assert "NEXTDNS_PROFILE is required" in out.stderr
+    assert not argv_log.exists()
+
+
 def test_first_boot_release_gate_allows_vendor_secrets_but_blocks_vendor_base(
     tmp_path: Path,
 ) -> None:
     bin_dir, argv_log, stdin_capture = _write_vendor_ssh_stub(tmp_path)
     env = {k: v for k, v in os.environ.items() if k != "ZIPPIE_EXPECT_RELEASE"}
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["NEXTDNS_PROFILE"] = "fixture"
 
     base_res = subprocess.run(
         ["bash", str(FIRST_BOOT), "base", "198.51.100.10"],
