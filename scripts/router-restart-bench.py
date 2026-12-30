@@ -15,7 +15,8 @@ It cannot show radios, a phone leg, or what a vendor's firmware adds to the fire
 Usage: sudo python3 router-restart-bench.py OLD_TREE NEW_TREE ENGINE LOAD_SECONDS ROUNDS [PART]
 PART is `rounds`, the installs somebody starts, or one that nobody watches: `good`; `dies`,
 an agent that ends at once; `unloadable`, a package that cannot be loaded; `deaf`, a bond
-that has the route and carries nothing. Without it all are played.
+that has the route and carries nothing; `late`, the same after the router found the install
+good. Without it all are played.
 LOAD_SECONDS is how long the agent takes to load on the real router; the router container
 gets so little processor time that it takes as long. BENCH_SUMMARY names a file for the table.
 """
@@ -32,6 +33,8 @@ from pathlib import Path
 FAR = "198.51.100.10"
 # The networks are RFC 5737 documentation ranges.
 WAN = {"far": "203.0.113.2", "home": "203.0.113.3", "router": "203.0.113.4"}
+# The hosts that the router's own scripts ask: install-watch.sh and watchdog.sh.
+ASKED = "1.1.1.1 9.9.9.9 45.90.28.0 45.90.30.0"
 LAN = {"router": "192.0.2.4", "device": "192.0.2.5"}
 # The router runs Python 3.9, which this older image has.
 IMAGES = {"router": "alpine:3.15"}
@@ -107,6 +110,8 @@ procd_close_instance() { :; }
 procd_set_param() { [ "$1" = command ] && { shift; setsid /usr/bin/supervise "$@" </dev/null >/dev/null 2>&1 & }; return 0; }
 script=$1; act=$2; . "$script"
 case $act in
+  disable) : > /run/disabled ;;
+  enable) rm -f /run/disabled ;;
   start) start_service ;;
   stop) stop_service
     # procd: ask, wait five seconds, then end it.
@@ -126,10 +131,10 @@ printf '#!/bin/sh\nexec busybox ps -o pid,args\n' > /usr/local/bin/ps
 chmod +x /etc/rc.common /usr/bin/supervise /usr/bin/logger /etc/init.d/cron /usr/local/bin/ps
 cp /old/travel/gl-mt3000/zippie.init /etc/init.d/zippie
 cp /old/travel/gl-mt3000/zippie.wrapper /usr/bin/zippie
-cp /old/travel/gl-mt3000/restart-once.sh /old/travel/gl-mt3000/deploy-rollback.sh /etc/zippie/
+cd /old/travel/gl-mt3000; cp restart-once.sh deploy-rollback.sh watchdog.sh carrying.sh /etc/zippie/; cd /
 chmod +x /etc/init.d/zippie /usr/bin/zippie /etc/zippie/*.sh
 cp /new/travel/gl-mt3000/install-watch.sh /etc/zippie/ && chmod +x /etc/zippie/install-watch.sh
-: | crontab -
+echo '* * * * * /etc/zippie/watchdog.sh' | crontab -
 crond
 """
 
@@ -184,7 +189,7 @@ FAULTS = {
     "dies": "\n\ndef run_agent(*_args, **_named):\n    raise SystemExit(1)\n",
     "unloadable": "\n\nraise SystemExit(1)\n",
 }
-ALONE = ("good", *FAULTS, "deaf")
+ALONE = ("good", *FAULTS, "deaf", "late")
 
 
 class Bench:
@@ -199,7 +204,7 @@ class Bench:
                 # The host has no legacy tables, so iptables has to be the nftables one.
                 Path(folder, "Dockerfile").write_text(
                     f"FROM {IMAGES.get(name, 'alpine:3.20')}\n"
-                    "RUN apk add --no-cache wireguard-tools python3 iputils iproute2 iptables "
+                    "RUN apk add --no-cache wireguard-tools python3 curl iputils iproute2 iptables "
                     "ip6tables nftables bash && (apk add --no-cache py3-tomli || (apk add --no-cache "
                     "py3-pip && pip install tomli)) && for t in iptables iptables-save iptables-restore "
                     "ip6tables ip6tables-save ip6tables-restore; do "
@@ -244,7 +249,7 @@ class Bench:
     def far(self):
         on(
             "far",
-            f"ip addr add {FAR}/32 dev lo; ip addr add 1.1.1.1/32 dev lo; sysctl -qw net.ipv4.conf.all.send_redirects=0 "
+            f"ip addr add {FAR}/32 dev lo; for a in {ASKED}; do ip addr add $a/32 dev lo; done; sysctl -qw net.ipv4.conf.all.send_redirects=0 "
             "net.ipv4.conf.eth0.send_redirects=0",
         )
         behind("far", "python3", "-c", HOST, FAR)
@@ -254,7 +259,7 @@ class Bench:
             "home",
             f"""set -e
             ip route add {FAR}/32 via {WAN["far"]}
-            ip route add 1.1.1.1/32 via {WAN["far"]}
+            for a in {ASKED}; do ip route add $a/32 via {WAN["far"]}; done
             install -m 0755 /old/deploy/oke/zippie-home/zippie_home.py /usr/local/bin/zippie-home
             export ZIPPIE_HOME_STATE=/var/lib/zippie ZIPPIE_TRANSPORT_PORT=51931 ZIPPIE_TRANSPORT_PUBLIC_PORTS=51902
             zippie-home init --public-endpoint {WAN["home"]} --ports 51900,51901,51902,51903 >/dev/null
@@ -421,6 +426,11 @@ class Bench:
         self.snapshot()
         self.at(600, "/etc/zippie/deploy-rollback.sh")
         self.put("/new", "")
+        # The scripts that the deploy brings before the restart.
+        on(
+            "router",
+            "cd /new/travel/gl-mt3000; cp restart-once.sh deploy-rollback.sh install-watch.sh watchdog.sh /etc/zippie/",
+        )
         broken = fault != "good"
         if fault in FAULTS:
             on("router", f"cat >> {LIVE}/agent.py", stdin=FAULTS[fault])
@@ -432,12 +442,15 @@ class Bench:
         since = time.time()
         # The legs answer and the route is there, but nothing gets through.
         deaf = "for c in OUTPUT FORWARD; do iptables -%s $c -o pbz0 -j DROP; done"
-        if fault == "deaf":
+        if fault == "late":
+            self.until(since, 480, "! crontab -l | grep -q deploy-rollback")
+            since = time.time()
+        if fault in ("deaf", "late"):
             on("router", deaf % "I")
         if broken:
             log = "/etc/zippie/state/install-watch.log"
             self.until(since, 480, f"grep -q 'GOING BACK' {log}")
-            if fault == "deaf":
+            if fault in ("deaf", "late"):
                 on("router", deaf % "D")
             self.settled(time.time(), 120)
         else:
@@ -449,7 +462,10 @@ class Bench:
             self.read(since, time.time()),
         )
         print(
-            on("router", "cat /etc/zippie/state/install-watch.log; crontab -l"),
+            on(
+                "router",
+                "cat /etc/zippie/state/install-watch.log; crontab -l; grep -v '^[^ ]* *$' /run/log | tail -40",
+            ),
             flush=True,
         )
         # Green must mean that the router judged right, not only that it did something.
@@ -458,9 +474,12 @@ class Bench:
             "router",
             f"cmp -s {LIVE}/agent.py /new/travel/bond-agent/zippie/agent.py && echo new || cmp -s {LIVE}/agent.py /old/travel/bond-agent/zippie/agent.py && echo old || true",
         ).strip()
-        if back != broken or same != ("old" if broken else "new"):
+        disabled = on("router", "if [ -e /run/disabled ]; then echo yes; fi").strip()
+        if disabled or back != broken or same != ("old" if broken else "new"):
             self.look()
-            raise SystemExit(f"judged wrong: went back {back}, the files are '{same}'")
+            raise SystemExit(
+                f"judged wrong: went back {back}, the files are '{same}', disabled '{disabled}'"
+            )
         if not broken:
             on(
                 "router",
