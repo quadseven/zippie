@@ -28,6 +28,12 @@ queue then shows on the leg, what the leg carries at that moment IS its
 capacity, and the estimate goes there. The probes that measure the round trip
 do not pass through the shaper, so its own queue does not show in them.
 
+After a restart no leg has shown a queue yet, and steps of a quarter from the
+floor held a download at a tenth of the link for 18 seconds (#767). So until the
+first queue the steps are large and come on every pass. They go past the link on
+purpose: such an estimate is a guess, and the first queue on any leg drops the
+guesses of all legs at once.
+
 A queue on a leg that carries much less than the shaper allows means the link
 got slower (or another user fills it). That is weaker proof, so the estimate
 then falls with the time constant `decay_s`. Thirty seconds is reasoned, not
@@ -61,6 +67,9 @@ LIMITED_SHARE = 0.9
 RAISE_FACTOR = 1.25
 RAISE_EVERY_S = 3.0
 RAISE_REST_S = 60.0
+# The step until the first queue shows. From the floor of 1 Mbit/s two of
+# them pass 50 Mbit/s, so a download waits 3 seconds at most.
+START_FACTOR = 8.0
 # Less than this share of the other way is taken for its answers.
 ANSWER_SHARE = 0.25
 # The upload is never shaped below this share of the download, because the answers
@@ -109,6 +118,8 @@ class LegCapacityEstimator:
         default_factory=lambda: deque(maxlen=QUEUE_READINGS), repr=False
     )
     _raise_after: float = field(default=0.0, repr=False)
+    _queue_seen: bool = field(default=False, repr=False)
+    _guessed: bool = field(default=False, repr=False)
 
     def queue_stands(self, rtt_ms: float | None, now: float) -> bool | None:
         """Does the round trip show a queue? `None` when it is not known."""
@@ -146,12 +157,26 @@ class LegCapacityEstimator:
         if queued:
             self._raise_after = now + RAISE_REST_S
         elif queued is False and any(limited) and now >= self._raise_after:
-            if limited[0]:
-                self.download_bps *= RAISE_FACTOR
-            if limited[1]:
-                self.upload_bps *= RAISE_FACTOR
-            self._raise_after = now + RAISE_EVERY_S
+            self._raise(limited, now)
         return bool(queued)
+
+    def _raise(self, limited: tuple[bool, bool], now: float) -> None:
+        """One step up, on each way where the shaper is the limit."""
+        factor = RAISE_FACTOR if self._queue_seen else START_FACTOR
+        if limited[0]:
+            self.download_bps *= factor
+        if limited[1]:
+            self.upload_bps *= factor
+        if self._queue_seen:
+            self._raise_after = now + RAISE_EVERY_S
+        else:
+            self._guessed = True
+
+    def end_start(self, rx_bps: float | None, tx_bps: float | None) -> None:
+        """The first queue is there: small steps from now on, and no guess stays."""
+        if self._guessed:
+            self.download_bps, self.upload_bps = rx_bps or 0.0, tx_bps or 0.0
+        self._queue_seen, self._guessed = True, False
 
     def observe(
         self,
@@ -246,13 +271,14 @@ class ShaperRateController:
             )
 
         queued = False
-        total_down_bps = 0.0
-        total_up_bps = 0.0
         for name, (rx_bps, tx_bps) in carrying.items():
             est = self._legs.setdefault(name, LegCapacityEstimator(decay_s=self.decay_s))
             queued |= est.learn(rx_bps, tx_bps, (rtts or {}).get(name), now, limited)
-            total_down_bps += est.download_bps
-            total_up_bps += est.upload_bps
+        if queued:  # on any leg, because the one rate is the sum of all of them
+            for name, (rx_bps, tx_bps) in carrying.items():
+                self._legs[name].end_start(rx_bps, tx_bps)
+        total_down_bps = sum(self._legs[name].download_bps for name in carrying)
+        total_up_bps = sum(self._legs[name].upload_bps for name in carrying)
 
         # kbit, matching sqm's own uci units (and cake's `bandwidth` param).
         target_down = max(self.min_download_kbit, total_down_bps * self.capacity_fraction / 1000.0)
