@@ -319,6 +319,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 do {
                     try await relay.start { _ in }
                     let initialStats = await relay.currentStats()
+                    await reporter.begin()
                     await reporter.record(initialStats)
                     await reporter.flush()
 
@@ -328,7 +329,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         let resolver = self.ispResolver
                         resolver.start()
                         // The report closure cannot hop to the actor itself.
-                        // The latest task is kept so the note is not dropped.
+                        // Each note waits for the one before it, so the last
+                        // outcome is the one that stays.
                         let announceNotes = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
                         await self.announcer.start(announce,
                                                    address: { LocalAddress.wifiIPv4() },
@@ -347,8 +349,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 Self.log.debug("console unreachable: \(why, privacy: .public)")
                             }
                             let recorded = RelayAnnounce(outcome)
-                            let note = Task { await reporter.noteAnnounce(recorded) }
-                            announceNotes.withLock { $0 = note }
+                            announceNotes.withLock { last in
+                                let before = last
+                                last = Task {
+                                    await before?.value
+                                    await reporter.noteAnnounce(recorded)
+                                }
+                            }
                         })
                     } else if let issue = config.announcementIssue {
                         Self.log.notice("\(issue.headline, privacy: .public)")
@@ -713,10 +720,16 @@ actor RelayStatusReporter {
     private let defaults: UserDefaults?
     private var latest = CellularRelay.Stats()
     private var announce: RelayAnnounce?
+    /// True from the start of a relay to its stop. A note runs in a task of its
+    /// own and can arrive after the stop, when a new report would say that a
+    /// stopped relay is running (zippie#713).
+    private var running = false
     private var flushPolicy = RelayStatusFlushPolicy()
     init(defaults: UserDefaults?) {
         self.defaults = defaults
     }
+
+    func begin() { running = true }
 
     func record(_ stats: CellularRelay.Stats) { latest = stats }
 
@@ -731,6 +744,7 @@ actor RelayStatusReporter {
     /// Store the announcer's outcome and write it now. A later stats flush
     /// must keep this value, or the next heartbeat would wipe it.
     func noteAnnounce(_ announce: RelayAnnounce, at now: Date = Date()) {
+        guard running else { return }
         self.announce = announce
         guard let defaults else { return }
         RelayStatusStore.write(latest, announce: announce, to: defaults, at: now)
@@ -743,6 +757,7 @@ actor RelayStatusReporter {
     }
 
     func clear() {
+        running = false
         announce = nil
         flushPolicy.reset()
         guard let defaults else { return }

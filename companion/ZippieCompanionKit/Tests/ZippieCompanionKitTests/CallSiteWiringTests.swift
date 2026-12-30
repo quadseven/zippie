@@ -573,6 +573,9 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(tunnel, "Self.log.log(\"announced as a leg", "a successful announce should be visible")
         assertCalls(tunnel, "Self.log.error(\"router refused the announcement", "a refusal should be visible")
         assertCalls(tunnel, "await reporter.noteAnnounce(", "the outcome has to travel in the relay report")
+        assertCalls(tunnel, "await before?.value", "a later outcome must not be overtaken by an earlier one")
+        assertCalls(tunnel, "await reporter.begin()", "without it no outcome is ever kept")
+        assertCalls(tunnel, "guard running else { return }", "an outcome that arrives after the stop writes no report")
         assertCalls(tunnel, "await reporter.flush()", "the app still needs the App Group heartbeat")
     }
 
