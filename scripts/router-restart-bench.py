@@ -16,7 +16,8 @@ Usage: sudo python3 router-restart-bench.py OLD_TREE NEW_TREE ENGINE LOAD_SECOND
 PART is `rounds`, the installs somebody starts, or one that nobody watches: `good`; `dies`,
 an agent that ends at once; `unloadable`, a package that cannot be loaded; `deaf`, a bond
 that has the route and carries nothing; `late`, the same after the router found the install
-good. Without it all are played.
+good. The `power-` parts pull the router's plug: `power-good` and `power-dies` a minute after
+the restart, `power-copy` when half of the package is there. Without PART all are played.
 LOAD_SECONDS is how long the agent takes to load on the real router; the router container
 gets so little processor time that it takes as long. BENCH_SUMMARY names a file for the table.
 """
@@ -190,6 +191,7 @@ FAULTS = {
     "unloadable": "\n\nraise SystemExit(1)\n",
 }
 ALONE = ("good", *FAULTS, "deaf", "late")
+POWER = ("power-good", "power-dies", "power-copy")
 
 
 class Bench:
@@ -287,13 +289,19 @@ class Bench:
             f'server_public_key = "{home["server_public_key"]}"\npersistent_keepalive = 3\n'
         ) + SETTINGS.replace("WANDEV", wan)
         on("router", "cat > /etc/zippie/zippie.toml", stdin=settings)
+        self.wan = wan
+        self.uplink()
+        on("device", f"ip route add {FAR}/32 via {LAN['router']}")
+
+    def uplink(self):
+        """What the vendor's firmware does before the agent starts."""
+        wan = self.wan
         on(
             "router",
             f"""ip route del default; ip route add default via {WAN["far"]} dev {wan} metric 20
             iptables -t nat -A POSTROUTING -o {wan} -j MASQUERADE
             tc qdisc replace dev {wan} root netem delay 100ms || echo no delay""",
         )
-        on("device", f"ip route add {FAR}/32 via {LAN['router']}")
 
     def put(self, tree, name):
         """The files of an install, and the import check that leaves them compiled."""
@@ -487,6 +495,89 @@ class Bench:
             )
             self.settled(time.time(), 120)
 
+    def pull_the_plug(self, dark):
+        """No power for `dark` seconds. The router's clock has no battery: it wakes up where
+        it was, and jumps when the network has told it the time, after the agent's start."""
+        sh("docker", "kill", "rb-router")
+        gone, since = time.time(), time.monotonic()
+        time.sleep(dark)
+        try:
+            sh("date", "-s", f"@{gone:.0f}")
+            up = time.monotonic()
+            sh("docker", "start", "rb-router")
+            on("router", "rm -rf /run/* /tmp/*; mkdir -p /run/zippie /run/lock")
+            if device_of("router", WAN["router"]) != self.wan:
+                lan = device_of("router", WAN["router"])
+                on(
+                    "router",
+                    f"ip link set {lan} down; ip link set {self.wan} down; ip link set {self.wan} name swap; "
+                    f"ip link set {lan} name {self.wan}; ip link set swap name {lan}; "
+                    f"ip link set {lan} up; ip link set {self.wan} up",
+                )
+            self.uplink()
+            time.sleep(max(0, up + 25 - time.monotonic()))
+            on("router", "crond")
+            time.sleep(max(0, up + 62 - time.monotonic()))
+            on("router", "/etc/init.d/zippie start")
+            time.sleep(max(0, up + 80 - time.monotonic()))
+        finally:
+            sh("date", "-s", f"@{gone + time.monotonic() - since:.0f}")
+        print(f"dark for {dark} s, then the clock jumped by as much", flush=True)
+        return gone
+
+    def power(self, say, case):
+        self.fresh_device()
+        self.snapshot()
+        half = case == "power-copy"
+        # For the half copy the clock's minute comes while the router is dark.
+        self.at(180 if half else 600, "/etc/zippie/deploy-rollback.sh")
+        on(
+            "router",
+            "cd /new/travel/gl-mt3000; cp restart-once.sh deploy-rollback.sh install-watch.sh watchdog.sh /etc/zippie/",
+        )
+        if half:
+            on(
+                "router",
+                f"""cd /new/travel/bond-agent/zippie; n=$(ls *.py | wc -l)
+                for f in $(ls *.py | head -n $((n / 2))); do cp $f {LIVE}/; done
+                f=$(ls *.py | sed -n "$((n / 2 + 1))p"); head -c 700 $f > {LIVE}/$f; echo "cut in $f" """,
+            )
+        else:
+            self.put("/new", "")
+            if case == "power-dies":
+                on("router", f"cat >> {LIVE}/agent.py", stdin=FAULTS["dies"])
+            print(on("router", "/etc/zippie/install-watch.sh arm"), flush=True)
+            self.at(70, "/etc/zippie/restart-once.sh")
+            while "restart-once" in on("router", "crontab -l"):
+                time.sleep(0.5)
+            time.sleep(60)
+        gone = self.pull_the_plug(240 if half else 120)
+        self.fresh_device()
+        self.until(time.time(), 900, "! crontab -l | grep -q deploy-rollback")
+        self.settled(time.time(), 180)
+        say(f"plug pulled, {case[6:]}", 1, self.read(time.time() - 10, time.time()))
+        print(f"clock gone and bond back {time.time() - gone:.0f} s after the cut")
+        same = on(
+            "router",
+            f"""for v in new old; do ok=1; for f in /$v/travel/bond-agent/zippie/*.py; do
+            cmp -s $f {LIVE}/${{f##*/}} || ok=; done; [ -z "$ok" ] || echo $v; done""",
+        ).split()
+        print(
+            f"the files are {same}\n",
+            on(
+                "router",
+                "cat /etc/zippie/state/install-watch.log /etc/zippie/state/deploy-rollback.fired; crontab -l; "
+                "grep -v '^[^ ]* *$' /run/log | tail -30",
+                check=False,
+            ),
+            flush=True,
+        )
+        # A good version may stay or go back when the clock's minute comes first. Both are whole.
+        wanted = (["new"], ["old"]) if case == "power-good" else (["old"],)
+        if same not in wanted or "watchdog.sh" not in on("router", "crontab -l"):
+            self.look()
+            raise SystemExit(f"{case}: the files are {same}")
+
     def at(self, seconds, command):
         when = time.gmtime(time.time() + seconds)
         on(
@@ -505,7 +596,7 @@ class Bench:
 def main():
     old, new, engine, load, rounds = sys.argv[1:6]
     part = sys.argv[6] if len(sys.argv) > 6 else "all"
-    if part not in ("all", "rounds", *ALONE):
+    if part not in ("all", "rounds", *ALONE, *POWER):
         raise SystemExit(f"no such part: {part}")
     bench, table = Bench(old, new, engine), []
 
@@ -542,6 +633,9 @@ def main():
         for name in ALONE:
             if part in ("all", name):
                 bench.by_itself(say(slow), name)
+        for name in POWER:
+            if part in ("all", name):
+                bench.power(say(slow), name)
     except BaseException:
         bench.look()
         raise
