@@ -47,7 +47,7 @@ const STOPPED_REPORT_S = 24 * 3600;
 const STOP_REASONS = ['stopped_by_owner', 'other_vpn_active', 'wifi_changed',
   'configuration_changed', 'relay_failed', 'stopped_by_system'];
 const REPORT_REASONS = ['cellular_unusable', 'cellular_lost', 'dropped_upstream',
-  'listener_failed', 'budget_spent', 'other', ...STOP_REASONS];
+  'listener_failed', 'budget_spent', 'roaming', 'other', ...STOP_REASONS];
 
 function legReport(leg) {
   const r = leg && leg.leg_report;
@@ -538,6 +538,7 @@ const GOODBYE = new Map([
   ['service_stopped', 'The app on the phone stopped relaying.'],
   ['network_lost', 'The phone lost its mobile data connection.'],
   ['data_cap', 'The phone has used up its relay data limit.'],
+  ['roaming', 'The phone is roaming, so its mobile data is not used.'],
   ['cellular_unbound', 'The phone has no mobile data connection to relay over.'],
   ['budget_exhausted', 'The phone has used up its relay data limit.'],
   // The hub's own word for a leg that left without one.
@@ -573,7 +574,8 @@ function legRow(leg, nodeName = '') {
   row.innerHTML = `<span class="name"></span><span class="word"></span><span class="age"></span>`;
   row.querySelector('.name').textContent = leg.label || leg.name;
   if (absentByChoice(leg)) {
-    row.querySelector('.word').textContent = inWords('off_by_choice');
+    row.querySelector('.word').textContent = inWords(
+      leg.relay_state === 'roaming' ? 'roaming' : 'off_by_choice');
     row.querySelector('.age').textContent = leg.missing ? lastSeen(leg.lastSeen) : '';
     return row;
   }

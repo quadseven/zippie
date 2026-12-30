@@ -774,6 +774,15 @@ check('classified off by choice names the choice',
   'Relaying was turned off on the phone.');
 check('classified off by choice is not a bad note',
   legRow(classified).querySelector('.note.bad'), null);
+const away = { ...classified, relay_state: 'roaming', last_error: 'roaming' };
+check('a phone that roams says so',
+  legRow(away).querySelector('.word').textContent,
+  'The phone is roaming, so its mobile data is not used.');
+render([node('away', { legs: [sibling, away], carrying: 1 })]);
+check('a phone that roams needs no attention',
+  document.getElementById('headline').textContent, 'All quiet');
+check('a phone that roams is not counted down',
+  summaryFor('away').querySelector('.word').textContent, 'carrying');
 for (const [reason, words] of [
   ['off_by_choice', 'Relaying was turned off on the phone.'],
   ['user_stop', 'Relaying was stopped on the phone.'],
@@ -781,6 +790,7 @@ for (const [reason, words] of [
   ['service_stopped', 'The app on the phone stopped relaying.'],
   ['network_lost', 'The phone lost its mobile data connection.'],
   ['data_cap', 'The phone has used up its relay data limit.'],
+  ['roaming', 'The phone is roaming, so its mobile data is not used.'],
   ['cellular_unbound', 'The phone has no mobile data connection to relay over.'],
   ['budget_exhausted', 'The phone has used up its relay data limit.'],
   ['constructor', 'constructor'],

@@ -66,6 +66,7 @@ fun RelayScreen(
     onSaveToken: (String) -> Unit,
     onRequestExemption: () -> Unit,
     onContributeChanged: (Boolean) -> Unit,
+    onRoamingAllowedChanged: (Boolean) -> Unit,
 ) {
     Column(
         Modifier
@@ -74,6 +75,7 @@ fun RelayScreen(
     ) {
         SectionTitle("This phone")
         ContributeSwitch(onContributeChanged)
+        RoamingSwitch(onRoamingAllowedChanged)
         RelaySection(state, onStartRelay, onStopRelay, onSaveEndpoints, onSaveToken, onRequestExemption)
 
         Spacer(Modifier.height(Space.section))
@@ -446,6 +448,33 @@ private fun ContributeSwitch(onChanged: (Boolean) -> Unit) {
             enabled = !musterHolds,
             onCheckedChange = { next ->
                 contribute = next
+                onChanged(next)
+            },
+        )
+    }
+}
+
+/** The owner's word on roaming. Off, a phone that roams leaves the bond by itself. */
+@Composable
+private fun RoamingSwitch(onChanged: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    var allowed by remember { mutableStateOf(RoamingChoice.allowed(context)) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Relay while roaming", style = Kind.body)
+            Text(
+                if (allowed) {
+                    "On. The bond uses this phone's mobile data on other carriers' networks too, which may cost extra."
+                } else {
+                    "Off. While this phone roams, the bond does not use its mobile data."
+                },
+                style = Kind.body,
+            )
+        }
+        Switch(
+            checked = allowed,
+            onCheckedChange = { next ->
+                allowed = next
                 onChanged(next)
             },
         )

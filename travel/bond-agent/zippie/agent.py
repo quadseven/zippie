@@ -2856,7 +2856,8 @@ class BondAgent:
         if any(p.effective_weight > 0 for p in self.paths):
             self._keep_last_leg([])
             return
-        candidates = [p for p in self.paths if p.state is not PathState.DOWN and p.interface]
+        usable = [p for p in self.paths if p.config.enabled]
+        candidates = [p for p in usable if p.state is not PathState.DOWN and p.interface]
         if not candidates:
             self._keep_last_leg([p for p in self.paths if self._still_delivers(p)])
             return
@@ -2907,6 +2908,7 @@ class BondAgent:
         cfg = self.config.policy
         if (
             cfg.datapath is not Datapath.PACKET
+            or not p.config.enabled
             or not p.interface
             or p.answered_at_ms is None
             or not self._withdrawn_for_loss(p)
@@ -4396,6 +4398,7 @@ class BondAgent:
             p.name
             for p in self.paths
             if p.interface
+            and p.config.enabled
             and p.state is not PathState.DOWN
             and not (policy.on_trial(p) and p.config.tier < tier)
         }
@@ -4654,6 +4657,7 @@ class BondAgent:
             # itself on probes, while the reserve carries (#775).
             better = tier is not None and path.config.tier < tier
             live = path.interface is not None and path.state is not PathState.DOWN
+            live = live and path.config.enabled
             trial = better and live and policy.on_trial(path)
             self._reconcile_link(
                 path,

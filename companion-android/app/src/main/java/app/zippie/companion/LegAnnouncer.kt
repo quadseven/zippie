@@ -131,6 +131,7 @@ class LegAnnouncer(
         const val WITHDRAW_SERVICE_STOPPED = "service_stopped"
         const val WITHDRAW_NETWORK_LOST = "network_lost"
         const val WITHDRAW_DATA_CAP = "data_cap"
+        const val WITHDRAW_ROAMING = "roaming"
 
         private const val MIN_SLEEP_MS = 1_000L
 
@@ -163,6 +164,7 @@ class LegAnnouncer(
         address: String?,
         ispName: String? = null,
         legReport: LegReport? = null,
+        roaming: Roaming? = null,
     ): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         if (address.isNullOrEmpty()) {
@@ -182,6 +184,9 @@ class LegAnnouncer(
         // Sent only when there is one, so an announce without a report is
         // byte-for-byte what it was and an older router never sees the key.
         if (legReport != null) body.put("leg_report", legReport.toJson())
+        // The router refuses a phone that roams, unless its owner allowed it here.
+        roaming?.roaming?.let { body.put("roaming", it) }
+        if (roaming?.allowed == true) body.put("roaming_allowed", true)
         return send(ANNOUNCE_PATH, body, config)
     }
 
@@ -253,6 +258,7 @@ class LegAnnouncer(
         gate: Gate = Gate.OPEN,
         ispName: () -> String? = { null },
         legReport: () -> LegReport? = { null },
+        roaming: () -> Roaming? = { null },
         report: (Outcome) -> Unit,
     ) {
         // THE SAME LEG IS NOT WITHDRAWN TO BE ANNOUNCED AGAIN (#777). The old
@@ -266,7 +272,7 @@ class LegAnnouncer(
         current = config
         running = true
         val superseded = AtomicBoolean(false).also { replaced = it }
-        worker = Thread({ loop(address, gate, ispName, legReport, report, superseded, inherited) }, "zippie-relay-announce").apply {
+        worker = Thread({ loop(address, gate, ispName, legReport, roaming, report, superseded, inherited) }, "zippie-relay-announce").apply {
             isDaemon = true
             start()
         }
@@ -336,6 +342,7 @@ class LegAnnouncer(
         gate: Gate,
         ispName: () -> String?,
         legReport: () -> LegReport?,
+        roaming: () -> Roaming?,
         report: (Outcome) -> Unit,
         superseded: AtomicBoolean,
         inherited: Boolean,
@@ -349,7 +356,7 @@ class LegAnnouncer(
                 val closed = gate.closedBecause()
                 if (closed == null) {
                     announced = true
-                    report(announce(current, address(), ispName(), legReport()))
+                    report(announce(current, address(), ispName(), legReport(), roaming()))
                 } else {
                     // HELD IS NOT SILENT. The withdraw goes out on every pass
                     // with the phone's own reason, so the router can say why

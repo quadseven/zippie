@@ -105,6 +105,7 @@ LEG_REPORT_REASONS = frozenset(
         "dropped_upstream",
         "listener_failed",
         "budget_spent",
+        "roaming",
         "other",
         "stopped_by_owner",
         "other_vpn_active",

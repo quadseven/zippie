@@ -769,6 +769,47 @@ def test_a_declared_relay_off_by_choice_is_not_a_failed_path():
     assert "idle_on_wifi_s" not in phone
 
 
+ROAMS = {"v": 1, "state": "paused", "reason": "roaming", "age_s": 4.0}
+
+
+def _roaming_status(declared):
+    return {
+        "declared_relays": ["phone"] if declared else [],
+        "withdrawn_legs": [{"name": "phone", "leg_report": ROAMS}],
+        "paths": [
+            {"name": "up", "interface": "eth0", "in_bond": True, "effective_weight": 9}
+        ],
+    }
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_phone_that_roams_is_not_a_failed_path(declared):
+    """It holds itself back and comes home by itself: nobody has to act."""
+    registry = hub.Registry([{"name": "r"}])
+    here = _roaming_status(declared)
+    here["withdrawn_legs"] = []
+    here["paths"].append(
+        {"name": "phone", "relay_endpoint": "x", "in_bond": True, "effective_weight": 9}
+    )
+    registry.note_router("r", here)
+    registry.note_router("r", _roaming_status(declared))
+    legs = {p["name"]: p for p in registry.snapshot()[0]["legs"]}
+    phone = legs["phone"]
+    assert phone["by_choice"] is True and phone["missing"] is False
+    assert phone["state"] == "absent" and phone["relay_state"] == "roaming"
+    assert phone["in_bond"] is False and phone["effective_weight"] == 0
+
+
+def test_a_phone_that_roamed_and_then_went_silent_is_down_again():
+    registry = hub.Registry([{"name": "r"}])
+    registry.note_router("r", _roaming_status(True))
+    gone = _roaming_status(True)
+    gone["withdrawn_legs"] = []
+    registry.note_router("r", gone)
+    phone = {p["name"]: p for p in registry.snapshot()[0]["legs"]}["phone"]
+    assert phone["state"] == "down" and phone["missing"] is True
+
+
 def test_another_withdraw_reason_stays_a_failed_path():
     legs = {p["name"]: p for p in hub.bond_legs(_opted_out_status())}
     other = legs["other"]

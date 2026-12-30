@@ -22,6 +22,7 @@ KNOWN = [
     "service_stopped",
     "network_lost",
     "data_cap",
+    "roaming",
 ]
 
 # The two words #651 names. The router accepts them before any app sends them: the
