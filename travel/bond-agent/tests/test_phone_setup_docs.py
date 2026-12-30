@@ -113,12 +113,12 @@ def test_context_md_does_not_define_bare_pairing_noun():
     assert "**client home enrollment** -" in text
 
 
-def test_standalone_client_mode_marked_planned_and_not_runnable():
+def test_standalone_client_mode_is_not_called_proven():
+    # Built on Android (#139), carried by no phone yet.
     required = (
-        "not runnable yet",
-        "#31",
+        "not proven on any phone yet",
         "#138",
-        "#2246",
+        "#139",
         "ios-client-mode.md",
         "ZippieVpnService.kt",
         "README.md",
@@ -128,5 +128,5 @@ def test_standalone_client_mode_marked_planned_and_not_runnable():
         "companion-android/README.md",
         "docs/adr/0022-zippie-companion-client-mode.md",
     ):
-        text = _read(rel_path)
+        text = " ".join(_read(rel_path).replace("\n>", "\n").split())
         assert _missing(text, required) == [], f"{rel_path} missing client status markers"

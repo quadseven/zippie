@@ -39,5 +39,6 @@ rather than like a pruned requirement.
 ## Status
 
 Both artifacts build (2026-08-05): xcframework with device and simulator
-slices, and a ~10 MB aar. NEITHER IS WIRED INTO AN APP YET - that is client
-mode (#2247 iOS, #2248 Android). Building is not carrying.
+slices, and a ~10 MB aar. Both apps link theirs. The iPhone moves the tunnel's
+packets itself (`ClientTunnel.swift`); Android hands its descriptor to
+`AttachTunnel`. Neither client mode is proven on a phone.

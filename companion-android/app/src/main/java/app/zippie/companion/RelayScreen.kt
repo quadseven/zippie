@@ -79,17 +79,16 @@ fun RelayScreen(
         Spacer(Modifier.height(Space.section))
         SectionTitle("Client mode")
         Text(
-            // Said plainly rather than hidden behind a disabled button: the
-            // tunnel comes up and carries NOTHING until the gomobile datapath
-            // exists (#2246), and a button that looks ready would be a lie.
-            "Bonding this phone's own links back home needs the gomobile datapath, " +
-                "which is not in this build yet (#2246). The tunnel will establish and " +
-                "carry nothing.",
+            // Said before the tap: this takes over the phone's whole internet.
+            "Sends all of this phone's traffic home over its own Wi-Fi and cellular. " +
+                "It starts only on a phone that is paired for it, and while home does " +
+                "not answer this phone has no internet. To stop it, disconnect Zippie under " +
+                "VPN in Android's settings. Not yet tried on a phone.",
             style = Kind.caption,
             color = Ink.secondary,
         )
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = onStartClient, colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink.live)) { Text("Establish the tunnel anyway") }
+        OutlinedButton(onClick = onStartClient, colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink.live)) { Text("Start client mode") }
     }
 }
 

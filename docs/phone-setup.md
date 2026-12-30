@@ -6,10 +6,9 @@ in **Contributor mode**, where the phone joins the travel router's LAN Wi-Fi
 router's bond.
 
 > **Standalone Client mode status:** Standalone Client mode (bonding a phone's
-> own Wi-Fi and cellular away from the travel router) is **planned and not
-> runnable yet**. It remains blocked on `#31` (client home enrollment), `#138`
-> (phone client wiring to `zippie-clienthome`), and `#2246` (Android datapath
-> wiring). See [docs/ios-client-mode.md](ios-client-mode.md),
+> own Wi-Fi and cellular away from the travel router) is **not proven on any
+> phone yet**. The Android app has its datapath (`#139`) and takes the phone's
+> identity from a managed setting; the iPhone is `#138`. See [docs/ios-client-mode.md](ios-client-mode.md),
 > [ZippieVpnService.kt](../companion-android/app/src/main/java/app/zippie/companion/ZippieVpnService.kt),
 > and [ADR 0022](adr/0022-zippie-companion-client-mode.md) for current status.
 

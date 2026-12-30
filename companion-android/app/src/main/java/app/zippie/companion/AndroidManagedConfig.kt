@@ -36,6 +36,10 @@ object AndroidManagedConfig {
     fun effectiveConfig(context: Context): RelayConfiguration =
         ManagedConfig.merge(RelayConfiguration.load(context), read(context))
 
+    /** For [ClientConfiguration.parse], which decides. Not stored: it holds a key. */
+    fun clientMode(context: Context): String? =
+        read(context)[ManagedConfig.KEY_CLIENT_MODE] as? String
+
     fun shouldAutoStart(context: Context): Boolean = ManagedConfig.autoStart(read(context))
 
     /**
