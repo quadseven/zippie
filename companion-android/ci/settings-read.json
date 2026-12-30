@@ -8,5 +8,23 @@
     ],
     "why": "The app keeps its own on/off switch in the phone's second store too, and copies it over once. No managed setting is new, renamed or read in another way.",
     "second_reader": "merge-1"
+  },
+  "662": {
+    "changes": [
+      {
+        "commit": "156d5137867e76c166543f61c7f33bfbff71fad4",
+        "file": "companion-android/app/src/main/res/xml/app_restrictions.xml"
+      },
+      {
+        "commit": "156d5137867e76c166543f61c7f33bfbff71fad4",
+        "file": "companion-android/app/src/main/java/app/zippie/companion/AndroidManagedConfig.kt"
+      },
+      {
+        "commit": "156d5137867e76c166543f61c7f33bfbff71fad4",
+        "file": "companion-android/app/src/main/java/app/zippie/companion/ManagedConfig.kt"
+      }
+    ],
+    "why": "One new optional managed setting, clientMode, for client mode, which starts only by hand and refuses without it. No existing setting is new, renamed or read in another way.",
+    "second_reader": "merge-1"
   }
 }

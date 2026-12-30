@@ -47,9 +47,11 @@ SETTINGS_FILES = (
     _KOTLIN + "ManagedConfig.kt",
     _KOTLIN + "RelayConfiguration.kt",
 )
-# Past releases that said True and that need no setting after all, each with what was
-# read, why, and who read it beside the author. Their own records stay as signed.
+# Changes to those files that need no setting after all, each with what was read, why,
+# and who read it beside the author: under the version of a past release that said True,
+# whose own record stays as signed, or under READ_AHEAD for the release still to come.
 SETTINGS_READ = CI_DIR / "settings-read.json"
+READ_AHEAD = "next"
 GH_TIMEOUT_S = 300
 
 
@@ -147,15 +149,28 @@ def release_ref(code: int) -> str:
     return f"refs/tags/{TAG_PREFIX}{code}" if code else LAST_BY_HAND
 
 
-def needs_device_settings(commit: str, newest: int, repo: Path) -> bool:
+def signed_off(entry: dict) -> bool:
+    return bool(entry["why"].strip() and entry["second_reader"].strip())
+
+
+def changes_named(entry: dict) -> set[tuple[str, str]]:
+    return {(one["commit"], one["file"]) for one in entry["changes"]}
+
+
+def needs_device_settings(
+    commit: str, newest: int, repo: Path, path: Path = SETTINGS_READ
+) -> bool:
     """Whether the device policy may have to change before a phone takes this build.
 
     The device side stops at True, and treats a release without the field as True.
-    A person can set it on a run by hand, and cannot unset it.
+    A person can set it on a run by hand, and cannot unset it there. Only a change
+    that was read ahead, by its full commit and file, does not count.
     """
     if os.environ.get("NEEDS_DEVICE_SETTINGS") == "true":
         return True
-    return bool(settings_commits(release_ref(newest), commit, repo))
+    ahead = json.loads(path.read_text(encoding="utf-8")).get(READ_AHEAD)
+    read = changes_named(ahead) if ahead and signed_off(ahead) else set()
+    return bool(settings_commits(release_ref(newest), commit, repo) - read)
 
 
 def settings_read(repo: Path, path: Path = SETTINGS_READ) -> list[int]:
@@ -168,15 +183,16 @@ def settings_read(repo: Path, path: Path = SETTINGS_READ) -> list[int]:
     codes = released_codes(git_lines(repo, "tag", "--list", f"{TAG_PREFIX}*"))
     counted = []
     for version, entry in json.loads(path.read_text(encoding="utf-8")).items():
+        if version == READ_AHEAD:
+            continue
         code = int(version)
-        named = {(one["commit"], one["file"]) for one in entry["changes"]}
+        named = changes_named(entry)
         before = max((c for c in codes if c < code), default=0)
         if (
             code in codes
             and named
             and named == settings_commits(release_ref(before), release_ref(code), repo)
-            and entry["why"].strip()
-            and entry["second_reader"].strip()
+            and signed_off(entry)
         ):
             counted.append(code)
         else:

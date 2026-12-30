@@ -704,11 +704,61 @@ class ANewDeviceSettingIsAnnounced(unittest.TestCase):
         self.assertEqual(self.read(641, changes), [641])
         self.assertIs(self.needs(self.commit(path, "three"), 641), True)
 
+    def ahead(self, commit: str, changes, key: str = "next", **words) -> bool:
+        """Whether a build of `commit` is marked, with `changes` read ahead of it."""
+        entry = {"why": "why", "second_reader": "seat", **words}
+        entry["changes"] = [{"commit": c, "file": f} for c, f in changes]
+        path = self.repo / "read.json"
+        path.write_text(json.dumps({key: entry}), encoding="utf-8")
+        return self.pub.needs_device_settings(commit, 516, self.repo, path)
+
+    def test_a_change_that_was_read_before_the_release_does_not_mark_it(self):
+        one, two = self.pub.SETTINGS_FILES[:2]
+        changes = [(self.commit(one, "two"), one), (self.commit(two, "two"), two)]
+        head = self.commit(self.OTHER, "two")
+        self.assertIs(self.ahead(head, []), True)
+        self.assertIs(self.ahead(head, changes), False)
+
+    def test_a_change_nobody_read_still_marks_the_release(self):
+        one, two = self.pub.SETTINGS_FILES[:2]
+        first, second = self.commit(one, "two"), self.commit(two, "two")
+        whole = [(first, one), (second, two)]
+        for why, changes in {
+            "a commit": [(first, one)],
+            "the right file": [(first, one), (second, one)],
+            "the full commit": [(first, one), (second[:9], two)],
+        }.items():
+            with self.subTest(why):
+                self.assertIs(self.ahead(second, changes), True)
+        for word in ("why", "second_reader"):
+            with self.subTest(word):
+                self.assertIs(self.ahead(second, whole, **{word: " "}), True)
+        with self.subTest("a later change of the same file"):
+            self.assertIs(self.ahead(self.commit(one, "three"), whole), True)
+        with self.subTest("the entry of a past release"):
+            self.assertIs(self.ahead(second, whole, key="516"), True)
+
+    def test_a_person_marks_a_release_whatever_was_read(self):
+        path = self.pub.SETTINGS_FILES[0]
+        commit = self.commit(path, "two")
+        os.environ["NEEDS_DEVICE_SETTINGS"] = "true"
+        self.assertIs(self.ahead(commit, [(commit, path)]), True)
+
+    def test_what_was_read_ahead_is_not_named_as_a_past_release(self):
+        path = self.pub.SETTINGS_FILES[0]
+        commit = self.commit(path, "two")
+        self.ahead(commit, [(commit, path)])
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(
+                self.pub.settings_read(self.repo, self.repo / "read.json"), []
+            )
+        self.assertEqual(said.getvalue(), "")
+
     def test_the_list_in_the_repository_is_whole(self):
         held = json.loads(self.pub.SETTINGS_READ.read_text(encoding="utf-8"))
         for version, entry in held.items():
             with self.subTest(version):
-                self.assertRegex(version, r"\A[1-9][0-9]*\Z")
+                self.assertRegex(version, r"\A([1-9][0-9]*|next)\Z")
                 self.assertTrue(entry["why"].strip() and entry["second_reader"].strip())
                 self.assertTrue(entry["changes"])
                 for one in entry["changes"]:
