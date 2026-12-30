@@ -236,7 +236,9 @@ This file holds what is true for the whole repo. A folder with traps of its own 
 | `companion/`, `companion-android/` | the iOS and Android relay apps | their own |
 | `design/` | tokens, and `generate.py`, which writes the generated token files | none |
 
-## A merge changes live devices
+## Deploy
+
+Merging to `main` interacts with live devices and cluster targets as follows:
 
 | Merged path | What happens by itself |
 |---|---|
@@ -253,7 +255,11 @@ This file holds what is true for the whole repo. A folder with traps of its own 
 - Nothing is installed in place without a tested way back (#801).
 - A push applies only the targets whose own folder changed. A `*.md` under `deploy/oke/` applies nothing. The run every 6 hours applies them again, except the two home ends, and warns when one is behind `main` (#829).
 
-## Files that exist twice
+## Traps
+
+Repo-wide traps live below and under `## Pitfalls`; folder-specific traps live in each folder's `AGENTS.md`.
+
+### Files that exist twice
 
 Kustomize cannot read outside its folder, so the cluster runs copies. Change the source, then copy it; a test in the bond-agent suite fails on a difference.
 
