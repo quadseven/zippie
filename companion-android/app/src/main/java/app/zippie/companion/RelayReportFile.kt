@@ -186,6 +186,7 @@ class RelayReportFile(
             previous.listening != current.listening ||
                 previous.cellularReady != current.cellularReady ||
                 previous.budgetExhausted != current.budgetExhausted ||
+                previous.roamingHeld != current.roamingHeld ||
                 previous.ignoringBatteryOptimizations != current.ignoringBatteryOptimizations ||
                 previous.announce != current.announce ||
                 previous.announceOutcome != current.announceOutcome ||
@@ -245,6 +246,7 @@ class RelayReportFile(
             o.put("downDroppedNoSocket", s.downDroppedNoSocket)
             o.put("downDroppedSendError", s.downDroppedSendError)
             o.put("budgetExhausted", s.budgetExhausted ?: JSONObject.NULL)
+            o.put("roamingHeld", s.roamingHeld)
             o.put("lastError", s.lastError ?: JSONObject.NULL)
             o.put("dayUsedBytes", s.dayUsedBytes)
             o.put("monthUsedBytes", s.monthUsedBytes)
@@ -294,6 +296,7 @@ class RelayReportFile(
                 downDroppedNoSocket = o.longOrNull("downDroppedNoSocket") ?: 0L,
                 downDroppedSendError = o.longOrNull("downDroppedSendError") ?: 0L,
                 budgetExhausted = o.stringOrNull("budgetExhausted"),
+                roamingHeld = o.optBoolean("roamingHeld", false),
                 lastError = o.stringOrNull("lastError"),
                 dayUsedBytes = o.longOrNull("dayUsedBytes") ?: 0L,
                 monthUsedBytes = o.longOrNull("monthUsedBytes") ?: 0L,

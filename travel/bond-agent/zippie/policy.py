@@ -194,8 +194,11 @@ def tier_legs(paths: list[PathRuntime]) -> list[PathRuntime]:
     A LEG ON TRIAL DOES NOT SET THE TIER while another leg is alive (#775). The
     join gate holds it at weight 0, so letting it set the tier took out the
     reserve that did carry, and the bond carried nothing until the trial ended.
+
+    A LEG SWITCHED OFF IS IN NO TIER. Weight 0 alone kept its link and its
+    keepalives, and those cost data on the very leg somebody turned off.
     """
-    usable = [p for p in paths if p.interface]
+    usable = [p for p in paths if p.interface and p.config.enabled]
     if not usable:
         return []
     alive = [p for p in usable if p.state is not PathState.DOWN]

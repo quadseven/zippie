@@ -268,6 +268,7 @@ class MainActivity : ComponentActivity() {
                                         onSaveToken = model::saveAnnounceToken,
                                         onRequestExemption = ::requestBatteryExemption,
                                         onContributeChanged = ::setContribute,
+                                        onRoamingAllowedChanged = ::setRoamingAllowed,
                                     )
                                 }
                             }
@@ -389,6 +390,17 @@ class MainActivity : ComponentActivity() {
         BootLog.record(this, TAG, "contribute: switched off")
         BootReceiver.cancelRetry(this)
         stopContributing()
+    }
+
+    /** The owner's roaming switch. A relay that runs hears of it at once; one
+     *  that does not run reads it when it starts. */
+    private fun setRoamingAllowed(on: Boolean) {
+        RoamingChoice.set(this, on)
+        BootLog.record(this, TAG, "relay while roaming: ${if (on) "on" else "off"}")
+        if (RelayStatusStore.report.value == null) return
+        startForegroundService(
+            Intent(this, RelayService::class.java).setAction(RelayService.ACTION_ROAMING_SWITCH),
+        )
     }
 
     private fun stopContributing() {

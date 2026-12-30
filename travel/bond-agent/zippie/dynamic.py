@@ -120,6 +120,7 @@ WITHDRAW_REASONS = frozenset(
         "data_cap",
         "cellular_unbound",
         "budget_exhausted",
+        "roaming",
     }
 )
 
@@ -128,6 +129,20 @@ WITHDRAW_REASONS = frozenset(
 # enough that a stale reason is not mistaken for the present. The count is capped, and
 # the oldest goes when it is full, so a caller cannot grow the store without bound.
 WITHDRAWN_REASON_MAX = 64
+
+
+# What the router keeps for a phone it refused because it roams.
+ROAMING_REPORT = {"v": 1, "state": "paused", "reason": "roaming"}
+
+
+class RoamingRefused(ValueError):
+    """The phone is on another carrier's network and nobody allowed that."""
+
+
+def _yes_or_no(name: str, value: object) -> bool:
+    if value is not None and type(value) is not bool:
+        raise TypeError(f"{name} must be true or false")
+    return value is True
 
 
 def withdraw_reason(value: object) -> str | None:
@@ -295,6 +310,7 @@ LEG_REPORT_REASONS = (
     "dropped_upstream",
     "listener_failed",
     "budget_spent",
+    "roaming",
     "other",
     *LEG_REPORT_STOP_REASONS,
 )
@@ -380,8 +396,15 @@ class DynamicLegs:
         relay_stats: object = None,
         leg_report: object = None,
         managed: bool = False,
+        roaming: object = None,
+        roaming_allowed: object = None,
     ) -> DynamicLeg:
         """Accept or renew a leg. Raises TypeError for wrong types and ValueError for unusable values.
+
+        A PHONE THAT ROAMS IS REFUSED, and loses the lease it had: the data is
+        not its own carrier's and may cost its owner. Without a lease it is no
+        reserve either. Only `roaming_allowed`, a switch on the phone, says
+        otherwise. An app that says nothing is an older one and is taken as before.
 
         VALIDATED HARD, because this is the one path where a leg's identity
         comes off the network rather than out of a file an operator wrote. A
@@ -403,6 +426,10 @@ class DynamicLegs:
         if tier is not None and not (1 <= int(tier) <= 99):
             raise ValueError("tier must be 1..99")
         isp_name = _normalize_isp_name(isp_name)
+        allowed = _yes_or_no("roaming_allowed", roaming_allowed)
+        if _yes_or_no("roaming", roaming) and not allowed:
+            self.withdraw(name, "roaming", leg_report=ROAMING_REPORT)
+            raise RoamingRefused("this phone is roaming and roaming is not allowed on it")
         lease = max(5.0, min(float(lease_s), 300.0))
 
         # ONE STEP under the lock, the neighbour table included: a goodbye comes

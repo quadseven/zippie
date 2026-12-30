@@ -366,7 +366,8 @@ class LegReportTest {
     fun `the gate names the cap before cellular as the report does`() {
         val src = File("src/main/java/app/zippie/companion/RelayService.kt").readText()
         val gate = src.substringAfter("override fun closedBecause(): String? =").substringBefore("override fun")
-        assertTrue(gate, gate.indexOf("ledger.verdict().reason") in 0 until gate.indexOf("CELLULAR_UNBOUND"))
+        // The order itself is AnnounceHold's and is tested in RoamingTest.
+        assertTrue(gate, "AnnounceHold.closedBecause(ledger.verdict().reason, cellularReady, roamingNow())" in gate)
     }
 
     @Test

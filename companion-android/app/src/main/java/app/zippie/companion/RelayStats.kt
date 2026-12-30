@@ -68,6 +68,9 @@ data class RelayStats(
      *  Deliberately not [lastError]: this is not a failure, it is the budget
      *  working, and the UI says so differently. */
     val budgetExhausted: String? = null,
+    /** This phone roams and nobody allowed relaying there. Like a spent cap,
+     *  this is no failure: it ends by itself. See [Roaming]. */
+    val roamingHeld: Boolean = false,
     /**
      * The most important fault that is STILL HAPPENING, or null when none is.
      * A fault that is over is in [faults] and never here, so nothing that reads

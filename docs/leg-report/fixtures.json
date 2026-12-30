@@ -7,7 +7,8 @@
     {"name": "cellular_lost", "report": {"v": 1, "state": "cellular_not_ready", "reason": "cellular_lost"}},
     {"name": "dropped_upstream", "report": {"v": 1, "state": "dropped_upstream", "reason": "dropped_upstream"}},
     {"name": "listener_not_ready", "report": {"v": 1, "state": "listener_not_ready", "reason": "listener_failed"}},
-    {"name": "paused", "report": {"v": 1, "state": "paused", "reason": "budget_spent"}}
+    {"name": "paused", "report": {"v": 1, "state": "paused", "reason": "budget_spent"}},
+    {"name": "roaming", "report": {"v": 1, "state": "paused", "reason": "roaming"}}
   ],
   "invalid": [
     {"name": "not an object", "report": []},

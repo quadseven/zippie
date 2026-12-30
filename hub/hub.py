@@ -295,6 +295,7 @@ LEG_REPORT_REASONS = (
     "dropped_upstream",
     "listener_failed",
     "budget_spent",
+    "roaming",
     "other",
     *LEG_REPORT_STOP_REASONS,
 )
@@ -406,20 +407,25 @@ def _off_by_choice(status: dict | None) -> set[str]:
     }
 
 
-def _choice_leg(name: str) -> dict:
-    """A declared phone that is absent because it was switched off.
+def _roams(report: dict | None) -> bool:
+    """The phone holds itself back because it is on another carrier's network."""
+    return report is not None and report.get("reason") == "roaming"
+
+
+def _choice_leg(name: str, reason: str = "off_by_choice") -> dict:
+    """A phone that is absent because it was switched off, or because it roams.
 
     Not missing and not down: the page must not count it as a failed path.
     """
     return {
         "name": name,
         "by_choice": True,
-        "relay_state": "off_by_choice",
+        "relay_state": reason,
         "state": "absent",
         "in_bond": False,
         "contributing": False,
         "effective_weight": 0,
-        "last_error": "off_by_choice",
+        "last_error": reason,
         "missing": False,
     }
 
@@ -481,6 +487,9 @@ def bond_legs(status: dict) -> list[dict]:
         # declared and is absent. Off by choice is not a failed path.
         if name in chosen:
             result.append(_choice_leg(name))
+            continue
+        if _roams(reports.get(name)):
+            result.append(_choice_leg(name, "roaming"))
             continue
         leg = {"name": name, "missing": True}
         if name in reports:
@@ -1777,6 +1786,9 @@ class FleetHistory:
             if name in self.left_networks:
                 if now - self.repeater_seen[name] <= LEFT_NETWORK_S:
                     node["legs"].append(_left_network(record))
+                continue
+            if _roams(reports.get(name)):
+                node["legs"].append({**record, **_choice_leg(name, "roaming")})
                 continue
             # A failed poll describes the node, not a leg it has never reported.
             fallback = (
