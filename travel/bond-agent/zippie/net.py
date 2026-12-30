@@ -1227,12 +1227,52 @@ table ip {_SPLIT_TABLE} {{
         log.warning("firewall: large UDP packets that forbid splitting stay lost: %s", reason)
 
 
+def _firewall_rules(ifaces: list[str], first: Sequence[str]) -> list[tuple[str, list[str]]]:
+    """Every rule of our chains as (table, rule), in order."""
+    rules: list[tuple[str, list[str]]] = []
+    for iface in ifaces:
+        # Source-NAT client traffic onto the tunnel address.
+        rules.append(("nat", ["-o", iface, "-j", "MASQUERADE"]))
+        # Permit LAN -> tunnel, and the replies back.
+        rules.append(("filter", ["-o", iface, "-j", "ACCEPT"]))
+        replies = ["-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED"]
+        rules.append(("filter", ["-i", iface, *replies, "-j", "ACCEPT"]))
+        # Clamp MSS both ways so large TCP does not silently blackhole.
+        syn = ["-p", "tcp", "--tcp-flags", "SYN,RST", "SYN"]
+        for direction in ("-o", "-i"):
+            clamp = ["-j", "TCPMSS", "--clamp-mss-to-pmtu"]
+            rules.append(("mangle", [direction, iface, *syn, *clamp]))
+        tos = ["-j", "TOS", "--set-tos"]
+        others = ["-m", "tos", "--tos", "0x01/0x03", *tos, "0x00/0x03"]
+        rules.append(("mangle", ["-o", iface, *others]))
+        for mac in first:
+            ours = ["-m", "mac", "--mac-source", mac, *tos, "0x01/0x03"]
+            rules.append(("mangle", ["-o", iface, *ours]))
+    return rules
+
+
+def _firewall_is_whole(rules: list[tuple[str, list[str]]]) -> bool:
+    """Whether the kernel has exactly these rules, and the jumps to them."""
+    for table, parent in _FW_SPECS:
+        listed = _iptables(table, "-S", _FW_CHAIN)
+        there = [ln for ln in (listed.stdout or "").splitlines() if ln.startswith("-A ")]
+        wanted = [rule for of, rule in rules if of == table]
+        if listed.returncode != 0 or len(there) != len(wanted):
+            return False
+        if _iptables(table, "-C", parent, "-j", _FW_CHAIN).returncode != 0:
+            return False
+        if any(_iptables(table, "-C", _FW_CHAIN, *rule).returncode != 0 for rule in wanted):
+            return False
+    return True
+
+
 def ensure_firewall(
     ifaces: list[str],
     *,
     force: bool = False,
     first: Sequence[str] = (),
     split_over: int | None = None,
+    adopt: bool = False,
 ) -> None:
     """Let LAN clients actually USE the tunnels.
 
@@ -1259,57 +1299,30 @@ def ensure_firewall(
     read. It is taken off everybody else's packets first.
 
     `split_over` is the size above which a UDP packet is split (_split_large_udp).
+
+    `adopt` is for an agent that took a running bond over (#806): clients use these
+    rules now, so a whole set stays, also under `force`, and counts as no change.
     """
     global _fw_applied
     wanted = {*ifaces, *first, split_over}
     if not force and _fw_applied == wanted:
+        return
+    rules = _firewall_rules(ifaces, first)
+    if adopt and _firewall_is_whole(rules):
+        for table, parent in _FW_SPECS:
+            _place_jump(table, parent, ifaces)  # a refusal may be new; no gap in this
+        if split_over is not None:
+            _split_large_udp(split_over, ifaces)  # one transaction, never half there
+        _fw_applied = wanted
+        log.info("firewall: found whole, left as it is")
         return
     for table, parent in _FW_SPECS:
         # Create the chain if absent, then flush so this call is declarative.
         _iptables(table, "-N", _FW_CHAIN)
         _iptables(table, "-F", _FW_CHAIN)
         _place_jump(table, parent, ifaces)
-
-    for iface in ifaces:
-        # Source-NAT client traffic onto the tunnel address.
-        _iptables("nat", "-A", _FW_CHAIN, "-o", iface, "-j", "MASQUERADE")
-        # Permit LAN -> tunnel, and the replies back.
-        _iptables("filter", "-A", _FW_CHAIN, "-o", iface, "-j", "ACCEPT")
-        _iptables(
-            "filter",
-            "-A",
-            _FW_CHAIN,
-            "-i",
-            iface,
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "RELATED,ESTABLISHED",
-            "-j",
-            "ACCEPT",
-        )
-        # Clamp MSS both ways so large TCP does not silently blackhole.
-        for direction in ("-o", "-i"):
-            _iptables(
-                "mangle",
-                "-A",
-                _FW_CHAIN,
-                direction,
-                iface,
-                "-p",
-                "tcp",
-                "--tcp-flags",
-                "SYN,RST",
-                "SYN",
-                "-j",
-                "TCPMSS",
-                "--clamp-mss-to-pmtu",
-            )
-        to_bond = ("mangle", "-A", _FW_CHAIN, "-o", iface)
-        tos = ("-j", "TOS", "--set-tos")
-        _iptables(*to_bond, "-m", "tos", "--tos", "0x01/0x03", *tos, "0x00/0x03")
-        for mac in first:
-            _iptables(*to_bond, "-m", "mac", "--mac-source", mac, *tos, "0x01/0x03")
+    for table, rule in rules:
+        _iptables(table, "-A", _FW_CHAIN, *rule)
     if split_over is not None:
         _split_large_udp(split_over, ifaces)
     # LOG THE CHANGE, NOT THE REBUILD (#87). The agent calls this with
