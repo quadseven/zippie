@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/quadseven/zippie-datapath/zippie"
 )
 
 // fakeTunnel stands in for the descriptor of Android's VpnService: one packet
@@ -239,5 +241,123 @@ func TestPortZeroLetsTheSystemChoose(t *testing.T) {
 		if c.LocalPort() == 0 {
 			t.Fatal("the port that was chosen cannot be read back")
 		}
+	}
+}
+
+// tunnelAtHome is a started client with one leg, its tunnel, and a home end
+// that has heard it and can answer.
+func tunnelAtHome(t *testing.T) (c *Client, phone *os.File, home *net.UDPConn, answer func(string)) {
+	t.Helper()
+	home, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { home.Close() })
+	c = startedClient(t)
+	if err := c.AddLink(1, "a", "", home.LocalAddr().String(), 1); err != nil {
+		t.Fatal(err)
+	}
+	fd, phone := fakeTunnel(t)
+	if err := c.AttachTunnel(fd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := phone.Write(bytes.Repeat([]byte{0x45}, 100)); err != nil {
+		t.Fatal(err)
+	}
+	_ = home.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, leg, err := home.ReadFromUDP(make([]byte, 2048))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := zippie.NewSealedIdentity(7, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seq uint64
+	return c, phone, home, func(s string) {
+		seq++
+		frame := zippie.Frame{Seq: seq, PathID: 1, Payload: []byte(s), Epoch: 5}.AppendAs(nil, id)
+		if _, err := home.WriteToUDP(frame, leg); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func phoneGets(t *testing.T, phone *os.File) string {
+	t.Helper()
+	buf := make([]byte, 2048)
+	_ = phone.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, err := phone.Read(buf)
+	if err != nil {
+		t.Fatalf("the phone got nothing: %v", err)
+	}
+	return string(buf[:n])
+}
+
+// The datapath's port belongs to the tunnel. A datagram from any other socket
+// neither goes home nor changes where home's packets go.
+func TestOnlyTheTunnelUsesTheLoopbackPort(t *testing.T) {
+	c, phone, home, answer := tunnelAtHome(t)
+	other, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: c.LocalPort()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	_ = home.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if n, _, err := home.ReadFromUDP(make([]byte, 2048)); err == nil {
+		t.Fatalf("%d bytes of another socket went home", n)
+	}
+	answer("for the phone")
+	if got := phoneGets(t, phone); got != "for the phone" {
+		t.Fatalf("the phone got %q", got)
+	}
+	if stats := c.StatsJSON(); !strings.Contains(stats, `"local_refused":1`) {
+		t.Fatalf("the refused datagram is not counted: %s", stats)
+	}
+}
+
+// The iPhone moves the packets itself and names its own port, also after
+// another socket has written first.
+func TestSetTunnelPortTakesThePortBack(t *testing.T) {
+	c := startedClient(t)
+	engine := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: c.LocalPort()}
+	home, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer home.Close()
+	if err := c.AddLink(1, "a", "", home.LocalAddr().String(), 1); err != nil {
+		t.Fatal(err)
+	}
+	own, err := net.DialUDP("udp4", nil, engine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer own.Close()
+	other, err := net.DialUDP("udp4", nil, engine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	reaches := func(from *net.UDPConn, what string) bool {
+		if _, err := from.Write([]byte(what)); err != nil {
+			t.Fatal(err)
+		}
+		_ = home.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _, err := home.ReadFromUDP(make([]byte, 2048))
+		return err == nil
+	}
+	if !reaches(other, "first") {
+		t.Fatal("before a port is named any socket is served, as on the router")
+	}
+	c.SetTunnelPort(own.LocalAddr().(*net.UDPAddr).Port)
+	if reaches(other, "second") {
+		t.Fatal("another socket is still served")
+	}
+	if !reaches(own, "third") {
+		t.Fatal("the named socket is not served")
 	}
 }

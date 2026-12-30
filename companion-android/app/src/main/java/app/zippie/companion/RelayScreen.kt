@@ -82,7 +82,8 @@ fun RelayScreen(
             // Said before the tap: this takes over the phone's whole internet.
             "Sends all of this phone's traffic home over its own Wi-Fi and cellular. " +
                 "It starts only on a phone that is paired for it, and while home does " +
-                "not answer this phone has no internet. Not yet tried on a phone.",
+                "not answer this phone has no internet. To stop it, disconnect Zippie under " +
+                "VPN in Android's settings. Not yet tried on a phone.",
             style = Kind.caption,
             color = Ink.secondary,
         )

@@ -106,7 +106,8 @@ on wifi and one on cellular. `ClientTunnel.kt` holds the order of things and
 its test runs without a phone.
 
 - It starts only with an identity: the managed setting `clientMode`, a JSON
-  object with `client_id`, `key_hex`, `host`, `port` and `address`. Home must
+  object with `client_id`, `key_hex`, `host`, `port`,
+  `address` and `dns` (a list of name servers that home reaches). Home must
   know the same client. The app cannot make a key of its own yet, as the iPhone
   does.
 - It captures all of the phone's traffic. While home does not answer, the phone

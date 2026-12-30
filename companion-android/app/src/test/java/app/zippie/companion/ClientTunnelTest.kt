@@ -2,6 +2,7 @@ package app.zippie.companion
 
 import java.io.File
 import java.io.IOException
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,7 +42,8 @@ class ClientTunnelTest {
 
     private val config = ClientConfiguration.parse(
         JSONObject().put("client_id", 7).put("key_hex", "ab".repeat(32))
-            .put("host", "home.example").put("port", 51920).put("address", "203.0.113.2").toString(),
+            .put("host", "home.example").put("port", 51920).put("address", "203.0.113.2")
+            .put("dns", JSONArray(listOf("203.0.113.53"))).toString(),
     ).getOrThrow()
 
     private val tunnel = ClientTunnel<String>(
@@ -134,6 +136,7 @@ class ClientTunnelTest {
         )) assertTrue("onStartCommand lost $step", start.contains(step))
         assertTrue(service.contains("override val fd: Int get() = vpn.fd"))
         assertTrue(service.substringAfter("override fun onDestroy").contains("running.stop()"))
+        assertTrue("names must be looked up through the tunnel", service.contains("config.dnsServers.forEach { addDnsServer(it) }"))
         val pin = service.substringAfter("private fun pin(").substringBefore("private fun watchNetworks")
         assertTrue("a leg must stay out of its own tunnel", pin.contains("if (!protect(socket)) throw"))
         assertTrue("a leg must stay on its network", pin.contains("network.bindSocket("))

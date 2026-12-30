@@ -1,5 +1,6 @@
 package app.zippie.companion
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +14,7 @@ class ClientConfigurationTest {
         val o = JSONObject()
             .put("client_id", 7).put("key_hex", key)
             .put("host", "home.example").put("port", 51920).put("address", "203.0.113.2")
+            .put("dns", JSONArray(listOf("203.0.113.53")))
         for ((name, value) in changes) if (value == null) o.remove(name) else o.put(name, value)
         return o.toString()
     }
@@ -27,6 +29,7 @@ class ClientConfigurationTest {
         assertEquals("home.example", config.homeHost)
         assertEquals(51920, config.homePort)
         assertEquals("203.0.113.2", config.tunnelAddress)
+        assertEquals(listOf("203.0.113.53"), config.dnsServers)
     }
 
     @Test
@@ -39,6 +42,8 @@ class ClientConfigurationTest {
             setting("host" to null), setting("host" to "home.example:1"), setting("host" to "a b"),
             setting("port" to null), setting("port" to 0), setting("port" to 65536),
             setting("address" to null), setting("address" to "203.0.113"), setting("address" to "203.0.113.256"),
+            setting("dns" to null), setting("dns" to JSONArray()), setting("dns" to "203.0.113.53"),
+            setting("dns" to JSONArray(listOf("203.0.113.53", "dns.example"))),
         )
         for (json in bad) assertTrue("taken: $json", ClientConfiguration.parse(json).isFailure)
     }

@@ -8,7 +8,8 @@ import org.json.JSONObject
  * is, and where home is. It comes from managed configuration as one JSON object:
  *
  *     {"client_id": 7, "key_hex": "<64 hex digits>", "host": "home.example",
- *      "port": 51920, "address": "<this phone's address in the tunnel>"}
+ *      "port": 51920, "address": "<this phone's address in the tunnel>",
+ *      "dns": ["<a name server that home reaches>"]}
  *
  * Apart from [RelayConfiguration] on purpose: the relay forwards packets that
  * are already sealed and needs no identity, and nothing here may change it.
@@ -19,6 +20,7 @@ class ClientConfiguration private constructor(
     val homeHost: String,
     val homePort: Int,
     val tunnelAddress: String,
+    val dnsServers: List<String>,
 ) {
     /** The fields of the Go core's own configuration, by its names. Port 0 lets
      *  the system choose, so a start never meets the port of a client that is
@@ -51,13 +53,17 @@ class ClientConfiguration private constructor(
             val host = o.optString("host")
             val port = o.optInt("port")
             val address = o.optString("address")
+            val dns = o.optJSONArray("dns")?.let { a -> List(a.length()) { a.optString(it) } }.orEmpty()
             return when {
                 id !in 1..0xFFFF_FFFFL -> refused("client_id is missing or out of range")
                 key.length < MIN_KEY_DIGITS || !HEX.matches(key) -> refused("key_hex is missing or no key")
                 !HOST.matches(host) -> refused("host is missing or no host name")
                 port !in 1..65535 -> refused("port is missing or out of range")
                 !isIpv4(address) -> refused("address is missing or no IPv4 address")
-                else -> Result.success(ClientConfiguration(id, key, host, port, address))
+                // Without one Android asks the network the phone is on, outside
+                // the tunnel, and that network reads every name.
+                dns.isEmpty() || !dns.all(::isIpv4) -> refused("dns is missing or no list of IPv4 addresses")
+                else -> Result.success(ClientConfiguration(id, key, host, port, address, dns))
             }
         }
 

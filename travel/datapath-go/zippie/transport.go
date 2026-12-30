@@ -85,6 +85,8 @@ type TransportStats struct {
 	// capped link refusing everything looks identical to one nobody scheduled
 	// onto, so it is counted separately from a send error.
 	RateLimited   atomic.Uint64
+	// LocalRefused counts packets from a local socket that is not the tunnel.
+	LocalRefused atomic.Uint64
 	Malformed     atomic.Uint64
 	NacksReceived atomic.Uint64
 	NoPath        atomic.Uint64
@@ -327,6 +329,8 @@ type Transport struct {
 	fecGroupsReset atomic.Uint64 // mirrors fecEnc.Stats.GroupsReset for lock-free stats
 
 	wgPeer atomic.Pointer[net.UDPAddr]
+	// tunnelPeer, once set, is the only local socket served; see ServeOnly.
+	tunnelPeer atomic.Pointer[net.UDPAddr]
 
 	local   *net.UDPConn
 	loopUS  atomic.Uint64 // rolling mean of processing time, microseconds x100
@@ -693,6 +697,18 @@ func (t *Transport) Close() {
 }
 
 // readLocal moves WireGuard's datagrams out onto the bond.
+// ServeOnly names the one local socket whose packets go home and that gets home's
+// packets. A phone calls it. The router does not: its WireGuard may move to
+// another port, and the last one heard is served.
+func (t *Transport) ServeOnly(peer *net.UDPAddr) { t.tunnelPeer.Store(peer) }
+
+func (t *Transport) localPeer() *net.UDPAddr {
+	if peer := t.tunnelPeer.Load(); peer != nil {
+		return peer
+	}
+	return t.wgPeer.Load()
+}
+
 func (t *Transport) readLocal() {
 	defer t.wg.Done()
 	buf := make([]byte, 65535)
@@ -714,7 +730,12 @@ func (t *Transport) readLocal() {
 		start := time.Now()
 		// Remember where WireGuard is talking from, so decapsulated packets
 		// can be handed back to it.
-		if addr := normalizeAddrPort(rawAddr); addr.IsValid() && addr != lastPeer {
+		addr := normalizeAddrPort(rawAddr)
+		if only := t.tunnelPeer.Load(); only != nil && addr != udpAddrToAddrPort(only) {
+			t.Stats.LocalRefused.Add(1)
+			continue
+		}
+		if addr.IsValid() && addr != lastPeer {
 			lastPeer = addr
 			t.wgPeer.Store(net.UDPAddrFromAddrPort(addr))
 		}
@@ -1113,7 +1134,7 @@ func (t *Transport) readLink(l *link) {
 			// payloads the reassembler already drained and advanced nextSeq past.
 			t.creditFrame(l, addr, f, n)
 			if ok {
-				t.deliver(t.wgPeer.Load(), out)
+				t.deliver(t.localPeer(), out)
 			}
 			t.deliverMu.Unlock()
 			releasePayloads(owned)
@@ -1147,7 +1168,7 @@ func (t *Transport) readLink(l *link) {
 				t.signalWake()
 			}
 			t.creditFrame(l, addr, f, n)
-			t.deliver(t.wgPeer.Load(), out)
+			t.deliver(t.localPeer(), out)
 			t.deliverMu.Unlock()
 			releasePayloads(owned)
 			owned = owned[:0]
@@ -1544,7 +1565,7 @@ func (t *Transport) ticker() {
 		owned = owned[:0]
 		t.deliverMu.Lock()
 		out, due, deadline, hasDeadline = t.tickOnceDeadline(out, due, &owned)
-		t.deliver(t.wgPeer.Load(), out)
+		t.deliver(t.localPeer(), out)
 		t.deliverMu.Unlock()
 
 		for _, seq := range due {
@@ -1622,6 +1643,10 @@ func (t *Transport) StatsSnapshot() map[string]any {
 			"legacy":   t.Stats.MACLegacy.Load(),
 			"rejected": t.Stats.MACRejected.Load(),
 		}
+	}
+	// Only a phone names its tunnel, so the router's document stays as it is.
+	if t.tunnelPeer.Load() != nil {
+		snap["local_refused"] = t.Stats.LocalRefused.Load()
 	}
 	// The fec section appears ONLY when FEC is on. Python emits no such section,
 	// so a build with FEC off must hand the agent exactly the keys it parses

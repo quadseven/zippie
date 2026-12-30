@@ -92,6 +92,16 @@ func (c *Client) AttachTunnel(fd int) error {
 	if err != nil {
 		return err
 	}
+	c.transport.ServeOnly(b.engine.LocalAddr().(*net.UDPAddr))
 	c.tunnel = b
 	return nil
+}
+
+// SetTunnelPort is for an app that moves its tunnel's packets itself, as the
+// iPhone does: from now on the datapath serves only the app's own socket, on
+// this port of 127.0.0.1. AttachTunnel does the same by itself.
+func (c *Client) SetTunnelPort(port int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.transport.ServeOnly(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
 }

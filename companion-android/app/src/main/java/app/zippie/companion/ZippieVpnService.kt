@@ -103,6 +103,7 @@ class ZippieVpnService : VpnService() {
             // which is what lets a phone reach tailnet nodes while zippie holds
             // Android's (and iOS's) single tunnel slot - see #2252.
             .addRoute("100.64.0.0", 10)
+            .apply { config.dnsServers.forEach { addDnsServer(it) } }
             .setMtu(1280 - 29)   // smallest leg MTU minus the v3 header
             .setBlocking(false)
             .setMetered(false)
