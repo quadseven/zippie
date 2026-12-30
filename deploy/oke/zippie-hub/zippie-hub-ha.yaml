@@ -1,0 +1,122 @@
+# Staged HA zippie-hub pair beside the existing singleton zippie-hub.
+#
+# Two replicas spread across distinct nodes share router poll state, phone
+# pushes, and home-witness readings on a Longhorn RWX PVC using an epoch-fenced
+# poller lease so only one replica polls the router at a time and no half-written
+# file is ever read.
+#
+# Uses the same zippie-hub-app and zippie-hub-config ConfigMaps as zippie-hub,
+# with NO hostPort and NO zippie.dev/home-exit nodeSelector. Traffic stays on
+# the existing singleton zippie-hub until Step 3 (Caddyfile cutover).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: zippie-hub-state
+  namespace: zippie
+spec:
+  storageClassName: longhorn-replicated-rwx
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zippie-hub-ha
+  namespace: zippie
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: zippie-hub-ha
+  template:
+    metadata:
+      labels:
+        app: zippie-hub-ha
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: zippie-hub-ha
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: hub
+          image: python:3.12-alpine
+          command: ["python3", "/app/hub.py"]
+          env:
+            - {name: ZIPPIE_HUB_CONFIG, value: /etc/zippie/hub.json}
+            - {name: ZIPPIE_HUB_PORT, value: "8080"}
+            - {name: ZIPPIE_HUB_STATIC, value: /app}
+            - {name: ZIPPIE_HUB_STATE_DIR, value: /var/lib/zippie-hub}
+            - name: ZIPPIE_HUB_TOKEN
+              valueFrom:
+                secretKeyRef: {name: zippie-hub-token, key: token}
+            - name: HUB_RELAY_NAMES
+              valueFrom:
+                secretKeyRef: {name: zippie-hub-router, key: relay-names, optional: true}
+            - name: TRAVEL_ROUTER_HOST
+              valueFrom:
+                secretKeyRef: {name: zippie-hub-router, key: host, optional: true}
+          ports:
+            - {containerPort: 8080, name: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: app, mountPath: /app, readOnly: true}
+            - {name: config, mountPath: /etc/zippie, readOnly: true}
+            - {name: state, mountPath: /var/lib/zippie-hub}
+          livenessProbe:
+            httpGet: {path: /livez, port: 8080}
+            initialDelaySeconds: 5
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8080}
+            initialDelaySeconds: 3
+          resources:
+            requests: {cpu: 25m, memory: 48Mi}
+            limits: {memory: 192Mi}
+      volumes:
+        - name: app
+          configMap: {name: zippie-hub-app}
+        - name: config
+          configMap: {name: zippie-hub-config}
+        - name: state
+          persistentVolumeClaim:
+            claimName: zippie-hub-state
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zippie-hub-ha
+  namespace: zippie
+spec:
+  selector: {app: zippie-hub-ha}
+  ports: [{port: 80, targetPort: 8080, name: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: zippie-hub-ha
+  namespace: zippie
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: zippie-hub-ha

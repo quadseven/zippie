@@ -54,6 +54,7 @@ import urllib.error
 import urllib.request
 import zlib
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -69,6 +70,10 @@ log = logging.getLogger("zippie.hub")
 # working perfectly on a laptop.
 STATIC = Path(os.environ.get("ZIPPIE_HUB_STATIC") or Path(__file__).parent / "static")
 POLL_INTERVAL_S = 5.0
+# Lease TTL for HA pollers sharing a RWX state directory.
+# Three poll intervals so one slow cycle never triggers failover, while a
+# dead leader hands over within ~15 s.
+POLLER_LEASE_TTL_S = 3 * POLL_INTERVAL_S
 # How long poll_routers gives one router before abandoning that cycle's fetch.
 # A named constant because the staleness cap below is DERIVED from it: the two
 # have to move together, or lengthening the poll timeout starts reporting slow
@@ -1780,11 +1785,361 @@ class FleetHistory:
         return node
 
 
+_SAFE_ROUTER_KEY = re.compile(r"[^A-Za-z0-9_-]")
+_ROUTER_HISTORY_KEEP = 3
+
+
+def _safe_router_key(name: str) -> str:
+    return _SAFE_ROUTER_KEY.sub("_", name) or "router"
+
+
+def _hash_key(name: str) -> str:
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON to a temp file, fsync, and atomically replace `path`.
+
+    Readers ignore `*.tmp` files, so a half-written file is never observed.
+    """
+    tmp = path.parent / f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    data = json.dumps(payload, allow_nan=False).encode("utf-8")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    """Read a JSON object from `path`, returning None on missing/tmp/corrupt."""
+    if path.name.endswith(".tmp"):
+        return None
+    try:
+        raw = path.read_bytes()
+        data = read_json(raw)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+class SharedStateStore:
+    """Epoch-fenced shared state store on a RWX directory for HA hub replicas.
+
+    A lease on a network share is vulnerable to a stalled holder waking up
+    after its lease expired. Two independent guards prevent split-brain writes:
+      1. `write_router_state(epoch, ...)` checks `holds_epoch(epoch)` before
+         writing and refuses stale epochs.
+      2. Each router snapshot is written to an immutable epoch-stamped file
+         `routers/<router>-<epoch:012d>-<seq:012d>.json` via write-fsync-rename,
+         and `read_router_state` always selects the highest valid `(epoch, seq)`
+         file, ignoring `*.tmp` and truncated JSON. Even a late TOCTOU rename
+         from a stalled lower-epoch holder cannot override a newer epoch.
+    """
+
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        holder: str,
+        lease_ttl_s: float = POLLER_LEASE_TTL_S,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.root = Path(root)
+        self.holder = holder
+        self.lease_ttl_s = lease_ttl_s
+        self._clock: Callable[[], float] = clock if clock is not None else time.time
+        self._routers_dir = self.root / "routers"
+        self._clients_dir = self.root / "clients"
+        self._witness_dir = self.root / "witness"
+        self._lease_path = self.root / "poller.lease.json"
+        self._lock_path = self.root / "poller.lock"
+        self._seq_lock = threading.Lock()
+        self._seq = 0
+        self._ensure_dirs()
+
+    def _ensure_dirs(self) -> None:
+        for d in (self.root, self._routers_dir, self._clients_dir, self._witness_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+    def _acquire_lockfile(self) -> bool:
+        for _ in range(20):
+            now = self._clock()
+            try:
+                fd = os.open(
+                    self._lock_path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+            except FileExistsError:
+                if self._break_stale_lock(now):
+                    continue
+                time.sleep(0.005)
+                continue
+            except OSError:
+                return False
+            try:
+                os.write(fd, f"{self.holder}\n{now}\n".encode("utf-8"))
+            finally:
+                os.close(fd)
+            return True
+        return False
+
+    def _break_stale_lock(self, now: float) -> bool:
+        try:
+            lines = self._lock_path.read_text(encoding="utf-8").splitlines()
+            lock_at = (
+                float(lines[1]) if len(lines) >= 2 else self._lock_path.stat().st_mtime
+            )
+        except (OSError, ValueError):
+            try:
+                lock_at = self._lock_path.stat().st_mtime
+            except OSError:
+                return True
+        if now - lock_at > self.lease_ttl_s:
+            try:
+                self._lock_path.unlink(missing_ok=True)
+            except OSError:
+                return False
+            return True
+        return False
+
+    def _read_lease(self) -> dict[str, Any] | None:
+        data = _read_json_file(self._lease_path)
+        if (
+            data is None
+            or not isinstance(data.get("holder"), str)
+            or type(data.get("epoch")) is not int
+            or type(data.get("expires_at")) not in (int, float)
+        ):
+            return None
+        return data
+
+    def try_acquire_or_renew(self) -> int | None:
+        """Acquire or renew the poller lease; returns active epoch or None."""
+        try:
+            self._ensure_dirs()
+        except OSError:
+            return None
+        if not self._acquire_lockfile():
+            return None
+        try:
+            now = self._clock()
+            lease = self._read_lease()
+            if lease is not None:
+                if lease["holder"] == self.holder and lease["expires_at"] > now:
+                    epoch = lease["epoch"]
+                elif lease["expires_at"] > now:
+                    return None
+                else:
+                    epoch = lease["epoch"] + 1
+            else:
+                epoch = 1
+            _atomic_write_json(
+                self._lease_path,
+                {
+                    "holder": self.holder,
+                    "epoch": epoch,
+                    "expires_at": now + self.lease_ttl_s,
+                },
+            )
+            return epoch
+        except OSError:
+            return None
+        finally:
+            try:
+                self._lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def holds_epoch(self, epoch: int) -> bool:
+        """True iff `self.holder` currently holds an unexpired lease at `epoch`."""
+        lease = self._read_lease()
+        if lease is None:
+            return False
+        return (
+            lease["holder"] == self.holder
+            and lease["epoch"] == epoch
+            and lease["expires_at"] > self._clock()
+        )
+
+    def write_router_state(self, epoch: int, name: str, entry: dict[str, Any]) -> bool:
+        """Persist router poll outcome under `epoch`; False if epoch is stale."""
+        if not self.holds_epoch(epoch):
+            return False
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
+        safe = _safe_router_key(name)
+        target = self._routers_dir / f"{safe}-{epoch:012d}-{seq:012d}.json"
+        payload = {
+            "router": name,
+            "epoch": epoch,
+            "seq": seq,
+            "holder": self.holder,
+            "entry": entry,
+        }
+        try:
+            self._routers_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(target, payload)
+        except OSError:
+            return False
+        self._prune_router_files(safe)
+        return True
+
+    def _prune_router_files(self, safe: str) -> None:
+        valid: list[tuple[int, int, Path]] = []
+        try:
+            candidates = list(self._routers_dir.glob(f"{safe}-*.json"))
+        except OSError:
+            return
+        for path in candidates:
+            data = _read_json_file(path)
+            if (
+                data is not None
+                and type(data.get("epoch")) is int
+                and type(data.get("seq")) is int
+            ):
+                valid.append((data["epoch"], data["seq"], path))
+        valid.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, old_path in valid[_ROUTER_HISTORY_KEEP:]:
+            try:
+                old_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def read_router_state(self, name: str) -> dict[str, Any] | None:
+        """Return the highest intact `(epoch, seq)` entry for `name`, or None."""
+        safe = _safe_router_key(name)
+        try:
+            candidates = list(self._routers_dir.glob(f"{safe}-*.json"))
+        except OSError:
+            return None
+        best_key: tuple[int, int] | None = None
+        best_entry: dict[str, Any] | None = None
+        for path in candidates:
+            data = _read_json_file(path)
+            if data is None:
+                continue
+            epoch = data.get("epoch")
+            seq = data.get("seq")
+            entry = data.get("entry")
+            if (
+                type(epoch) is not int
+                or type(seq) is not int
+                or not isinstance(entry, dict)
+            ):
+                continue
+            key = (epoch, seq)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_entry = entry
+        return best_entry
+
+    def write_client(self, name: str, record: dict[str, Any]) -> None:
+        """Atomically persist one client push record."""
+        try:
+            self._clients_dir.mkdir(parents=True, exist_ok=True)
+            target = self._clients_dir / f"{_hash_key(name)}.json"
+            _atomic_write_json(target, {"name": name, "record": record})
+        except OSError as exc:
+            log.warning(
+                "shared state write_client(%s) failed: %s", log_value(name), exc
+            )
+
+    def read_clients(self) -> dict[str, dict[str, Any]]:
+        """Read all intact client push records, ignoring `.tmp` and corrupt files."""
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            candidates = list(self._clients_dir.glob("*.json"))
+        except OSError:
+            return out
+        for path in candidates:
+            data = _read_json_file(path)
+            if data is None:
+                continue
+            name = data.get("name")
+            record = data.get("record")
+            if (
+                isinstance(name, str)
+                and isinstance(record, dict)
+                and type(record.get("at")) in (int, float)
+            ):
+                out[name] = record
+        return out
+
+    def write_home_witness(
+        self, router: str, received: int, sent: int, at_wall: float
+    ) -> None:
+        """Atomically persist one home-witness reading."""
+        try:
+            self._witness_dir.mkdir(parents=True, exist_ok=True)
+            target = self._witness_dir / f"{_hash_key(router)}.json"
+            _atomic_write_json(
+                target,
+                {
+                    "router": router,
+                    "received": received,
+                    "sent": sent,
+                    "at_wall": at_wall,
+                },
+            )
+        except OSError as exc:
+            log.warning(
+                "shared state write_home_witness(%s) failed: %s",
+                log_value(router),
+                exc,
+            )
+
+    def read_home_witness(self, router: str) -> dict[str, Any] | None:
+        """Read one intact home-witness reading, or None."""
+        data = _read_json_file(self._witness_dir / f"{_hash_key(router)}.json")
+        if (
+            data is None
+            or type(data.get("received")) is not int
+            or type(data.get("sent")) is not int
+            or type(data.get("at_wall")) not in (int, float)
+        ):
+            return None
+        return data
+
+    def is_healthy(self) -> bool:
+        """Verify the shared state directory is readable and writable."""
+        probe = self.root / f".readyz.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        try:
+            if not self.root.is_dir():
+                return False
+            with open(probe, "wb") as fh:
+                fh.write(b"ok")
+                fh.flush()
+            probe.unlink(missing_ok=True)
+            return True
+        except OSError:
+            try:
+                probe.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+
 class Registry:
     """Every node the hub knows about, and when it last spoke."""
 
-    def __init__(self, routers: list[dict]) -> None:
+    def __init__(
+        self,
+        routers: list[dict],
+        *,
+        state_store: SharedStateStore | None = None,
+    ) -> None:
         self._lock = threading.Lock()
+        self.state_store = state_store
         self._routers = {r["name"]: r for r in routers}
         self._history = {
             ("router", name): FleetHistory(cfg) for name, cfg in self._routers.items()
@@ -1798,6 +2153,63 @@ class Registry:
         self._leg_history = {name: LegHistory(started) for name in self._routers}
         self.series_cache = SeriesCache()
         self.live_reads = threading.BoundedSemaphore(LIVE_READS_MAX)
+
+    def ready(self) -> bool:
+        """True when this replica can serve traffic (and write state if HA)."""
+        if self.state_store is None:
+            return True
+        return self.state_store.is_healthy()
+
+    def sync_from_store(self) -> None:
+        """Refresh local views of routers, clients, and home witness from RWX store."""
+        store = self.state_store
+        if store is None:
+            return
+        router_entries = {name: store.read_router_state(name) for name in self._routers}
+        client_records = store.read_clients()
+        witness_records = {
+            name: store.read_home_witness(name) for name in self._routers
+        }
+        now_wall = store._clock()
+        now_mono = time.monotonic()
+        with self._lock:
+            for name, entry in router_entries.items():
+                if entry is None:
+                    continue
+                prev = self._router_state.get(name)
+                self._router_state[name] = entry
+                if prev is None or prev.get("at") != entry.get("at"):
+                    status = entry.get("status")
+                    at = entry.get("at", now_wall)
+                    if name in self._leg_history:
+                        self._leg_history[name].observe(status, at)
+                    if status is not None and name in self._routers:
+                        self._history["router", name].observe(status, at)
+            for name, rec in client_records.items():
+                if name not in self._clients and len(self._clients) >= CLIENT_MAX:
+                    continue
+                cur = self._clients.get(name)
+                if cur is None or rec["at"] > cur["at"]:
+                    self._clients[name] = dict(rec)
+                    status = rec.get("status")
+                    if isinstance(status, dict):
+                        history = self._history.get(("client", name)) or FleetHistory(
+                            {}
+                        )
+                        history.observe(status, rec["at"], router=False)
+                        self._history["client", name] = history
+            for name, witness in witness_records.items():
+                if witness is None:
+                    continue
+                age = max(0.0, now_wall - witness["at_wall"])
+                at_mono = now_mono - age
+                cur_w = self._home_witness.get(name)
+                if cur_w is None or at_mono > cur_w["at"]:
+                    self._home_witness[name] = {
+                        "received": witness["received"],
+                        "sent": witness["sent"],
+                        "at": at_mono,
+                    }
 
     def live_wait_s(self) -> float:
         """Seconds to wait for a live fetch; 0 means go, and the slot is claimed."""
@@ -1816,7 +2228,8 @@ class Registry:
         *,
         reachable: bool | None = None,
         config_error: str | None = None,
-    ) -> None:
+        lease_epoch: int | None = None,
+    ) -> bool:
         """Record one poll cycle's outcome for one router.
 
         `reachable` DEFAULTS FROM `status`, not from a bare False, so every
@@ -1828,9 +2241,18 @@ class Registry:
         """
         if reachable is None:
             reachable = status is not None
+        now = self.state_store._clock() if self.state_store is not None else time.time()
+        entry = {
+            "status": status,
+            "at": now,
+            "reachable": reachable,
+            "config_error": config_error,
+        }
+        if self.state_store is not None and lease_epoch is not None:
+            if not self.state_store.write_router_state(lease_epoch, name, entry):
+                return False
         leg_lines = []
         with self._lock:
-            now = time.time()
             if name in self._leg_history:
                 self._leg_history[name].observe(status, now)
             if status is not None and name in self._routers:
@@ -1838,13 +2260,9 @@ class Registry:
                 leg_lines = self._leg_log.observe(
                     "router", name, status, time.monotonic()
                 )
-            self._router_state[name] = {
-                "status": status,
-                "at": now,
-                "reachable": reachable,
-                "config_error": config_error,
-            }
+            self._router_state[name] = entry
         _log_leg_lines(leg_lines)
+        return True
 
     def leg_after_update(self, leg: str, before: float, since: float) -> dict | None:
         """judge_leg for the primary router, or None when there is no router.
@@ -1880,6 +2298,11 @@ class Registry:
         gone router both produce a failed poll, and only `config_error` says
         which.
         """
+        if self.state_store is not None:
+            shared = self.state_store.read_router_state(name)
+            if shared is not None:
+                with self._lock:
+                    self._router_state[name] = shared
         with self._lock:
             seen = self._router_state.get(name)
         if seen is None:
@@ -1925,12 +2348,15 @@ class Registry:
                     f"silent_s={round(now - heard['at'])}"
                 )
             # A new record, so the mark a stale client carried is gone with it.
-            self._clients[name] = {
+            record = {
                 "status": payload,
                 "at": now,
                 "label": payload.get("label") or name,
             }
+            self._clients[name] = record
             leg_lines = self._leg_log.observe("client", name, payload, time.monotonic())
+        if self.state_store is not None:
+            self.state_store.write_client(name, record)
         if resumed is not None:
             log.info("%s", resumed)
         _log_leg_lines(leg_lines)
@@ -1993,6 +2419,10 @@ class Registry:
                 "sent": sent,
                 "at": at,
             }
+        if self.state_store is not None:
+            self.state_store.write_home_witness(
+                router, received, sent, self.state_store._clock()
+            )
         return True
 
     def _home_receiving_unlocked(self, router: str, now: float) -> bool | None:
@@ -2009,9 +2439,15 @@ class Registry:
             return self._home_receiving_unlocked(router, current)
 
     def snapshot(self) -> list[dict]:
+        if self.state_store is not None:
+            self.sync_from_store()
         out = []
         with self._lock:
-            now = time.time()
+            now = (
+                self.state_store._clock()
+                if self.state_store is not None
+                else time.time()
+            )
             for name, cfg in self._routers.items():
                 node = self._node(
                     name,
@@ -2259,19 +2695,22 @@ def _poll_one_router(
     router: dict,
     error: str | None,
     health: PathHealthLog,
+    lease_epoch: int | None = None,
 ) -> None:
     name = router["name"]
     if error is not None:
-        reg.note_router(name, None, reachable=False, config_error=error)
-        health.observe_router(name, None, False, config_error=True)
+        if reg.note_router(
+            name, None, reachable=False, config_error=error, lease_epoch=lease_epoch
+        ):
+            health.observe_router(name, None, False, config_error=True)
         return
     status, reachable = fetch_router_status(name, router["status_url"])
     # A failed fetch is recorded as unreachable rather than left at its
     # last good value. See the module docstring.
-    reg.note_router(name, status, reachable=reachable)
-    health.observe_router(
-        name, status, reachable, home_receiving=reg.home_receiving(name)
-    )
+    if reg.note_router(name, status, reachable=reachable, lease_epoch=lease_epoch):
+        health.observe_router(
+            name, status, reachable, home_receiving=reg.home_receiving(name)
+        )
 
 
 def _run_poll_cycle(
@@ -2280,6 +2719,7 @@ def _run_poll_cycle(
     config_errors: dict[str, str | None],
     health: PathHealthLog,
     pool: ThreadPoolExecutor | None,
+    lease_epoch: int | None = None,
 ) -> None:
     def poll(*args: Any) -> None:
         # The loop is one thread for the life of the pod. If it ended here, the
@@ -2291,10 +2731,11 @@ def _run_poll_cycle(
 
     if pool is None:
         for r in routers:
-            poll(reg, r, config_errors[r["name"]], health)
+            poll(reg, r, config_errors[r["name"]], health, lease_epoch)
         return
     futures = [
-        pool.submit(poll, reg, r, config_errors[r["name"]], health) for r in routers
+        pool.submit(poll, reg, r, config_errors[r["name"]], health, lease_epoch)
+        for r in routers
     ]
     for fut in futures:
         fut.result()
@@ -2358,7 +2799,15 @@ def poll_routers(
     )
     try:
         while not stop.is_set():
-            _run_poll_cycle(reg, routers, config_errors, health, pool)
+            if reg.state_store is not None:
+                lease_epoch = reg.state_store.try_acquire_or_renew()
+                if lease_epoch is None:
+                    reg.sync_from_store()
+                    stop.wait(POLL_INTERVAL_S)
+                    continue
+            else:
+                lease_epoch = None
+            _run_poll_cycle(reg, routers, config_errors, health, pool, lease_epoch)
             # A client that stops reporting sends nothing for the leg log to
             # compare, so nothing in it says the client went quiet. Said here,
             # on the loop that runs whether or not anybody opens the page.
@@ -3097,8 +3546,12 @@ def make_handler(reg: Registry, routers: list[dict]):
                 return send_encoded(self, 200, body, "application/json")
             if path in _PRIMARY_ROUTES:
                 return serve_primary(self, reg, routers, path)
-            if path in ("/livez", "/readyz"):
+            if path == "/livez":
                 return self._send(200, b"ok", "text/plain")
+            if path == "/readyz":
+                if reg.ready():
+                    return self._send(200, b"ok", "text/plain")
+                return self._send(503, b"state store unavailable", "text/plain")
             return serve_static(self, path)
 
         def _handle_post(self):
@@ -3121,7 +3574,16 @@ def main() -> None:
         log.warning("no hub config at %s (%s); starting with no routers", cfg_path, exc)
         routers = []
 
-    reg = Registry(routers)
+    state_dir = os.environ.get("ZIPPIE_HUB_STATE_DIR", "").strip()
+    state_store = (
+        SharedStateStore(
+            Path(state_dir),
+            holder=os.environ.get("HOSTNAME") or f"pid-{os.getpid()}",
+        )
+        if state_dir
+        else None
+    )
+    reg = Registry(routers, state_store=state_store)
     stop = threading.Event()
     # Built BEFORE the poller starts, so the very first cycle is logged. The
     # first cycle after a hub restart is exactly when somebody is watching.
