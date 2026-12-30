@@ -30,6 +30,8 @@ FAR = "198.51.100.10"
 # The networks are RFC 5737 documentation ranges.
 WAN = {"far": "203.0.113.2", "home": "203.0.113.3", "router": "203.0.113.4"}
 LAN = {"router": "192.0.2.4", "device": "192.0.2.5"}
+# The router runs Python 3.9, which this older image has.
+IMAGES = {"router": "alpine:3.15"}
 IMAGE = "zippie-restart-bench"
 LIVE = "/opt/zippie-agent/zippie"
 
@@ -176,12 +178,17 @@ class Bench:
         )
 
     def containers(self):
-        with tempfile.TemporaryDirectory() as folder:
-            Path(folder, "Dockerfile").write_text(
-                "FROM alpine:3.15\nRUN apk add --no-cache wireguard-tools python3 iputils "
-                "iproute2 iptables nftables bash\n"
-            )
-            sh("docker", "build", "-q", "-t", IMAGE, folder)
+        for name in ("router", "home"):
+            with tempfile.TemporaryDirectory() as folder:
+                # The host has no legacy tables, so iptables has to be the nftables one.
+                Path(folder, "Dockerfile").write_text(
+                    f"FROM {IMAGES.get(name, 'alpine:3.20')}\n"
+                    "RUN apk add --no-cache wireguard-tools python3 iputils iproute2 iptables "
+                    "ip6tables nftables bash && for t in iptables iptables-save iptables-restore "
+                    "ip6tables ip6tables-save ip6tables-restore; do "
+                    "ln -sf xtables-nft-multi /sbin/$t; done; iptables -V\n"
+                )
+                sh("docker", "build", "-q", "-t", f"{IMAGE}-{name}", folder)
         sh("docker", "network", "create", "--subnet", "203.0.113.0/24", "rb-wan")
         sh("docker", "network", "create", "--subnet", "192.0.2.0/24", "rb-lan")
         for name in ("far", "home", "router", "device"):
@@ -207,7 +214,13 @@ class Bench:
                     "net.ipv4.ip_forward=1",
                 ),
                 *("-v", f"{self.old}:/old:ro", "-v", f"{self.new}:/new:ro"),
-                *("-v", f"{self.engine}:/engine:ro", IMAGE, "sleep", "7200"),
+                *(
+                    "-v",
+                    f"{self.engine}:/engine:ro",
+                    f"{IMAGE}-{name if name == 'router' else 'home'}",
+                    "sleep",
+                    "7200",
+                ),
             )
         sh("docker", "network", "connect", "--ip", LAN["router"], "rb-lan", "rb-router")
 
@@ -226,8 +239,8 @@ class Bench:
             ip route add {FAR}/32 via {WAN["far"]}
             install -m 0755 /old/deploy/oke/zippie-home/zippie_home.py /usr/local/bin/zippie-home
             export ZIPPIE_HOME_STATE=/var/lib/zippie ZIPPIE_TRANSPORT_PORT=51931 ZIPPIE_TRANSPORT_PUBLIC_PORTS=51902
-            zippie-home init --public-endpoint {WAN["home"]} --ports 51900,51901,51902,51903
-            zippie-home add-client car --paths ethernet
+            zippie-home init --public-endpoint {WAN["home"]} --ports 51900,51901,51902,51903 >/dev/null
+            zippie-home add-client car --paths ethernet >/dev/null
             zippie-home up""",
         )
         behind(
@@ -426,6 +439,9 @@ def main():
         slow = f"{cores:.2f} cores, agent loads in {took:.1f} s"
         bench.rounds(int(rounds), say(slow))
         bench.look()
+    except BaseException:
+        bench.look()
+        raise
     finally:
         print("\n".join(table))
         if os.environ.get("BENCH_SUMMARY"):
