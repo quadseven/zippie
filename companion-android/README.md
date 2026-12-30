@@ -340,6 +340,11 @@ it beside the author. An entry that leaves out a commit or a file does not count
 release itself keeps its true, and a person installs that APK. The records of later
 releases name it in `settings_read`: a phone may pass over it without a new setting.
 
+A change can also be read before its release. Once it is on `main`, and before the daily
+build, add it to the same file under `next`, with the same facts. The second reader is
+never who made the change. A release whose every such change is named there says false. A
+change nobody read, or a later one to the same file, still makes it say true.
+
 To check the attestation:
 
 ```
