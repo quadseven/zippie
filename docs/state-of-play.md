@@ -47,6 +47,10 @@ hub's own log; delivery to a backend waits for the backend choice, which
 | Failover | No line of its own. Read from `leg_change`: one leg goes down or stops carrying while another carries | It explains interruptions that the overall availability hides. | For diagnosis only. A handover that worked needs no page. |
 | The hub itself | `router_health`, logged at every poll, also when the router does not answer | When it stops, the observer has failed, or the way its reports travel. | Watch from outside for its absence over three whole polls, with the router's timeout counted in. Hold back the link pages during such a gap. |
 
+Beside them the hub logs `leg_traffic`, one line a minute per leg of a router
+that answers, with the byte counters, the round trip and what the phone heard
+(#660). It is a reading for field checks and no kept signal: no alert reads it.
+
 The dimension rule holds for all of them: only the router and a bounded name
 of the link, never a connection, packet, client or endpoint. Pinned by
 `hub/tests/test_kept_signal_dimensions.py`.
@@ -553,7 +557,7 @@ has no add-path command - worth adding one before the next path.
 
 The router's GL LAN was renumbered 2026-07-30: LAN `192.0.2.1/24`, guest
 `198.51.100.1/24` (documentation examples; also unbroke the Ethernet WAN,
-which collided with an upstream GL router's identical `192.168.8.0/24`).
+which collided with the same factory network on an upstream GL router).
 
 ## Historical snapshot: Next, in order (2026-07-30 backlog)
 
