@@ -8,6 +8,7 @@ Read the root `AGENTS.md` and `../AGENTS.md` first: eight of these modules also 
 ## Which legs carry
 
 - A leg has two gates: one drops or holds it in `sync_transport`, the other picks the tier that carries. They must agree on legs of different tiers. A leg that was dropped reads `awaiting transport`, which counts as alive, so two legs took turns for a minute (#775). Drive the real gates over many passes, as `tests/test_tier_swap_once.py` does.
+- A link that was just opened counts as heard for six seconds without one answer, and has no round trip. That is no evidence that the leg works: a gate that took it as such swapped the two legs every few seconds, and a stall of some seconds became 45 without internet. Ask `_proves_nothing`, and let a stand-in engine age and forget the round trip as `tests/test_a_stall_is_not_an_outage.py` does; one that always answers hides this.
 - `PathRuntime.loss_pct` is 100.0 until a probe has measured it, and a leg that has answered before is evicted when 100 holds for `evict_after_ms`. A test that fakes a leg sets a measured `loss_pct`, or the leg vanishes during the run (`test_dead_leg_eviction.py`, `test_probation_is_bounded.py`).
 
 ## The shaper on the bond
