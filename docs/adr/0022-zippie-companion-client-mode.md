@@ -39,14 +39,14 @@ app proves this fits the extension memory ceiling.
 
 ### One app, two modes, switched automatically by SSID
 
-> **Current implementation status:** Standalone Client mode is **planned and
-> not runnable yet**. Contributor mode works today on iOS and Android (see
+> **Current implementation status:** Standalone Client mode is **not proven on
+> any phone yet**. Contributor mode works today on iOS and Android (see
 > [docs/phone-setup.md](../phone-setup.md)). Standalone Client mode remains
-> blocked on `#31` (`client home enrollment`), `#138` (phone client wiring to
-> `zippie-clienthome`), and `#2246` (Android datapath wiring): on iOS,
+> open on `#138` (phone client wiring to `zippie-clienthome`): on iOS,
 > `RelayScreen.swift` passes `client: nil` because nothing can mint a
 > `ClientConfig` yet ([docs/ios-client-mode.md](../ios-client-mode.md)); on
-> Android, `ZippieVpnService.kt` is a deliberate skeleton with no packet loop;
+> Android, `ZippieVpnService.kt` joins its tunnel to the Go core (`#139`) once a
+> managed setting names the phone;
 > and `zippie-clienthome` has no phone clients yet ([README.md](../../README.md)).
 
 On the travel router's SSID the app CONTRIBUTES to the router's bond (today's

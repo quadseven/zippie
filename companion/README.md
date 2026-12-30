@@ -2,8 +2,8 @@
 
 Contributor mode works on a travel router's LAN today (see
 [docs/phone-setup.md](../docs/phone-setup.md) for the end-to-end phone setup
-guide). Standalone Client mode is **planned and not runnable yet** (blocked on
-`#31`, `#138`, and `#2246`; see [docs/ios-client-mode.md](../docs/ios-client-mode.md)
+guide). Standalone Client mode is **not proven on any phone yet**
+(`#138`; see [docs/ios-client-mode.md](../docs/ios-client-mode.md)
 and [PRODUCT.md](PRODUCT.md)).
 
 If you only need a cellular phone leg right away without installing or building

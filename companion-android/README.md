@@ -7,10 +7,10 @@ setup guide). **Verified on hardware (Pixel 6a):** builds `0.1.0-157-735a31b`
 across unattended cold boots on 2026-09-01) and `195` (upgraded in place over
 157 on 2026-09-03 with `DataBudget` counters preserved and
 `MY_PACKAGE_REPLACED` auto-restart observed — see "The upgrade path" and
-"Getting a build onto the handsets" below). Standalone Client mode is **planned
-and not runnable yet** (blocked on `#31`, `#138`, and `#2246`; see
-`ZippieVpnService.kt`, [docs/ios-client-mode.md](../docs/ios-client-mode.md),
-and [README.md](../README.md)).
+"Getting a build onto the handsets" below). Standalone Client mode is **built
+and not proven on any phone yet** (`#139`, the iPhone `#138`); see "CLIENT"
+below, `ZippieVpnService.kt` and
+[docs/ios-client-mode.md](../docs/ios-client-mode.md).
 
 If you only need a cellular phone leg right away without building or installing
 an app, connect your phone to the travel router via Wi-Fi hotspot or USB
@@ -99,14 +99,21 @@ list. See "Announcing" below.
 **STATUS (`StatusScreen`)** - the whole bond, read from the router console. This
 is the part that ships working today.
 
-**CLIENT (`ZippieVpnService`)** - **planned, not runnable yet** (deliberate
-skeleton in `app/src/main/java/app/zippie/companion/ZippieVpnService.kt`). The
-tunnel establishes; there is no datapath behind it until the gomobile build of
-the Go core is wired (`#2246`), `client home enrollment` exists (`#31`), and
-phone clients connect to `zippie-clienthome` (`#138`, see
-[README.md](../README.md) and
-[docs/ios-client-mode.md](../docs/ios-client-mode.md)), and the screen says so
-rather than hiding it behind a disabled button.
+**CLIENT (`ZippieVpnService`)** - **built, not yet tried on a phone** (`#139`).
+The service hands the descriptor of its tunnel to the Go core
+(`AttachTunnel` in `travel/datapath-go/mobile/tunnel.go`) and gives it one leg
+on wifi and one on cellular. `ClientTunnel.kt` holds the order of things and
+its test runs without a phone.
+
+- It starts only with an identity: the managed setting `clientMode`, a JSON
+  object with `client_id`, `key_hex`, `host`, `port` and `address`. Home must
+  know the same client. The app cannot make a key of its own yet, as the iPhone
+  does.
+- It captures all of the phone's traffic. While home does not answer, the phone
+  has no internet; the iPhone releases its routes then, this app does not yet.
+- Each leg's socket is kept out of the VPN with `protect` and tied to its
+  network with `Network.bindSocket`. Android has no interface names to give the
+  core, so the core asks the app (`SocketPin`).
 
 ## The three things that are easy to get wrong
 

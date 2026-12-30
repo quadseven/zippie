@@ -54,6 +54,10 @@ type LinkEndpoint struct {
 	// "path" leaves via whichever link currently wins the default route - N
 	// sockets, one actual path. This is what makes a bond a bond.
 	Device string
+	// Pin takes the place of Device where the system has no interface names to
+	// give: Android pins a socket to a network handle, and only the app can. It
+	// runs once, on the fresh socket. An error means there is no leg.
+	Pin    func(fd int) error
 	Remote *net.UDPAddr
 	Weight int
 	// MaxKbps is a DELIBERATE ceiling, and is not the same as a low weight.

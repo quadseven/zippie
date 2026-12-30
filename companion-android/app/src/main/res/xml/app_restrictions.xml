@@ -87,4 +87,11 @@
         android:description="@string/mc_relay_desc"
         android:restrictionType="string" />
 
+    <!-- zippie#139. Absent means this phone has no client mode. -->
+    <restriction
+        android:key="clientMode"
+        android:title="@string/mc_client_title"
+        android:description="@string/mc_client_desc"
+        android:restrictionType="string" />
+
 </restrictions>

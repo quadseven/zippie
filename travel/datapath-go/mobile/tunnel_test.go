@@ -2,8 +2,10 @@ package mobile
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -160,5 +162,82 @@ func TestATunnelIsRefusedWhereItCouldCarryNothing(t *testing.T) {
 	}
 	if err := c.AttachTunnel(fd); err == nil {
 		t.Fatal("a second tunnel was taken")
+	}
+}
+
+type recordedPin struct {
+	path   int
+	refuse error
+}
+
+func (r *recordedPin) Pin(pathID, fd int) error {
+	r.path = pathID
+	// Android refuses a socket that has a peer, so it is asked before any use.
+	if _, err := syscall.Getpeername(fd); err != syscall.ENOTCONN {
+		return errors.New("not a fresh socket")
+	}
+	return r.refuse
+}
+
+// Android names a network by a handle and not by an interface, so the app pins
+// the socket of a leg itself. The packets must still leave on that leg.
+func TestAPinnedLegIsHandedToTheAppAndCarries(t *testing.T) {
+	home, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer home.Close()
+	c := startedClient(t)
+	pin := &recordedPin{}
+	if err := c.AddPinnedLink(2, "cellular", home.LocalAddr().String(), 1, pin); err != nil {
+		t.Fatal(err)
+	}
+	if pin.path != 2 {
+		t.Fatalf("the app was asked to pin path %d, want 2", pin.path)
+	}
+	fd, phone := fakeTunnel(t)
+	if err := c.AttachTunnel(fd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := phone.Write(bytes.Repeat([]byte{0x45}, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := home.ReadFromUDP(make([]byte, 2048)); err != nil {
+		t.Fatalf("nothing left on the pinned leg: %v", err)
+	}
+}
+
+// A leg that is not pinned would leave by the phone's default route, which is
+// the tunnel itself.
+func TestALegThatCannotBePinnedIsNoLeg(t *testing.T) {
+	c := startedClient(t)
+	refused := &recordedPin{refuse: errors.New("network is gone")}
+	if err := c.AddPinnedLink(1, "wifi", "127.0.0.1:9", 1, refused); err == nil {
+		t.Fatal("a leg came up although the app could not pin it")
+	}
+	if err := c.AddPinnedLink(1, "wifi", "127.0.0.1:9", 1, nil); err == nil {
+		t.Fatal("a leg came up with nothing to pin it")
+	}
+	if legs := c.StatsJSON(); strings.Contains(legs, `"wifi"`) {
+		t.Fatalf("the refused leg is in the counters: %s", legs)
+	}
+}
+
+// Both apps send local_port 0. On one fixed port a client that starts while the
+// one before it still closes would find the port taken.
+func TestPortZeroLetsTheSystemChoose(t *testing.T) {
+	const cfg = `{"local_port": 0, "client_id": 7, "key_hex": "000102030405060708090a0b0c0d0e0f"}`
+	for i := 0; i < 2; i++ {
+		c, err := NewClient(cfg)
+		if err != nil {
+			t.Fatalf("client %d: %v", i+1, err)
+		}
+		t.Cleanup(c.Stop)
+		if c.LocalPort() == 0 {
+			t.Fatal("the port that was chosen cannot be read back")
+		}
 	}
 }

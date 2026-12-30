@@ -18,11 +18,15 @@ import (
 func dial(ep LinkEndpoint) (*net.UDPConn, error) {
 	lc := net.ListenConfig{
 		Control: func(_, _ string, c syscall.RawConn) error {
-			if ep.Device == "" {
+			if ep.Device == "" && ep.Pin == nil {
 				return nil
 			}
 			var serr error
 			if err := c.Control(func(fd uintptr) {
+				if ep.Pin != nil {
+					serr = ep.Pin(int(fd))
+					return
+				}
 				serr = syscall.SetsockoptString(int(fd),
 					syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, ep.Device)
 			}); err != nil {
