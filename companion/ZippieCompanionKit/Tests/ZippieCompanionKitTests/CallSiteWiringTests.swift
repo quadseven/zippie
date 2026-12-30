@@ -793,7 +793,7 @@ final class CallSiteWiringTests: XCTestCase {
                     "Diagnostics must use the same run state and report as Relay")
         assertCalls(bond, "measured.withRelay(verdict: verdict, legName: legName)",
                     "BondModel.diagnostics is not applying the shared relay verdict and leg name")
-        assertCalls(bond, ".withRelayReport(tunnel.report)",
+        assertCalls(bond, ".withRelayReport(latestReport(including: tunnel.report))",
                     "Diagnostics is not reading announce and bytes from the relay report")
         assertCalls(bond, "LegName.stored(in: defaults)",
                     "BondModel.legName is not reading the persisted leg name without minting")

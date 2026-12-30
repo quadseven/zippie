@@ -402,13 +402,14 @@ final class BondModel: ObservableObject {
 
     /// Overlay the live relay onto measured Diagnostics. Carrying and the
     /// leg name come from the same verdict as the Relay screen (#710).
-    /// Last announce and the session total come from the report, and a
-    /// missing or stale report clears them (#713). The network measurements
-    /// are left as measured.
+    /// Last announce and the session total come from the newest report, the
+    /// one the verdict reads: `tunnel.report` alone is read once when the
+    /// screen opens and is stale ten seconds later. A missing or stale report
+    /// clears them (#713). The network measurements are left as measured.
     func diagnostics(from measured: Diagnostics) -> Diagnostics {
         let verdict = relayVerdict(run: screenRelayRun, report: tunnel.report)
         return measured.withRelay(verdict: verdict, legName: legName)
-            .withRelayReport(tunnel.report)
+            .withRelayReport(latestReport(including: tunnel.report))
     }
 
     /// The mode or released-route warning, said plainly. A client tunnel can
