@@ -32,6 +32,8 @@
 #                                                 no longer has
 #   scripts/deploy-openwrt.sh <host> --allow-dirty
 #   scripts/deploy-openwrt.sh <host> --no-pretest-rollback
+#   scripts/deploy-openwrt.sh <host> --reinstall  install even when the router
+#                                                 already runs exactly this
 #   scripts/deploy-openwrt.sh <host> --identity FILE   a freshly flashed router
 #                                                 has no identity values to
 #                                                 preserve; see
@@ -43,7 +45,9 @@
 #                                                 that do not need lan_endpoints
 #
 # THIS RESTARTS THE BOND on a live travel router. Do not run it against a
-# router someone is currently driving behind.
+# router someone is currently driving behind. The one exception is a router that
+# already holds everything this commit would install: it is read, left alone, and
+# the script says "nothing to install" (#170, scripts/lib/already-installed.sh).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -66,6 +70,7 @@ HOST=""
 DRY_RUN=0
 PRUNE=0
 ALLOW_DIRTY=0
+REINSTALL=0
 # ON BY DEFAULT, and the default is the whole point. A rollback that has never
 # executed is an assumption, not a fallback, and the two incidents this script
 # carries scars from were both "the failsafe was armed" - once with nothing
@@ -96,6 +101,7 @@ while [[ $# -gt 0 ]]; do
     --prune)       PRUNE=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
     --no-pretest-rollback) PRETEST=0 ;;
+    --reinstall)   REINSTALL=1 ;;
     -*)            echo "unknown flag: ${arg}" >&2; exit 2 ;;
     *)             HOST="${arg}" ;;
   esac
@@ -107,7 +113,7 @@ if [[ -n "${IDENTITY_FILE}" && -n "${CLIENT_BUNDLE_FILE}" ]]; then
 fi
 
 if [[ -z "${HOST}" ]]; then
-  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE | --client-bundle FILE] [--ssh-keys FILE]" >&2
+  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--reinstall] [--identity FILE | --client-bundle FILE] [--ssh-keys FILE]" >&2
   exit 2
 fi
 
@@ -138,6 +144,19 @@ HELPER_SCRIPTS=(watchdog.sh lan-guard.sh lan-health.sh config-snapshot.sh
                 m2000-join.sh carrying.sh
                 autotest.sh autotest-arm.sh coldboot-trace.sh drift-check.sh
                 muster-refresh.sh identity-check.sh agent-keeper.sh)
+
+# OUR CRON LINES, ONCE. The table is written from this list and compared with it, so
+# a new line needs no second place. CRON_OURS finds every line that names one of our
+# scripts: the write replaces them all, and other people's lines stay as they are.
+CRON_OURS='zippie/(watchdog|lan-guard|drift-check|muster-refresh)\.sh|zippie-client-names'
+cron_lines() {
+  echo '*/10 * * * * /usr/bin/zippie-client-names >/dev/null 2>&1 # zippie-client-names'
+  echo '* * * * * /etc/zippie/watchdog.sh >/dev/null 2>&1 # zippie-watchdog'
+  echo '*/2 * * * * /etc/zippie/lan-guard.sh'
+  echo '17 4 * * * /etc/zippie/drift-check.sh >/dev/null 2>&1 # zippie-drift'
+  echo '1,6,11,16,21,26,31,36,41,46,51,56 * * * * /etc/zippie/muster-refresh.sh --if-requested >/dev/null 2>&1 # relay-repair'
+  echo '23 * * * * /etc/zippie/muster-refresh.sh >/dev/null 2>&1 # zippie-muster'
+}
 
 # md5 is spelled differently on macOS and Linux, and this script is run from
 # both a laptop and a CI runner.
@@ -172,6 +191,9 @@ ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTR
 
 # The bond's shaper script: ship_bond_qos, start_and_check_bond_shaper.
 . "${REPO_ROOT}/scripts/lib/ship-bond-qos.sh"
+
+# Whether there is anything to install at all: why_install.
+. "${REPO_ROOT}/scripts/lib/already-installed.sh"
 
 # --------------------------------------------------------------- identify it
 # A deploy you cannot name later is how the drift started. The commit is
@@ -820,12 +842,14 @@ ports=$(probe_idc "second_upstream_ports") \
   dhcp.@dnsmasq[0].server or the dnsmasq drop-in that sets it. NOTHING was sent."
 options=$(ssh_run "for o in enabled setup_router report_client_info; do uci -q get nextdns.main.\$o || echo unset; done") \
   || die "could not read the resolver client's options. NOTHING was sent."
+RESOLVER_AS_WANTED=0
 if [[ "${want_profile}" == "${live_profile}" && "${options}" == $'1\n1\n1' ]]; then
   already=$(probe_idc "resolver_drift || true") \
     || die "could not check the resolver client. NOTHING was sent."
   [[ -z "${already}" ]] || die "the resolver is already not as wanted, and this deploy would not fix it:
 ${already}
   NOTHING was sent."
+  RESOLVER_AS_WANTED=1
   echo "  resolver client: already as wanted"
 else
   echo "  resolver client: its options will be set and it will be restarted"
@@ -836,6 +860,24 @@ ROLLBACK_MIN="${ZIPPIE_ROLLBACK_MINUTES:-10}"
 # one: an entry written at hh:mm:59 for hh:mm+1 is a race, and losing it would
 # abort a deploy that had nothing wrong with it.
 PRETEST_MIN="${ZIPPIE_ROLLBACK_PRETEST_MINUTES:-2}"
+
+# ------------------------------------------------- is there anything to install?
+# HERE, after every read and before the first write: what follows arms the
+# rollback, and an install then takes the bond down.
+say "comparing the router with this commit"
+if [[ "${REINSTALL}" -eq 1 ]]; then
+  echo "  installing: --reinstall was given"
+else
+  WHY_INSTALL="$(why_install)" || WHY_INSTALL="the router could not be compared"
+  if [[ -z "${WHY_INSTALL}" ]]; then
+    say "nothing to install"
+    echo "  ${HOST} already runs ${LOCAL_FP} (${COMMIT}), and every file and setting a"
+    echo "  deploy writes is as this commit has it. Nothing was changed and the agent was"
+    echo "  not restarted. --reinstall installs it again anyway."
+    exit 0
+  fi
+  echo "  installing: ${WHY_INSTALL}"
+fi
 
 # ---------------------------------------------------------------------------
 # THE ROLLBACK, AS THREE THINGS THAT CAN BE DONE MORE THAN ONCE.
@@ -1522,8 +1564,8 @@ echo "  profile set, report_client_info=1, dnsmasq forwards only to the client w
 # CLIENT NAMES. The resolver client names clients only from the dnsmasq lease
 # file, so a device that sends no DHCP hostname leases as "*" and reports with
 # no name, while the panel's alias for it sits in the gl-client config the client
-# never reads. This mirrors each alias into a dhcp host section (cron, every 10
-# minutes), is run once here, and the lease file is read back.
+# never reads. This mirrors each alias into a dhcp host section (cron_lines, every
+# 10 minutes), is run once here, and the lease file is read back.
 say "client names"
 NAMES_SRC="${REPO_ROOT}/travel/gl-mt3000/client-names.sh"
 ssh_run "cat > /usr/bin/zippie-client-names && chmod +x /usr/bin/zippie-client-names" < "${NAMES_SRC}" \
@@ -1531,11 +1573,6 @@ ssh_run "cat > /usr/bin/zippie-client-names && chmod +x /usr/bin/zippie-client-n
 want=$(md5_of "${NAMES_SRC}")
 got=$(ssh_run "md5sum /usr/bin/zippie-client-names 2>/dev/null | cut -d' ' -f1")
 [[ "${want}" == "${got}" ]] || die "/usr/bin/zippie-client-names differs after copy"
-ssh_run "crontab -l 2>/dev/null | grep -v 'zippie-client-names' > /tmp/ct.names || true
-         { cat /tmp/ct.names; echo '*/10 * * * * /usr/bin/zippie-client-names >/dev/null 2>&1 # zippie-client-names'; } | grep -v '^\$' > /tmp/ct.names.new
-         crontab /tmp/ct.names.new; rm -f /tmp/ct.names /tmp/ct.names.new" \
-  || die "could not schedule zippie-client-names"
-ssh_run "crontab -l | grep -q 'zippie-client-names'" || die "the client names cron entry did not stick"
 ssh_run "/usr/bin/zippie-client-names" || die "zippie-client-names failed on its first run"
 
 # Guest radio deny list (row 52 follow-up). The vendor Wi-Fi driver's config
@@ -1713,18 +1750,15 @@ say "installing cron entries"
 # IT IS SAFE TO RUN WHEN muster IS UNREACHABLE, which is the common case for a
 # travel router - musterwrt keeps the cached key on every failing path and the
 # wrapper logs rather than alarms. See travel/gl-mt3000/muster-refresh.sh.
-ssh_run "crontab -l 2>/dev/null | grep -vE 'zippie/(watchdog|lan-guard|drift-check|muster-refresh)\.sh' > /tmp/ct.base || true
-         { cat /tmp/ct.base; echo '* * * * * /etc/zippie/watchdog.sh >/dev/null 2>&1 # zippie-watchdog'
-           echo '*/2 * * * * /etc/zippie/lan-guard.sh'
-           echo '17 4 * * * /etc/zippie/drift-check.sh >/dev/null 2>&1 # zippie-drift'
-           echo '1,6,11,16,21,26,31,36,41,46,51,56 * * * * /etc/zippie/muster-refresh.sh --if-requested >/dev/null 2>&1 # relay-repair'
-           echo '23 * * * * /etc/zippie/muster-refresh.sh >/dev/null 2>&1 # zippie-muster'; } | grep -v '^\$' > /tmp/ct.new
-         crontab /tmp/ct.new; rm -f /tmp/ct.base /tmp/ct.new"
-for entry in watchdog lan-guard drift-check muster-refresh; do
-  ssh_run "crontab -l 2>/dev/null | grep -q 'zippie/${entry}.sh'" \
-    || die "cron entry for ${entry} did not stick"
-  echo "  cron ${entry}: present"
-done
+ssh_run "{ crontab -l 2>/dev/null | grep -vE '${CRON_OURS}'
+           cat <<'LINES'
+$(cron_lines)
+LINES
+         } | grep -v '^\$' > /tmp/ct.new
+         crontab /tmp/ct.new; rm -f /tmp/ct.new"
+CRON_DIFFERS="$(cron_differs)"
+[[ -z "${CRON_DIFFERS}" ]] || die "the cron table did not stick: ${CRON_DIFFERS}"
+echo "  cron: $(cron_lines | wc -l | tr -d ' ') lines of ours, read back whole"
 
 # THE SAME LESSON THE DRIFT CHECK TAUGHT, APPLIED BEFORE IT IS RE-LEARNED.
 #

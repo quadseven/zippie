@@ -107,16 +107,11 @@ change() {
 # after that would build it up again, so while it stops nothing is started.
 stopping() { [ -e "${RUN_DIR}/keeper.stop" ]; }
 
-drop_own() {
-  read -r _owner _ 2>/dev/null < "${RUN_DIR}/$1" && [ "${_owner}" = "$2" ] && rm -f "${RUN_DIR}/$1"
-}
-
 finish() {
   trap '' TERM INT USR1
   end_child
-  # At a restart the next keeper may be there already, and then these are its files.
-  drop_own keeper.pid "$$"
-  drop_own keeper.agent "${child}"
+  # keeper.pid and keeper.agent stay. At a restart the next keeper may be writing its
+  # own at this moment, and whoever reads them looks at the process behind the number.
   exit 0
 }
 trap finish TERM INT

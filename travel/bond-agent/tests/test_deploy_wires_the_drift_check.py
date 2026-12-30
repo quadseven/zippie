@@ -73,9 +73,11 @@ def test_the_drift_check_is_scheduled_by_a_deploy(deploy):
 def test_the_scheduled_entry_is_read_back(deploy):
     """busybox crontab reports nothing either way, so an entry that did not
     stick looks exactly like one that did."""
-    loop = re.search(r"for entry in ([^;]+); do", deploy)
-    assert loop, "the cron read-back loop is gone"
-    assert "drift-check" in loop.group(1)
+    lines = re.search(r"^cron_lines\(\) {(.*?)^}", deploy, re.DOTALL | re.MULTILINE)
+    assert lines, "the list of cron lines is gone"
+    assert "drift-check.sh" in lines.group(1)
+    written = deploy.index("crontab /tmp/ct.new")
+    assert "cron_differs" in deploy[written:], "the cron table is not read back"
 
 
 def test_the_drift_check_is_not_scheduled_per_minute(deploy):
