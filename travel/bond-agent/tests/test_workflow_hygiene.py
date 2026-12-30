@@ -66,6 +66,18 @@ def test_every_job_has_timeout(name):
     assert not missing, f"{name}: jobs without timeout-minutes: {missing}"
 
 
+def test_every_workflow_names_its_token_scope():
+    # Without a top-level block a job that names none gets the repository's default scope (#394).
+    files = sorted(p for p in WORKFLOWS.iterdir() if p.suffix in (".yml", ".yaml"))
+    assert files, "no workflows found"
+    missing = [
+        p.name
+        for p in files
+        if not re.search(r"^permissions:", p.read_text(encoding="utf-8"), re.MULTILINE)
+    ]
+    assert not missing, f"workflows without a top-level permissions block: {missing}"
+
+
 def _paths(text: str, event: str) -> list:
     """The patterns under `on: <event>: paths:`, in file order."""
     block = re.search(rf"^  {event}:\n((?:    .*\n|\s*\n)+)", text, re.MULTILINE)
