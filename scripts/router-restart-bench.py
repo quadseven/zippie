@@ -36,7 +36,7 @@ IMAGE = "zippie-restart-bench"
 LIVE = "/opt/zippie-agent/zippie"
 
 HOST = """
-import socket, threading
+import socket, sys, threading
 def lines(c):
     try:
         while data := c.recv(4096): c.sendall(data)
@@ -45,7 +45,7 @@ def tcp():
     s = socket.create_server(("", 7000))
     while True: threading.Thread(target=lines, args=(s.accept()[0],), daemon=True).start()
 threading.Thread(target=tcp, daemon=True).start()
-u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("", 7000))
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind((sys.argv[1], 7000))  # its answers must come from there
 while True:
     data, who = u.recvfrom(100); u.sendto(data + b" " + who[0].encode(), who)
 """
@@ -235,7 +235,7 @@ class Bench:
             f"ip addr add {FAR}/32 dev lo; ip addr add 1.1.1.1/32 dev lo; sysctl -qw net.ipv4.conf.all.send_redirects=0 "
             "net.ipv4.conf.eth0.send_redirects=0",
         )
-        behind("far", "python3", "-c", HOST)
+        behind("far", "python3", "-c", HOST, FAR)
 
     def home(self):
         on(
