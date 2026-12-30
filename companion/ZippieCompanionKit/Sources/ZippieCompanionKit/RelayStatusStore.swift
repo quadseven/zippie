@@ -1,5 +1,35 @@
 import Foundation
 
+/// The announcer's outcome, carried on the relay report so the app can show
+/// it without parsing a log line (zippie#713).
+public struct RelayAnnounce: Sendable, Equatable, Codable {
+    public enum Kind: String, Sendable, Codable {
+        case accepted
+        case refused
+        case unreachable
+    }
+
+    public var kind: Kind
+    public var reason: String?
+
+    public init(kind: Kind, reason: String? = nil) {
+        self.kind = kind
+        self.reason = reason
+    }
+
+    /// The outcome itself. Accepted carries no reason.
+    public init(_ outcome: LegAnnouncer.Outcome) {
+        switch outcome {
+        case .announced:
+            self.init(kind: .accepted, reason: nil)
+        case .refused(let why):
+            self.init(kind: .refused, reason: why)
+        case .unreachable(let why):
+            self.init(kind: .unreachable, reason: why)
+        }
+    }
+}
+
 /// A relay report plus the time it was written.
 ///
 /// The timestamp is not decoration. Once the relay moves into the Network
@@ -18,10 +48,35 @@ import Foundation
 public struct RelayStatus: Sendable, Equatable, Codable {
     public var stats: CellularRelay.Stats
     public var updatedAt: Date
+    /// Nil when this report was written before the outcome was stored, or
+    /// when the relay has not announced. Missing on decode so an older
+    /// extension's report still reads.
+    public var announce: RelayAnnounce?
 
-    public init(stats: CellularRelay.Stats, updatedAt: Date) {
+    public init(stats: CellularRelay.Stats, updatedAt: Date, announce: RelayAnnounce? = nil) {
         self.stats = stats
         self.updatedAt = updatedAt
+        self.announce = announce
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case stats
+        case updatedAt
+        case announce
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stats = try c.decode(CellularRelay.Stats.self, forKey: .stats)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        announce = try c.decodeIfPresent(RelayAnnounce.self, forKey: .announce)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(stats, forKey: .stats)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encodeIfPresent(announce, forKey: .announce)
     }
 
     /// How often the provider is expected to rewrite the record.
@@ -97,9 +152,10 @@ public enum RelayStatusStore {
     /// never observe a half-updated report - four counters written one at a
     /// time can be read mid-write and show up 12 / down 0 for a frame.
     public static func write(_ stats: CellularRelay.Stats,
+                             announce: RelayAnnounce? = nil,
                              to defaults: UserDefaults,
                              at now: Date = Date()) {
-        let status = RelayStatus(stats: stats, updatedAt: now)
+        let status = RelayStatus(stats: stats, updatedAt: now, announce: announce)
         guard let data = try? JSONEncoder().encode(status) else { return }
         defaults.set(data, forKey: key)
     }
@@ -108,11 +164,12 @@ public enum RelayStatusStore {
     /// `policy` when the write lands. Returns true when a write was performed.
     @discardableResult
     public static func writeIfNeeded(_ stats: CellularRelay.Stats,
+                                     announce: RelayAnnounce? = nil,
                                      to defaults: UserDefaults,
                                      policy: inout RelayStatusFlushPolicy,
                                      at now: Date = Date()) -> Bool {
         guard policy.shouldFlush(stats, at: now) else { return false }
-        write(stats, to: defaults, at: now)
+        write(stats, announce: announce, to: defaults, at: now)
         policy.recordFlush(stats, at: now)
         return true
     }

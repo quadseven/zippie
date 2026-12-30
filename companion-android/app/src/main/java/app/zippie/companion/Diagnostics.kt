@@ -127,7 +127,6 @@ data class Diagnostics(
     val ssid: String? = null,
     val dhcpResolver: ResolverFact = ResolverFact.Unknown,
     val captive: DiagnosticState = DiagnosticState.NotChecked,
-    val lastCheckInEpochMs: Long? = null,
     val bytesCarried: Long? = null,
     val measuredAtEpochMs: Long? = null,
 ) {
@@ -177,17 +176,9 @@ data class Diagnostics(
         )
         out += row("Captive check", captive, "passes")
 
-        if (lastCheckInEpochMs != null) {
-            val ageS = ((nowMs - lastCheckInEpochMs) / 1000).toInt()
-            out += DiagnosticRow(
-                label = "Last check-in",
-                value = if (ageS < 90) "just now" else "${ageS / 60} min ago",
-                tone = if (ageS < 600) Tone.GOOD else Tone.BAD,
-                hint = if (ageS >= 600) "the server has not heard from this phone" else null,
-            )
-        } else {
-            out += DiagnosticRow("Last check-in", "never", Tone.UNKNOWN)
-        }
+        // Last check-in is not drawn. Neither app checks in with a server;
+        // the device manager's agent does, and this app cannot read it. A
+        // row that can only say "never" is worse than no row (zippie#713).
 
         bytesCarried?.let {
             out += DiagnosticRow("Carried this session", humanBytes(it), Tone.NOTE)
