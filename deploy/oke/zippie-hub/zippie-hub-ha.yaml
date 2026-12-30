@@ -42,6 +42,10 @@ spec:
       labels:
         app: zippie-hub-ha
     spec:
+      # Pin to nodes that run the Longhorn RWX CSI driver (neutral label;
+      # operators apply zippie.dev/shared-storage=true on RWX-capable LAN nodes).
+      nodeSelector:
+        zippie.dev/shared-storage: "true"
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true

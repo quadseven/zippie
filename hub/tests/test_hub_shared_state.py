@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
+import shutil
 import threading
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -37,6 +36,15 @@ def _status_doc(tag: str) -> dict:
     }
 
 
+def _entry(tag: str, clock: _Clock) -> dict:
+    return {
+        "status": _status_doc(tag),
+        "at": clock(),
+        "reachable": True,
+        "config_error": None,
+    }
+
+
 def test_stalled_poller_cannot_write_after_lease_expires_and_takeover(
     tmp_path: Path,
 ) -> None:
@@ -53,16 +61,7 @@ def test_stalled_poller_cannot_write_after_lease_expires_and_takeover(
     assert epoch_a == 1
     assert store_b.try_acquire_or_renew() is None
 
-    assert store_a.write_router_state(
-        epoch_a,
-        "travel-router",
-        {
-            "status": _status_doc("a-1"),
-            "at": clock(),
-            "reachable": True,
-            "config_error": None,
-        },
-    )
+    assert store_a.write_router_state(epoch_a, "travel-router", _entry("a-1", clock))
 
     # Holder A stalls longer than the 15s lease TTL.
     clock.advance(16.0)
@@ -70,34 +69,110 @@ def test_stalled_poller_cannot_write_after_lease_expires_and_takeover(
     # Holder B takes over at epoch 2 and writes its snapshot.
     epoch_b = store_b.try_acquire_or_renew()
     assert epoch_b == 2
-    assert store_b.write_router_state(
-        epoch_b,
-        "travel-router",
-        {
-            "status": _status_doc("b-2"),
-            "at": clock(),
-            "reachable": True,
-            "config_error": None,
-        },
-    )
+    assert store_b.write_router_state(epoch_b, "travel-router", _entry("b-2", clock))
 
     # Stalled Holder A wakes up and attempts to write under stale epoch 1 -> refused!
     clock.advance(1.0)
     wrote = store_a.write_router_state(
-        epoch_a,
-        "travel-router",
-        {
-            "status": _status_doc("a-stale"),
-            "at": clock(),
-            "reachable": True,
-            "config_error": None,
-        },
+        epoch_a, "travel-router", _entry("a-stale", clock)
     )
     assert wrote is False
 
     # Both readers see only Holder B's epoch-2 snapshot.
     assert store_a.read_router_state("travel-router")["status"]["tag"] == "b-2"
     assert store_b.read_router_state("travel-router")["status"]["tag"] == "b-2"
+
+
+def test_container_restart_same_pod_name_does_not_freeze_page(tmp_path: Path) -> None:
+    """A restarted container in the same pod gets a new holder id and epoch, never losing to old seq."""
+    clock = _Clock(1000.0)
+    store_old = hub.SharedStateStore(
+        tmp_path, holder="pod-a", lease_ttl_s=15.0, clock=clock
+    )
+    ep1 = store_old.try_acquire_or_renew()
+    assert ep1 == 1
+    for i in range(400):
+        assert store_old.write_router_state(
+            ep1, "travel-router", _entry(f"old-{i}", clock)
+        )
+        clock.advance(5.0)
+        assert store_old.try_acquire_or_renew() == ep1
+
+    # Container restarts inside the same pod (same pod name "pod-a").
+    store_new = hub.SharedStateStore(
+        tmp_path, holder="pod-a", lease_ttl_s=15.0, clock=clock
+    )
+    # Must NOT renew the dead container's epoch 1 while TTL is still active.
+    assert store_new.try_acquire_or_renew() is None
+
+    # Once TTL expires, the new container takes epoch 2 and its writes win immediately.
+    ep2 = None
+    for i in range(50):
+        clock.advance(5.0)
+        ep = store_new.try_acquire_or_renew()
+        if ep is not None:
+            ep2 = ep
+            assert store_new.write_router_state(
+                ep2, "travel-router", _entry(f"new-{i}", clock)
+            )
+
+    assert ep2 == 2
+    latest = store_new.read_router_state("travel-router")
+    assert latest is not None
+    assert latest["status"]["tag"] == "new-49"
+    assert latest["at"] == clock()
+
+
+def test_lease_renewal_stall_never_overwrites_newer_epoch_or_reuses_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If holder A stalls mid-lease-write and B takes epoch 2, B keeps epoch 2 and A never takes epoch 2."""
+    clock = _Clock(1000.0)
+    store_a = hub.SharedStateStore(
+        tmp_path, holder="pod-a", lease_ttl_s=15.0, clock=clock
+    )
+    store_b = hub.SharedStateStore(
+        tmp_path, holder="pod-b", lease_ttl_s=15.0, clock=clock
+    )
+    assert store_a.try_acquire_or_renew() == 1
+
+    orig_write = hub._atomic_write_json
+    state = {"triggered": False, "epoch_b": None}
+
+    def stalled_lease_write(path: Path, payload: dict) -> None:
+        if (
+            not state["triggered"]
+            and path.name.endswith(".lease.json")
+            and payload.get("holder") == store_a.holder_id
+        ):
+            state["triggered"] = True
+            clock.advance(31.0)
+            state["epoch_b"] = store_b.try_acquire_or_renew()
+            for i in range(5):
+                assert store_b.write_router_state(
+                    state["epoch_b"], "travel-router", _entry(f"b-{i}", clock)
+                )
+        orig_write(path, payload)
+
+    monkeypatch.setattr(hub, "_atomic_write_json", stalled_lease_write)
+
+    # A's stalled renewal must NOT succeed once B has claimed epoch 2.
+    res_a = store_a.try_acquire_or_renew()
+    assert state["epoch_b"] == 2
+    assert res_a is None
+    assert store_b.holds_epoch(2) is True
+
+    # While B's epoch 2 is live, A cannot take over.
+    assert store_a.try_acquire_or_renew() is None
+
+    # After B's epoch 2 expires, A must advance to epoch 3 (never reusing epoch 2).
+    clock.advance(20.0)
+    ep_a_next = store_a.try_acquire_or_renew()
+    assert ep_a_next == 3
+    assert store_a.write_router_state(
+        ep_a_next, "travel-router", _entry("a-epoch-3", clock)
+    )
+    assert store_b.read_router_state("travel-router")["status"]["tag"] == "a-epoch-3"
 
 
 def test_late_epoch_file_never_overrides_newer_epoch(tmp_path: Path) -> None:
@@ -116,14 +191,7 @@ def test_late_epoch_file_never_overrides_newer_epoch(tmp_path: Path) -> None:
     epoch_b = store_b.try_acquire_or_renew()
     assert epoch_b == 2
     assert store_b.write_router_state(
-        epoch_b,
-        "travel-router",
-        {
-            "status": _status_doc("b-epoch-2"),
-            "at": clock(),
-            "reachable": True,
-            "config_error": None,
-        },
+        epoch_b, "travel-router", _entry("b-epoch-2", clock)
     )
 
     # Simulate TOCTOU: stale epoch-1 file materializes on the share AFTER epoch-2 was committed.
@@ -134,13 +202,8 @@ def test_late_epoch_file_never_overrides_newer_epoch(tmp_path: Path) -> None:
             {
                 "epoch": 1,
                 "seq": 99,
-                "holder": "pod-a",
-                "entry": {
-                    "status": _status_doc("a-late-toctou"),
-                    "at": clock(),
-                    "reachable": True,
-                    "config_error": None,
-                },
+                "holder": store_a.holder_id,
+                "entry": _entry("a-late-toctou", clock),
             }
         )
     )
@@ -157,16 +220,7 @@ def test_half_written_and_tmp_files_are_never_read(tmp_path: Path) -> None:
     )
     epoch = store.try_acquire_or_renew()
     assert epoch == 1
-    assert store.write_router_state(
-        epoch,
-        "travel-router",
-        {
-            "status": _status_doc("good-v1"),
-            "at": clock(),
-            "reachable": True,
-            "config_error": None,
-        },
-    )
+    assert store.write_router_state(epoch, "travel-router", _entry("good-v1", clock))
 
     routers_dir = tmp_path / "routers"
     # Higher-epoch half-written file (truncated JSON)
@@ -179,13 +233,8 @@ def test_half_written_and_tmp_files_are_never_read(tmp_path: Path) -> None:
             {
                 "epoch": 3,
                 "seq": 1,
-                "holder": "pod-a",
-                "entry": {
-                    "status": _status_doc("uncommitted-tmp"),
-                    "at": clock(),
-                    "reachable": True,
-                    "config_error": None,
-                },
+                "holder": store.holder_id,
+                "entry": _entry("uncommitted-tmp", clock),
             }
         )
     )
@@ -206,8 +255,10 @@ def test_half_written_and_tmp_files_are_never_read(tmp_path: Path) -> None:
     assert list(clients.keys()) == ["iphone"]
 
 
-def test_two_registries_share_router_state_clients_and_failover(tmp_path: Path) -> None:
-    """Standby replica serves leader's router status and client pushes, and takes over on failure."""
+def test_two_registries_share_router_state_clients_and_failover(
+    tmp_path: Path,
+) -> None:
+    """Standby replica serves leader's router status and client pushes via background sync, and takes over on failure."""
     clock = _Clock(4000.0)
     routers = [
         {
@@ -228,14 +279,16 @@ def test_two_registries_share_router_state_clients_and_failover(tmp_path: Path) 
 
     epoch_a = store_a.try_acquire_or_renew()
     assert epoch_a == 1
-    reg_a.note_router(
+    assert reg_a.note_router(
         "travel-router", _status_doc("live-1"), reachable=True, lease_epoch=epoch_a
     )
     assert reg_a.note_client(
         "iphone", {"name": "iphone", "label": "iPhone", "legs": []}
     )
+    # Background sync flushes dirty client from A and pulls state into B.
+    reg_a.sync_from_store()
+    reg_b.sync_from_store()
 
-    # Standby pod B reads router status and client push without polling the router itself.
     status_b, at_b, reachable_b, err_b = reg_b.router_sample("travel-router")
     assert status_b is not None and status_b["tag"] == "live-1"
     assert reachable_b is True and err_b is None and at_b is not None
@@ -246,21 +299,20 @@ def test_two_registries_share_router_state_clients_and_failover(tmp_path: Path) 
     clock.advance(12.0)
     epoch_b = store_b.try_acquire_or_renew()
     assert epoch_b == 2
-    reg_b.note_router(
+    assert reg_b.note_router(
         "travel-router",
         _status_doc("live-2-from-b"),
         reachable=True,
         lease_epoch=epoch_b,
     )
+    reg_a.sync_from_store()
     status_a, _, _, _ = reg_a.router_sample("travel-router")
     assert status_a is not None and status_a["tag"] == "live-2-from-b"
 
 
-def test_readyz_reflects_shared_state_store_health(tmp_path: Path) -> None:
-    """When ZIPPIE_HUB_STATE_DIR is configured, /readyz returns 200 if healthy and 503 if wedged."""
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    store = hub.SharedStateStore(state_dir, holder="pod-a")
+def test_standby_preserves_history_and_ignores_stale_sync(tmp_path: Path) -> None:
+    """Interleaved router_sample() never drops history samples, and older (epoch, seq) never regresses memory."""
+    clock = _Clock(4500.0)
     routers = [
         {
             "name": "travel-router",
@@ -268,8 +320,83 @@ def test_readyz_reflects_shared_state_store_health(tmp_path: Path) -> None:
             "status_url": "http://127.0.0.1:1/api/status",
         }
     ]
-    reg = hub.Registry(routers, state_store=store)
+    store_a = hub.SharedStateStore(
+        tmp_path, holder="pod-a", lease_ttl_s=15.0, clock=clock
+    )
+    store_b = hub.SharedStateStore(
+        tmp_path, holder="pod-b", lease_ttl_s=15.0, clock=clock
+    )
+    reg_a = hub.Registry(routers, state_store=store_a)
+    reg_b = hub.Registry(routers, state_store=store_b)
 
+    observed: list[str] = []
+    orig_observe = reg_b._history["router", "travel-router"].observe
+
+    def spy_observe(status: dict, now: float, **kwargs) -> None:
+        observed.append(status["tag"])
+        orig_observe(status, now, **kwargs)
+
+    reg_b._history["router", "travel-router"].observe = spy_observe
+
+    ep = store_a.try_acquire_or_renew()
+    assert ep == 1
+    for i in range(6):
+        clock.advance(2.0)
+        reg_a.note_router(
+            "travel-router", _status_doc(f"s-{i}"), reachable=True, lease_epoch=ep
+        )
+        if i % 2:
+            reg_b.router_sample("travel-router")
+        reg_b.sync_from_store()
+
+    assert observed == [f"s-{i}" for i in range(6)]
+
+
+def test_share_unavailable_degrades_gracefully_and_keeps_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the share disappears, startup does not crash, /readyz stays 200, and pods poll locally in memory."""
+    state_dir = tmp_path / "share"
+    state_dir.mkdir()
+    clock = _Clock(6000.0)
+    routers = [
+        {
+            "name": "travel-router",
+            "label": "Travel router",
+            "status_url": "http://127.0.0.1:1/api/status",
+        }
+    ]
+    store = hub.SharedStateStore(
+        state_dir, holder="pod-a", lease_ttl_s=15.0, clock=clock
+    )
+    reg = hub.Registry(routers, state_store=store)
+    ep = store.try_acquire_or_renew()
+    assert ep == 1
+
+    # Take the share away (replace directory with a regular file so every dir op fails with OSError).
+    shutil.rmtree(state_dir)
+    state_dir.write_text("not-a-dir")
+
+    # Startup against a broken share must not raise.
+    store_restart = hub.SharedStateStore(
+        state_dir, holder="pod-b", lease_ttl_s=15.0, clock=clock
+    )
+    assert store_restart.available is False
+
+    # Lease acquisition reports share unavailable, and poll fallback keeps fresh polls in memory.
+    assert store.try_acquire_or_renew() is None
+    assert store.available is False
+    assert reg.note_router(
+        "travel-router",
+        _status_doc("local-fallback"),
+        reachable=True,
+        lease_epoch=ep,
+    )
+    status, _, reachable, _ = reg.router_sample("travel-router")
+    assert status is not None and status["tag"] == "local-fallback"
+    assert reachable is True
+
+    # /readyz stays 200 (share is not a SPOF), and /api/nodes answers from memory with sharedStateDegraded=True.
     srv = hub._HubHTTPServer(("127.0.0.1", 0), hub.make_handler(reg, routers))
     port = srv.server_address[1]
     t = threading.Thread(
@@ -281,61 +408,17 @@ def test_readyz_reflects_shared_state_store_health(tmp_path: Path) -> None:
             f"http://127.0.0.1:{port}/readyz", timeout=3
         ) as resp:
             assert resp.status == 200
-
-        # Make state_dir unreadable/unwritable (or remove it) -> /readyz must fail with 503.
-        os.chmod(state_dir, 0o555)
-        try:
-            with pytest.raises(urllib.error.HTTPError) as exc:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/readyz", timeout=3)
-            assert exc.value.code == 503
-        finally:
-            os.chmod(state_dir, 0o755)
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/nodes", timeout=3
+        ) as resp:
+            assert resp.status == 200
+            doc = json.loads(resp.read())
+            assert doc["sharedStateDegraded"] is True
+            assert doc["nodes"][0]["name"] == "travel-router"
+            assert doc["nodes"][0]["unreachable"] is False
     finally:
         srv.shutdown()
         srv.server_close()
-
-
-def test_zippie_hub_ha_manifests_contract() -> None:
-    """Staged zippie-hub-ha manifests sit beside singleton zippie-hub with 2 replicas, anti-affinity, PDB, RWX PVC."""
-    kust = yaml.safe_load((HUB_DEPLOY_DIR / "kustomization.yaml").read_text())
-    assert "zippie-hub.yaml" in kust["resources"]
-    assert "zippie-hub-ha.yaml" in kust["resources"]
-
-    docs = list(yaml.safe_load_all((HUB_DEPLOY_DIR / "zippie-hub-ha.yaml").read_text()))
-    by_kind = {d["kind"]: d for d in docs if isinstance(d, dict)}
-    assert {
-        "PersistentVolumeClaim",
-        "Deployment",
-        "Service",
-        "PodDisruptionBudget",
-    } <= set(by_kind)
-
-    pvc = by_kind["PersistentVolumeClaim"]
-    assert pvc["spec"]["storageClassName"] == "longhorn-replicated-rwx"
-    assert "ReadWriteMany" in pvc["spec"]["accessModes"]
-
-    dep = by_kind["Deployment"]
-    assert dep["metadata"]["name"] == "zippie-hub-ha"
-    assert dep["spec"]["replicas"] == 2
-    assert dep["spec"]["strategy"] == {
-        "type": "RollingUpdate",
-        "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0},
-    }
-    pod_spec = dep["spec"]["template"]["spec"]
-    assert "zippie.dev/home-exit" not in (pod_spec.get("nodeSelector") or {})
-    anti = pod_spec["affinity"]["podAntiAffinity"][
-        "requiredDuringSchedulingIgnoredDuringExecution"
-    ]
-    assert any(rule.get("topologyKey") == "kubernetes.io/hostname" for rule in anti)
-
-    hub_c = next(c for c in pod_spec["containers"] if c["name"] == "hub")
-    for port in hub_c.get("ports", []):
-        assert "hostPort" not in port
-    envs = {e["name"]: e.get("value") for e in hub_c["env"]}
-    assert envs.get("ZIPPIE_HUB_STATE_DIR") == "/var/lib/zippie-hub"
-
-    pdb = by_kind["PodDisruptionBudget"]
-    assert pdb["spec"]["minAvailable"] == 1
 
 
 def test_poll_cycle_fences_stalled_poller_mid_fetch(
@@ -390,5 +473,51 @@ def test_poll_cycle_fences_stalled_poller_mid_fetch(
     assert (
         store_b.read_router_state("travel-router")["status"]["tag"] == "from-b-epoch-2"
     )
+    reg_a.sync_from_store()
     status_a, _, _, _ = reg_a.router_sample("travel-router")
     assert status_a is not None and status_a["tag"] == "from-b-epoch-2"
+
+
+def test_zippie_hub_ha_manifests_contract() -> None:
+    """Staged zippie-hub-ha manifests sit beside singleton zippie-hub with 2 replicas, anti-affinity, PDB, RWX PVC."""
+    kust = yaml.safe_load((HUB_DEPLOY_DIR / "kustomization.yaml").read_text())
+    assert "zippie-hub.yaml" in kust["resources"]
+    assert "zippie-hub-ha.yaml" in kust["resources"]
+
+    docs = list(yaml.safe_load_all((HUB_DEPLOY_DIR / "zippie-hub-ha.yaml").read_text()))
+    by_kind = {d["kind"]: d for d in docs if isinstance(d, dict)}
+    assert {
+        "PersistentVolumeClaim",
+        "Deployment",
+        "Service",
+        "PodDisruptionBudget",
+    } <= set(by_kind)
+
+    pvc = by_kind["PersistentVolumeClaim"]
+    assert pvc["spec"]["storageClassName"] == "longhorn-replicated-rwx"
+    assert "ReadWriteMany" in pvc["spec"]["accessModes"]
+
+    dep = by_kind["Deployment"]
+    assert dep["metadata"]["name"] == "zippie-hub-ha"
+    assert dep["spec"]["replicas"] == 2
+    assert dep["spec"]["strategy"] == {
+        "type": "RollingUpdate",
+        "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0},
+    }
+    pod_spec = dep["spec"]["template"]["spec"]
+    node_selector = pod_spec.get("nodeSelector") or {}
+    assert "zippie.dev/home-exit" not in node_selector
+    assert node_selector.get("zippie.dev/shared-storage") == "true"
+    anti = pod_spec["affinity"]["podAntiAffinity"][
+        "requiredDuringSchedulingIgnoredDuringExecution"
+    ]
+    assert any(rule.get("topologyKey") == "kubernetes.io/hostname" for rule in anti)
+
+    hub_c = next(c for c in pod_spec["containers"] if c["name"] == "hub")
+    for port in hub_c.get("ports", []):
+        assert "hostPort" not in port
+    envs = {e["name"]: e.get("value") for e in hub_c["env"]}
+    assert envs.get("ZIPPIE_HUB_STATE_DIR") == "/var/lib/zippie-hub"
+
+    pdb = by_kind["PodDisruptionBudget"]
+    assert pdb["spec"]["minAvailable"] == 1
