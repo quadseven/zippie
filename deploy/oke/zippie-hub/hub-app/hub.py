@@ -1866,7 +1866,7 @@ class SharedStateStore:
         root: Path | str,
         *,
         holder: str,
-        lease_ttl_s: float = POLLER_LEASE_TTL_S,
+        lease_ttl_s: float | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.root = Path(root)
@@ -1874,7 +1874,9 @@ class SharedStateStore:
         # Unique per process start so a restarted container in the same pod
         # never renews the previous process's epoch with a reset _seq.
         self.holder_id = f"{holder}-{secrets.token_hex(6)}"
-        self.lease_ttl_s = lease_ttl_s
+        # Resolve default TTL from current POLL_INTERVAL_S at construction time
+        # (15 s in production) without touching the filesystem in __init__.
+        self.lease_ttl_s = 3 * POLL_INTERVAL_S if lease_ttl_s is None else lease_ttl_s
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._epochs_dir = self.root / "epochs"
         self._routers_dir = self.root / "routers"
@@ -1884,10 +1886,6 @@ class SharedStateStore:
         self._seq = 0
         self._avail_lock = threading.Lock()
         self._available = True
-        try:
-            self._ensure_dirs()
-        except OSError as exc:
-            self._mark_unavailable(exc)
 
     @property
     def available(self) -> bool:
@@ -2270,11 +2268,17 @@ class Registry:
         }
         self._router_state: dict[str, dict] = {}
         self._router_version: dict[str, tuple[int, int]] = {}
+        self._pending_router_writes: dict[str, tuple[int, dict[str, Any]]] = {}
         self._home_witness: dict[str, dict[str, Any]] = {}
         self._clients: dict[str, dict] = {}
         self._dirty_clients: set[str] = set()
         self._dirty_witness: set[str] = set()
         self._sync_wakeup = threading.Event()
+        self._sync_thread_started = False
+        self._sync_started_mono: float | None = None
+        self._last_sync_ok_mono: float | None = None
+        self._active_lease_epoch: int | None = None
+        self._hang_logged = False
         self._live_at = float("-inf")
         self._leg_log = LegLog()
         started = time.time()
@@ -2290,22 +2294,87 @@ class Registry:
         """
         return True
 
+    def start_store_sync(self, stop: threading.Event) -> None:
+        """Ensure the single background share-sync thread is running."""
+        if self.state_store is None:
+            return
+        with self._lock:
+            if self._sync_thread_started:
+                return
+            self._sync_thread_started = True
+            self._sync_started_mono = time.monotonic()
+        threading.Thread(
+            target=_sync_shared_state_loop, args=(self, stop), daemon=True
+        ).start()
+
+    def poller_lease_state(self) -> tuple[int | None, bool]:
+        """In-memory `(lease_epoch, degraded)` for poll_routers; never blocks on I/O."""
+        store = self.state_store
+        if store is None:
+            return None, False
+        now_mono = time.monotonic()
+        with self._lock:
+            epoch = self._active_lease_epoch
+            last_ok = self._last_sync_ok_mono
+            started = self._sync_started_mono
+            started_thread = self._sync_thread_started
+        hung = False
+        if started_thread:
+            ref = last_ok if last_ok is not None else started
+            if ref is not None and (now_mono - ref) > store.lease_ttl_s:
+                hung = True
+        degraded = (not store.available) or hung
+        with self._lock:
+            if hung and not self._hang_logged:
+                self._hang_logged = True
+                log.warning(
+                    "shared_state=degraded reason=sync_stalled root=%s",
+                    log_value(str(store.root)),
+                )
+            elif not hung and self._hang_logged:
+                self._hang_logged = False
+                log.info("shared_state=ok reason=sync_resumed")
+        if degraded:
+            return None, True
+        return epoch, False
+
     def shared_state_degraded(self) -> bool:
-        """True when a shared state store is configured but currently unavailable."""
-        return self.state_store is not None and not self.state_store.available
+        """True when a shared state store is configured but unavailable or hung."""
+        if self.state_store is None:
+            return False
+        _, degraded = self.poller_lease_state()
+        return degraded
+
+    def sync_store_round(self) -> None:
+        """One full background round: renew lease, flush writes, pull newer state.
+
+        Called ONLY by `_sync_shared_state_loop` so neither HTTP requests nor
+        `poll_routers` ever block on a hanging network share.
+        """
+        store = self.state_store
+        if store is None:
+            return
+        epoch = store.try_acquire_or_renew()
+        with self._lock:
+            self._active_lease_epoch = epoch
+        self.sync_from_store()
+        if store.available:
+            with self._lock:
+                self._last_sync_ok_mono = time.monotonic()
 
     def sync_from_store(self) -> None:
         """Flush pending local writes and pull newer state from the RWX store.
 
         Runs on background threads only, never on HTTP request handlers.
         Router entries are accepted only when `(epoch, seq)` strictly advances
-        so a slow reader can never regress in-memory state or drop history.
+        so a slow reader can never regress in-memory state or double-observe.
         """
         store = self.state_store
         if store is None:
             return
-        # 1. Flush dirty local client and home-witness records to the share.
+        # 1. Flush pending router, client, and home-witness writes to the share.
         with self._lock:
+            pending_routers = list(self._pending_router_writes.items())
             dirty_clients = [
                 (name, dict(self._clients[name]))
                 for name in self._dirty_clients
@@ -2316,6 +2385,17 @@ class Registry:
                 for router in self._dirty_witness
                 if router in self._home_witness
             ]
+        for name, (w_epoch, entry) in pending_routers:
+            outcome, ver = store.write_router_state_status(w_epoch, name, entry)
+            with self._lock:
+                cur_pending = self._pending_router_writes.get(name)
+                if cur_pending is not None and cur_pending[1] is entry:
+                    if outcome in ("written", "stale"):
+                        self._pending_router_writes.pop(name, None)
+                if outcome == "written" and ver is not None:
+                    cur_ver = self._router_version.get(name)
+                    if cur_ver is None or ver > cur_ver:
+                        self._router_version[name] = ver
         flushed_clients: list[tuple[str, float]] = []
         for name, rec in dirty_clients:
             if store.write_client(name, rec):
@@ -2357,13 +2437,17 @@ class Registry:
                 if cur_ver is not None and ver <= cur_ver:
                     continue
                 self._router_version[name] = ver
+                prev = self._router_state.get(name)
                 self._router_state[name] = entry
-                status = entry.get("status")
-                at = entry.get("at", now_wall)
-                if name in self._leg_history:
-                    self._leg_history[name].observe(status, at)
-                if status is not None and name in self._routers:
-                    self._history["router", name].observe(status, at)
+                if prev is None or (
+                    prev is not entry and prev.get("at") != entry.get("at")
+                ):
+                    status = entry.get("status")
+                    at = entry.get("at", now_wall)
+                    if name in self._leg_history:
+                        self._leg_history[name].observe(status, at)
+                    if status is not None and name in self._routers:
+                        self._history["router", name].observe(status, at)
             for name, rec in client_records.items():
                 if name not in self._clients and len(self._clients) >= CLIENT_MAX:
                     continue
@@ -2429,14 +2513,20 @@ class Registry:
             "config_error": config_error,
         }
         written_ver: tuple[int, int] | None = None
+        queue_async = False
         if self.state_store is not None and lease_epoch is not None:
-            outcome, written_ver = self.state_store.write_router_state_status(
-                lease_epoch, name, entry
-            )
-            if outcome == "stale":
-                return False
-            # On "io_error", fall through and keep the fresh poll in memory so
-            # the hub keeps serving even when the share is unavailable.
+            with self._lock:
+                async_mode = self._sync_thread_started
+            if async_mode:
+                queue_async = True
+            else:
+                outcome, written_ver = self.state_store.write_router_state_status(
+                    lease_epoch, name, entry
+                )
+                if outcome == "stale":
+                    return False
+                # On "io_error", fall through and keep the fresh poll in memory so
+                # the hub keeps serving even when the share is unavailable.
         leg_lines = []
         with self._lock:
             if name in self._leg_history:
@@ -2448,7 +2538,13 @@ class Registry:
                 )
             self._router_state[name] = entry
             if written_ver is not None:
-                self._router_version[name] = written_ver
+                cur_ver = self._router_version.get(name)
+                if cur_ver is None or written_ver > cur_ver:
+                    self._router_version[name] = written_ver
+            if queue_async and lease_epoch is not None:
+                self._pending_router_writes[name] = (lease_epoch, entry)
+        if queue_async:
+            self._sync_wakeup.set()
         _log_leg_lines(leg_lines)
         return True
 
@@ -2985,16 +3081,26 @@ def poll_routers(
         if len(routers) > 1
         else None
     )
+    if reg.state_store is not None:
+        reg.start_store_sync(stop)
+        # Brief bounded wait for the first sync round if the share is fast,
+        # without ever blocking startup if the share hangs.
+        deadline = time.monotonic() + min(0.2, POLL_INTERVAL_S)
+        while not stop.is_set() and time.monotonic() < deadline:
+            with reg._lock:
+                if reg._last_sync_ok_mono is not None:
+                    break
+            stop.wait(0.02)
     try:
         while not stop.is_set():
             if reg.state_store is not None:
-                lease_epoch = reg.state_store.try_acquire_or_renew()
-                if lease_epoch is None and reg.state_store.available:
-                    reg.sync_from_store()
+                lease_epoch, degraded = reg.poller_lease_state()
+                if not degraded and lease_epoch is None:
+                    # Share is healthy and another replica holds the lease.
                     stop.wait(POLL_INTERVAL_S)
                     continue
-                # If the share is unavailable, lease_epoch is None and we fall
-                # through to poll routers locally into memory.
+                # Either we hold `lease_epoch`, or the share is degraded/hung
+                # (lease_epoch is None) and we fall back to local polling.
             else:
                 lease_epoch = None
             _run_poll_cycle(reg, routers, config_errors, health, pool, lease_epoch)
@@ -3755,13 +3861,14 @@ def make_handler(reg: Registry, routers: list[dict]):
 
 
 def _sync_shared_state_loop(reg: Registry, stop: threading.Event) -> None:
-    """Background thread that flushes dirty writes and pulls shared state."""
+    """Single background thread that renews the lease and syncs shared state."""
     while not stop.is_set():
         try:
-            reg.sync_from_store()
+            reg.sync_store_round()
         except Exception:  # noqa: BLE001 - background sync must never die
             log.exception("shared state sync failed")
-        reg._sync_wakeup.wait(1.0)
+        wait_s = min(1.0, max(0.05, POLL_INTERVAL_S / 2))
+        reg._sync_wakeup.wait(wait_s)
         reg._sync_wakeup.clear()
 
 
@@ -3786,9 +3893,7 @@ def main() -> None:
     reg = Registry(routers, state_store=state_store)
     stop = threading.Event()
     if state_store is not None:
-        threading.Thread(
-            target=_sync_shared_state_loop, args=(reg, stop), daemon=True
-        ).start()
+        reg.start_store_sync(stop)
     # Built BEFORE the poller starts, so the very first cycle is logged. The
     # first cycle after a hub restart is exactly when somebody is watching.
     health = PathHealthLog()

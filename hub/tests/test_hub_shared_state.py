@@ -377,10 +377,11 @@ def test_share_unavailable_degrades_gracefully_and_keeps_serving(
     shutil.rmtree(state_dir)
     state_dir.write_text("not-a-dir")
 
-    # Startup against a broken share must not raise.
+    # Startup against a broken share must not raise or block on I/O.
     store_restart = hub.SharedStateStore(
         state_dir, holder="pod-b", lease_ttl_s=15.0, clock=clock
     )
+    assert store_restart.try_acquire_or_renew() is None
     assert store_restart.available is False
 
     # Lease acquisition reports share unavailable, and poll fallback keeps fresh polls in memory.
@@ -521,3 +522,80 @@ def test_zippie_hub_ha_manifests_contract() -> None:
 
     pdb = by_kind["PodDisruptionBudget"]
     assert pdb["spec"]["minAvailable"] == 1
+
+
+def test_hanging_share_does_not_block_startup_or_poller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A share whose I/O hangs (like NFS timeo) must not block startup or stop poll_routers."""
+    monkeypatch.setattr(hub, "POLL_INTERVAL_S", 0.1)
+    # 1. Startup must not block even if directory creation on the share stalls.
+    stalled = threading.Event()
+    orig_ensure = hub.SharedStateStore._ensure_dirs
+
+    def blocking_ensure(self):
+        stalled.wait(timeout=5.0)
+        return orig_ensure(self)
+
+    monkeypatch.setattr(hub.SharedStateStore, "_ensure_dirs", blocking_ensure)
+    import time as _time
+
+    start = _time.monotonic()
+    store_init = hub.SharedStateStore(tmp_path, holder="startup-check")
+    elapsed = _time.monotonic() - start
+    stalled.set()
+    assert elapsed < 0.5
+    assert store_init is not None
+    monkeypatch.setattr(hub.SharedStateStore, "_ensure_dirs", orig_ensure)
+
+    # 2. Live poller must keep polling locally and report degraded when the share hangs.
+    polls: list[float] = []
+    monkeypatch.setattr(
+        hub,
+        "fetch_router_status",
+        lambda n, u: (polls.append(_time.monotonic()), (_status_doc("ok"), True))[1],
+    )
+    routers = [
+        {
+            "name": "travel-router",
+            "label": "Travel router",
+            "status_url": "http://127.0.0.1:1/api/status",
+        }
+    ]
+    store = hub.SharedStateStore(tmp_path / "live", holder="pod-a")
+    reg = hub.Registry(routers, state_store=store)
+    stop = threading.Event()
+    hang = threading.Event()
+    release = threading.Event()
+
+    orig_highest = store._highest_epoch
+
+    def hanging_highest() -> int:
+        if hang.is_set():
+            release.wait(timeout=5.0)
+        return orig_highest()
+
+    monkeypatch.setattr(store, "_highest_epoch", hanging_highest)
+    poller = threading.Thread(
+        target=hub.poll_routers,
+        args=(reg, routers, stop, hub.PathHealthLog()),
+        daemon=True,
+    )
+    poller.start()
+    try:
+        _time.sleep(0.5)
+        before = len(polls)
+        assert before >= 2
+        assert reg.shared_state_degraded() is False
+
+        hang.set()
+        _time.sleep(0.5)
+        mid = len(polls)
+        _time.sleep(0.8)
+        during_hang = len(polls) - mid
+        assert during_hang >= 3, f"poller stalled during share hang: {during_hang}"
+        assert reg.shared_state_degraded() is True
+    finally:
+        release.set()
+        stop.set()
+        poller.join(timeout=2.0)
