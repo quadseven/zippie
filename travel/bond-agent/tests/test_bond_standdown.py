@@ -84,7 +84,7 @@ def _agent(tmp_path, **policy):
         "home": {
             "endpoint": "h:51900",
             "server_public_key": "c2VydmVy",
-            "address_cidr": "10.66.0.10/24",
+            "address_cidr": "198.51.100.10/24",
             "ports": [51900],
         },
         # join_streak_min=0: these tests are about the route seam, not
@@ -381,7 +381,7 @@ def test_an_idle_reserve_legs_stale_tail_does_not_stop_the_bond_standing_down(
         "home": {
             "endpoint": "h:51900",
             "server_public_key": "c2VydmVy",
-            "address_cidr": "10.66.0.10/24",
+            "address_cidr": "198.51.100.10/24",
             "ports": [51900],
         },
         "policy": {"mode": "aggregate", "join_streak_min": 0, "resolver_kick_service": ""},

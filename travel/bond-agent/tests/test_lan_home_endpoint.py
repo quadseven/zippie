@@ -29,7 +29,12 @@ def test_a_leg_on_the_paired_network_is_redirected_to_the_lan_address():
 
 def test_a_leg_somewhere_else_keeps_the_public_endpoint():
     # Hotel ethernet, an LTE dongle, a phone hotspot - none of these are home.
-    for elsewhere in ("192.168.8.14", "172.20.10.3", "10.99.0.1", "100.64.7.9"):
+    for elsewhere in (
+        "198.51.100.14",
+        "172.20.10.3",  # leak-guard-allow: example
+        "10.99.0.1",  # leak-guard-allow: example
+        "100.64.7.9",  # leak-guard-allow: example
+    ):
         assert net.lan_home_endpoint(elsewhere, HOUSE) is None, elsewhere
 
 
@@ -96,7 +101,7 @@ def _agent(tmp_path: Path, *, lan_endpoints: list | None = None) -> BondAgent:
     home = {
         "endpoint": "home.example",
         "server_public_key": "c2VydmVy",
-        "address_cidr": "10.66.0.10/24",
+        "address_cidr": "198.51.100.10/24",
         "ports": [51902],
     }
     if lan_endpoints is not None:
@@ -144,7 +149,7 @@ def test_a_leg_on_the_house_lan_dials_the_lan_address(tmp_path):
 
 def test_the_same_leg_away_from_home_still_dials_the_public_endpoint(tmp_path):
     agent = _agent(tmp_path, lan_endpoints=PAIR)
-    path = _path("ethernet", local_ip="192.168.8.14")  # hotel ethernet
+    path = _path("ethernet", local_ip="198.51.100.14")  # hotel ethernet
     assert agent._leg_remote(path, ("203.0.113.33", 51902)) == ("203.0.113.33", 51902)
 
 
@@ -242,15 +247,15 @@ def test_a_leg_not_on_the_paired_network_reports_no_lan_home(tmp_path, monkeypat
     link = net_mod.LinkInfo(
         ifname="eth0",
         operstate="UP",
-        addr_info=[{"family": "inet", "local": "192.168.8.14", "prefixlen": 24}],
+        addr_info=[{"family": "inet", "local": "198.51.100.14", "prefixlen": 24}],
     )
     monkeypatch.setattr(net_mod, "list_links", lambda: [link])
-    monkeypatch.setattr(net_mod, "wan_gateways", lambda: {"eth0": "192.168.8.1"})
+    monkeypatch.setattr(net_mod, "wan_gateways", lambda: {"eth0": "198.51.100.1"})
     agent.match_interfaces()
 
     row = next(p for p in agent.status_dict()["paths"] if p["name"] == "ethernet")
     assert row["home_via_lan"] == ""
-    assert row["local_ip"] == "192.168.8.14"
+    assert row["local_ip"] == "198.51.100.14"
 
 
 def test_the_console_never_claims_a_companion_leg_dials_home_via_lan(tmp_path):

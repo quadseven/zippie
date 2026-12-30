@@ -55,7 +55,7 @@ def test_wg_up_native_removes_the_link_when_setconf_fails(tmp_path, monkeypatch)
     monkeypatch.setattr(net, "run_or_dry", fake_run_or_dry)
 
     with pytest.raises(net.NetError):
-        net._wg_up_native(str(conf), "pbX", "10.66.0.9/32", 1280)
+        net._wg_up_native(str(conf), "pbX", "198.51.100.9/32", 1280)
 
     # The FINAL action must be deleting the half-made interface.
     assert calls[-1] == ["ip", "link", "del", "pbX"], (

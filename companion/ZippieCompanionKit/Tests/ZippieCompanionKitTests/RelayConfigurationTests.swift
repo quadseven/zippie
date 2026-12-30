@@ -170,8 +170,8 @@ final class RelayConfigurationTests: XCTestCase {
 
     func testValidConsoleLANHostAcceptsPrivateLiteralsAndRejectsPublicOrInvalid() {
         XCTAssertEqual(
-            RelayConfiguration.validConsoleLANHost(" 192.168.8.1:8787 "), // leak-guard-allow: standard GL-MT3000 LAN test literal
-            "192.168.8.1:8787" // leak-guard-allow: standard GL-MT3000 LAN test literal
+            RelayConfiguration.validConsoleLANHost(" 192.168.99.1:8787 "), // leak-guard-allow: made-up LAN address
+            "192.168.99.1:8787" // leak-guard-allow: made-up LAN address
         )
         XCTAssertEqual(
             RelayConfiguration.validConsoleLANHost("192.168.1.1:8787"), // leak-guard-allow: standard OpenWrt LAN test literal
@@ -188,9 +188,9 @@ final class RelayConfigurationTests: XCTestCase {
             "router.example.com:8787",
             "192.169.0.1:8787",
             "172.32.0.1:8787",
-            "192.168.8.1", // leak-guard-allow: standard GL-MT3000 LAN test literal
-            "192.168.8.1:0", // leak-guard-allow: standard GL-MT3000 LAN test literal
-            "192.168.8.1:65536", // leak-guard-allow: standard GL-MT3000 LAN test literal
+            "192.168.99.1", // leak-guard-allow: made-up LAN address
+            "192.168.99.1:0", // leak-guard-allow: made-up LAN address
+            "192.168.99.1:65536", // leak-guard-allow: made-up LAN address
         ] {
             XCTAssertNil(RelayConfiguration.validConsoleLANHost(bad), "expected nil for \(bad)")
         }

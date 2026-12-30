@@ -40,7 +40,7 @@ from zippie.models import PathState
 from zippie.store import PinnedRoutesStore
 
 # What a login page answers for every name: an address of its own network.
-_LOGIN_PAGE = "10.0.0.1"  # leak-guard-allow: made up, the test needs a private one
+_LOGIN_PAGE = "10.99.0.5"  # leak-guard-allow: made up, the test needs a private one
 
 
 class _FakeClock:

@@ -218,7 +218,7 @@ def test_any_match_never_adopts_the_lan_bridge():
     from zippie.agent import BondAgent
 
     links = [_L("br-lan"), _L("apclix0", ssid="_HOTEL")]
-    gateways = {"apclix0": "10.3.0.1"}  # br-lan has none: we ARE its gw
+    gateways = {"apclix0": "192.0.2.3"}  # br-lan has none: we ARE its gw
     got = BondAgent._match_by_any(links, set(), gateways)
     assert got is not None and got.ifname == "apclix0", "adopted the LAN bridge"
 
@@ -237,7 +237,7 @@ def test_any_match_skips_an_interface_already_claimed():
     from zippie.agent import BondAgent
 
     links = [_L("apclix0"), _L("eth2")]
-    gws = {"apclix0": "10.3.0.1", "eth2": "192.168.1.1"}
+    gws = {"apclix0": "192.0.2.3", "eth2": "198.51.100.1"}
     first = BondAgent._match_by_any(links, set(), gws)
     second = BondAgent._match_by_any(links, {first.ifname}, gws)
     assert second is not None and second.ifname != first.ifname
