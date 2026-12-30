@@ -5,4 +5,4 @@
 # readers read that commit as they read a merge, and the merge of this file is their yes.
 # It is a full commit id and no branch name, so nobody can change afterwards what it means.
 # Only the copy of this file on main counts. Take the line out when main is installed.
-30a75d3b26cc8a53e5c5149996080e31d66fd03b
+e979076daf4d8b270610458e80c0c0de82986717
