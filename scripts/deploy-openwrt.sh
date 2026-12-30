@@ -852,8 +852,8 @@ snapshot_for_rollback
 # restart-once.sh ships alongside it and for the same reason: both have to be
 # on the router BEFORE anything is stopped, because both are launched by cron
 # after the ssh session is already gone.
-COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh \
-  | ssh_run "tar -C /etc/zippie -xf - && chmod +x /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh && chown root:root /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh" \
+COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh install-watch.sh \
+  | ssh_run "tar -C /etc/zippie -xf - && chmod +x /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh /etc/zippie/install-watch.sh && chown root:root /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh /etc/zippie/install-watch.sh" \
   || die "could not install the rollback script. NOTHING has been changed."
 
 # ------------------------------------------------------ PRE-TEST THE ROLLBACK
@@ -1144,6 +1144,16 @@ fi
 # remote shell dies with the connection. `setsid` and `nohup &` do not survive
 # on this box (2026-08-01), so cron it is - the primitive the rollback already
 # proves works here.
+# From here on nobody has to have a line to the router: it goes back by itself when the
+# new agent is worse, for an hour, and it also takes the rollback's clock away by itself.
+say "letting the router watch this install by itself"
+WATCHED="$(ssh_run "/etc/zippie/install-watch.sh arm" || true)"
+case "${WATCHED}" in
+  ok\ *) echo "  ${WATCHED}" ;;
+  *) die "the router cannot watch this install by itself (${WATCHED:-no answer}). The agent has
+  NOT been restarted; the armed rollback will restore the package." ;;
+esac
+
 say "restarting agent (from the router's cron - an ssh-driven restart cannot survive its own tunnel teardown)"
 
 # WHICH PROCESS IS SERVING RIGHT NOW, captured BEFORE anything is scheduled.
