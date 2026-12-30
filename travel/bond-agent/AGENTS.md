@@ -19,6 +19,17 @@ Read the root `AGENTS.md` and `../AGENTS.md` first: eight of these modules also 
 - The package's own scripts ask the network daemon about `pbz0`, which it does not know, so they never start. `zippie_bond.qos` does not ask (#763).
 - A start that is tried only once hides why it failed: the next check was planned only after a success, so the shaper was configured, enabled and missing (#763). Plan the next try before the first one, and test the case where every try fails (`test_bond_shaper_survives_a_boot.py`).
 
+## An engine that outlives the agent
+
+With `engine_outlives_agent` a new agent finds a bond that works, and it knows nothing yet (#806). Whatever it says before it has measured is wrong for that bond.
+
+- An empty or a partial leg list takes the running legs away. Nothing is sent before `pass_complete()`, and legs nobody asked for stay until the hold ends.
+- Its first verdict on every leg is weight 0, and its first verdict on the route is to withdraw it. Both wait, for a fixed time and only on the engine's own word.
+- A new process has empty memos, so its first pass rebuilds what is right: the firewall was flushed under running clients, and the resolver restarted. Look at what is there first (`ensure_firewall(adopt=True)`).
+- Test the way back too: with the setting turned off, the engine that was left held the port, and the new agent had none for 3 minutes.
+- "Somebody answers on the socket" is not "left behind": a clean-up that ran at every start ended the engine of the agent that was running. An engine is left only if it was started to stay and the agent named in its record is gone.
+- `stop` in `zippie.init` ends the engine, not `zippie down`: a rollback puts the old package back before it stops, and that one knows of no engine left behind.
+
 ## Pitfalls
 
 - `AF_UNIX path too long` from a test that runs the Go engine under `tmp_path`: a socket path holds about 100 bytes. Use the `socket_path` fixture in `tests/go_engine.py`.

@@ -103,6 +103,10 @@ class DatapathPort(Protocol):
     # lifecycle
     @property
     def engine(self) -> str: ...
+    def take_over(self) -> dict[str, int]: ...
+    def pass_complete(self) -> None: ...
+    def last_heard_s(self) -> float | None: ...
+    def proven(self) -> None: ...
     def run(self) -> None: ...
     def close(self) -> None: ...
 
@@ -111,6 +115,7 @@ class PythonDatapath:
     """DatapathPort over the in-process Python Transport. Pure delegation."""
 
     engine = "python"
+    may_hold = False
     links_applied = True  # it takes each link at once, in this process
 
     def __init__(self, transport: Any) -> None:
@@ -136,6 +141,20 @@ class PythonDatapath:
 
     def set_reserves(self, links: list[LinkEndpoint]) -> None:
         """Only the Go engine takes over by itself; here the agent's own rules do it."""
+
+    def take_over(self) -> dict[str, int]:
+        """Nothing outlives an agent that moves the packets itself."""
+        return {}
+
+    def pass_complete(self) -> None:
+        """Each word of the agent has counted at once."""
+
+    def last_heard_s(self) -> float | None:
+        """Asked only after a takeover, and there is none here."""
+        return None
+
+    def proven(self) -> None:
+        """No takeover to vouch for."""
 
     def link_bytes(self) -> dict[int, tuple[int, int]]:
         return self.transport.link_bytes()
