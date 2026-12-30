@@ -7,7 +7,7 @@ name: Bench · install on the router
 #
 #   rounds   the cut of an install and of the way back
 #   good     an install with nobody there: the router finds it good by itself
-#   broken   the same with an agent that does not start: the router goes back by itself
+#   dies, unloadable, deaf   three bad versions: the router goes back by itself
 #   cap      upload-cap-trial.sh: the cap holds, and it goes by itself
 #
 # Start it by hand before an install. OLD is the commit that runs on the router, NEW the
@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [rounds, good, broken, cap]
+        part: [rounds, good, dies, unloadable, deaf, cap]
     env:
       OLD: ${{ inputs.old || 'b269cf723fbd8af419b3fbbae46f5e19db814d2e' }}
       NEW: ${{ inputs.new || 'e979076daf4d8b270610458e80c0c0de82986717' }}

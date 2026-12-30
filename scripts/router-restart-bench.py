@@ -13,8 +13,9 @@ each answer says whether the bond or the plain uplink carried it.
 It cannot show radios, a phone leg, or what a vendor's firmware adds to the firewall.
 
 Usage: sudo python3 router-restart-bench.py OLD_TREE NEW_TREE ENGINE LOAD_SECONDS ROUNDS [PART]
-PART is `rounds`, `good` or `broken`: the installs somebody starts, or the one that nobody
-watches, with an agent that works or one that does not. Without it all three are played.
+PART is `rounds`, the installs somebody starts, or one that nobody watches: `good`; `dies`,
+an agent that ends at once; `unloadable`, a package that cannot be loaded; `deaf`, a bond
+that has the route and carries nothing. Without it all are played.
 LOAD_SECONDS is how long the agent takes to load on the real router; the router container
 gets so little processor time that it takes as long. BENCH_SUMMARY names a file for the table.
 """
@@ -177,6 +178,15 @@ def device_of(name, address):
     ).group(1)
 
 
+# What a bad version does. The deploy refuses `unloadable` before the restart, so that one
+# only comes when its check is passed by.
+FAULTS = {
+    "dies": "\n\ndef run_agent(*_args, **_named):\n    raise SystemExit(1)\n",
+    "unloadable": "\n\nraise SystemExit(1)\n",
+}
+ALONE = ("good", *FAULTS, "deaf")
+
+
 class Bench:
     def __init__(self, old, new, engine):
         self.old, self.new, self.engine = (
@@ -244,6 +254,7 @@ class Bench:
             "home",
             f"""set -e
             ip route add {FAR}/32 via {WAN["far"]}
+            ip route add 1.1.1.1/32 via {WAN["far"]}
             install -m 0755 /old/deploy/oke/zippie-home/zippie_home.py /usr/local/bin/zippie-home
             export ZIPPIE_HOME_STATE=/var/lib/zippie ZIPPIE_TRANSPORT_PORT=51931 ZIPPIE_TRANSPORT_PUBLIC_PORTS=51902
             zippie-home init --public-endpoint {WAN["home"]} --ports 51900,51901,51902,51903 >/dev/null
@@ -372,6 +383,8 @@ class Bench:
             "bond back after": (max(back) if back else since + gap[1] + gap[0]) - since,
             "open connection": "lost"
             if any(r[0] == "lost" for r in rows)
+            else "silent"
+            if not kept or until - kept[-1] > 5
             else f"{pause:.1f} s pause",
         }
 
@@ -402,28 +415,36 @@ class Bench:
             time.sleep(3)
             say("way back", n, self.measured("sh /etc/zippie/deploy-rollback.sh"))
 
-    def by_itself(self, say, broken):
+    def by_itself(self, say, fault):
         """An install as the deploy leaves it, and then nobody touches the router."""
         self.fresh_device()
         self.snapshot()
         self.at(600, "/etc/zippie/deploy-rollback.sh")
         self.put("/new", "")
-        if broken:
-            on("router", f"echo 'raise SystemExit(1)' > {LIVE}/agent.py")
+        broken = fault != "good"
+        if fault in FAULTS:
+            on("router", f"cat >> {LIVE}/agent.py", stdin=FAULTS[fault])
         print(on("router", "/etc/zippie/install-watch.sh arm"), flush=True)
         self.at(70, "/etc/zippie/restart-once.sh")
         since = time.time()
         while "restart-once" in on("router", "crontab -l"):
             time.sleep(0.5)
         since = time.time()
+        # The legs answer and the route is there, but nothing gets through.
+        deaf = "for c in OUTPUT FORWARD; do iptables -%s $c -o pbz0 -j DROP; done"
+        if fault == "deaf":
+            on("router", deaf % "I")
         if broken:
             log = "/etc/zippie/state/install-watch.log"
             self.until(since, 480, f"grep -q 'GOING BACK' {log}")
+            if fault == "deaf":
+                on("router", deaf % "D")
             self.settled(time.time(), 120)
         else:
             self.until(since, 480, "! crontab -l | grep -q deploy-rollback")
+            print(on("router", "ping -c 2 1.1.1.1; ip route get 1.1.1.1", check=False))
         say(
-            "nobody there, " + ("broken agent" if broken else "good install"),
+            f"nobody there, {fault}",
             1,
             self.read(since, time.time()),
         )
@@ -431,6 +452,15 @@ class Bench:
             on("router", "cat /etc/zippie/state/install-watch.log; crontab -l"),
             flush=True,
         )
+        # Green must mean that the router judged right, not only that it did something.
+        back = "GOING BACK" in on("router", "cat /etc/zippie/state/install-watch.log")
+        same = on(
+            "router",
+            f"cmp -s {LIVE}/agent.py /new/travel/bond-agent/zippie/agent.py && echo new || cmp -s {LIVE}/agent.py /old/travel/bond-agent/zippie/agent.py && echo old || true",
+        ).strip()
+        if back != broken or same != ("old" if broken else "new"):
+            self.look()
+            raise SystemExit(f"judged wrong: went back {back}, the files are '{same}'")
         if not broken:
             on(
                 "router",
@@ -456,7 +486,7 @@ class Bench:
 def main():
     old, new, engine, load, rounds = sys.argv[1:6]
     part = sys.argv[6] if len(sys.argv) > 6 else "all"
-    if part not in ("all", "rounds", "good", "broken"):
+    if part not in ("all", "rounds", *ALONE):
         raise SystemExit(f"no such part: {part}")
     bench, table = Bench(old, new, engine), []
 
@@ -490,9 +520,9 @@ def main():
         slow = f"{cores:.2f} cores, agent loads in {took:.1f} s"
         if part in ("all", "rounds"):
             bench.rounds(int(rounds), say(slow))
-        for name in ("good", "broken"):
+        for name in ALONE:
             if part in ("all", name):
-                bench.by_itself(say(slow), broken=name == "broken")
+                bench.by_itself(say(slow), name)
     except BaseException:
         bench.look()
         raise
