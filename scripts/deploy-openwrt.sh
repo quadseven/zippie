@@ -32,6 +32,8 @@
 #                                                 no longer has
 #   scripts/deploy-openwrt.sh <host> --allow-dirty
 #   scripts/deploy-openwrt.sh <host> --no-pretest-rollback
+#   scripts/deploy-openwrt.sh <host> --reinstall  install even when the router
+#                                                 already runs exactly this
 #   scripts/deploy-openwrt.sh <host> --identity FILE   a freshly flashed router
 #                                                 has no identity values to
 #                                                 preserve; see
@@ -43,7 +45,9 @@
 #                                                 that do not need lan_endpoints
 #
 # THIS RESTARTS THE BOND on a live travel router. Do not run it against a
-# router someone is currently driving behind.
+# router someone is currently driving behind. The one exception is a router that
+# already holds everything this commit would install: it is read, left alone, and
+# the script says "nothing to install" (#170, scripts/lib/already-installed.sh).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -66,6 +70,7 @@ HOST=""
 DRY_RUN=0
 PRUNE=0
 ALLOW_DIRTY=0
+REINSTALL=0
 # ON BY DEFAULT, and the default is the whole point. A rollback that has never
 # executed is an assumption, not a fallback, and the two incidents this script
 # carries scars from were both "the failsafe was armed" - once with nothing
@@ -96,6 +101,7 @@ while [[ $# -gt 0 ]]; do
     --prune)       PRUNE=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
     --no-pretest-rollback) PRETEST=0 ;;
+    --reinstall)   REINSTALL=1 ;;
     -*)            echo "unknown flag: ${arg}" >&2; exit 2 ;;
     *)             HOST="${arg}" ;;
   esac
@@ -107,7 +113,7 @@ if [[ -n "${IDENTITY_FILE}" && -n "${CLIENT_BUNDLE_FILE}" ]]; then
 fi
 
 if [[ -z "${HOST}" ]]; then
-  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--identity FILE | --client-bundle FILE] [--ssh-keys FILE]" >&2
+  echo "usage: $0 <host> [--dry-run] [--prune] [--allow-dirty] [--no-pretest-rollback] [--reinstall] [--identity FILE | --client-bundle FILE] [--ssh-keys FILE]" >&2
   exit 2
 fi
 
@@ -172,6 +178,9 @@ ssh_run() { ssh -o ConnectTimeout=15 -o BatchMode=yes ${SSH_EXTRA[@]+"${SSH_EXTR
 
 # The bond's shaper script: ship_bond_qos, start_and_check_bond_shaper.
 . "${REPO_ROOT}/scripts/lib/ship-bond-qos.sh"
+
+# Whether there is anything to install at all: why_install.
+. "${REPO_ROOT}/scripts/lib/already-installed.sh"
 
 # --------------------------------------------------------------- identify it
 # A deploy you cannot name later is how the drift started. The commit is
@@ -820,12 +829,14 @@ ports=$(probe_idc "second_upstream_ports") \
   dhcp.@dnsmasq[0].server or the dnsmasq drop-in that sets it. NOTHING was sent."
 options=$(ssh_run "for o in enabled setup_router report_client_info; do uci -q get nextdns.main.\$o || echo unset; done") \
   || die "could not read the resolver client's options. NOTHING was sent."
+RESOLVER_AS_WANTED=0
 if [[ "${want_profile}" == "${live_profile}" && "${options}" == $'1\n1\n1' ]]; then
   already=$(probe_idc "resolver_drift || true") \
     || die "could not check the resolver client. NOTHING was sent."
   [[ -z "${already}" ]] || die "the resolver is already not as wanted, and this deploy would not fix it:
 ${already}
   NOTHING was sent."
+  RESOLVER_AS_WANTED=1
   echo "  resolver client: already as wanted"
 else
   echo "  resolver client: its options will be set and it will be restarted"
@@ -836,6 +847,24 @@ ROLLBACK_MIN="${ZIPPIE_ROLLBACK_MINUTES:-10}"
 # one: an entry written at hh:mm:59 for hh:mm+1 is a race, and losing it would
 # abort a deploy that had nothing wrong with it.
 PRETEST_MIN="${ZIPPIE_ROLLBACK_PRETEST_MINUTES:-2}"
+
+# ------------------------------------------------- is there anything to install?
+# HERE, after every read and before the first write: what follows arms the
+# rollback, and an install then takes the bond down.
+say "comparing the router with this commit"
+if [[ "${REINSTALL}" -eq 1 ]]; then
+  echo "  installing: --reinstall was given"
+else
+  WHY_INSTALL="$(why_install)" || WHY_INSTALL="the router could not be compared"
+  if [[ -z "${WHY_INSTALL}" ]]; then
+    say "nothing to install"
+    echo "  ${HOST} already runs ${LOCAL_FP} (${COMMIT}), and every file and setting a"
+    echo "  deploy writes is as this commit has it. Nothing was changed and the agent was"
+    echo "  not restarted. --reinstall installs it again anyway."
+    exit 0
+  fi
+  echo "  installing: ${WHY_INSTALL}"
+fi
 
 # ---------------------------------------------------------------------------
 # THE ROLLBACK, AS THREE THINGS THAT CAN BE DONE MORE THAN ONCE.
