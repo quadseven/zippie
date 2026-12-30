@@ -25,6 +25,7 @@ import pytest
 from zippie import musterwrt
 
 GOOD = "cMkhUCDaGTjInWtCEG8TpMRo40f5BimY1IWKZ18rmmc="
+OTHER = "A" * 43 + "="
 # The shape `secrets.token_urlsafe(24)` produces: 32 urlsafe characters.
 TOKEN = "KjF3k8QpZm2wRv7NsXbTyHgLcAd0eU9i"
 TOKEN_LINE = f"set {musterwrt.DATAPATH_SUBJECT} console.token {TOKEN}"
@@ -151,3 +152,85 @@ def test_the_delivered_token_is_what_the_agent_reads(tmp_path, monkeypatch):
     )
     # The reader strips trailing whitespace either way; nothing appended here.
     assert (tmp_path / "state" / "console_token").read_text() == TOKEN
+
+
+def _roster(announce_token: str) -> str:
+    return json.dumps([{"name": "phone-a", "listen_port": 51999, "announce_token": announce_token}])
+
+
+def _written(tmp_path: Path) -> list[str]:
+    return sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file())
+
+
+def test_a_console_token_equal_to_an_announce_token_is_refused(tmp_path, monkeypatch):
+    """An announce token renews one phone's own leg; the console token guards
+    every console write. The roster is compared by what it means, so a JSON
+    escape in it changes nothing."""
+    plain = _roster(TOKEN)
+    escaped = plain.replace("KjF3", "\\u004bjF3", 1)
+    assert TOKEN not in escaped
+    for roster in (plain, escaped):
+        files = app_config(datapath_line("key.current", GOOD), TOKEN_LINE)
+        files["relay-roster"] = roster
+        with pytest.raises(musterwrt.Refused, match="console.token") as refused:
+            _refresh(tmp_path, monkeypatch, files)
+        assert TOKEN not in str(refused.value)
+        assert _written(tmp_path) == []
+
+
+def test_a_console_token_that_is_part_of_an_announce_token_is_accepted(tmp_path, monkeypatch):
+    files = app_config(datapath_line("key.current", GOOD), TOKEN_LINE)
+    files["relay-roster"] = _roster("x" + TOKEN + "y")
+    _refresh(tmp_path, monkeypatch, files)
+    assert (tmp_path / "state" / "console_token").read_text() == TOKEN
+
+
+def test_a_roster_that_cannot_be_read_writes_nothing(tmp_path, monkeypatch):
+    files = app_config(datapath_line("key.current", GOOD), TOKEN_LINE)
+    files["relay-roster"] = "[{"
+    with pytest.raises(musterwrt.Refused, match="invalid managed relay roster"):
+        _refresh(tmp_path, monkeypatch, files)
+    assert _written(tmp_path) == []
+
+
+def test_a_bond_key_is_refused_as_the_console_token(tmp_path, monkeypatch):
+    for key in ("key.current", "key.previous"):
+        lines = {"key.current": GOOD, "key.previous": OTHER}
+        with pytest.raises(musterwrt.Refused, match="console.token") as refused:
+            _refresh(
+                tmp_path,
+                monkeypatch,
+                app_config(
+                    *(datapath_line(name, value) for name, value in lines.items()),
+                    datapath_line("console.token", lines[key]),
+                ),
+            )
+        assert lines[key] not in str(refused.value)
+        assert _written(tmp_path) == []
+
+
+def test_a_console_token_that_will_not_write_does_not_stop_a_key_rotation(tmp_path, monkeypatch):
+    """The bond key is the router's only uplink, so it lands first. The failure
+    is reported and the next poll writes the token."""
+    _refresh(tmp_path, monkeypatch, app_config(datapath_line("key.current", GOOD)))
+    blocked = tmp_path / "state" / "console_token"
+    blocked.mkdir(parents=True)  # a file cannot be renamed over a directory
+    files = app_config(datapath_line("key.current", OTHER), TOKEN_LINE)
+    with pytest.raises(musterwrt.Refused, match="console.token could not be written") as refused:
+        _refresh(tmp_path, monkeypatch, files)
+    assert (tmp_path / "bond.key").read_text() == OTHER
+    assert "updated (revision rev1" in str(refused.value)
+    assert TOKEN not in str(refused.value)
+    assert [p.name for p in blocked.parent.iterdir()] == ["console_token"]
+
+    blocked.rmdir()
+    assert _refresh(tmp_path, monkeypatch, files).startswith("unchanged")
+    assert blocked.read_text() == TOKEN
+
+
+def test_a_console_token_file_that_is_not_text_is_repaired(tmp_path, monkeypatch):
+    path = tmp_path / "state" / "console_token"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff\xfe\x00damaged")
+    _refresh(tmp_path, monkeypatch, app_config(datapath_line("key.current", GOOD), TOKEN_LINE))
+    assert path.read_text() == TOKEN
