@@ -19,7 +19,7 @@ from typing import Any
 
 
 from zippie import agent as agent_mod
-from zippie import net, wifi
+from zippie import isp, net, wifi
 from zippie.agent import PACKET_IFACE, BondAgent
 from zippie.config import parse_config
 from zippie.leg_roster import MemoryRosterHost
@@ -182,6 +182,10 @@ class HostWorld:
         monkeypatch.setattr(net, "foreign_default_route_exists", lambda *a, **k: False)
         monkeypatch.setattr(net, "wifi_ssid", lambda iface: None)
         monkeypatch.setattr(wifi, "auto_join_configured", lambda *a, **k: None)
+        # The resolver watchdog and the provider lookup ask over real sockets;
+        # the first waits two seconds for an answer that never comes here.
+        monkeypatch.setattr(net, "resolver_query_answers", lambda *a, **k: True)
+        monkeypatch.setattr(isp.DNSClient, "query", lambda *a, **k: [])
         monkeypatch.setattr(agent_mod.time, "monotonic", lambda: self.now)
 
         real_exists = Path.exists
