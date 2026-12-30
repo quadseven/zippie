@@ -17,6 +17,7 @@ Read the root `AGENTS.md` first. This file covers `gl-mt3000/`, `datapath-go/` a
 - "The new files are on disk" is not "the new agent is running": the fingerprint comes from the files. Ask the running process.
 - After a rescue look at `/etc/zippie/state/deploy-rollback.fired`. The crontab line is gone, because the rollback disarms itself, and `/tmp` is empty after a reboot (#5).
 - **Never reboot the router gracefully.** A shutdown once hung for 76 minutes and needed a hand on the plug, and no watchdog runs during one. `docs/runbook.md` has the way to do it.
+- **The router's log does not outlive a restart.** Why it started again and its last lines stand in `/etc/zippie/state/boots.log` and `before-boot.1` (`gl-mt3000/boot-record.sh`, #944). Before a restart you cause yourself, run `boot-record.sh asked WHY`, as the runbook does; otherwise it reads like a power cut.
 - **A placeholder in the router's config fails silently.** A `.invalid` home address reached the router once: at home a leg on the house network hides it, and away nothing can be dialed. The deploy refuses reserved values. Take the value as a parameter; leave the refusal in place.
 
 ## The keeper and the previous agent

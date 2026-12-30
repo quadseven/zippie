@@ -14,6 +14,7 @@ LIVE_CONFIG="${ZIPPIE_LIVE_CONFIG:-/etc/zippie/zippie.toml}"
 BOOT_ROLLBACK_GRACE_S=90
 ROLLBACK_SCRIPT=/etc/zippie/deploy-rollback.sh
 IDENTITY_CHECK="${ZIPPIE_IDENTITY_CHECK:-/etc/zippie/identity-check.sh}"
+BOOT_RECORD="${ZIPPIE_BOOT_RECORD:-/etc/zippie/boot-record.sh}"
 AUTHORIZED_KEYS="${ZIPPIE_AUTHORIZED_KEYS:-/etc/dropbear/authorized_keys}"
 # Keep the rollback helper's path in the cron entry: its existing disarm and
 # retry logic recognizes that path. This entry belongs only to boot catch-up.
@@ -43,12 +44,26 @@ undo_key_swap() {
   ( . "$IDENTITY_CHECK"; keys_undo "$AUTHORIZED_KEYS" )
 }
 
+# Why the router started again (boot-record.sh). Bounded, and never a reason not to
+# start or not to go down: a shutdown that hung here would need a hand on the plug.
+boot_record() {
+  [ -x "$BOOT_RECORD" ] || return 0
+  timeout 10 "$BOOT_RECORD" "$@" || logger -t zippie "could not write the boot record"
+}
+
 boot() {
+  boot_record boot
   undo_key_swap || logger -t zippie "could not undo an unconfirmed login key swap"
   if [ ! -e "$ZIPPIE_SAFE_MODE_FILE" ]; then
     schedule_boot_rollback || logger -t zippie "could not schedule boot rollback catch-up"
   fi
   start "$@"
+}
+
+# procd calls this, and not stop, when the router goes down because somebody asked.
+shutdown() {
+  boot_record asked "a shutdown or restart by command"
+  stop
 }
 
 boot_rollback() {

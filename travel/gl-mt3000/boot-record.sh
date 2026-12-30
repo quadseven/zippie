@@ -1,0 +1,133 @@
+#!/bin/sh
+# Why the router started again, and the last log lines before that.
+#
+# The router's log is in memory, so a restart takes the reason with it. This keeps
+# a little on flash:
+#
+#   boots.log          one line for each start, with the reason, the newest 40
+#   last-lines         the newest log lines, written again every ten minutes
+#   before-boot.1..3   the last-lines of the runs before this one
+#
+#   boot-record.sh boot         from the service, once for each start
+#   boot-record.sh tick         from cron, every ten minutes
+#   boot-record.sh asked WHY    right before a restart somebody asked for
+#
+# A LOST POWER SUPPLY LEAVES NOTHING, and neither does the reset button. So
+# reason=unknown means that nobody asked, the kernel left no crash and the
+# hardware watchdog told nothing. It is no proof of a power cut.
+#
+# FLASH: 145 small writes a day, each one whole file, onto its disk before the old
+# one goes. Do not run the tick more often.
+
+DIR="${ZIPPIE_BOOT_RECORD_DIR:-/etc/zippie/state}"    # flash: stays over a restart
+RAM="${ZIPPIE_BOOT_RECORD_RAM:-/tmp}"                 # memory: empty after one
+PSTORE="${ZIPPIE_BOOT_RECORD_PSTORE:-/sys/fs/pstore}"
+UPTIME="${ZIPPIE_BOOT_RECORD_UPTIME:-/proc/uptime}"
+BOOTSTATUS="${ZIPPIE_BOOT_RECORD_BOOTSTATUS:-/sys/class/watchdog/watchdog0/bootstatus}"
+
+BOOTS="$DIR/boots.log"
+LAST="$DIR/last-lines"
+ASKED="$DIR/boot-asked"
+RECORDED="$RAM/zippie-boot-recorded"
+CLOCKED="$RAM/zippie-boot-clocked"
+
+LINES_KEPT=80
+LINE_WIDTH=300
+BOOTS_KEPT=40
+CRASH_BYTES=6000
+SETTLED_S=300    # after this long the clock is set and the service has started
+
+umask 077
+mkdir -p "$DIR" || exit 1
+
+# Standard input into a file that is whole or the old one, also when the power goes.
+put() {
+  dd of="$1.new" conv=fsync 2>/dev/null && mv "$1.new" "$1"
+}
+
+add_line() {
+  { tail -n $((BOOTS_KEPT - 1)) "$BOOTS" 2>/dev/null; echo "$1"; } | put "$BOOTS"
+}
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+up_s() {
+  read -r _up _ < "$UPTIME" || return 1
+  echo "${_up%%.*}"
+}
+
+keep_last_lines() {
+  _mem=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo 2>/dev/null)
+  _temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+  read -r _load _ < /proc/loadavg
+  {
+    echo "kept=$(now) uptime=$(up_s) mem_available_kb=$_mem temp=$_temp load=$_load"
+    logread -l "$LINES_KEPT" | cut -c "1-$LINE_WIDTH"
+  } | put "$LAST"
+}
+
+record_boot() {
+  [ -e "$RECORDED" ] && return 0
+  : > "$RECORDED"
+
+  crash=$(ls "$PSTORE" 2>/dev/null)
+  status=$(cat "$BOOTSTATUS" 2>/dev/null)
+  if [ -e "$ASKED" ]; then
+    why="reason=asked ($(head -n 1 "$ASKED"))"
+  elif [ -n "$crash" ]; then
+    why="reason=kernel (the kernel crashed, its text is in before-boot.1)"
+  elif [ "${status:-0}" != 0 ]; then
+    why="reason=watchdog (the hardware watchdog reset the router, status $status)"
+  else
+    why="reason=unknown (nobody asked and nothing was left: the power, the reset button or a hang)"
+  fi
+  sign=$(head -n 1 "$LAST" 2>/dev/null)
+  line="boot $why; last sign: ${sign:-none}"
+
+  if [ -e "$LAST" ] || [ -n "$crash" ]; then
+    for n in 2 1; do
+      [ -e "$DIR/before-boot.$n" ] && mv "$DIR/before-boot.$n" "$DIR/before-boot.$((n + 1))"
+    done
+    {
+      cat "$LAST" 2>/dev/null
+      for name in $crash; do
+        echo "-- $name"
+        tail -c "$CRASH_BYTES" "$PSTORE/$name"
+      done | tail -c $((2 * CRASH_BYTES))
+    # The kernel's copy goes only after ours is on flash. Left there, it would be the
+    # reason of the next start too.
+    } | put "$DIR/before-boot.1" && for name in $crash; do rm -f "$PSTORE/$name"; done
+  fi
+  rm -f "$LAST"
+  add_line "$line"
+  rm -f "$ASKED"
+  logger -t zippie-boot "$line"
+}
+
+case "${1:-}" in
+  boot)
+    record_boot
+    ;;
+  asked)
+    echo "${2:-no reason given}" | put "$ASKED"
+    keep_last_lines
+    ;;
+  tick)
+    up=$(up_s) || exit 1
+    # cron starts before the service. The lines of the last run must still be there
+    # when the service writes them down.
+    [ -e "$RECORDED" ] || [ "$up" -ge "$SETTLED_S" ] || exit 0
+    # Somebody asked and the restart never came: do not name it for a later one.
+    [ -n "$(find "$ASKED" -mmin +5 2>/dev/null)" ] && rm -f "$ASKED"
+    # At the start the clock may still be wrong, so the time follows here.
+    if [ -e "$RECORDED" ] && [ ! -e "$CLOCKED" ] && [ "$up" -ge "$SETTLED_S" ]; then
+      : > "$CLOCKED"
+      add_line "that start was at $(date -u -d "@$(($(date +%s) - up))" +%Y-%m-%dT%H:%M:%SZ)"
+    fi
+    keep_last_lines
+    ;;
+  *)
+    echo "usage: boot-record.sh boot|tick|asked WHY" >&2
+    exit 2
+    ;;
+esac
