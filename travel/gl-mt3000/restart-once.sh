@@ -38,6 +38,14 @@ logger -t zippie-restart "restarting the agent from cron; an ssh-driven restart 
 
 /etc/init.d/zippie stop 2>/dev/null || true
 sleep 2
+
+# `stop` takes our route away with `zippie down`, which runs the NEW files. When those
+# cannot be loaded it takes nothing away, and the route stays on a tunnel that no engine
+# feeds: no internet until something goes back. An agent that works sets its route again.
+for dev in $(ip route show default | sed -n 's/.* dev \(pb[^ ]*\).*/\1/p'); do
+  ip route del default dev "$dev" && logger -t zippie-restart "took away the default route left on $dev"
+done
+
 /etc/init.d/zippie start
 
 # THE ROUTE, NOT JUST "done". "The script finished" and "the router has a way

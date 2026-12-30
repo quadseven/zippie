@@ -36,7 +36,7 @@ say() {
 
 # The agent's number with its start time, because a number is given out again.
 agent() {
-  _pid=$(pgrep -f '[p]ython3 -m zippie' | head -n 1)
+  _pid=$(pgrep -f '[p]ython3 -m zippie up' | head -n 1)
   [ -n "${_pid}" ] && echo "${_pid}:$(cut -d' ' -f22 "/proc/${_pid}/stat" 2>/dev/null)"
 }
 

@@ -852,8 +852,10 @@ snapshot_for_rollback
 # restart-once.sh ships alongside it and for the same reason: both have to be
 # on the router BEFORE anything is stopped, because both are launched by cron
 # after the ssh session is already gone.
-COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh install-watch.sh \
-  | ssh_run "tar -C /etc/zippie -xf - && chmod +x /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh /etc/zippie/install-watch.sh && chown root:root /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh /etc/zippie/install-watch.sh" \
+# watchdog.sh goes too, although it is copied again below: the one from before does not know
+# that it has to stand back while install-watch.sh watches.
+COPYFILE_DISABLE=1 tar -C "${REPO_ROOT}/travel/gl-mt3000" -cf - deploy-rollback.sh restart-once.sh install-watch.sh watchdog.sh \
+  | ssh_run "tar -C /etc/zippie -xf - && chmod +x /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh /etc/zippie/install-watch.sh /etc/zippie/watchdog.sh && chown root:root /etc/zippie/deploy-rollback.sh /etc/zippie/restart-once.sh /etc/zippie/install-watch.sh /etc/zippie/watchdog.sh" \
   || die "could not install the rollback script. NOTHING has been changed."
 
 # ------------------------------------------------------ PRE-TEST THE ROLLBACK

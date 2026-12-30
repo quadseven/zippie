@@ -198,3 +198,72 @@ def test_a_cron_table_that_cannot_be_read_is_not_emptied(router):
 def test_the_release_changes_no_setting_of_the_radios():
     deploy = SCRIPT.parents[2] / "scripts/deploy-openwrt.sh"
     assert "uci set wireless" not in deploy.read_text(encoding="utf-8")
+
+
+WATCHDOG = SCRIPT.with_name("watchdog.sh")
+
+
+@pytest.mark.parametrize(("age", "tears_down"), [(30, False), (900, True), (None, True)])
+def test_the_watchdog_stands_back_only_while_the_watch_runs(tmp_path, age, tears_down):
+    for folder in ("bin", "keep", "tmp"):
+        (tmp_path / folder).mkdir()
+    for name, text in {
+        "ping": "exit 1",
+        "logger": f'echo "$*" >> {tmp_path}/log',
+        "pgrep": "exit 1",
+        "sleep": "exit 0",
+        "ip": "echo default via 192.0.2.1 dev wlan0; echo default dev pbz0",
+    }.items():
+        (tmp_path / "bin" / name).write_text(f"#!/bin/sh\n{text}\n")
+        (tmp_path / "bin" / name).chmod(0o755)
+    (tmp_path / "init").write_text(f'#!/bin/sh\necho "$1" >> {tmp_path}/service\n')
+    (tmp_path / "init").chmod(0o755)
+    (tmp_path / "carrying.sh").write_text("any_leg_carrying() { return 0; }\n")
+    state = tmp_path / "watch"
+    if age is not None:
+        state.touch()
+        os.utime(state, (time.time() - age,) * 2)
+    for _ in range(4):
+        subprocess.run(
+            ["sh", WATCHDOG],
+            env={
+                "PATH": f"{tmp_path}/bin:{os.environ['PATH']}",
+                "ZIPPIE_WATCHDOG_PERSIST_DIR": str(tmp_path / "keep"),
+                "ZIPPIE_WATCHDOG_TMP_DIR": str(tmp_path / "tmp"),
+                "ZIPPIE_INITD": str(tmp_path / "init"),
+                "ZIPPIE_CARRYING_LIB": str(tmp_path / "carrying.sh"),
+                "ZIPPIE_INSTALL_WATCH": str(state),
+            },
+            timeout=20,
+        )
+    assert (tmp_path / "service").exists() == tears_down
+    assert ("being watched" in (tmp_path / "log").read_text()) != tears_down
+
+
+@pytest.mark.parametrize("left", [True, False])
+def test_a_restart_leaves_no_default_route_on_a_dead_tunnel(tmp_path, left):
+    script = SCRIPT.with_name("restart-once.sh").read_text(encoding="utf-8")
+    start = script.index("for dev in $(ip route")
+    part = script[start : script.index("done\n", start) + 5]
+    assert script.index("zippie stop") < start < script.index("init.d/zippie start")
+    routes = "echo default via 192.0.2.1 dev wlan0 metric 20"
+    if left:
+        routes += "; echo default dev pbz0 scope link metric 1"
+    (tmp_path / "ip").write_text(
+        f'#!/bin/sh\nif [ "$2" = show ]; then {routes}; else echo "$*" >> {tmp_path}/did; fi\n'
+    )
+    (tmp_path / "logger").write_text("#!/bin/sh\n")
+    for name in ("ip", "logger"):
+        (tmp_path / name).chmod(0o755)
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    subprocess.run(["sh", "-c", part], env=env, check=True, timeout=10)
+    did = tmp_path / "did"
+    assert (did.read_text() if did.exists() else "") == (
+        "route del default dev pbz0\n" if left else ""
+    )
+
+
+def test_the_deploy_brings_the_watchdog_before_the_restart():
+    deploy = (SCRIPT.parents[2] / "scripts/deploy-openwrt.sh").read_text(encoding="utf-8")
+    first = deploy.index("restart-once.sh install-watch.sh watchdog.sh")
+    assert first < deploy.index("install-watch.sh arm")

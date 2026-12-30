@@ -402,6 +402,19 @@ if ! fallback_uplink_exists; then
     exit 0
 fi
 
+# A NEW INSTALL HAS ITS OWN WATCH, which goes back to the version before after three bad
+# minutes (install-watch.sh). That is the same minute in which this script tears down, and
+# a teardown that meets the restart of the way back disables the service. So this waits,
+# but only while that watch really runs: it writes its file every minute.
+INSTALL_WATCH="${ZIPPIE_INSTALL_WATCH:-/etc/zippie/state/install-watch}"
+if [ -f "$INSTALL_WATCH" ] &&
+    [ $(($(date +%s) - $(date -r "$INSTALL_WATCH" +%s 2>/dev/null || echo 0))) -lt 600 ]; then
+    rm -f "$FAILS_FILE"
+    logger -t zippie-watchdog \
+        "NOT tearing down ($why): a new install is being watched and goes back by itself; not counted"
+    exit 0
+fi
+
 fails=$(cat "$FAILS_FILE" 2>/dev/null || echo 0)
 fails=$((fails + 1))
 echo "$fails" > "$FAILS_FILE"
