@@ -115,7 +115,7 @@ def _agent(tmp_path, endpoint="dns-e.example.com:51900"):
                 "home": {
                     "endpoint": endpoint,
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet"},

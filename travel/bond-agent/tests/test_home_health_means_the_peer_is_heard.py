@@ -92,9 +92,12 @@ class _Clock:
 def _home_with_one_leg():
     clock = _Clock()
     t = Transport(
-        ("10.0.0.9", 51900), socket_factory=FakeSocket, selector_factory=_FakeSelector, _clock=clock
+        ("192.0.2.9", 51900),
+        socket_factory=FakeSocket,
+        selector_factory=_FakeSelector,
+        _clock=clock,
     )
-    t.add_link(LinkEndpoint(path_id=0, name="wan", device=None, remote=("10.0.0.9", 51900)))
+    t.add_link(LinkEndpoint(path_id=0, name="wan", device=None, remote=("192.0.2.9", 51900)))
     return t, clock
 
 
@@ -181,7 +184,10 @@ def test_peer_silent_counts_from_construction_when_never_heard():
     waited, not nothing: a missing field alerts nobody."""
     clock = _Clock()
     t = Transport(
-        ("10.0.0.9", 51900), socket_factory=FakeSocket, selector_factory=_FakeSelector, _clock=clock
+        ("192.0.2.9", 51900),
+        socket_factory=FakeSocket,
+        selector_factory=_FakeSelector,
+        _clock=clock,
     )
     clock.advance(45.0)
     assert t.stats_dict()["peer_silent_s"] == 45.0
@@ -203,7 +209,7 @@ def test_only_the_legs_heard_from_count():
     """Two legs, one peer reachable on just one of them: healthy is 1, and
     peer_silent_s follows the leg that IS being heard."""
     t, clock = _home_with_one_leg()
-    t.add_link(LinkEndpoint(path_id=1, name="lte", device=None, remote=("10.0.0.9", 51901)))
+    t.add_link(LinkEndpoint(path_id=1, name="lte", device=None, remote=("192.0.2.9", 51901)))
     for _ in range(40):
         clock.advance(2.0)
         _peer_probe(t, path_id=1)

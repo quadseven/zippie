@@ -323,6 +323,9 @@ def parse_config(
         # agent instead of quietly running the Python datapath under a config
         # that claims otherwise.
         datapath_impl=parse_datapath_impl(str(policy_raw.get("datapath_impl", "python"))),
+        engine_outlives_agent=_boolean(
+            policy_raw.get("engine_outlives_agent", False), "engine_outlives_agent"
+        ),
         # Validated HERE, at load, rather than at first use. parse_auth_level
         # refuses an unrecognised rung, and a typo that silently meant "off"
         # would look exactly like a working rollout - the agent must refuse to

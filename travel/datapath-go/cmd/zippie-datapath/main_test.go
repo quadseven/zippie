@@ -111,6 +111,28 @@ func TestTheEngineStopsWhenItsParentGoesAway(t *testing.T) {
 	}
 }
 
+// An engine that outlives its agent must not outlive it for ever: nobody judges its
+// legs any more, and it holds the port.
+func TestTheEngineStopsWhenNoAgentSpeaksToIt(t *testing.T) {
+	e := startEngine(t, "-exit-when-alone-for", "1s", "-stats-interval", "0")
+	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); time.Sleep(200 * time.Millisecond) {
+		if got := e.ask(t, map[string]any{"cmd": "ping"}); got["ok"] != true {
+			t.Fatalf("ping: %v", got)
+		}
+	}
+	select {
+	case err := <-e.exited:
+		if err != nil {
+			t.Fatalf("the engine failed instead of stopping: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the engine runs on with no agent")
+	}
+	if _, err := os.Stat(e.socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the socket is still there: %v", err)
+	}
+}
+
 // The router has about 150 MB free, so the engine is given 32 MiB and must stay
 // well under the 64 MiB at which the agent stops it. Both directions are pushed
 // to their buffers' limits: a full retransmit ring, and a full reassembler

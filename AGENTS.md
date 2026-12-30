@@ -299,10 +299,11 @@ python3 scripts/test_release_workflows.py
 
 ## Checks
 
-Required on `main`: `Grug - Chief`, `Grug - Elder`, `zippie datapath go test` and `android verdict`. Read them live with `gh api repos/quadseven/zippie/rules/branches/main`. A red `zippie agent pytest` does not block the merge button, so look at it yourself.
+Required on `main`: `Grug - Chief`, `Grug - Elder`, `zippie datapath go test` and `android verdict`. Read them live with `gh api repos/quadseven/zippie/rules/branches/main`. A red `zippie agent pytest` (two jobs) does not block the merge button, so look at it yourself.
 
 - Every lint, test and build job runs on a hosted runner. A job is self-hosted only when it needs our network, the cluster, a device or a signing secret (#538). `.github/workflows/_route.yml` holds the only list of who is trusted, and `test_trust_gates.py` pins it.
 - **Leak scan.** A ref to another repo of the organization fails unless `allowed-repo-refs` in `check.leak-scan.yml` names it (`infra-public` and `muster`): in the diff, a commit message, the title or the body. Cite this repo's `#N`, or write "the infrastructure repo".
+- **Made-up private addresses.** `.github/example-addresses.txt` lists, each in full, the ones that tests and examples may hold; the leak scan fails any other. It reads the list from the base commit, so a new entry, and each line that uses it, carries `leak-guard-allow` until the entry is merged. Never list an address of a network somebody runs.
 - **Host names pass the guard.** `check-no-operator-hosts.sh` checks addresses, not bare words, and the router's own name came back that way (#38). Write "the travel router".
 - Elder applies ruff's S rules, which this repo's config does not select, so CI is green and the review is not. Run it first: `git diff --name-only --diff-filter=AM origin/main...HEAD -- '*.py' | xargs -r uvx ruff@0.15.10 check --select S,B,ASYNC --ignore S101,B008,S603,S607`.
 - `README.md` keeps the sections that `test_readme_standard.py` pins, and its last-checked date.

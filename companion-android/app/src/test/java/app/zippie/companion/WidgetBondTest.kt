@@ -327,7 +327,7 @@ class WidgetBondTest {
     @Test
     fun `a companion leg with no interface is still drawn`() {
         val rows = WidgetContent.legsOfBond(
-            bond(path("iphone", label = "This phone", weight = 100, iface = null, relayEndpoint = "10.0.0.5:51999")),
+            bond(path("iphone", label = "This phone", weight = 100, iface = null, relayEndpoint = "192.0.2.5:51999")),
         )
         assertEquals(
             listOf(WidgetContent.Leg("This phone", WidgetContent.Leg.State.CARRYING)),

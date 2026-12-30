@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"sort"
+	"sync/atomic"
 	"time"
 )
 
@@ -347,6 +348,15 @@ type ControlServer struct {
 	tr   *Transport
 	ln   net.Listener
 	role string
+	// When a control call last came in, as a duration since `born`, which holds
+	// the monotonic clock: a router's wall clock jumps by decades after a boot.
+	born time.Time
+	last atomic.Int64
+}
+
+// SilentFor is how long no agent has asked for anything.
+func (c *ControlServer) SilentFor() time.Duration {
+	return time.Since(c.born) - time.Duration(c.last.Load())
 }
 
 // NewControlServer binds the socket. It does not accept until Serve is called.
@@ -381,7 +391,7 @@ func NewControlServer(tr *Transport, path, role string) (*ControlServer, error) 
 		ln.Close()
 		return nil, fmt.Errorf("cannot restrict control socket permissions: %w", err)
 	}
-	return &ControlServer{tr: tr, ln: ln, role: role}, nil
+	return &ControlServer{tr: tr, ln: ln, role: role, born: time.Now()}, nil
 }
 
 // Serve accepts connections until Close. Blocks.
@@ -427,6 +437,7 @@ func (c *ControlServer) handle(conn net.Conn) {
 // the connection stays open: the agent's leg management should not go dark
 // because of a single malformed request.
 func (c *ControlServer) dispatch(line []byte) controlResponse {
+	c.last.Store(int64(time.Since(c.born)))
 	var req controlRequest
 	if err := json.Unmarshal(line, &req); err != nil {
 		return controlResponse{OK: false, Error: fmt.Sprintf("bad request: %v", err)}

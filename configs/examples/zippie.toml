@@ -6,7 +6,8 @@
 endpoint = "home.example.com"
 ports = [51820, 51821, 51822, 51823]
 server_public_key = ""
-address_cidr = "10.66.0.2/32"
+# address_cidr is the address home gave this router. Left out, it is the first
+# one a home server with its default network hands out.
 dns = ["1.1.1.1", "9.9.9.9"]
 allowed_ips = ["0.0.0.0/0", "::/0"]
 persistent_keepalive = 15

@@ -124,6 +124,29 @@ installs it in the package at `zippie/bin/zippie-datapath`, whichever engine is
 named. `build.engine_matches_deploy` in the status says whether it is still that
 file.
 
+`[policy] engine_outlives_agent` (default `false`) leaves the Go engine, its legs
+and the default route in place when the agent restarts, and the next agent takes
+them over. It does so only when the settings, the program and the key file are the
+same; otherwise it starts a new engine, which cuts the bond for a moment. The
+default route stays for at most 12 seconds without proof, and not at all after a
+second takeover in a row that no answer followed. An engine without an agent ends
+after 3 minutes. Set to `false` again, the next agent ends an engine that was left
+and starts its own. `zippie once` or a second `zippie up` beside a running agent gets
+no engine. If the fixed legs have an MTU above 1280 and a phone joins after the
+takeover, the firewall is built again once. `/etc/init.d/zippie stop` and `restart` still take everything down.
+On a router the setting also starts the agent under `agent-keeper.sh`. An agent
+that has not answered on its status page for 60 seconds (150 at the first start) is
+replaced by the one before the last deploy, with the config saved beside it, and
+`/etc/zippie/state/previous-agent.used` gets a line with the time. The engine runs
+on meanwhile. `/etc/init.d/zippie restart_agent` changes only the agent and goes
+back to the installed one.
+Before you set it on a router, measure there how long an agent takes from its start
+to its first answer: it has to be well under 60 seconds. A deploy also has to learn
+to wait: an agent that answers and only then fails passes today if the deploy ends its
+rollback before the keeper changes agents. Then check two things: `/etc/init.d/zippie` has the
+function `end_engine`, and procd, when it ends the agent, leaves other processes of
+the service alone (`kill` the agent once and look whether the engine still runs).
+
 In packet mode, `[policy] adaptive_duplicate_loss_pct` sets
 the per-leg loss percentage above which duplicate fan-out can widen. The
 default is 10; values from 5 inclusive to 100 exclusive are supported. Set it

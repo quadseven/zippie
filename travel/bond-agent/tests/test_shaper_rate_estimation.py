@@ -275,6 +275,133 @@ def test_rate_climbs_to_a_faster_link(slack, seen_mbit):
     assert late[len(late) // 2] <= 25.0
 
 
+def seconds_held_below(link, mbit, seconds=18):
+    """How many of the next seconds a download gets less than `mbit`."""
+    held = 0
+    for _ in range(seconds):
+        held += link.shaped_mbit < mbit
+        link.run(1)
+    return held
+
+
+@pytest.mark.parametrize("quiet_s", [0, 30])
+@pytest.mark.parametrize("mbit", [8.0, 25.0, 37.0, 50.0])
+def test_a_download_after_a_restart_is_not_held_back(mbit, quiet_s):
+    """The 3 seconds, the 37 Mbit/s and the 18 seconds are the ticket's (#767):
+    from the floor in steps of a quarter the rate was 4 Mbit/s after 18 seconds."""
+    link = Link(mbit)
+    link.run(quiet_s, demand_mbit=0.0)
+    assert seconds_held_below(link, mbit * 0.8) <= 3
+
+
+@pytest.mark.parametrize("mbit", [8.0, 25.0, 37.0, 50.0])
+def test_the_fast_start_ends_at_the_first_queue(mbit):
+    """The first steps go past the link on purpose. The first queue says what
+    the link carries, and from then on the rate must control that queue: not
+    after the minute or more in which a guess would fade away."""
+    link = Link(mbit)
+    link.run(12)
+    assert link.rates[-1] <= mbit
+    link.run(240)
+    # The bounds are those of test_rate_climbs_to_a_faster_link.
+    late = sorted(link.rates[20:])
+    assert late[len(late) // 10] >= mbit * 0.8
+    assert late[len(late) // 2] <= mbit
+
+
+def test_the_first_queue_ends_the_guesses_of_the_other_legs_too():
+    """The bond has one rate for all legs. A quiet leg never shows a queue, and
+    its guess would keep that rate far above what the full leg carries."""
+    ctl = ShaperRateController()
+    rate = 1.0
+    for second in range(12):
+        full, quiet = min(37.0, rate * 0.9), min(2.0, rate * 0.1)
+        rtt = 28.0 if full < 37.0 else 120.0
+        result = ctl.update(
+            {"full": (full * 1e6, 0.0), "quiet": (quiet * 1e6, 0.0)},
+            now=float(second),
+            rtts={"full": rtt, "quiet": 40.0},
+        )
+        rate = result[0] / 1000.0 if result else rate
+    # 37 and 2 Mbit/s is what the two legs carried.
+    assert rate <= 39.0
+
+
+def slow_answers(link, seconds, carried_mbit=0.0):
+    """The round trip is long for a while, and the leg carries next to nothing."""
+    for _ in range(seconds):
+        link.now += 1.0
+        result = link.ctl.update(
+            {"leg0": (carried_mbit * 1e6, 0.0)}, now=link.now, rtts={"leg0": 120.0}
+        )
+        if result is not None:
+            link.shaped_mbit = result[0] / 1000.0
+
+
+def test_slow_answers_without_load_do_not_end_the_fast_start():
+    """Nothing filled the leg, so its slow answers say nothing about what it
+    carries. On a phone or satellite leg that is an ordinary minute."""
+    link = Link(37.0)
+    link.run(10, demand_mbit=0.0)
+    slow_answers(link, 5)
+    link.run(5, demand_mbit=0.0)
+    assert seconds_held_below(link, 37.0 * 0.8, seconds=60) <= 3
+
+
+@pytest.mark.parametrize("carried_mbit", [0.0, 2.0])
+def test_a_carried_rate_outlives_slow_answers_after_the_fast_start(carried_mbit):
+    """The estimate was a guess above 30 Mbit/s, but 30 was really carried."""
+    link = Link(37.0)
+    link.run(30, demand_mbit=30.0)
+    slow_answers(link, 5, carried_mbit)
+    assert link.shaped_mbit >= 30.0 * 0.85 * 0.8
+    link.run(5, demand_mbit=0.0)
+    assert seconds_held_below(link, 30.0 * 0.85 * 0.8, seconds=60) == 0
+
+
+def test_a_leg_that_is_away_at_the_first_queue_keeps_no_guess():
+    ctl = ShaperRateController()
+    rate, now = 1.0, 0.0
+
+    def step(legs, rtt):
+        nonlocal rate, now
+        now += 1.0
+        carried = {name: (mbit * 1e6, 0.0) for name, mbit in legs.items()}
+        result = ctl.update(carried, now=now, rtts=dict.fromkeys(legs, rtt))
+        rate = result[0] / 1000.0 if result else rate
+
+    for _ in range(3):
+        step({"a": rate * 0.5, "b": rate * 0.5}, 28.0)
+    for _ in range(4):
+        step({"a": 5.0}, 120.0)
+    step({"a": 5.0, "b": 1.0}, 28.0)
+    carried_by_b = max(1.0, 8.0 * 0.85 * 0.5 * 8.0)
+    assert rate <= 5.0 + carried_by_b
+
+
+def test_the_queue_of_an_upload_does_not_end_the_start_of_the_download():
+    link = Link(37.0)
+    for _ in range(6):
+        link.now += 1.0
+        link.ctl.update({"leg0": (1e4, 5e6)}, now=link.now, rtts={"leg0": 28.0})
+    for _ in range(4):
+        link.now += 1.0
+        link.ctl.update({"leg0": (1e4, 5e6)}, now=link.now, rtts={"leg0": 120.0})
+    link.shaped_mbit = link.ctl._last_applied[0] / 1000.0
+    link.run(2, demand_mbit=0.0)
+    assert seconds_held_below(link, 37.0 * 0.8) <= 3
+
+
+def test_a_measured_rate_is_not_dropped_by_the_first_queue():
+    """Only a guess is dropped at once. What the leg really carried falls with
+    the time constant, because another user may fill the link for a moment."""
+    ctl = ShaperRateController()
+    ctl.update({"leg0": (49e6, 1e6)}, now=0.0, rtts={"leg0": 28.0})
+    for second in range(1, 4):
+        ctl.update({"leg0": (5e6, 1e5)}, now=float(second), rtts={"leg0": 100.0})
+    assert ctl._legs["leg0"].download_bps > 45e6
+
+
 def test_idle_time_keeps_the_rate():
     link = Link(60.0)
     link.ctl.update({"leg0": (49e6, 1e6)}, now=0.0, rtts={"leg0": Link.REST_MS})

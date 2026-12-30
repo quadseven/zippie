@@ -77,8 +77,8 @@ def home(tmp_path, monkeypatch):
         "wan_iface": "eth0",
         "public_key": "PUB",
         "private_key": "PRIV",
-        "network": "10.66.0.0/24",
-        "server_address": "10.66.0.1",
+        "network": "198.51.100.0/24",
+        "server_address": "198.51.100.1",
     }
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
     return mod, meta_path

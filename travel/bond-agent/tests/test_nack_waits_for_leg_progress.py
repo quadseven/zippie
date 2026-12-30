@@ -104,7 +104,7 @@ class FakeSocket:
             raise BlockingIOError()
         return self._inbox.pop(0)
 
-    def deliver(self, data, addr=("10.0.0.9", 51900)):
+    def deliver(self, data, addr=("192.0.2.9", 51900)):
         self._inbox.append((data, addr))
 
     def setblocking(self, _):
@@ -166,7 +166,7 @@ class Receiver:
             _clock=self._clock,
             **kw,
         )
-        self.t.add_link(LinkEndpoint(0, "wan", None, ("10.0.0.9", 51901)))
+        self.t.add_link(LinkEndpoint(0, "wan", None, ("192.0.2.9", 51901)))
         self.link = self.created[-1]
         self.seen = 0
         self.first_nack = {}
@@ -486,7 +486,7 @@ class TestARetransmitSaysSoOnTheWire:
 
     def test_an_answered_nack_goes_out_marked(self):
         r = Receiver(reorder_deadline_ms=250, nack_delay_ms=60)
-        r.t.add_link(LinkEndpoint(1, "b", None, ("10.0.0.9", 51902)))
+        r.t.add_link(LinkEndpoint(1, "b", None, ("192.0.2.9", 51902)))
         other = r.created[-1]
         r.t.classifier.config = ClassifierConfig(duplicate_enabled=False)
         r.t.send_payload(b"x" * 1400)

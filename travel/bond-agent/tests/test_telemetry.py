@@ -49,7 +49,7 @@ class FakeSock:
         pass
 
 
-def _emit(monkeypatch, status=STATUS, host="10.0.0.5"):
+def _emit(monkeypatch, status=STATUS, host="192.0.2.5"):
     sock = FakeSock()
     monkeypatch.setattr(tel.socket, "socket", lambda *a, **k: sock)
     t = tel.Telemetry(host=host, port=8125, extra_tags=["device:travel-router"])
@@ -118,7 +118,7 @@ def test_a_dead_collector_never_raises(monkeypatch):
             pass
 
     monkeypatch.setattr(tel.socket, "socket", lambda *a, **k: Boom())
-    t = tel.Telemetry(host="10.0.0.5")
+    t = tel.Telemetry(host="192.0.2.5")
     t.emit_status(STATUS)  # must not raise - telemetry rides the failing link
 
 
@@ -140,7 +140,7 @@ def test_addr_monitor_liveness_and_restarts_in_the_stream(monkeypatch):
 def test_emit_count_is_a_counter_with_tags(monkeypatch):
     sock = FakeSock()
     monkeypatch.setattr(tel.socket, "socket", lambda *a, **k: sock)
-    t = tel.Telemetry(host="10.0.0.5", extra_tags=["device:travel-router"])
+    t = tel.Telemetry(host="192.0.2.5", extra_tags=["device:travel-router"])
     t.emit_count("addr_loss_withdrawn", 1, ["interface:apclix0", "path:hotspot"])
     line = sock.sent[0][0]
     assert line.startswith("custom.zippie.addr_loss_withdrawn:1|c|#")
@@ -475,7 +475,7 @@ class TestDatapathObservability:
 class TestHijackAndWatchdogVisibility:
     """Every one of these exists because a real failure was INVISIBLE.
 
-    On 2026-08-02 a dead Fi dongle at 192.168.1.1 kept answering DNS, handing
+    On 2026-08-02 a dead Fi dongle at 192.0.2.1 kept answering DNS, handing
     out a sequential fake address for every query including domains that do not
     exist. WireGuard resolved home to 192.168.3.95 and dialled it. The bond sat
     at 0 bytes received while every metric being collected read normal, and the

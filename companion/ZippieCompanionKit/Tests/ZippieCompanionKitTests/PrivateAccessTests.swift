@@ -26,7 +26,7 @@ final class PrivateAccessTests: XCTestCase {
     private func code(_ change: (inout [String: Any]) -> Void = { _ in }) -> String {
         var d: [String: Any] = [
             "zippie_private": 1, "client_id": 7, "home_key": bytes(homePublic).base64EncodedString(),
-            "host": "home.example", "port": 51920, "address": "10.0.0.2", // leak-guard-allow: example
+            "host": "home.example", "port": 51920, "address": "10.99.0.2", // leak-guard-allow: example
             "entries": ["100.64.0.1", "100.64.0.2"], // leak-guard-allow: a standard range
         ]
         change(&d)
@@ -70,7 +70,7 @@ final class PrivateAccessTests: XCTestCase {
             ("a name", { $0["entries"] = ["page.example"] }),
             ("a leading zero", { $0["entries"] = ["010.0.0.1"] }), // leak-guard-allow: example
             ("too many entries", { $0["entries"] = (1...9).map { "100.64.0.\($0)" } }), // leak-guard-allow: as above
-            ("its own address", { $0["entries"] = ["10.0.0.2"] }), // leak-guard-allow: example
+            ("its own address", { $0["entries"] = ["10.99.0.2"] }), // leak-guard-allow: example
             ("a public address for the phone", { $0["address"] = "198.51.100.1" }),
         ]
         for (why, change) in bad {

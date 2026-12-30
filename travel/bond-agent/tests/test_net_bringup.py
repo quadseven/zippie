@@ -55,7 +55,7 @@ def test_wg_up_native_removes_the_link_when_setconf_fails(tmp_path, monkeypatch)
     monkeypatch.setattr(net, "run_or_dry", fake_run_or_dry)
 
     with pytest.raises(net.NetError):
-        net._wg_up_native(str(conf), "pbX", "10.66.0.9/32", 1280)
+        net._wg_up_native(str(conf), "pbX", "198.51.100.9/32", 1280)
 
     # The FINAL action must be deleting the half-made interface.
     assert calls[-1] == ["ip", "link", "del", "pbX"], (
@@ -81,7 +81,7 @@ def test_ping_can_ask_a_bulk_sized_question(monkeypatch):
 
     monkeypatch.setattr(net, "which", lambda b: "/bin/ping")
     monkeypatch.setattr(net, "run", fake_run)
-    net.ping_rtt_ms("10.66.0.1", interface="pbz0", count=1, size=1184)
+    net.ping_rtt_ms("192.0.2.1", interface="pbz0", count=1, size=1184)
     args = seen["args"]
     assert "-s" in args and args[args.index("-s") + 1] == "1184"
     assert "-I" in args and args[args.index("-I") + 1] == "pbz0"

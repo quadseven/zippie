@@ -59,7 +59,7 @@ def _agent(tmp_path, monkeypatch, *, legs=("ethernet",)):
                 "home": {
                     "endpoint": "home.example:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "transport_port": 51830, "mode": "aggregate"},
@@ -72,7 +72,7 @@ def _agent(tmp_path, monkeypatch, *, legs=("ethernet",)):
             name=name,
             match=PathMatch(type="interface", interface=name),
             private_key=f"key{i}",
-            address_cidr=f"10.66.0.{20 + i}/32",
+            address_cidr=f"198.51.100.{20 + i}/32",
         )
         agent.paths.append(
             PathRuntime(
