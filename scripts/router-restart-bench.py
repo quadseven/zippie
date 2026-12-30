@@ -351,9 +351,12 @@ class Bench:
             (b[0] - a[0], a[0] - since) for a, b in zip(new, new[1:], strict=False)
         )
         out = sum(
-            b[0] - a[0]
-            for a, b in zip(new, new[1:], strict=False)
-            if b[0] - a[0] > 0.35
+            (
+                b[0] - a[0]
+                for a, b in zip(new, new[1:], strict=False)
+                if b[0] - a[0] > 0.35
+            ),
+            0.0,
         )
         plain = sum((0.1 for _, who in new if who != WAN["home"]), 0.0)
         back = [t for t, who in new if who != WAN["home"]]
@@ -454,9 +457,7 @@ def main():
 
     def say(speed):
         def row(what, n, found):
-            cells = [
-                f"{v:.1f} s" if isinstance(v, float) else v for v in found.values()
-            ]
+            cells = [v if isinstance(v, str) else f"{v:.1f} s" for v in found.values()]
             if not table:
                 table.extend(
                     [
