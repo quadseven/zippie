@@ -134,7 +134,16 @@ after 3 minutes. Set to `false` again, the next agent ends an engine that was le
 and starts its own. `zippie once` or a second `zippie up` beside a running agent gets
 no engine. If the fixed legs have an MTU above 1280 and a phone joins after the
 takeover, the firewall is built again once. `/etc/init.d/zippie stop` and `restart` still take everything down.
-Before you set it on a router, check two things there: `/etc/init.d/zippie` has the
+On a router the setting also starts the agent under `agent-keeper.sh`. An agent
+that has not answered on its status page for 60 seconds (150 at the first start) is
+replaced by the one before the last deploy, with the config saved beside it, and
+`/etc/zippie/state/previous-agent.used` gets a line with the time. The engine runs
+on meanwhile. `/etc/init.d/zippie restart_agent` changes only the agent and goes
+back to the installed one.
+Before you set it on a router, measure there how long an agent takes from its start
+to its first answer: it has to be well under 60 seconds. A deploy also has to learn
+to wait: an agent that answers and only then fails passes today if the deploy ends its
+rollback before the keeper changes agents. Then check two things: `/etc/init.d/zippie` has the
 function `end_engine`, and procd, when it ends the agent, leaves other processes of
 the service alone (`kill` the agent once and look whether the engine still runs).
 

@@ -299,7 +299,7 @@ python3 scripts/test_release_workflows.py
 
 ## Checks
 
-Required on `main`: `Grug - Chief`, `Grug - Elder`, `zippie datapath go test` and `android verdict`. Read them live with `gh api repos/quadseven/zippie/rules/branches/main`. A red `zippie agent pytest` does not block the merge button, so look at it yourself.
+Required on `main`: `Grug - Chief`, `Grug - Elder`, `zippie datapath go test` and `android verdict`. Read them live with `gh api repos/quadseven/zippie/rules/branches/main`. A red `zippie agent pytest` (two jobs) does not block the merge button, so look at it yourself.
 
 - Every lint, test and build job runs on a hosted runner. A job is self-hosted only when it needs our network, the cluster, a device or a signing secret (#538). `.github/workflows/_route.yml` holds the only list of who is trusted, and `test_trust_gates.py` pins it.
 - **Leak scan.** A ref to another repo of the organization fails unless `allowed-repo-refs` in `check.leak-scan.yml` names it (`infra-public` and `muster`): in the diff, a commit message, the title or the body. Cite this repo's `#N`, or write "the infrastructure repo".
