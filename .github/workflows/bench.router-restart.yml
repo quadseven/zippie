@@ -62,6 +62,10 @@ jobs:
       - name: Bench
         run: |
           set -euo pipefail
+          # Ubuntu confines every program at this path, in containers too (bench.home-install).
+          for p in /etc/apparmor.d/wg /etc/apparmor.d/wg-quick; do
+            if [ -e "$p" ]; then sudo apparmor_parser -R "$p" || true; fi
+          done
           sudo modprobe wireguard
           sudo modprobe sch_netem || echo "no delay on this machine"
           sudo env PATH="$PATH" BENCH_SUMMARY="$RUNNER_TEMP/bench.md" PYTHONUNBUFFERED=1 \
