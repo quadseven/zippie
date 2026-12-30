@@ -602,21 +602,21 @@ class TestTheChaosTestScenario:
             clock.advance(15)
         return paths[0]
 
-    def test_a_killed_link_leaves_the_bond(self):
+    def test_a_killed_link_leaves_the_bond(self, monkeypatch):
         """Before this fix the path stayed UP for the full outage because
         tunnel_is_carrying() only consulted historical evidence."""
         path = self._probe(
-            monkeypatch=__import__("pytest").MonkeyPatch(),
+            monkeypatch=monkeypatch,
             rx_sequence=[1000, 1000, 1000],  # counter frozen = link dead
             ping_ok=False,
         )
         assert path.state == PathState.DOWN
         assert "frozen" in (path.last_error or "")
 
-    def test_a_link_that_is_merely_icmp_filtered_survives(self):
+    def test_a_link_that_is_merely_icmp_filtered_survives(self, monkeypatch):
         """The fix must not evict a healthy tunnel that just drops ping."""
         path = self._probe(
-            monkeypatch=__import__("pytest").MonkeyPatch(),
+            monkeypatch=monkeypatch,
             rx_sequence=[1000, 4000, 9000],  # counter advancing = alive
             ping_ok=False,
         )
