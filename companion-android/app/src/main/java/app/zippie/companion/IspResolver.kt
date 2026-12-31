@@ -57,6 +57,7 @@ class CellularDnsRoute(private val network: Network) : IspRoute {
 class IspResolver(
     private val clock: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val refreshIntervalMs: Long = REFRESH_INTERVAL_MS,
+    private val idleRefreshIntervalMs: Long = IDLE_REFRESH_INTERVAL_MS,
     private val threadFactory: (Runnable) -> Thread = { runnable ->
         Thread(runnable, "zippie-isp-name").apply { isDaemon = true }
     },
@@ -100,11 +101,14 @@ class IspResolver(
      * Ask for a refresh when one is due. Returns at once with the current name.
      *
      * Called from the service heartbeat, which is a different thread from the
-     * announce loop on purpose.
+     * announce loop on purpose. An [idle] leg asks less often (zippie#911). A
+     * new route is looked up at once either way, and as long as there is no
+     * name the ordinary interval holds.
      */
-    fun update(): String? {
+    fun update(idle: Boolean = false): String? {
+        val interval = if (idle && name != null) idleRefreshIntervalMs else refreshIntervalMs
         synchronized(lock) {
-            if (route != null && (pending || clock() - lastRefreshMs >= refreshIntervalMs)) {
+            if (route != null && (pending || clock() - lastRefreshMs >= interval)) {
                 pending = true
             }
         }
@@ -213,5 +217,6 @@ class IspResolver(
 
         /** Five minutes: an ISP name is display-only and changes rarely. */
         const val REFRESH_INTERVAL_MS = 300_000L
+        const val IDLE_REFRESH_INTERVAL_MS = 900_000L
     }
 }

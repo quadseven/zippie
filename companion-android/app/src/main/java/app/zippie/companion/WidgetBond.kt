@@ -10,7 +10,7 @@ import org.json.JSONObject
  * The router's own view of the bond, plus the time it was read.
  *
  * WHY A SECOND TIMESTAMP, AND WHY IT IS NOT `RelayReport`'s. The relay report
- * is written every two seconds by the relay's own heartbeat, whether or not the
+ * is written every few seconds by the relay's own heartbeat, whether or not the
  * app is in memory. The bond is fetched by the APP every five seconds, over the
  * network, from a router that is also forwarding every packet in the car. They
  * are different evidence with different half-lives, and one threshold for both

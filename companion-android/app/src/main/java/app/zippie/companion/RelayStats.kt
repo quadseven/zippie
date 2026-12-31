@@ -227,11 +227,22 @@ data class RelayReport(
      * persisted: it means nothing in another process or after a reboot.
      */
     val beatMs: Long = updatedAtMs,
+    /**
+     * The beat this report was written at: [HEARTBEAT_MS], or
+     * [LegPace.IDLE_BEAT_MS] on an idle leg (zippie#911). It travels with the
+     * report because the limits below depend on it: ten quiet seconds are a
+     * fault at the fast beat and nothing at all at the slow one.
+     */
+    val everyMs: Long = HEARTBEAT_MS,
 ) {
+    /** From this age on the screen says "not reporting". */
+    val staleAfterMs: Long
+        get() = if (everyMs > HEARTBEAT_MS) IDLE_STALE_BEATS * everyMs else STALENESS_MS
+
     val isAnnounced: Boolean
         get() = stats.isAnnounced
 
-    fun isStale(nowMs: Long, thresholdMs: Long = STALENESS_MS): Boolean =
+    fun isStale(nowMs: Long, thresholdMs: Long = staleAfterMs): Boolean =
         nowMs - updatedAtMs > thresholdMs
 
     companion object {
@@ -242,6 +253,9 @@ data class RelayReport(
          *  stall a thread for a few seconds without being dead, and flapping
          *  "stale" on every hiccup trains the operator to ignore it. */
         const val STALENESS_MS = 5 * HEARTBEAT_MS
+
+        /** The same margin at the idle beat: two whole beats may be missed. */
+        private const val IDLE_STALE_BEATS = 3
 
         /**
          * Slower disk-persistence floor for unchanged idle reports. Strictly
@@ -303,8 +317,13 @@ object RelayStatusStore {
             "relay_report.json",
         )
 
-    fun publish(context: Context, stats: RelayStats, nowMs: Long = System.currentTimeMillis()) {
-        val report = RelayReport(stats, nowMs, beatMs = SystemClock.uptimeMillis())
+    fun publish(
+        context: Context,
+        stats: RelayStats,
+        everyMs: Long = RelayReport.HEARTBEAT_MS,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val report = RelayReport(stats, nowMs, beatMs = SystemClock.uptimeMillis(), everyMs = everyMs)
         _report.value = report
         file(context).publish(report)
         // The home-screen tile reads this same record from disk, in a different

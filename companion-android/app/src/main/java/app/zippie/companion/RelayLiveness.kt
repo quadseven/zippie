@@ -24,7 +24,7 @@ package app.zippie.companion
  * Android froze the process anyway, which no dialog can help with.
  *
  * THE SIGNAL IS THE HEARTBEAT, NOT THE TRAFFIC. `RelayReport.updatedAtMs` is
- * rewritten every [RelayReport.HEARTBEAT_MS] even when nothing changed, so a
+ * rewritten every [RelayReport.everyMs] even when nothing changed, so a
  * stale report means the relay's own thread stopped being scheduled. Deciding
  * from traffic instead would be wrong twice over: a genuinely idle bond sends
  * nothing, and a router that has stopped dialling is not this phone's fault.
@@ -72,14 +72,21 @@ sealed class RelayLiveness {
          * UI uses to say "not reporting" - a display decision, where being
          * early is free. This is a RESTART decision, where being early costs a
          * healthy leg, so it deliberately waits longer than the screen does.
+         *
+         * At the fast beat. [limitFor] is the limit for a given report.
          */
         const val FROZEN_AFTER_MS: Long = 6 * RelayReport.HEARTBEAT_MS
+
+        /** Six of the beats [report] was written at, so an idle leg's slow
+         *  beat is never taken for a freeze (zippie#911). */
+        fun limitFor(report: RelayReport): Long =
+            maxOf(FROZEN_AFTER_MS, 6 * report.everyMs)
 
         /** [nowMs] is `SystemClock.uptimeMillis()`, never the wall clock. */
         fun evaluate(
             report: RelayReport?,
             nowMs: Long,
-            frozenAfterMs: Long = FROZEN_AFTER_MS,
+            frozenAfterMs: Long? = null,
         ): RelayLiveness {
             if (report == null) return Absent
             if (report.stats.resting) return Resting
@@ -87,7 +94,7 @@ sealed class RelayLiveness {
             // A clock that went backwards must never read as frozen. Waiting one
             // more cycle costs 15 minutes; a restart loop costs the bond.
             if (quiet < 0) return Healthy
-            return if (quiet >= frozenAfterMs) Frozen(quiet) else Healthy
+            return if (quiet >= (frozenAfterMs ?: limitFor(report))) Frozen(quiet) else Healthy
         }
     }
 }

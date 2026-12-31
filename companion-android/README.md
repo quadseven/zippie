@@ -188,7 +188,7 @@ the widget could have lied:
   published, which would render a confident "Off" while the relay, in its own
   process, was carrying traffic. `RelayReportFile` exists for that read.
 - **It has two staleness thresholds, not one.** The relay report is rewritten
-  every two seconds by the relay's own heartbeat and stays fresh however long the
+  every two seconds (ten on an idle leg) by the relay's own heartbeat and stays fresh however long the
   app is closed. The router's view of the bond is fetched by `BondViewModel`,
   which only exists while a screen is on top, so it goes stale after
   `WidgetBondSnapshot.STALENESS_MS` (20s) and the widget falls back to the single

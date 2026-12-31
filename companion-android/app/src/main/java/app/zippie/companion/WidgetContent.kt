@@ -24,7 +24,7 @@ package app.zippie.companion
  * shortcut around evaluate - `WidgetContentTest` fails if either happens.
  *
  * TWO RECORDS, TWO THRESHOLDS, and the bond's belongs to
- * [WidgetBondSnapshot]. The relay report is written every two seconds by the
+ * [WidgetBondSnapshot]. The relay report is written every few seconds by the
  * relay's own heartbeat; the bond is fetched by the APP every five seconds and
  * stops advancing the moment the app is backgrounded. One shared age would be
  * wrong in both directions, so [from] gates each independently and a stale bond
