@@ -31,7 +31,7 @@ log = logging.getLogger(__name__)
 # Never 7:, which is the number of the ten minute trial (scripts/upload-cap-trial.sh).
 # travel/gl-mt3000/upload-hold-clear.sh knows the same number and the same file.
 HANDLE = "7a:"
-BEAT = Path("/tmp/zippie-upload-hold.beat")
+BEAT = Path("/run/zippie/upload-hold.beat")
 PASS_S = 0.2
 CHECK_S = 1.0
 # How often somebody else's queue is looked at again.

@@ -93,7 +93,7 @@ ZIPPIE_IFACE="${ZIPPIE_IFACE:-pbz0}"
 # uptime after each pass; an old one, or none, means nobody looks after the hold.
 # Uptime and not the clock, which jumps after a start. First in this file, because
 # everything below can end early.
-UPLOAD_HOLD_BEAT="${ZIPPIE_UPLOAD_HOLD_BEAT:-/tmp/zippie-upload-hold.beat}"
+UPLOAD_HOLD_BEAT="${ZIPPIE_UPLOAD_HOLD_BEAT:-/run/zippie/upload-hold.beat}"
 UPLOAD_HOLD_OLD_S=15
 clear_dead_upload_hold() {
     tc qdisc show dev "$ZIPPIE_IFACE" 2>/dev/null | grep -q '^qdisc htb 7a: root' || return 0
