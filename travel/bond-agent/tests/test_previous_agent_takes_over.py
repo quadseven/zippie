@@ -538,28 +538,40 @@ def test_an_outage_is_written_down_once(fast_router):
     router.start()
     wait_for("the first live process", lambda: bool(router.starts()))
     router.wait_for_deadline_mark(0)
-    deadline_before_change = router.deadline_mark()
     router.advance_clock(int(router.env["ZIPPIE_FIRST_S"]) - 1)
     assert router.log_count_stays("starting the previous", 0, seconds=2.1)
+    starts_before_change = len(router.starts())
     router.advance_clock(1)
     wait_for("the first fallback", lambda: router.log().count("starting the previous") == 1, 10)
-    router.wait_for_deadline_mark(deadline_before_change)
-    deadline_before_change = router.deadline_mark()
+    wait_for(
+        "the previous agent start after its fallback log",
+        lambda: len(router.starts()) > starts_before_change,
+        10,
+    )
     router.advance_clock(int(router.env["ZIPPIE_AWAY_S"]) - 1)
     assert router.log_count_stays("starting the previous", 1, seconds=2.1)
+    starts_before_change = len(router.starts())
     router.advance_clock(1)
     wait_for(
         "the previous agent to fail",
         lambda: "the previous agent does not answer either" in router.log(),
         10,
     )
-    router.wait_for_deadline_mark(deadline_before_change)
-    deadline_before_change = router.deadline_mark()
+    wait_for(
+        "the installed agent start after its transition log",
+        lambda: len(router.starts()) > starts_before_change,
+        10,
+    )
     router.advance_clock(int(router.env["ZIPPIE_AWAY_S"]) - 1)
     assert router.log_count_stays("starting the previous", 1, seconds=2.1)
+    starts_before_change = len(router.starts())
     router.advance_clock(1)
     wait_for("the second fallback", lambda: router.log().count("starting the previous") == 2, 10)
-    router.wait_for_deadline_mark(deadline_before_change)
+    wait_for(
+        "the previous agent start after its second fallback log",
+        lambda: len(router.starts()) > starts_before_change,
+        10,
+    )
     assert (router.folder / "state" / "used").read_text().count("\n") == 1
 
 
