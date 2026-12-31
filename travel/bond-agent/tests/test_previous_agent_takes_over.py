@@ -191,7 +191,9 @@ class Router:
         if self.fake_uptime is None:
             raise AssertionError("this router does not have a fake clock")
         uptime = int(float(self.fake_uptime.read_text().split()[0]))
-        self.fake_uptime.write_text(f"{uptime + seconds}.0 0.0\n")
+        temporary = self.fake_uptime.with_suffix(".tmp")
+        temporary.write_text(f"{uptime + seconds}.0 0.0\n")
+        os.replace(temporary, self.fake_uptime)
 
     def retry_after_failed_agent(self, ended_pid, name):
         """Check the failed retry's deadline with a fake clock."""
