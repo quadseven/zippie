@@ -123,6 +123,7 @@ class Play:
             "router",
             f"""set -e; cd /new/travel/gl-mt3000
             cp zippie.init /etc/init.d/zippie; cp watchdog.sh deploy-rollback.sh /etc/zippie/
+            chmod +x /etc/init.d/zippie /etc/zippie/*.sh
             sed -i '/^upload_hold/d; s/^\\[policy\\]$/[policy]\\nupload_hold = {str(hold).lower()}/' /etc/zippie/zippie.toml
             grep -A1 '^.policy.$' /etc/zippie/zippie.toml""",
         )
@@ -177,6 +178,9 @@ class Play:
 
     def all(self):
         behind("far", "python3", "-c", SINK)
+        # Without a limit a download's own answers would fill the uplink.
+        home = base.device_of("home", base.WAN["home"])
+        on("home", f"tc qdisc replace dev {home} root netem rate 50mbit limit 1000")
         # 1.
         self.agent(False)
         self.line(LINE)
@@ -269,7 +273,11 @@ class Play:
         time.sleep(5)
         self.kill_while_held()
         on("router", "crontab -l | grep -v watchdog | crontab -")
-        on("router", "cp /old/travel/gl-mt3000/watchdog.sh /etc/zippie/watchdog.sh")
+        on(
+            "router",
+            "cp /old/travel/gl-mt3000/watchdog.sh /etc/zippie/watchdog.sh; "
+            "chmod +x /etc/zippie/watchdog.sh",
+        )
         self.bench.fresh_device()
         start = time.time()
         on("router", "sh /etc/zippie/deploy-rollback.sh", timeout=600)
