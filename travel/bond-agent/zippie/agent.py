@@ -2221,9 +2221,28 @@ class BondAgent:
                 path.tx_bps = s["tx_bps"]
                 path.rx_bps = s["rx_bps"]
         try:
-            self._series.append(self.paths)
+            self._series.append(self.paths, contributing=self._history_verdicts())
         except Exception as exc:  # noqa: BLE001
             log.debug("series append: %s", exc)
+
+    def _history_verdicts(self) -> dict[str, bool]:
+        """The leg verdicts for this tick's history point (#369).
+
+        Empty when nothing was judged: route mode has no link table, and a
+        verdict that fails must not cost the point its measurements.
+        """
+        if getattr(self, "_transport", None) is None:
+            return {}
+        try:
+            return {
+                path.name: self._leg_activity_facts(path, self._transport_ids.get(path.name))[
+                    "contributing"
+                ]
+                for path in self.paths
+            }
+        except Exception as exc:  # noqa: BLE001
+            log.debug("history verdicts: %s", exc)
+            return {}
 
     def load_usage_state(self) -> None:
         """Restore this period's usage, and apply the operator's overrides.

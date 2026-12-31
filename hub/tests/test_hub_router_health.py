@@ -38,6 +38,7 @@ import threading
 import time
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -1075,3 +1076,32 @@ def test_a_wall_clock_set_back_does_not_keep_an_old_witness_fresh(monkeypatch):
 
     assert reg.home_receiving("travel-router") is None
     assert reg.snapshot()[0]["bond"] == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# One leg verdict, read the same way everywhere (#369).
+# ---------------------------------------------------------------------------
+_LEG_VERDICT_VECTORS = json.loads(
+    (
+        Path(__file__).resolve().parents[2]
+        / "travel/bond-agent/tests/fixtures/leg_verdict_vectors.json"
+    ).read_text()
+)
+
+
+@pytest.mark.parametrize("vector", _LEG_VERDICT_VECTORS, ids=lambda v: v["why"])
+def test_the_hub_reads_a_leg_the_way_the_shared_vectors_say(vector):
+    assert hub.carrying_legs([vector["leg"]]) == (1 if vector["carrying"] else 0)
+
+
+def test_a_leg_whose_network_was_left_does_not_go_on_carrying():
+    """The record of its last good minute still says contributing."""
+    last_seen = {
+        "name": "radio-5",
+        "state": "up",
+        "in_bond": True,
+        "contributing": True,
+        "effective_weight": 10,
+    }
+    assert hub.carrying_legs([last_seen]) == 1
+    assert hub.carrying_legs([hub._left_network(last_seen)]) == 0

@@ -277,7 +277,12 @@ def test_deployed_roster_keeps_both_silent_relays_in_nodes(
     at = hub_at(deployed_routers, reg=reg)
     first, second = router["relay_slots"][1:]
     paths = [
-        {"name": name, "relay_endpoint": "relay", "effective_weight": 1}
+        {
+            "name": name,
+            "relay_endpoint": "relay",
+            "effective_weight": 1,
+            "in_bond": True,
+        }
         for name in router["relay_slots"]
     ]
     # DESIGN-hub.md, omission example. Epoch + 100 s is 1 min 40 s UTC.

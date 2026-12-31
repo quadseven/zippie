@@ -29,14 +29,15 @@ class WidgetBondTest {
     // ------------------------------------------------------------ helpers ---
 
     /** Only the fields a test cares about, so every default here is a deliberate
-     *  "the router said nothing" rather than an accident of a shared fixture. */
+     *  "the router said nothing" rather than an accident of a shared fixture.
+     *  Except membership: a missing in_bond reads as not carrying (#369). */
     private fun path(
         name: String,
         label: String? = null,
         weight: Int = 0,
         tier: Int? = 1,
         state: String? = "up",
-        inBond: Boolean? = null,
+        inBond: Boolean? = true,
         iface: String? = "br-lan",
         relayEndpoint: String? = null,
     ) = BondStatus.Path(

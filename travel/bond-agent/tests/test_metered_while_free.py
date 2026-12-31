@@ -314,3 +314,51 @@ def test_packet_transport_receive_damps_metered_but_send_only_does_not(
     assert wan.rx_bytes == 0
     assert not free_leg_is_carrying(agent.paths)
     assert cell.effective_weight > damped
+
+
+def test_the_history_records_the_verdict_and_not_the_weight(agent_with_paths):
+    """Both legs keep their weight; only one has bytes arriving (#369)."""
+    agent = agent_with_paths
+    transport = _Transport()
+    transport.link_rx_age_s = {1: 60.0, 2: 1.0}.get
+    agent._transport = transport
+    agent._transport_ids = {"cell": 1, "wan": 2}
+    agent._transport_links = {1, 2}
+
+    agent.sample_counters()
+
+    legs = agent.series_payload(None)["points"][-1]["paths"]
+    assert legs["cell"]["weight"] == legs["wan"]["weight"] == 100
+    assert legs["cell"]["contributing"] is False
+    assert legs["wan"]["contributing"] is True
+
+
+def test_the_history_claims_no_verdict_without_a_link_table(agent_with_paths):
+    """Route mode has no transport, so nothing was judged: null, not false."""
+    agent = agent_with_paths
+    agent._transport = None
+
+    agent.sample_counters()
+
+    legs = agent.series_payload(None)["points"][-1]["paths"]
+    assert [leg["contributing"] for leg in legs.values()] == [None, None]
+
+
+def test_a_verdict_that_fails_does_not_take_the_history_point_with_it(agent_with_paths):
+    agent = agent_with_paths
+    transport = _Transport()
+
+    def broken(pid):
+        raise OSError("engine gone")
+
+    transport.link_rx_age_s = broken
+    agent._transport = transport
+    agent._transport_ids = {"cell": 1, "wan": 2}
+    agent._transport_links = {1, 2}
+
+    agent.sample_counters()
+
+    points = agent.series_payload(None)["points"]
+    assert len(points) == 1
+    assert points[0]["paths"]["wan"]["weight"] == 100
+    assert points[0]["paths"]["wan"]["contributing"] is None

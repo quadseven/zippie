@@ -231,6 +231,15 @@ function stateWord(node) {
   return 'carrying';
 }
 
+/** The agent's verdict on a leg, read the way every other reader does. The
+ *  fallback serves an agent too old to publish it, and there a missing in_bond
+ *  reads false. Pinned by leg_verdict_vectors.json. */
+function readsCarrying(leg) {
+  if (typeof leg.contributing === 'boolean') return leg.contributing;
+  const weight = leg.effective_weight;
+  return typeof weight === 'number' && weight > 0 && leg.in_bond === true;
+}
+
 /** A leg's tick class. Weight alone is NOT membership - a tier-gated leg keeps
  *  whatever weight it last had and carries nothing. */
 function legClass(leg) {
@@ -239,7 +248,7 @@ function legClass(leg) {
   // A silent leg is drawn as down: dashed reads as "idle by choice", and a leg
   // that has not answered for minutes did not choose anything.
   if (legSilentS(leg) != null) return 'down';
-  const carrying = (leg.effective_weight || 0) > 0 && (leg.in_bond !== false);
+  const carrying = readsCarrying(leg);
   if (carrying) return leg.state === 'degraded' ? 'degraded' : 'carrying';
   if (leg.state === 'down') return 'down';
   return '';
@@ -570,7 +579,7 @@ function appendIdle(row, leg) {
 function legRow(leg, nodeName = '') {
   const row = document.createElement('div');
   row.className = 'leg';
-  const carrying = (leg.effective_weight || 0) > 0 && (leg.in_bond !== false);
+  const carrying = readsCarrying(leg);
   row.innerHTML = `<span class="name"></span><span class="word"></span><span class="age"></span>`;
   row.querySelector('.name').textContent = leg.label || leg.name;
   if (absentByChoice(leg)) {
