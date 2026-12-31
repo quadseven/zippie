@@ -99,6 +99,7 @@ class Router:
         self.folder, self.port, self.keeper = folder, quiet_port(), None
         self.fake_uptime = folder / "uptime" if fake_clock else None
         self.deadline_marks = folder / "deadlines" if fake_clock else None
+        self.limit_marks = folder / "deadline-limits" if fake_clock else None
         self.keeper_script = KEEPER
         if fake_clock:
             source = KEEPER.read_text()
@@ -129,7 +130,11 @@ class Router:
             ):
                 count = source.count(limit)
                 assert count > 0, f"keeper deadline source changed: {limit}"
-                source = source.replace(limit, f"{limit}\n  test_mark_deadline", count)
+                source = source.replace(
+                    limit,
+                    f'{limit}\n  test_mark_deadline\n  echo x >> "${{ZIPPIE_TEST_LIMIT_MARKS}}"',
+                    count,
+                )
             next_limit = "_next=$(($(now) + AGAIN_S))"
             assert source.count(next_limit) == 1, "keeper retry deadline changed"
             source = source.replace(next_limit, f"{next_limit}\n  test_mark_deadline", 1)
@@ -137,6 +142,7 @@ class Router:
             self.keeper_script.chmod(0o755)
             self.fake_uptime.write_text("100.0 0.0\n")
             self.deadline_marks.write_text("0\n")
+            self.limit_marks.write_text("")
         self.live = self.package(folder / "live", "answers")
         self.saved = self.package(folder / "saved", "answers")
         (self.saved / "config").write_text(SETTING)
@@ -170,6 +176,7 @@ class Router:
         if fake_clock:
             self.env["ZIPPIE_TEST_UPTIME_FILE"] = str(self.fake_uptime)
             self.env["ZIPPIE_TEST_DEADLINE_MARKS"] = str(self.deadline_marks)
+            self.env["ZIPPIE_TEST_LIMIT_MARKS"] = str(self.limit_marks)
 
     @staticmethod
     def package(root, does):
@@ -222,6 +229,11 @@ class Router:
         if self.deadline_marks is None:
             raise AssertionError("this router does not have deadline marks")
         return int(self.deadline_marks.read_text())
+
+    def limit_mark(self):
+        if self.limit_marks is None:
+            raise AssertionError("this router does not have limit marks")
+        return self.limit_marks.read_text().count("x")
 
     def wait_for_deadline_mark(self, previous, advances=1, seconds=5):
         wait_for(
@@ -540,17 +552,17 @@ def test_an_outage_is_written_down_once(fast_router):
     router.wait_for_deadline_mark(0)
     router.advance_clock(int(router.env["ZIPPIE_FIRST_S"]) - 1)
     assert router.log_count_stays("starting the previous", 0, seconds=2.1)
-    starts_before_change = len(router.starts())
+    limits = router.limit_mark()
     router.advance_clock(1)
     wait_for("the first fallback", lambda: router.log().count("starting the previous") == 1, 10)
     wait_for(
         "the previous agent start after its fallback log",
-        lambda: len(router.starts()) > starts_before_change,
+        lambda: router.limit_mark() > limits,
         10,
     )
     router.advance_clock(int(router.env["ZIPPIE_AWAY_S"]) - 1)
     assert router.log_count_stays("starting the previous", 1, seconds=2.1)
-    starts_before_change = len(router.starts())
+    limits = router.limit_mark()
     router.advance_clock(1)
     wait_for(
         "the previous agent to fail",
@@ -559,17 +571,17 @@ def test_an_outage_is_written_down_once(fast_router):
     )
     wait_for(
         "the installed agent start after its transition log",
-        lambda: len(router.starts()) > starts_before_change,
+        lambda: router.limit_mark() > limits,
         10,
     )
     router.advance_clock(int(router.env["ZIPPIE_AWAY_S"]) - 1)
     assert router.log_count_stays("starting the previous", 1, seconds=2.1)
-    starts_before_change = len(router.starts())
+    limits = router.limit_mark()
     router.advance_clock(1)
     wait_for("the second fallback", lambda: router.log().count("starting the previous") == 2, 10)
     wait_for(
         "the previous agent start after its second fallback log",
-        lambda: len(router.starts()) > starts_before_change,
+        lambda: router.limit_mark() > limits,
         10,
     )
     assert (router.folder / "state" / "used").read_text().count("\n") == 1
