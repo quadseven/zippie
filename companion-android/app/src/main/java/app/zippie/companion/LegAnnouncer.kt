@@ -45,6 +45,8 @@ class LegAnnouncer(
     /** Injected so the renewal loop can be PROVEN to renew in a test without it
      *  taking a minute. Production always uses [RENEW_INTERVAL_MS]. */
     private val renewIntervalMs: Long = RENEW_INTERVAL_MS,
+    /** The same, for the wait on a late goodbye. */
+    private val goodbyeWaitMs: Long = GOODBYE_WAIT_MS,
 ) {
 
     /**
@@ -119,6 +121,14 @@ class LegAnnouncer(
          */
         const val TIMEOUT_MS = 4_000
 
+        /**
+         * How long a new worker waits for the goodbye of the one before it
+         * (zippie#911). An interrupt does not end a request, so the old worker
+         * can have its last announcement and its goodbye still to come, and
+         * [TIMEOUT_MS] bounds the connect and the read of each on its own.
+         */
+        const val GOODBYE_WAIT_MS = 4L * TIMEOUT_MS + 1_000L
+
         const val ANNOUNCE_PATH = "/api/legs/announce"
         const val WITHDRAW_PATH = "/api/legs/withdraw"
 
@@ -167,6 +177,10 @@ class LegAnnouncer(
     private class Leaving {
         val requested = AtomicBoolean(false)
         val done = CountDownLatch(1)
+
+        /** Set by a new worker for the same leg that waited in vain. From then
+         *  on the goodbye is not sent any more: it would take the new leg away. */
+        val overtaken = AtomicBoolean(false)
     }
 
     @Volatile private var leaving: Leaving? = null
@@ -318,7 +332,12 @@ class LegAnnouncer(
         val superseded = AtomicBoolean(false).also { replaced = it }
         val ownLeaving = Leaving().also { leaving = it }
         worker = Thread(
-            { loop(address, gate, ispName, legReport, roaming, report, superseded, ownLeaving, inherited, waitForGoodbye) },
+            {
+                loop(
+                    address, gate, ispName, legReport, roaming, report,
+                    superseded, ownLeaving, inherited, waitForGoodbye, sameLeg,
+                )
+            },
             "zippie-relay-announce",
         ).apply {
             isDaemon = true
@@ -404,6 +423,7 @@ class LegAnnouncer(
         ownLeaving: Leaving,
         inherited: Boolean,
         waitForGoodbye: Leaving?,
+        sameLeg: Boolean,
     ) {
         // True from an announce attempt until the withdraw that follows it, so
         // a gate that closes after the leg was announced says goodbye once.
@@ -415,7 +435,11 @@ class LegAnnouncer(
             // A worker that replaces one told to leave speaks only after that
             // goodbye has gone out, so the goodbye can never land after the new
             // announcement and take the leg away.
-            waitForGoodbye?.done?.await(TIMEOUT_MS + 1_000L, TimeUnit.MILLISECONDS)
+            if (waitForGoodbye != null &&
+                !waitForGoodbye.done.await(goodbyeWaitMs, TimeUnit.MILLISECONDS) && sameLeg
+            ) {
+                waitForGoodbye.overtaken.set(true)
+            }
             while (running) {
                 val startedAtNs = System.nanoTime()
                 if (ownLeaving.requested.get()) {
@@ -428,7 +452,9 @@ class LegAnnouncer(
                     legOffered = false
                     if (announced) {
                         announced = false
-                        withdraw(current, withdrawReason, legReport()?.takeUnless { it.healthy })
+                        if (!ownLeaving.overtaken.get()) {
+                            withdraw(current, withdrawReason, legReport()?.takeUnless { it.healthy })
+                        }
                     }
                     report(Outcome.Held(gate.closedBecause() ?: HELD_RESTING))
                     break
@@ -479,7 +505,9 @@ class LegAnnouncer(
             // the backstop if the process is killed before this lands.
             val goodbye = current
             // Not when the gate left nothing announced: there is no leg to withdraw.
-            if (goodbye.isUsable && announced && !superseded.get()) withdraw(goodbye, withdrawReason)
+            if (goodbye.isUsable && announced && !superseded.get() && !ownLeaving.overtaken.get()) {
+                withdraw(goodbye, withdrawReason)
+            }
             if (worker === Thread.currentThread()) {
                 legOffered = false
                 // Nobody else is renewing: the owner asked for silence, and the

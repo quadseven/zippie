@@ -575,6 +575,54 @@ class LegAnnouncerTest {
         )
     }
 
+    /**
+     * An interrupt does not end a request that is under way, so the worker told
+     * to leave can still sit in its announcement when the new one has waited
+     * long enough. Its late goodbye would take the new leg away.
+     */
+    @Test
+    fun `a goodbye that comes too late is not sent`() {
+        for (told in listOf("leave", "stop")) {
+            val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val answer = CountDownLatch(1)
+            val old = java.util.concurrent.atomic.AtomicReference<Thread>()
+            val http = ConsolePost { url, _, _, _ ->
+                sent += url.substringAfterLast('/')
+                if (old.compareAndSet(null, Thread.currentThread())) {
+                    // Like a request on the wire: the interrupt stays set
+                    // and is only noticed once the reply is in.
+                    var interrupted = false
+                    var answered = false
+                    while (!answered) {
+                        try {
+                            answered = answer.await(20, TimeUnit.MILLISECONDS)
+                        } catch (e: InterruptedException) {
+                            interrupted = true
+                        }
+                    }
+                    if (interrupted) Thread.currentThread().interrupt()
+                }
+                ConsoleReply(200, """{"lease_s":45}""")
+            }
+            val announcer = LegAnnouncer(http, renewIntervalMs = 60_000, goodbyeWaitMs = 100)
+            announcer.start(config(), address = { "192.0.2.151" }, report = {})
+            waitUntil("the announce of the old worker") { sent.size == 1 }
+            if (told == "leave") announcer.leave(LegAnnouncer.WITHDRAW_NETWORK_LOST) else announcer.stop()
+            announcer.start(config(), address = { "192.0.2.151" }, report = {})
+            waitUntil("the announce of the new worker") { sent.size == 2 }
+            answer.countDown()
+            waitUntil("the end of the old worker") { !old.get().isAlive }
+            assertEquals(told, listOf("announce", "announce"), sent.toList())
+            announcer.stop()
+        }
+    }
+
+    /** Two requests, and each may take its time to connect and again to read. */
+    @Test
+    fun `the wait for a goodbye covers what the old worker may still send`() {
+        assertTrue(LegAnnouncer.GOODBYE_WAIT_MS > 2L * 2L * LegAnnouncer.TIMEOUT_MS)
+    }
+
     @Test
     fun `the wait for the next renewal is never longer than the interval`() {
         assertEquals(15_000L, LegAnnouncer.nextSleepMs(renewIntervalMs = 15_000L, elapsedMs = -3_600_000L))
