@@ -21,7 +21,8 @@ them, and the router cannot tell which phone made a change.
 4. **A write over HTTPS presents the certificate.** That is the identity: the
    router logs `by=device:<id>`, whatever the leg is called or its address is.
 5. **Reading needs no certificate.** The status page has to answer when
-   everything else is broken.
+   everything else is broken. So everybody on the router's Wi-Fi can read a
+   phone's `device_id` there: name the device in the list, never its owner.
 
 ## Decisions
 
@@ -63,7 +64,7 @@ clock can refuse a good certificate until it has the time.
 | Issuing at home after approval, and renewal | not built; by hand with `openssl` today |
 | The iPhone and Android apps present a certificate | not built; both still use the shared token |
 | Pairing the iPhone by QR code | not built |
-| The leg's row in the status names the phone that announced it | not built; only the log does |
+| The leg's row in the status names the phone that announced it, as `announced_by_device` | built and tested; absent for a leg announced with the shared token |
 
 ## Open question
 

@@ -121,6 +121,10 @@ def encode_json_body(payload: Any, accept_encoding: str | None):
     return encode_body(raw, accept_encoding)
 
 
+# How a write made with a phone's certificate is named; any other is an address.
+DEVICE_ACTOR = "device:"
+
+
 def _dashboard_tls_context(config: AgentConfig) -> ssl.SSLContext | None:
     if not validate_dashboard_tls(
         config.dashboard_tls_port,
@@ -571,7 +575,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if certificate:
                 identity = _device_id(self.device_records, certificate)
                 if identity is not None:
-                    return f"device:{identity}"
+                    return f"{DEVICE_ACTOR}{identity}"
                 self._reject(403, "client certificate is not authorized")
                 return None
         if (
@@ -746,6 +750,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 relay_stats=body.get("relay_stats"),
                 leg_report=body.get("leg_report"),
                 managed=managed,
+                # From the verified certificate, never from the body.
+                device_id=(
+                    actor.removeprefix(DEVICE_ACTOR) if actor.startswith(DEVICE_ACTOR) else None
+                ),
                 roaming=body.get("roaming"),
                 roaming_allowed=body.get("roaming_allowed"),
                 lease_s=float(body.get("lease_s", 45)),

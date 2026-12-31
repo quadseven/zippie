@@ -343,6 +343,59 @@ def test_device_write_attribution_survives_restarts_and_revocation(
         restarted.stop_dashboard()
 
 
+def test_leg_row_names_the_device_that_announced_it(tmp_path, openssl_p256_factory):
+    home_dir = tmp_path / "home"
+    ca = openssl_p256_factory.copy_ca(home_dir, "home")
+    first = _client_context(openssl_p256_factory.copy_client(home_dir, "active", ca_name="home"))
+    second = _client_context(openssl_p256_factory.copy_client(home_dir, "revoked", ca_name="home"))
+    records = tmp_path / "authorized-devices.json"
+    _publish_records(
+        records,
+        _record((home_dir / "active.crt", None), "phone-a"),
+        _record((home_dir / "revoked.crt", None), "phone-b", migration_status="not_migrated"),
+    )
+    agent = _device_agent(tmp_path, ca, records)
+    agent.start_dashboard()
+    try:
+        https = f"https://127.0.0.1:{agent._https.server_address[1]}"
+
+        def devices():
+            agent.reconcile_dynamic_legs()
+            return {
+                path.name: agent._path_status(path).get("announced_by_device")
+                for path in agent.paths
+            }
+
+        assert _announce(https, context=first, name="leg-one") == 200
+        assert _announce(https, context=second, name="leg-two") == 200
+        assert devices() == {"att": None, "leg-one": "phone-a", "leg-two": "phone-b"}
+
+        # The row follows the announce that holds the lease now.
+        assert _announce(https, context=second, name="leg-one") == 200
+        assert devices()["leg-one"] == "phone-b"
+
+        # The shared token names nobody, and a claim in the body is no proof.
+        claim = {
+            "name": "leg-one",
+            "host": "10.99.0.2",  # leak-guard-allow
+            "port": 51999,
+            "device_id": "phone-a",
+            "announced_by_device": "phone-a",
+        }
+        nobody = _client_context()
+        token = agent.console_token()
+        assert _write(https, "/api/legs/announce", claim, token=token, context=nobody) == 200
+        assert devices()["leg-one"] is None
+        row = next(p for p in agent.paths if p.name == "leg-one")
+        assert "announced_by_device" not in agent._path_status(row)
+
+        # Gone with the lease.
+        assert agent.dynamic.withdraw("leg-two")
+        assert devices().get("leg-two") is None
+    finally:
+        agent.stop_dashboard()
+
+
 def test_console_fails_closed_when_device_records_are_ambiguous_or_missing(
     tmp_path, openssl_p256_factory
 ):

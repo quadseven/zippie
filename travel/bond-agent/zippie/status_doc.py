@@ -125,6 +125,7 @@ class LegFacts:
     link_bytes: tuple[int, int] | None
     relay_stats: dict | None = None
     leg_report: dict | None = None
+    announced_by_device: str | None = None
 
 
 @dataclass(frozen=True)
@@ -278,6 +279,9 @@ def path_status(leg: LegFacts) -> dict[str, Any]:
             d["relay_stats"] = leg.relay_stats
         if leg.leg_report is not None:
             d["leg_report"] = leg.leg_report
+        # Absent when the shared token announced it: then nobody can say who did.
+        if leg.announced_by_device is not None:
+            d["announced_by_device"] = leg.announced_by_device
     # A usable uplink this leg's pattern matched and nobody took (#212).
     # Empty for every correctly-configured leg, so a non-empty list is
     # always a real finding.
