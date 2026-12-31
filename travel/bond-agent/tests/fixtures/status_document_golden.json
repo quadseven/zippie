@@ -188,7 +188,8 @@
     "last_result": "unknown",
     "last_failure": null,
     "consecutive_failures": 0,
-    "restarts": 0
+    "restarts": 0,
+    "names_ok": null
   },
   "bond_standdown": false,
   "bond_standdowns": 0,

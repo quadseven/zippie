@@ -3597,6 +3597,7 @@ class BondAgent:
                 "resolver_watchdog_consecutive_failures": 0,
                 "resolver_watchdog_last_result": None,
                 "resolver_watchdog_last_failure": None,
+                "resolver_watchdog_names_ok": None,
             }
         return {
             "resolver_watchdog_last_check": rw.last_check,
@@ -3604,6 +3605,7 @@ class BondAgent:
             "resolver_watchdog_consecutive_failures": rw.consecutive_failures,
             "resolver_watchdog_last_result": rw.last_result,
             "resolver_watchdog_last_failure": rw.last_failure,
+            "resolver_watchdog_names_ok": rw.names_ok,
         }
 
     def _links_behind_s(self) -> float | None:
