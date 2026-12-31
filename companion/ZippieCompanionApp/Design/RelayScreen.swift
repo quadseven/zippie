@@ -22,6 +22,9 @@ struct RelayScreen: View {
 
     @ObservedObject var tunnel: TunnelController
 
+    /// The screen asks only while the app is in front (#911).
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var homeHost = Settings.homeHost
     @State private var homePort = String(Settings.homePort)
     @State private var listenPort = String(Settings.listenPort)
@@ -97,13 +100,15 @@ struct RelayScreen: View {
         }
         .onAppear { hasStoredToken = ConsoleWriteToken.shared.read() != nil }
         .onDisappear { tokenEntry = "" }
-        .task {
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
             while !Task.isCancelled {
                 currentSSID = await NetworkFacts.current().ssid
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
-        .task {
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
             // Polled because there is no cross-process notification when the
             // extension writes its report. One second is well inside the
             // staleness threshold, so a dead extension shows up within a couple

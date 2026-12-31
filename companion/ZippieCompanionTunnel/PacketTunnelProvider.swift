@@ -435,8 +435,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let reporter = self.reporter
         heartbeat?.cancel()
         heartbeat = Task { [weak self] in
+            // Slower while the leg is idle (#911). A clock that keeps running
+            // while the phone sleeps, as the hold has.
+            var pace = LegPace()
+            let clock = ContinuousClock()
+            let origin = clock.now
             while !Task.isCancelled {
                 let stats = await relay.currentStats()
+                pace.beat(at: (clock.now - origin) / .seconds(1), totalBytes: stats.upBytes + stats.downBytes)
+                guard !Task.isCancelled else { return }
+                self?.ispResolver.setIdle(pace.isIdle)
+                // Before the report is written: it names the beat that follows.
+                await reporter.setEvery(pace.every)
                 await reporter.record(stats)
                 await reporter.flush()
                 // The rule is told what home has answered. Whether that means
@@ -449,7 +459,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // down would cancel a tunnel that is already going.
                 let wouldReconnect = await presence.wouldReconnect(config)
                 await self?.superviseSelf(since: startedAt, onDemandArmed: wouldReconnect)
-                try? await Task.sleep(nanoseconds: UInt64(RelayStatus.heartbeatInterval * 1_000_000_000))
+                await relay.pause(for: pace.every, orUntilBytes: pace.busyAtBytes)
             }
         }
     }
@@ -519,8 +529,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // it - the path has not changed again, so the system has nothing more
         // to say. So each message waits for the one before it.
         let tail = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+        let resolver = self.ispResolver
         monitor.pathUpdateHandler = { path in
             let available = path.status == .satisfied
+            if available { resolver.networkChanged() }
             let previous = tail.withLock { $0 }
             let message = Task {
                 _ = await previous?.value
@@ -582,7 +594,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // DECLINING IS LOGGED, because four separate mechanisms in this
             // tree have been found declining in silence and each cost hours.
             // Logged on a CHANGE of verdict rather than every pass: this runs
-            // every two seconds, and a reason repeated thirty times a minute is
+            // every two seconds in use, and a reason repeated thirty times a minute is
             // a reason nobody reads. `RelaySupervision.name` is the de-dup key
             // precisely because it carries no durations - keying on the
             // sentence would log afresh every time a counter ticked.
@@ -896,6 +908,8 @@ actor RelayStatusReporter {
     /// pass or an app message cannot quietly un-rest a resting phone.
     private var resting = false
     private var announce: RelayAnnounce?
+    /// The beat the heartbeat runs at, named in every report (#911).
+    private var every = RelayStatus.heartbeatInterval
     /// True from the start of a relay to its stop. A note runs in a task of its
     /// own and can arrive after the stop, when a new report would say that a
     /// stopped relay is running (zippie#713).
@@ -909,6 +923,8 @@ actor RelayStatusReporter {
 
     func record(_ stats: CellularRelay.Stats) { latest = stats }
 
+    func setEvery(_ value: TimeInterval) { every = value }
+
     /// The router's last answer goes with the leg: a resting phone withdrew it.
     func setResting(_ value: Bool) {
         resting = value
@@ -918,7 +934,7 @@ actor RelayStatusReporter {
     /// The report as it stands, outcome included, for this process's own
     /// supervision and for the app's message.
     func status(at now: Date = Date()) -> RelayStatus {
-        RelayStatus(stats: latest, updatedAt: now, announce: announce, resting: resting)
+        RelayStatus(stats: latest, updatedAt: now, announce: announce, resting: resting, every: every)
     }
 
     /// Store the announcer's outcome and write it now. A later stats flush
@@ -930,14 +946,14 @@ actor RelayStatusReporter {
         guard !resting else { return }
         self.announce = announce
         guard let defaults else { return }
-        RelayStatusStore.write(latest, announce: announce, to: defaults, at: now)
-        flushPolicy.recordFlush(latest, at: now)
+        RelayStatusStore.write(latest, announce: announce, to: defaults, at: now, every: every)
+        flushPolicy.recordFlush(latest, at: now, every: every)
     }
 
     func flush(at now: Date = Date()) {
         guard let defaults else { return }
         RelayStatusStore.writeIfNeeded(latest, announce: announce, to: defaults, policy: &flushPolicy,
-                                       at: now, resting: resting)
+                                       at: now, resting: resting, every: every)
     }
 
     func clear() {

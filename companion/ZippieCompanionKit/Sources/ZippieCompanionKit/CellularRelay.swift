@@ -243,6 +243,16 @@ public actor CellularRelay {
         core.queue.sync { core.stop() }
     }
 
+    /// Call back once, when the bytes relayed in both directions reach `total`.
+    /// At once if they already have. A later call replaces an earlier one.
+    func callOnce(whenBytesReach total: Int, _ call: @escaping @Sendable () -> Void) {
+        core.queue.sync { core.callOnce(whenBytesReach: total, call) }
+    }
+
+    internal func testCount(up: Int, down: Int) {
+        core.queue.sync { core.count(up: up, down: down) }
+    }
+
     /// Exposed for the UI and for tests: how much of the cap is spent.
     public func budgetLedger() -> BudgetLedger {
         core.queue.sync { core.ledger }
@@ -332,6 +342,8 @@ private final class RelayCore: @unchecked Sendable {
     var stats = CellularRelay.Stats()
     private var faults = RelayFaults()
     private var onChange: (@Sendable (CellularRelay.Stats) -> Void)?
+    /// Ends an idle leg's slow beat (#911). Nil while the leg is in use.
+    private var bytesWatch: (total: Int, call: @Sendable () -> Void)?
     /// The pure half of #92's fix - see that type for why it is separate.
     private var waitingRetry = CellularWaitingRetry()
     /// The SAME pure gate, a second instance, for the wifi listener - see
@@ -689,7 +701,18 @@ private final class RelayCore: @unchecked Sendable {
         })
     }
 
-    private func count(up: Int? = nil, down: Int? = nil, currentPeer: Bool = true) {
+    func callOnce(whenBytesReach total: Int, _ call: @escaping @Sendable () -> Void) {
+        bytesWatch = (total, call)
+        checkBytesWatch()
+    }
+
+    private func checkBytesWatch() {
+        guard let watch = bytesWatch, stats.upBytes + stats.downBytes >= watch.total else { return }
+        bytesWatch = nil
+        watch.call()
+    }
+
+    func count(up: Int? = nil, down: Int? = nil, currentPeer: Bool = true) {
         if let up {
             stats.upDatagrams += 1
             stats.upBytes += up
@@ -704,6 +727,7 @@ private final class RelayCore: @unchecked Sendable {
         // download too, and on a phone that is the larger half - metering only
         // what we sent would undercount a bonded session by most of its volume.
         ledger.record(bytes: UInt64((up ?? 0) + (down ?? 0)))
+        checkBytesWatch()
     }
 
     private func noteRateLimited(source: FaultSource, error: String, now: Date = Date()) {

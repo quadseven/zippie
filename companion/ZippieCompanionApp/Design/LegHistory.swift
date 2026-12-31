@@ -23,6 +23,8 @@ import ZippieCompanionKit
 /// data to draw something honest, the sentence is the whole section.
 struct LegHistoryView: View {
     @StateObject private var model: LegHistoryModel
+    /// The screen asks only while the app is in front (#911).
+    @Environment(\.scenePhase) private var scenePhase
     private let title: String
     private let usage: LegUsage?
 
@@ -46,7 +48,10 @@ struct LegHistoryView: View {
             if let usage { monthly(usage) }
             footer
         }
-        .task { await model.run() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            await model.run()
+        }
         .refreshable { await model.refresh() }
     }
 

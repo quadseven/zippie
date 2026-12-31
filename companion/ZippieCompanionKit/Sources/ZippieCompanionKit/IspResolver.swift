@@ -139,6 +139,10 @@ public final class IspResolver: @unchecked Sendable {
     /// lookups only run for an address not seen before.
     public static let defaultRefreshInterval: Double = 60
 
+    /// The same while the leg is idle and has a name (#911). A new mobile
+    /// network is asked at once, see `networkChanged()`.
+    public static let defaultIdleRefreshInterval: Double = 900
+
     /// A query that has not answered by then is given up on, so one dead
     /// resolver cannot pin a refresh for longer than a few seconds.
     public static let defaultQueryDeadline: Double = 2
@@ -146,19 +150,23 @@ public final class IspResolver: @unchecked Sendable {
     private let route: IspRoute
     private let queryDeadline: Double
     private let refreshInterval: Double
+    private let idleRefreshInterval: Double
 
     private let lock = NSLock()
     private var cache: [String: String] = [:]
     private var currentIP: String?
     private var currentName: String?
     private var loop: Task<Void, Never>?
+    private var idle = false
 
     public init(route: IspRoute,
                 queryDeadline: Double = IspResolver.defaultQueryDeadline,
-                refreshInterval: Double = IspResolver.defaultRefreshInterval) {
+                refreshInterval: Double = IspResolver.defaultRefreshInterval,
+                idleRefreshInterval: Double = IspResolver.defaultIdleRefreshInterval) {
         self.route = route
         self.queryDeadline = queryDeadline
         self.refreshInterval = refreshInterval
+        self.idleRefreshInterval = idleRefreshInterval
     }
 
     /// The provider name for the current public IP, or nil. Reads memory only:
@@ -173,15 +181,45 @@ public final class IspResolver: @unchecked Sendable {
     public func start() {
         lock.lock()
         defer { lock.unlock() }
+        startLocked()
+    }
+
+    /// The lock is held.
+    private func startLocked() {
         loop?.cancel()
-        let interval = refreshInterval
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refresh()
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(self.pause() * 1_000_000_000))
             }
         }
+    }
+
+    /// Without a name the ordinary interval holds, idle or not.
+    private func pause() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return idle && currentName != nil ? idleRefreshInterval : refreshInterval
+    }
+
+    /// Whether the leg is idle. Back in use, the lookup that a long pause put
+    /// off is made at once.
+    public func setIdle(_ value: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard value != idle else { return }
+        idle = value
+        if !value, loop != nil { startLocked() }
+    }
+
+    /// The system reports a change of the mobile network. In use the next
+    /// lookup is at most a minute away and nothing changes; an idle leg asks
+    /// now instead of in a quarter of an hour.
+    public func networkChanged() {
+        lock.lock()
+        defer { lock.unlock() }
+        if idle, loop != nil { startLocked() }
     }
 
     /// Stop refreshing and forget the name: a stopped relay reports nothing.
@@ -189,6 +227,7 @@ public final class IspResolver: @unchecked Sendable {
         lock.lock()
         loop?.cancel()
         loop = nil
+        idle = false
         currentIP = nil
         currentName = nil
         lock.unlock()
@@ -228,9 +267,9 @@ public final class IspResolver: @unchecked Sendable {
     private func update(ip: String?, name: String?, cacheIt: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        // A stopped resolver must not resurrect a name from a refresh that was
-        // already in flight.
-        guard loop != nil || !Task.isCancelled else { return }
+        // A refresh that was stopped or replaced while it ran must not write a
+        // name over what came after it.
+        guard !Task.isCancelled else { return }
         currentIP = ip
         currentName = name
         if cacheIt, let ip, let name { cache[ip] = name }

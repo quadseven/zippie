@@ -9,6 +9,9 @@ struct PrivatePagesSection: View {
     /// The running tunnel keeps the settings it was started with.
     let locked: Bool
 
+    /// The screen asks only while the app is in front (#911).
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var access = Settings.privateAccess
     @State private var isOn = Settings.privateAccessOn
     @State private var keyCode: String?
@@ -62,7 +65,8 @@ struct PrivatePagesSection: View {
             })
         }
         .onAppear { if access != nil { showKey() } }
-        .task {
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
             while !Task.isCancelled {
                 status = PrivateAccessStatus.read(from: Settings.store)
                 try? await Task.sleep(nanoseconds: 2_000_000_000)

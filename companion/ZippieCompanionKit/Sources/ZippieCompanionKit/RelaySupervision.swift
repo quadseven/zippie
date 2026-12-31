@@ -98,7 +98,15 @@ public enum RelaySupervision: Equatable, Sendable {
     /// a working leg, so it waits three times as long. Android draws the same
     /// line for the same reason (`RelayLiveness.FROZEN_AFTER_MS`, six
     /// heartbeats against the display's five).
+    ///
+    /// At the fast beat. `stoppedAfter(_:)` is the limit for a report.
     public static let heartbeatStoppedAfter: TimeInterval = 3 * RelayStatus.stalenessThreshold
+
+    /// The same three times over for the beat `report` was written at, so an
+    /// idle leg's slow beat is never taken for a stopped one (#911).
+    public static func stoppedAfter(_ report: RelayStatus) -> TimeInterval {
+        3 * report.staleAfter
+    }
 
     /// How long the router may go unheard before the socket counts as deaf.
     ///
@@ -148,7 +156,7 @@ public enum RelaySupervision: Equatable, Sendable {
         report: RelayStatus?,
         runningSince: Date?,
         now: Date = Date(),
-        heartbeatStoppedAfter: TimeInterval = RelaySupervision.heartbeatStoppedAfter,
+        heartbeatStoppedAfter: TimeInterval? = nil,
         deafAfter: TimeInterval = RelaySupervision.deafAfter
     ) -> RelaySupervision {
         switch run {
@@ -186,7 +194,7 @@ public enum RelaySupervision: Equatable, Sendable {
         // way for this to be wrong: waiting one more cycle costs seconds, and a
         // restart loop costs the leg.
         let quiet = now.timeIntervalSince(report.updatedAt)
-        if quiet >= heartbeatStoppedAfter { return .heartbeatStopped(quietFor: quiet) }
+        if quiet >= heartbeatStoppedAfter ?? Self.stoppedAfter(report) { return .heartbeatStopped(quietFor: quiet) }
 
         let stats = report.stats
         if let reason = stats.budgetExhausted {
@@ -279,7 +287,7 @@ public enum RelaySupervision: Equatable, Sendable {
             return "Reporting on schedule and hearing the router."
         case let .heartbeatStopped(quietFor):
             return "No report for \(RelayVerdict.ago(quietFor)). The heartbeat is rewritten every "
-                 + "\(Int(RelayStatus.heartbeatInterval))s even when nothing changes, so silence "
+                 + "\(Int(RelayStatus.heartbeatInterval)) to \(Int(LegPace.idleBeat))s even when nothing changes, so silence "
                  + "there means the extension is gone or is no longer being scheduled."
         case let .nothingArriving(silentFor, everArrived):
             let lead = everArrived
@@ -323,7 +331,7 @@ public enum RelaySupervision: Equatable, Sendable {
                     "\(summary) Supervision already acted \(RelayVerdict.ago(max(0, since))) ago "
                   + "and is holding for another \(RelayVerdict.ago(cooldown - since)). A restart "
                   + "that did not fix this will not fix it sooner, and this branch is reached "
-                  + "every \(Int(RelayStatus.heartbeatInterval))s.")
+                  + "on every heartbeat.")
             }
         }
 
