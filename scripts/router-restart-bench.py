@@ -204,10 +204,11 @@ class Bench:
         for name in ("router", "home"):
             with tempfile.TemporaryDirectory() as folder:
                 # The host has no legacy tables, so iptables has to be the nftables one.
+                # coreutils, because the router's `timeout` is theirs and not busybox's.
                 Path(folder, "Dockerfile").write_text(
                     f"FROM {IMAGES.get(name, 'alpine:3.20')}\n"
                     "RUN apk add --no-cache wireguard-tools python3 curl iputils iproute2 iptables "
-                    "ip6tables nftables bash && (apk add --no-cache py3-tomli || (apk add --no-cache "
+                    "ip6tables nftables bash coreutils && (apk add --no-cache py3-tomli || (apk add --no-cache "
                     "py3-pip && pip install tomli)) && for t in iptables iptables-save iptables-restore "
                     "ip6tables ip6tables-save ip6tables-restore; do "
                     "ln -sf xtables-nft-multi /sbin/$t; done; iptables -V\n"

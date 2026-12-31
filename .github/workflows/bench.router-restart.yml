@@ -75,7 +75,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/old" "$RUNNER_TEMP/new"
           git archive "$OLD" | tar -x -C "$RUNNER_TEMP/old"
           git archive "$NEW" | tar -x -C "$RUNNER_TEMP/new"
-          (cd "$RUNNER_TEMP/old/travel/datapath-go" && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/engine" ./cmd/zippie-datapath)
+          # The hold's agent gives its engine settings that the old engine does not know.
+          tree=old; if [ "$PART" = hold ]; then tree=new; fi
+          (cd "$RUNNER_TEMP/$tree/travel/datapath-go" && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/engine" ./cmd/zippie-datapath)
       - name: Bench
         run: |
           set -euo pipefail
