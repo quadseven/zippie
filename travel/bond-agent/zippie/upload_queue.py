@@ -40,6 +40,10 @@ TC_TIMEOUT_S = 2.0
 RATE_OVER_S = 1.0
 FACTS_OLD_S = 10.0
 FAULT_PAUSE_S = 5.0
+# Below this upload nothing can be held, so the hotspot, often a phone, is asked
+# once a second and not five times.
+IDLE_KBIT = 500.0
+IDLE_PASS_S = 1.0
 _ROOT = re.compile(r"^qdisc (\S+) (\S+) root\b", re.MULTILINE)
 
 
@@ -188,6 +192,10 @@ class UploadQueue:
         self._put_at = 0.0
         self._checked_at = float("-inf")
         self._foreign = False
+        # Whether tc is known to show no queue of ours that this loop forgot. Not at
+        # the start, and not after a fault. Until then: no beat, no hold.
+        self._sure = False
+        self._upload_kbit = 0.0
         self._fault: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -229,17 +237,19 @@ class UploadQueue:
             log.warning("could not take the upload hold off %s: %s", self.dev, exc)
 
     def _run(self) -> None:
-        self.clear_leftover()
         while not self._stop.is_set():
             try:
                 self.one_pass()
-                if self._fault is not None:
-                    log.info("the upload hold works again")
-                    self._fault = None
+                self._works()
             except Exception as exc:  # noqa: BLE001  whatever failed: nothing is held, and go on
                 self._give_up(exc)
                 self._stop.wait(FAULT_PAUSE_S)
         self._close_pinger()
+
+    def _works(self) -> None:
+        if self._fault is not None:
+            log.info("the upload hold works again")
+            self._fault = None
 
     def _give_up(self, exc: Exception) -> None:
         fault = f"{type(exc).__name__}: {exc}"
@@ -250,9 +260,10 @@ class UploadQueue:
         self._note_end()
         self._close_pinger()
         self._bytes.clear()
-        # No beat: when this fails too, the watchdog takes the queue away.
+        # Now, and if that fails at the start of each pass; no beat before it is gone.
+        self._sure = False
         with contextlib.suppress(net.NetError, OSError):
-            self.queue.clear()
+            self._make_sure()
 
     def _close_pinger(self) -> None:
         if self._pinger is not None:
@@ -285,7 +296,15 @@ class UploadQueue:
         per = 8 / 1000 / (now - first_at)
         return (up - first_up) * per, (down - first_down) * per
 
+    def _make_sure(self) -> None:
+        self.queue.clear()
+        if self.queue.root() == "ours":
+            raise net.NetError("tc did not take the upload hold away")
+        self._sure = True
+
     def one_pass(self) -> None:
+        if not self._sure:
+            self._make_sure()
         now = self._clock()
         leg, share = self._leg(now)
         if leg is not None and not leg.gateway:
@@ -296,11 +315,13 @@ class UploadQueue:
             if leg is not None:
                 self._pinger = self._new_pinger(leg.ifname, leg.gateway)
             self._watched = watched
+        idle = self._applied is None and self._upload_kbit < IDLE_KBIT
+        pause = IDLE_PASS_S if idle else PASS_S
         if self._pinger is None:
-            self._stop.wait(PASS_S)
+            self._stop.wait(pause)
         else:
             self._pinger.send(now)
-            self._pinger.wait(now + PASS_S, self._clock)
+            self._pinger.wait(now + pause, self._clock)
         now = self._clock()
 
         # tc is asked before a start and once a second while held, not in every pass:
@@ -309,6 +330,7 @@ class UploadQueue:
         if every is not None and now - self._checked_at >= every:
             self._look(now)
         up, down = self._rates(now) if Path(f"/sys/class/net/{self.dev}").exists() else (0.0, 0.0)
+        self._upload_kbit = up
         pings = () if self._pinger is None else tuple(self._pinger.sent)
         limit = self.hold.step(
             Reading(now, watched and "|".join(watched), pings, up, down, share, self._foreign)

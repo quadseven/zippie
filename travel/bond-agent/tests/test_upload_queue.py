@@ -25,6 +25,7 @@ class FakeTc:
     def __init__(self, shown: str = FREE) -> None:
         self.shown, self.asked = shown, []
         self.fail: str | None = None
+        self.deaf = False
 
     def __call__(self, args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         line = " ".join(args[1:])
@@ -35,7 +36,7 @@ class FakeTc:
             self.shown = OURS
         elif line.startswith("qdisc del"):
             assert "handle 7a:" in line, "took away a queue that is not ours"
-            self.shown = FREE
+            self.shown = self.shown if self.deaf else FREE
         return subprocess.CompletedProcess(args, 0, stdout=self.shown, stderr="")
 
 
@@ -76,6 +77,7 @@ def loop(tc: FakeTc, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> uq.Uplo
     made = uq.UploadQueue("lo", clock=Clock(), beat=tmp_path / "beat")
     made.hold = FakeHold()
     monkeypatch.setattr(uq, "PASS_S", 0.0)
+    monkeypatch.setattr(uq, "IDLE_PASS_S", 0.0)
     return made
 
 
@@ -95,6 +97,8 @@ def test_a_hold_goes_on_changes_and_comes_off(loop: uq.UploadQueue, tc: FakeTc) 
 
 
 def test_calm_asks_tc_nothing(loop: uq.UploadQueue, tc: FakeTc) -> None:
+    loop.one_pass()  # the first one makes sure that nothing of ours is left
+    tc.asked.clear()
     for _ in range(50):
         loop.one_pass()
     assert tc.asked == []
@@ -270,3 +274,114 @@ def test_the_way_back_clears_between_the_old_agents_stop_and_start() -> None:
     stop = text.index("/etc/init.d/zippie stop")
     clear = text.index("root handle 7a:")
     assert stop < clear < text.index("/etc/init.d/zippie start", stop)
+
+
+def turn(loop: uq.UploadQueue) -> None:
+    """One turn of the thread's loop, without its pauses."""
+    try:
+        loop.one_pass()
+        loop._works()
+    except Exception as exc:
+        loop._give_up(exc)
+
+
+@pytest.mark.parametrize("failures", [1, 2, 7])
+def test_a_failed_clear_at_the_start_is_tried_again_and_writes_no_beat(
+    loop: uq.UploadQueue, tc: FakeTc, failures: int
+) -> None:
+    tc.shown, tc.fail = OURS, "qdisc del"
+    for _ in range(failures):
+        turn(loop)
+        assert tc.shown == OURS
+        assert not loop.beat.exists(), "the watchdog must see that nobody looks after it"
+        assert loop.status()["fault"] is not None
+    tc.fail = None
+    turn(loop)
+    assert tc.shown == FREE
+    assert loop.beat.exists()
+    assert loop.status()["fault"] is None
+
+
+@pytest.mark.parametrize("broken", ["qdisc del", "qdisc"])
+def test_failed_clears_while_it_holds_leave_no_fresh_beat(
+    loop: uq.UploadQueue, tc: FakeTc, broken: str
+) -> None:
+    loop.hold.want = 14_000.0
+    turn(loop)
+    assert tc.shown == OURS
+    loop.beat.unlink()
+    loop.hold.want = None
+    tc.fail = broken
+    for _ in range(4):
+        turn(loop)
+        assert tc.shown == OURS
+        assert not loop.beat.exists()
+        assert loop.status()["fault"] is not None
+    tc.fail = None
+    turn(loop)
+    assert tc.shown == FREE
+    assert loop.beat.exists()
+
+
+def test_a_clear_that_changes_nothing_is_not_believed(loop: uq.UploadQueue, tc: FakeTc) -> None:
+    tc.shown = OURS
+    tc.deaf = True  # exits well and does nothing
+    turn(loop)
+    assert not loop.beat.exists()
+    tc.deaf = False
+    turn(loop)
+    assert tc.shown == FREE
+    assert loop.beat.exists()
+
+
+def test_pings_are_few_until_the_bond_uploads(
+    loop: uq.UploadQueue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+
+    class Quiet:
+        now = 0.0
+        sent: tuple[uh.Ping, ...] = ()
+
+        def send(self, now: float) -> None: ...
+
+        def wait(self, until: float, clock: object) -> None:
+            waits.append(until - self.now)
+
+        def close(self) -> None: ...
+
+    quiet = Quiet()
+    loop._new_pinger = lambda *_: quiet
+    monkeypatch.setattr(uq, "PASS_S", 0.2)
+    monkeypatch.setattr(uq, "IDLE_PASS_S", 1.0)
+    loop.tell([uq.Leg("a0", "192.0.2.1", "one", 1e6)])
+    for up in (100.0, 499.0, 501.0, 20_000.0):
+        monkeypatch.setattr(loop, "_rates", lambda _now, up=up: (up, 0.0))
+        loop.one_pass()
+        quiet.now = 0.0
+        waits.clear()
+        monkeypatch.setattr(quiet, "send", lambda now: setattr(quiet, "now", now))
+        loop.one_pass()
+        assert waits == [pytest.approx(1.0 if up < 500 else 0.2)]
+    monkeypatch.setattr(loop, "_rates", lambda _now: (100.0, 0.0))
+    loop.hold.want = 14_000.0
+    loop.one_pass()
+    waits.clear()
+    loop.one_pass()
+    assert waits == [pytest.approx(0.2)], "while it holds it looks closely"
+
+
+def test_another_fault_takes_the_hold_away_at_once(
+    loop: uq.UploadQueue, tc: FakeTc, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop.hold.want = 14_000.0
+    turn(loop)
+    assert tc.shown == OURS
+
+    def broken(_now: float) -> tuple[float, float]:
+        raise OSError("no counters")
+
+    monkeypatch.setattr(loop, "_rates", broken)
+    turn(loop)
+    assert tc.shown == FREE
+    assert loop.status()["limit_kbit"] is None
