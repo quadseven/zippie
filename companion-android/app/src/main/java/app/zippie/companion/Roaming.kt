@@ -89,6 +89,15 @@ object AnnounceHold {
         else -> null
     }
 
+    /**
+     * The same answer for a phone that keeps its leg through a short gap
+     * (zippie#911): the missing network alone does not end the leg. The system
+     * says nothing about roaming while there is no network, so the unknown is
+     * part of the gap. A spent cap and a phone known to roam still end it.
+     */
+    fun throughGap(closed: String?, keepsLeg: Boolean): String? =
+        closed.takeUnless { keepsLeg && it == CELLULAR_UNBOUND }
+
     /** The word for the router's log. Null sends a plain goodbye. */
     fun goodbyeReason(closed: String): String? = when (closed) {
         Roaming.HELD -> LegAnnouncer.WITHDRAW_ROAMING

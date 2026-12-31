@@ -68,6 +68,17 @@ class RoamingTest {
     }
 
     @Test
+    fun `a kept leg outlives a missing network and nothing else`() {
+        fun gate(cap: String?, ready: Boolean, roaming: Roaming, keeps: Boolean) =
+            AnnounceHold.throughGap(AnnounceHold.closedBecause(cap, ready, roaming), keeps)
+        assertNull(gate(null, ready = false, unknown, keeps = true))
+        assertEquals(AnnounceHold.CELLULAR_UNBOUND, gate(null, ready = false, unknown, keeps = false))
+        assertEquals("cap", gate("cap", ready = false, unknown, keeps = true))
+        assertEquals(Roaming.HELD, gate(null, ready = false, away, keeps = true))
+        assertEquals(AnnounceHold.ROAMING_UNKNOWN, gate(null, ready = true, unknown, keeps = true))
+    }
+
+    @Test
     fun `the goodbye names what closed the gate`() {
         assertEquals("roaming", AnnounceHold.goodbyeReason(Roaming.HELD))
         assertEquals("network_lost", AnnounceHold.goodbyeReason(AnnounceHold.CELLULAR_UNBOUND))

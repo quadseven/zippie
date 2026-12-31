@@ -326,7 +326,13 @@ final class CallSiteWiringTests: XCTestCase {
         XCTAssertLessThan(goodbye.lowerBound, done.lowerBound)
         assertCalls(stop, "ownEnding ?? (supervisedRestart ? .relayFailed : RelayStopReason(reason))",
                     "a relay that ended itself reports the system's reason and not its own")
-        XCTAssertEqual(ext.components(separatedBy: "announcer.stop(").count - 1, 1)
+        // Two call sites since #911, and no more: the goodbye on the way down,
+        // and the one withdraw when a phone with no mobile data rests. Counted
+        // so a third cannot appear without this failing.
+        XCTAssertEqual(ext.components(separatedBy: "announcer.stop(").count - 1, 2)
+        assertCalls(stop,
+                    "if let goodbye, !alreadyWithdrawn { await announcer.stop(goodbye, report: .stopped(why)) }",
+                    "a phone that already withdrew its leg to rest would send a second goodbye")
     }
 
     /// #691: at the router with the relay down, the app starts it or says why.
@@ -576,6 +582,7 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(tunnel, "await before?.value", "a later outcome must not be overtaken by an earlier one")
         assertCalls(tunnel, "await reporter.begin()", "without it no outcome is ever kept")
         assertCalls(tunnel, "guard running else { return }", "an outcome that arrives after the stop writes no report")
+        assertCalls(tunnel, "guard !resting else { return }", "a late outcome writes a resting phone back as awake")
         assertCalls(tunnel, "await reporter.flush()", "the app still needs the App Group heartbeat")
     }
 
@@ -608,11 +615,22 @@ final class CallSiteWiringTests: XCTestCase {
 
     func testContributorModeCarriesNoClientPathRebuildMachinery() throws {
         let text = try source("ZippieCompanionTunnel/PacketTunnelProvider.swift")
-        for needle in ["NWPathMonitor", "rebuildLegs", "ClientConfig.rebuildPlan"] {
+        // `NWPathMonitor` used to be on this list. Since #911 the contributor
+        // path watches the system's own cellular path, because that message is
+        // what tells a phone with no mobile data to rest. What must stay out
+        // is client mode's machinery for rebuilding legs from a path change -
+        // and the one monitor that IS here has to be the cellular one, not a
+        // second watch of the default route.
+        for needle in ["rebuildLegs", "ClientConfig.rebuildPlan"] {
             assertDoesNotContain(text, needle,
                                 "the contributor path picked up client mode's path-rebuild "
                               + "machinery - these two modes must stay independent")
         }
+        XCTAssertEqual(text.components(separatedBy: "NWPathMonitor(").count - 1, 1,
+                       "the contributor path should carry exactly one path monitor")
+        assertCalls(text, "NWPathMonitor(requiredInterfaceType: .cellular)",
+                    "the path monitor is not the cellular one, so it would watch the default "
+                  + "route and never see mobile data at all")
     }
 
     /// #244 rule 3, and the one acceptance criterion that is a build
@@ -806,6 +824,154 @@ final class CallSiteWiringTests: XCTestCase {
                     "BondScreen is not passing BondModel into DiagnosticsScreen")
         assertCalls(status, "tunnel: model.tunnel,",
                     "BondScreen is not passing TunnelController into DiagnosticsScreen")
+    }
+
+    // MARK: - a phone with no mobile data rests (#911)
+
+    /// The rule is `MobileDataOffer` and its tests are beside it. What cannot
+    /// be executed here is the extension that has to FEED it and CARRY OUT its
+    /// two effects, so that half is read from the source: a rest that leaves
+    /// one thing ticking keeps every test in the Kit green while the phone
+    /// goes on spending its radio on a leg nobody can use.
+    func testTheTunnelRestsOnTheSystemsOwnWordAndOffersAgainWithoutATap() throws {
+        let ext = codeOnly(try source("ZippieCompanionTunnel/PacketTunnelProvider.swift"), commentPrefix: "//")
+        let gate = codeOnly(try source("ZippieCompanionTunnel/MobileDataGate.swift"), commentPrefix: "//")
+
+        // THE INPUT IS THE SYSTEM'S OWN NETWORK MESSAGE, and it reaches the
+        // rule with the count of datagrams home has sent back.
+        assertCalls(ext, "NWPathMonitor(requiredInterfaceType: .cellular)",
+                    "nothing watches the cellular path")
+        assertCalls(ext, "let available = path.status == .satisfied",
+                    "only a satisfied cellular path means mobile data")
+        assertCalls(ext, "await gate.mobileData(available)",
+                    "the path message never reaches the rule")
+        // In the order the system said them: two messages a moment apart each
+        // start a task, and "lost" applied after "available" would leave the
+        // phone resting with mobile data in reach and no message to correct it.
+        assertCalls(ext, "_ = await previous?.value",
+                    "two path messages can reach the rule out of order")
+        assertCalls(gate, "rule.mobileData(available, at: seconds(), homeReplies: replies)",
+                    "the gate does not feed the rule")
+        assertCalls(gate, "rule.mobileData(true, at: seconds(), homeReplies: replies)",
+                    "a message that finds the hold over and says mobile data is back does "
+                  + "not make the phone offer itself again")
+        assertCalls(gate, "let replies = await relay.currentStats().downDatagrams",
+                    "the rule is not given the relay's own count of answers from home")
+        assertCalls(ext, "await gate.homeReplies(stats.downDatagrams)",
+                    "the heartbeat does not tell the rule what home has answered")
+        assertCalls(gate, "rule.homeReplies(count)", "the gate drops the heartbeat's count")
+
+        // THE HOLD IS ONE SLEEP, re-armed from the rule, and cancelled the
+        // moment the phone is not holding any more.
+        assertCalls(gate, "rule.holdEnds(at: seconds())", "the hold is not armed from the rule")
+        assertCalls(gate, "Task.sleep(until: deadline, clock: ContinuousClock())",
+                    "the hold is not one sleep on a clock that keeps running while the phone sleeps")
+        assertCalls(gate, "rule.holdExpired(at: seconds())", "waking does not ask the rule")
+        assertCalls(gate, "cancelHold()", "a hold timer outlives the hold")
+
+        // REST: everything that sends or ticks stops, then ONE report says so.
+        let restStart = try XCTUnwrap(ext.range(of: "private func restForNoMobileData("))
+        let restEnd = try XCTUnwrap(ext.range(of: "private func offerAgain(",
+                                               range: restStart.upperBound..<ext.endIndex))
+        let rest = String(ext[restStart.lowerBound..<restEnd.lowerBound])
+        for needle in ["heartbeat?.cancel()", "presenceWatch?.cancel()", "ispResolver.stop()",
+                       "await relay.stop()",
+                       "await announcer.stop(announce, report: LegReport.from(stats))",
+                       "await reporter.setResting(true)", "await reporter.flush()"] {
+            assertCalls(rest, needle, "a resting phone leaves it running or unsaid")
+        }
+        let withdraw = try XCTUnwrap(rest.range(of: "await announcer.stop(announce, report: LegReport.from(stats))"))
+        let said = try XCTUnwrap(rest.range(of: "await reporter.setResting(true)"))
+        XCTAssertLessThan(withdraw.lowerBound, said.lowerBound,
+                          "the report must not claim the phone is resting before the leg is withdrawn")
+        assertDoesNotContain(rest, "Task.sleep", "a resting phone waits on something")
+        assertDoesNotContain(rest, "Timer", "a resting phone keeps a timer")
+        XCTAssertEqual(rest.components(separatedBy: "announcer.stop(").count - 1, 1,
+                       "a rest must withdraw the leg exactly once")
+
+        // OFFER: every one of them starts again, and nothing waits for a tap.
+        let offerStart = restEnd
+        let offerEnd = try XCTUnwrap(ext.range(of: "private func startHeartbeat(",
+                                                range: offerStart.upperBound..<ext.endIndex))
+        let offer = String(ext[offerStart.lowerBound..<offerEnd.lowerBound])
+        for needle in ["resting.withLock { $0 = false }", "await reporter.setResting(false)",
+                       "try await relay.start { _ in }",
+                       "await startLeg(relay: relay, config: config, presence: presence)",
+                       "startHeartbeat(relay: relay, config: config, presence: presence,"] {
+            assertCalls(offer, needle, "a phone whose mobile data came back does not start it again")
+        }
+
+        let legStart = try XCTUnwrap(ext.range(of: "private func startLeg(",
+                                               range: offerEnd.upperBound..<ext.endIndex))
+        let legEnd = try XCTUnwrap(ext.range(of: "private func startWatchingMobileData(",
+                                             range: legStart.upperBound..<ext.endIndex))
+        let leg = String(ext[legStart.lowerBound..<legEnd.lowerBound])
+        for needle in ["resolver.start()", "await self.announcer.start(announce,",
+                       "if RouterPresence.applies(to: config) {",
+                       "self.presenceWatch = self.watchForRouter(config, presence)"] {
+            assertCalls(leg, needle, "an offered phone leaves it stopped")
+        }
+
+        let beatStart = offerEnd
+        let beatEnd = try XCTUnwrap(ext.range(of: "private func startLeg(",
+                                               range: beatStart.upperBound..<ext.endIndex))
+        let beat = String(ext[beatStart.lowerBound..<beatEnd.lowerBound])
+        assertCalls(beat, "heartbeat = Task { [weak self] in", "the heartbeat is not started again")
+        assertCalls(beat, "await gate.homeReplies(stats.downDatagrams)",
+                    "the heartbeat that just started does not feed the rule")
+
+        // A heartbeat pass that was already under way when the hold ran out
+        // must not judge a relay that is being stopped on purpose.
+        assertCalls(ext, "guard !resting.withLock({ $0 }) else { return }",
+                    "a heartbeat pass in flight during a rest can still cancel the tunnel")
+
+        // The way down waits for anything already under way, and stops the
+        // system's word.
+        assertCalls(ext, "pathMonitor?.cancel()", "a stopped tunnel keeps watching the cellular path")
+        assertCalls(ext, "await gate?.shutdown()",
+                    "a rest or an offer under way can finish after the stop and leave things running")
+        assertCalls(gate, "guard draining else { return }",
+                    "shutdown returns while somebody else is still carrying out a rest or an offer")
+    }
+
+    /// The sentence and its colour. `RelayVerdict` says it; the screen has to
+    /// render it as a state rather than a fault, because a phone with no
+    /// mobile data resting is exactly what it should be doing.
+    func testTheRelayScreenSaysRestingWithoutTheFaultColour() throws {
+        XCTAssertEqual(RelayVerdict.resting.headline, "No cell signal, resting")
+        XCTAssertFalse(RelayVerdict.resting.isDownLeg)
+        XCTAssertFalse(RelayVerdict.resting.isCarryingLeg)
+
+        let verdict = codeOnly(try source("ZippieCompanionKit/Sources/ZippieCompanionKit/RelayVerdict.swift"),
+                               commentPrefix: "//")
+        assertCalls(verdict, "case .resting:             return \"No cell signal, resting\"",
+                    "the row text is not the exact sentence")
+
+        let screen = codeOnly(try source("ZippieCompanionApp/Design/RelayScreen.swift"), commentPrefix: "//")
+        let headerStart = try XCTUnwrap(screen.range(of: "private var header: some View"))
+        let headerEnd = try XCTUnwrap(screen.range(of: "private var verdict: RelayVerdict",
+                                                   range: headerStart.upperBound..<screen.endIndex))
+        let header = String(screen[headerStart.lowerBound..<headerEnd.lowerBound])
+        assertCalls(header, "currentVerdict.headline", "the headline is not the verdict's")
+        assertDoesNotContain(header, "Ink.down", "the headline is painted as a fault")
+
+        // The Cellular row says the same thing the headline does, in the
+        // ordinary colour; the fault colour is left to a phone that is trying
+        // and failing.
+        assertCalls(screen, "private var resting: Bool { shownReport?.resting ?? false }",
+                    "the screen cannot tell a resting report from any other")
+        let rowStart = try XCTUnwrap(screen.range(of: "private var cellularRow: some View"))
+        let rowEnd = try XCTUnwrap(screen.range(of: "private var endpointNote:",
+                                               range: rowStart.upperBound..<screen.endIndex))
+        let row = String(screen[rowStart.lowerBound..<rowEnd.lowerBound])
+        let restingBranch = row.components(separatedBy: "} else {").first ?? ""
+        assertCalls(restingBranch, "Readout(label: \"Cellular\", value: \"resting\", tone: Ink.primary)",
+                    "the resting row is not said, or not in the ordinary colour")
+        assertDoesNotContain(restingBranch, "Ink.down", "the resting row is painted as a fault")
+        assertCalls(row, "Ink.down", "a phone that is trying and failing lost its fault colour")
+        let numbers = screen.components(separatedBy: "private var numbers: some View").last?
+            .components(separatedBy: "private var cellularRow: some View").first ?? ""
+        assertCalls(numbers, "cellularRow", "the row is not the one the screen shows")
     }
 
 }

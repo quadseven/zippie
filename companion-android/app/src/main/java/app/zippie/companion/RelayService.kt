@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.UserManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -54,6 +55,14 @@ class RelayService : Service() {
         private const val TAG = "ZippieRelay"
 
         /** Said on screen while the announcement is withheld (zippie#603). */
+
+        /** Said on screen while this phone rests: the system reports no mobile
+         *  data and the hold has run out (zippie#911). */
+        private const val RESTING = "no mobile data, so this phone is resting."
+
+        /** How much longer than the hold the processor is kept awake to see
+         *  the hold end, so the timer is not left waiting on a sleeping phone. */
+        private const val HOLD_AWAKE_MARGIN_MS = 5_000L
 
         /** How often a repeating packet-loop complaint may re-notify (#186).
          *  Unthrottled, the downstream drops would call publish() thousands of
@@ -201,6 +210,25 @@ class RelayService : Service() {
     /** True while the announcement renewal loop is actively running. */
     val isAnnouncing: Boolean get() = announcer.isRunning
 
+    /**
+     * Whether the announcer may run at all (zippie#911).
+     *
+     * A phone with no mobile data offers nothing, so it sends nothing. Through
+     * a gap shorter than the hold the leg is kept - the announcer stays, and
+     * its gate stays open - but a phone with no leg to keep is silent from the
+     * first message, and a resting phone has no announcer at all.
+     */
+    private val mayAnnounce: Boolean
+        get() {
+            // ONE READ OF THE PHASE, NOT TWO. The phase is volatile, so every
+            // thread sees the callback thread's last word at once; read twice,
+            // a caller could see HOLDING in the first and RESTING in the
+            // second, and open the gate on a resting phone.
+            val phase = offer.phase
+            return phase != MobileDataOffer.Phase.RESTING &&
+                (phase != MobileDataOffer.Phase.HOLDING || announcer.hasLeg)
+        }
+
     /** The router's last word on this phone's announcement, in the words the
      *  router used. Null until the first attempt returns. */
     @Volatile private var announceState: String? = null
@@ -235,6 +263,21 @@ class RelayService : Service() {
     private var callbackThread: HandlerThread? = null
     private var callbackHandler: Handler? = null
     private var cellularController: CellularBindingController<Network, DatagramSocket>? = null
+
+    /**
+     * What the system reports about mobile data decides whether this phone
+     * offers its relay (zippie#911). Touched only on the callback thread.
+     */
+    private val offer = MobileDataOffer()
+
+    /** Reports mobile data, and holds the request that lets it come back. */
+    private var mobileDataCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** The hold's one timer. Cancelled whenever there is no hold to time. */
+    private val holdRunnable = Runnable { onHoldExpired() }
+
+    /** The heartbeat thread, so rest can end it and an offer can start it. */
+    @Volatile private var heartbeatThread: Thread? = null
 
     private var notificationText: String? = null
 
@@ -345,6 +388,7 @@ class RelayService : Service() {
         registerRestrictionsReceiver()
         startListener()
         requestCellular()
+        watchMobileData()
         startAnnouncing()
         startHeartbeat()
         return START_STICKY
@@ -365,6 +409,9 @@ class RelayService : Service() {
      * of the bind, so the state is visible while it lasts.
      */
     private fun startAnnouncing() {
+        // The system's word on mobile data comes first (zippie#911): a phone
+        // that must send nothing starts no announcer, whatever else asks.
+        if (!mayAnnounce) return
         if (lanSocket == null) {
             // NEVER ANNOUNCE AN ENDPOINT WE DO NOT HOLD. startListener failed to
             // bind - the port is taken, or another copy of this app is running -
@@ -409,8 +456,26 @@ class RelayService : Service() {
             // the router's frames then, so an announced leg would only lose them.
             gate = object : LegAnnouncer.Gate {
                 override fun closedBecause(): String? =
-                    AnnounceHold.closedBecause(ledger.verdict().reason, cellularReady, roamingNow())
-                override fun goodbyeReason(closed: String): String? = AnnounceHold.goodbyeReason(closed)
+                    if (offer.isResting) {
+                        RESTING
+                    } else {
+                        // A gap shorter than the hold KEEPS the leg (zippie#911):
+                        // the phone goes on renewing it while the system reports
+                        // no mobile data, so the router does not throw a leg out
+                        // and take it in again on the way out of a tunnel. Only
+                        // that reason gives way: a spent cap or a phone that is
+                        // known to roam ends the leg in a gap as well.
+                        AnnounceHold.throughGap(
+                            AnnounceHold.closedBecause(ledger.verdict().reason, cellularReady, roamingNow()),
+                            keepsLeg = offer.keepsLeg && announcer.hasLeg,
+                        )
+                    }
+                override fun goodbyeReason(closed: String): String? =
+                    if (closed == RESTING) LegAnnouncer.WITHDRAW_NETWORK_LOST else AnnounceHold.goodbyeReason(closed)
+                // Read at the TOP of a pass, before anything is sent: while the
+                // phone may not announce, it sends nothing at all - not even the
+                // withdraw that explains a held phone.
+                override fun muted(): Boolean = !mayAnnounce
             },
             roaming = { roamingNow() },
             // Read at each pass, from the same snapshot the screen draws, so the
@@ -436,6 +501,7 @@ class RelayService : Service() {
      * trade a missing leg label for a missing leg. The next pass tries again.
      */
     internal fun recoverAnnounceIfUnlocked() {
+        if (!mayAnnounce) return
         if (!isAnnouncing || config.announceToken.isBlank()) {
             val effective = runCatching { AndroidManagedConfig.effectiveConfig(this) }
                 .onFailure { Log.w(TAG, "recovery: could not read configuration", it) }
@@ -483,9 +549,22 @@ class RelayService : Service() {
         recoveryLock?.acquire(RECOVERY_AWAKE_MS)
     }
 
+    /**
+     * The same lock for [forMs], which the hold of a kept leg asks for: the
+     * hold's timer and the renewal that keeps the leg both wait on clocks that
+     * stop in sleep, so without the processor the leg would expire in a tunnel
+     * while the phone still counted it as kept (zippie#911).
+     */
+    private fun stayAwakeForHold(forMs: Long) {
+        recoveryLock?.acquire(forMs)
+    }
+
     /** The 15-minute check lands here. A relay that is not a leg gets a minute
      *  awake to bind and announce, because its timers do not run in sleep. */
     private fun recoverLegIfAbsent() {
+        // A phone that may not announce has nothing to wake the announcer for,
+        // and no reason to hold the processor awake (zippie#911).
+        if (!mayAnnounce) return
         if (RelayStatusStore.report.value?.isAnnounced == true) return
         stayAwakeToRecover()
         announcer.wake()
@@ -511,6 +590,9 @@ class RelayService : Service() {
             is LegAnnouncer.Outcome.Held ->
                 "Not announcing: ${outcome.reason}"
         }
+        // The goodbye of a phone going to rest has gone out: nothing more is
+        // owed the processor for it (zippie#911).
+        if (outcome is LegAnnouncer.Outcome.Held && outcome.reason == RESTING) releaseRecovery()
         val stored = outcome.stored()
         if (text == announceState && stored == announceOutcome) return
         announceState = text
@@ -672,8 +754,10 @@ class RelayService : Service() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
 
-        val handlerThread = HandlerThread("zippie-relay-net").apply { start() }
-        callbackThread = handlerThread
+        // REUSED across an offer after rest (zippie#911): the thread stays alive
+        // to carry the system's messages while nothing else runs.
+        val handlerThread = callbackThread?.takeIf { it.isAlive }
+            ?: HandlerThread("zippie-relay-net").apply { start() }.also { callbackThread = it }
         val handler = Handler(handlerThread.looper)
         callbackHandler = handler
 
@@ -831,7 +915,8 @@ class RelayService : Service() {
         ispResolver.onRoute(if (now.mayCarry && network != null) CellularDnsRoute(network) else null)
         BootLog.record(this, "cellular", "roaming=${now.roaming ?: "unknown"} allowed=${now.allowed}")
         // The goodbye or the announcement goes out before the phone sleeps again.
-        stayAwakeToRecover()
+        // A phone that may not announce sends neither (zippie#911).
+        if (mayAnnounce) stayAwakeToRecover()
         announcer.wake()
         publish()
     }
@@ -904,6 +989,197 @@ class RelayService : Service() {
         publish()
     }
 
+    // ---- what the system says about mobile data (zippie#911) -------------
+
+    /**
+     * WATCH mobile data, with a request that outlives rest.
+     *
+     * requestNetwork, not registerNetworkCallback. A phone that relays is on
+     * the router's wifi, and with wifi up Android may take mobile data down
+     * once no app asks for it. [rest] gives the relay's own request back, so a
+     * watcher that only listened could wait for a network nobody asks for, and
+     * the phone would rest for good after its mobile data returned.
+     *
+     * It costs a running relay nothing: the same request is already held to
+     * bind the socket. It does not override the user or the network either:
+     * in aeroplane mode, with mobile data off or with no service the request
+     * just waits. Every callback re-reads the system's own list of networks
+     * rather than trusting one network object.
+     *
+     * ON THE CALLBACK THREAD, like everything else here, so the rule and all
+     * it touches are driven by one thread.
+     */
+    private fun watchMobileData() {
+        val cm = connectivity
+        if (cm == null) {
+            Log.w(TAG, "no ConnectivityManager; mobile data is not observed")
+            return
+        }
+        val handler = callbackHandler
+        if (handler == null) {
+            Log.w(TAG, "no callback thread; mobile data is not observed")
+            return
+        }
+        val request = cellularRequest
+        if (request == null) {
+            Log.w(TAG, "no cellular request; mobile data is not observed")
+            return
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = onMobileData(mobileDataNow())
+            override fun onLost(network: Network) = onMobileData(mobileDataNow(lost = network))
+            override fun onCapabilitiesChanged(
+                network: Network,
+                caps: NetworkCapabilities,
+            ) = onMobileData(mobileDataNow())
+        }
+        mobileDataCallback = callback
+        try {
+            cm.requestNetwork(request, callback, handler)
+        } catch (e: SecurityException) {
+            mobileDataCallback = null
+            note("cannot observe mobile data: ${e.message}", FaultSource.CELLULAR)
+            return
+        }
+        // What the system says NOW, on the callback thread like every other
+        // message. A phone that starts with no mobile data must not offer
+        // itself until the system says there is some.
+        handler.post { onMobileData(mobileDataNow()) }
+    }
+
+    /** The system's own answer: is there a cellular network with INTERNET?
+     *  [lost] is the network a message just called gone, which the list may
+     *  still hold for a moment. */
+    private fun mobileDataNow(lost: Network? = null): Boolean {
+        val cm = connectivity ?: return false
+        return cm.allNetworks.any { network ->
+            if (network == lost) return@any false
+            val caps = cm.getNetworkCapabilities(network)
+            caps != null &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+    }
+
+    /** Seconds on a clock that keeps running while the phone sleeps, which is
+     *  what a gap measured across sleep needs. */
+    private fun nowS(): Double = SystemClock.elapsedRealtime() / 1000.0
+
+    private fun onMobileData(available: Boolean) {
+        if (!running) return
+        val now = nowS()
+        val replies = downDatagrams.get()
+        val before = offer.phase
+        var effect = offer.mobileData(available, now, replies)
+        if (effect == MobileDataOffer.Effect.REST && available) {
+            // The message that found the hold over may be the one that says
+            // mobile data is back. The gap was longer than the hold, so the leg
+            // goes first; the same system's word, read once more, is what makes
+            // the phone offer itself again. The new announcer waits for the
+            // goodbye of the old one (LegAnnouncer.start).
+            rest()
+            effect = offer.mobileData(true, now, replies)
+        }
+        when (effect) {
+            MobileDataOffer.Effect.REST -> rest()
+            MobileDataOffer.Effect.OFFER -> startOffering()
+            MobileDataOffer.Effect.NONE -> settle(
+                enteredHold = !available &&
+                    before != MobileDataOffer.Phase.HOLDING &&
+                    offer.phase == MobileDataOffer.Phase.HOLDING,
+            )
+        }
+    }
+
+    private fun onHoldExpired() {
+        if (!running) return
+        if (offer.holdExpired(nowS()) == MobileDataOffer.Effect.REST) rest() else settle(enteredHold = false)
+    }
+
+    /**
+     * Arm the hold's one timer, or cancel it when none is owed, and bring the
+     * announcer in line with what the phone may do.
+     */
+    private fun settle(enteredHold: Boolean) {
+        val handler = callbackHandler ?: return
+        handler.removeCallbacks(holdRunnable)
+        val remaining = offer.holdEnds(nowS())
+        if (remaining != null) {
+            handler.postDelayed(holdRunnable, (remaining * 1000.0).toLong())
+            if (enteredHold && announcer.hasLeg) {
+                // The leg is kept through the gap, and both the renewal and the
+                // hold's timer wait on clocks that stop in sleep: without the
+                // processor the leg would expire in a tunnel while the phone
+                // still counted it as kept.
+                stayAwakeForHold((remaining * 1000.0).toLong() + HOLD_AWAKE_MARGIN_MS)
+            }
+        }
+        when {
+            // Told to leave already, and nothing may run. A second message
+            // while the goodbye is still going out must not stop the worker
+            // that is sending it.
+            offer.isResting -> Unit
+            // No leg to keep: silent from the first message that says there
+            // is no mobile data.
+            !mayAnnounce -> if (isAnnouncing) announcer.stop(LegAnnouncer.WITHDRAW_NETWORK_LOST)
+            !isAnnouncing -> startAnnouncing()
+        }
+    }
+
+    /**
+     * No mobile data for the whole hold. The leg is withdrawn once, and
+     * everything that could send is stopped: the announcer, the heartbeat and
+     * its name lookups, and the cellular request with its bind retries and
+     * stall watchdog. The hold's timer is cancelled. What stays is the
+     * watcher's request to the system, which is what wakes the phone again.
+     */
+    private fun rest() {
+        callbackHandler?.removeCallbacks(holdRunnable)
+        if (isAnnouncing) {
+            announcer.leave(LegAnnouncer.WITHDRAW_NETWORK_LOST)
+        } else {
+            announceState = "Not announcing: $RESTING"
+            announceOutcome = AnnounceOutcome.Held(RESTING)
+            releaseRecovery()
+        }
+        heartbeatThread?.interrupt()
+        heartbeatThread = null
+        withdrawCellularRequest()
+        BootLog.record(
+            this,
+            "cellular",
+            "RESTING: no mobile data for ${MobileDataOffer.HOLD_SECONDS.toInt()}s; the leg is withdrawn " +
+                "and nothing runs until the system reports mobile data again",
+        )
+        publish()
+    }
+
+    /** The system reports mobile data again: offer the relay, as on a start. */
+    private fun startOffering() {
+        BootLog.record(this, "cellular", "OFFERING: the system reports mobile data again")
+        requestCellular()
+        startAnnouncing()
+        startHeartbeat()
+        publish()
+    }
+
+    /** Give the cellular request back. Under the same lock as the re-request,
+     *  and stopping the controller cancels its bind retries and its watchdog. */
+    private fun withdrawCellularRequest() {
+        synchronized(cellularRequestLock) {
+            networkCallback?.let { callback ->
+                try {
+                    connectivity?.unregisterNetworkCallback(callback)
+                } catch (e: IllegalArgumentException) {
+                    Log.w(TAG, "cellular callback was not registered", e)
+                }
+            }
+            networkCallback = null
+        }
+        cellularController?.stop()
+        cellularController = null
+    }
+
     // ---- forwarding ------------------------------------------------------
 
     private fun pumpUp() {
@@ -920,6 +1196,10 @@ class RelayService : Service() {
                 continue
             }
             faults.worked(FaultSource.LAN_RECEIVE)
+            // A RESTING PHONE SENDS NOTHING (zippie#911). The router may still
+            // be waking a leg it has not yet given up on; those datagrams are
+            // dropped without a word, as a phone with no mobile data must.
+            if (offer.isResting) continue
             if (!guard.accept(rxPacket.address, rxPacket.port)) continue
 
             // THE ONE PLACE INBOUND EVIDENCE IS RECORDED, and BEFORE the
@@ -1057,15 +1337,24 @@ class RelayService : Service() {
      * persisted, because a process kill gives no warning.
      */
     private fun startHeartbeat() {
-        thread(name = "zippie-relay-heartbeat") {
+        heartbeatThread?.interrupt()
+        val next = Thread({
             var sinceSaveMs = 0L
-            while (running) {
+            val mine = Thread.currentThread()
+            // Ends at rest (zippie#911): the heartbeat is one of the things a
+            // phone with no mobile data must not send, and nothing at rest
+            // rewrites the report it left behind.
+            while (running && heartbeatThread === mine) {
                 // Refresh battery-exemption status only on the heartbeat thread
                 // so packet threads calling publish() never invoke PowerManager
                 // Binder IPC.
                 batteryExemptionCache.get()
                 publish()
                 ispResolver.update()
+                // Answers from home empty the wait that earlier silent rejoins
+                // built up. The rule belongs to the callback thread, so the
+                // count is handed over rather than read across threads.
+                callbackHandler?.post { offer.homeReplies(downDatagrams.get()) }
                 sinceSaveMs += RelayReport.HEARTBEAT_MS
                 if (sinceSaveMs >= LEDGER_SAVE_INTERVAL_MS) {
                     saveLedger()
@@ -1074,10 +1363,12 @@ class RelayService : Service() {
                 try {
                     Thread.sleep(RelayReport.HEARTBEAT_MS)
                 } catch (e: InterruptedException) {
-                    return@thread
+                    break
                 }
             }
-        }
+        }, "zippie-relay-heartbeat")
+        heartbeatThread = next
+        next.start()
     }
 
     private fun note(message: String, source: FaultSource) {
@@ -1162,6 +1453,7 @@ class RelayService : Service() {
             lastHomeReplyAtMs = lastHomeReplyAtMs,
             unansweredSinceMs = unansweredSinceMs,
             ignoringBatteryOptimizations = batteryExemptionCache.cachedValue(),
+            resting = offer.isResting,
         )
     }
 
@@ -1274,7 +1566,17 @@ class RelayService : Service() {
             },
         )
         releaseRecovery()
+        heartbeatThread?.interrupt()
+        heartbeatThread = null
         saveLedger()
+        mobileDataCallback?.let { callback ->
+            try {
+                connectivity?.unregisterNetworkCallback(callback)
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "mobile data callback was not registered", e)
+            }
+        }
+        mobileDataCallback = null
         synchronized(cellularRequestLock) {
             networkCallback?.let { callback ->
                 try {

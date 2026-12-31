@@ -149,6 +149,25 @@ final class WidgetTimelineTests: XCTestCase {
         XCTAssertEqual(WidgetTimeline.legRows(for: .notReporting), [])
     }
 
+    /// A phone resting with no mobile data (#911) has withdrawn its leg, so
+    /// there is no leg to draw: a row saying "idle" would describe one that is
+    /// not there. Not a fault either, and still resting rather than "Not
+    /// reporting" once its report has gone stale - which it does on purpose.
+    func testRestingHasNoLegsAndIsNotAFault() {
+        let resting = RelayStatus(stats: report { _ in }.stats, updatedAt: now, resting: true)
+
+        let content = WidgetTimeline.build(report: resting, now: now)
+        XCTAssertEqual(content.headline, "No cell signal, resting")
+        XCTAssertEqual(content.tone, .neutral)
+        XCTAssertEqual(content.legs, [])
+
+        let later = WidgetTimeline.build(report: resting, now: now.addingTimeInterval(3_600))
+        XCTAssertEqual(later.headline, "No cell signal, resting")
+        XCTAssertEqual(later.tone, .neutral)
+        XCTAssertEqual(later.legs, [])
+        XCTAssertEqual(WidgetTimeline.legRows(for: .resting), [])
+    }
+
     /// `WidgetContent.Tone` only HAS three cases - live, down, neutral - so
     /// there is no `.degraded` for a future edit to reach by accident; this
     /// pins the actual mapping for every verdict the app can produce, so a
@@ -165,6 +184,7 @@ final class WidgetTimelineTests: XCTestCase {
             (.noToken, .down),
             (.awaitingFirstReport, .neutral),
             (.notReporting, .down),
+            (.resting, .neutral),
             (.paused(reason: "Daily cap of 2 GB reached."), .down),
             (.noCellular(detail: nil), .down),
             (.noCellular(detail: "cellular unavailable (interface not usable)"), .down),

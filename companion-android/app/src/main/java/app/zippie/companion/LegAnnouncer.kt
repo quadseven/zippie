@@ -3,6 +3,8 @@ package app.zippie.companion
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONException
 import org.json.JSONObject
@@ -43,6 +45,8 @@ class LegAnnouncer(
     /** Injected so the renewal loop can be PROVEN to renew in a test without it
      *  taking a minute. Production always uses [RENEW_INTERVAL_MS]. */
     private val renewIntervalMs: Long = RENEW_INTERVAL_MS,
+    /** The same, for the wait on a late goodbye. */
+    private val goodbyeWaitMs: Long = GOODBYE_WAIT_MS,
 ) {
 
     /**
@@ -117,6 +121,14 @@ class LegAnnouncer(
          */
         const val TIMEOUT_MS = 4_000
 
+        /**
+         * How long a new worker waits for the goodbye of the one before it
+         * (zippie#911). An interrupt does not end a request, so the old worker
+         * can have its last announcement and its goodbye still to come, and
+         * [TIMEOUT_MS] bounds the connect and the read of each on its own.
+         */
+        const val GOODBYE_WAIT_MS = 4L * TIMEOUT_MS + 1_000L
+
         const val ANNOUNCE_PATH = "/api/legs/announce"
         const val WITHDRAW_PATH = "/api/legs/withdraw"
 
@@ -133,6 +145,10 @@ class LegAnnouncer(
         const val WITHDRAW_DATA_CAP = "data_cap"
         const val WITHDRAW_ROAMING = "roaming"
 
+        /** What [Outcome.Held] says when a worker told to leave has no gate of
+         *  its own to explain why. */
+        const val HELD_RESTING = "resting"
+
         private const val MIN_SLEEP_MS = 1_000L
 
         /** Floored so a run of slow requests cannot turn the renewal into a
@@ -145,10 +161,37 @@ class LegAnnouncer(
     @Volatile private var running = false
     /** True while the renewal loop is actively running. */
     val isRunning: Boolean get() = running
-    private var worker: Thread? = null
+    @Volatile private var worker: Thread? = null
 
     /** Set when the running worker is replaced by one for the same leg. */
     private var replaced: AtomicBoolean? = null
+
+    /**
+     * What the owner can tell ONE worker to do, and the sign that it is done.
+     *
+     * Per worker, so a worker that has been told to leave keeps that
+     * instruction when a new one is started - and so a new worker can wait for
+     * the goodbye of the one it replaces instead of announcing a leg that the
+     * goodbye then takes away (zippie#911).
+     */
+    private class Leaving {
+        val requested = AtomicBoolean(false)
+        val done = CountDownLatch(1)
+
+        /** Set by a new worker for the same leg that waited in vain. From then
+         *  on the goodbye is not sent any more: it would take the new leg away. */
+        val overtaken = AtomicBoolean(false)
+    }
+
+    @Volatile private var leaving: Leaving? = null
+
+    /**
+     * True while the router may hold this phone's leg: an announce has been
+     * attempted and nothing has withdrawn it since. Read by the owner to
+     * decide whether a gap is worth holding a leg through (zippie#911).
+     */
+    @Volatile private var legOffered = false
+    val hasLeg: Boolean get() = legOffered
 
     /** What the renewal loop is currently announcing. Volatile because
      *  [reconfigure] is called from the connectivity callback's thread and read
@@ -265,14 +308,38 @@ class LegAnnouncer(
         // worker says goodbye on its own thread, so its goodbye could land after
         // the new worker's announcement and take the leg away.
         val sameLeg = current.name == config.name && current.consoleHost == config.consoleHost
+        val leavingNow = leaving?.requested?.get() == true
         // It hands the duty to say goodbye to the new worker instead.
-        val inherited = sameLeg && running
+        // Not when the old worker was told to LEAVE (#911): that goodbye is
+        // already owed, with the reason it was given, and the new worker waits
+        // for it rather than inheriting a leg that is on its way out.
+        val inherited = sameLeg && running && !leavingNow
+        // Any worker this one replaces without inheriting its leg may still be
+        // saying goodbye - the one told to leave, and equally one stopped a
+        // moment ago whose request is still in flight. Waiting for it costs
+        // nothing when it has already finished.
+        val waitForGoodbye = if (inherited) null else leaving
         if (inherited) replaced?.set(true)
-        stop()
+        if (leavingNow) {
+            worker?.interrupt()
+        } else {
+            stop()
+        }
+        worker = null
         current = config
         running = true
+        legOffered = inherited
         val superseded = AtomicBoolean(false).also { replaced = it }
-        worker = Thread({ loop(address, gate, ispName, legReport, roaming, report, superseded, inherited) }, "zippie-relay-announce").apply {
+        val ownLeaving = Leaving().also { leaving = it }
+        worker = Thread(
+            {
+                loop(
+                    address, gate, ispName, legReport, roaming, report,
+                    superseded, ownLeaving, inherited, waitForGoodbye, sameLeg,
+                )
+            },
+            "zippie-relay-announce",
+        ).apply {
             isDaemon = true
             start()
         }
@@ -312,6 +379,14 @@ class LegAnnouncer(
          *  what [closedBecause] just answered. Null sends a plain goodbye. */
         fun goodbyeReason(closed: String): String? = null
 
+        /**
+         * True while the owner wants NOTHING sent: no announce, no withdraw, no
+         * report. A loop that finds this at the top of a pass ends there and
+         * then, so a loop started by a thread that had not yet seen the owner's
+         * decision sends nothing either (zippie#911).
+         */
+        fun muted(): Boolean = false
+
         companion object {
             val OPEN = Gate { null }
         }
@@ -345,17 +420,53 @@ class LegAnnouncer(
         roaming: () -> Roaming?,
         report: (Outcome) -> Unit,
         superseded: AtomicBoolean,
+        ownLeaving: Leaving,
         inherited: Boolean,
+        waitForGoodbye: Leaving?,
+        sameLeg: Boolean,
     ) {
         // True from an announce attempt until the withdraw that follows it, so
         // a gate that closes after the leg was announced says goodbye once.
         var announced = inherited
+        // True when this worker ended the renewal for good - told to leave, or
+        // told that nothing may be sent - rather than stopped or replaced.
+        var finished = false
         try {
+            // A worker that replaces one told to leave speaks only after that
+            // goodbye has gone out, so the goodbye can never land after the new
+            // announcement and take the leg away.
+            if (waitForGoodbye != null &&
+                !waitForGoodbye.done.await(goodbyeWaitMs, TimeUnit.MILLISECONDS) && sameLeg
+            ) {
+                waitForGoodbye.overtaken.set(true)
+            }
             while (running) {
                 val startedAtNs = System.nanoTime()
+                if (ownLeaving.requested.get()) {
+                    // ONE GOODBYE, THEN NOTHING (zippie#911). It carries the
+                    // reason the owner gave and, like every goodbye of a held
+                    // phone, the leg report that says what this phone knows:
+                    // a phone at rest announces nothing, so the withdraw is
+                    // the only place the router can learn it.
+                    finished = true
+                    legOffered = false
+                    if (announced) {
+                        announced = false
+                        if (!ownLeaving.overtaken.get()) {
+                            withdraw(current, withdrawReason, legReport()?.takeUnless { it.healthy })
+                        }
+                    }
+                    report(Outcome.Held(gate.closedBecause() ?: HELD_RESTING))
+                    break
+                }
+                if (gate.muted()) {
+                    finished = true
+                    break
+                }
                 val closed = gate.closedBecause()
                 if (closed == null) {
                     announced = true
+                    legOffered = true
                     report(announce(current, address(), ispName(), legReport(), roaming()))
                 } else {
                     // HELD IS NOT SILENT. The withdraw goes out on every pass
@@ -371,6 +482,7 @@ class LegAnnouncer(
                         // The short reason belongs to the goodbye of a leg, once.
                         val reason = if (announced) gate.goodbyeReason(closed) else null
                         announced = false
+                        legOffered = false
                         withdraw(current, reason, why)
                     }
                     report(Outcome.Held(closed))
@@ -393,8 +505,40 @@ class LegAnnouncer(
             // the backstop if the process is killed before this lands.
             val goodbye = current
             // Not when the gate left nothing announced: there is no leg to withdraw.
-            if (goodbye.isUsable && announced && !superseded.get()) withdraw(goodbye, withdrawReason)
+            if (goodbye.isUsable && announced && !superseded.get() && !ownLeaving.overtaken.get()) {
+                withdraw(goodbye, withdrawReason)
+            }
+            if (worker === Thread.currentThread()) {
+                legOffered = false
+                // Nobody else is renewing: the owner asked for silence, and the
+                // loop must not read as running.
+                if (finished) running = false
+            }
+            ownLeaving.done.countDown()
         }
+    }
+
+    /**
+     * Withdraw the leg once and end the renewal loop for good (zippie#911).
+     *
+     * For a phone that goes to rest: it says goodbye, and then nothing runs
+     * that could send. The goodbye carries the reason given here and the leg
+     * report a held phone sends, and it goes out on the worker thread, so this
+     * returns at once. [isRunning] goes false when the worker has finished.
+     *
+     * A worker started again before the goodbye has gone out waits for it, so
+     * the goodbye cannot land after the new announcement.
+     *
+     * [reason] is remembered until the goodbye has gone out: a stop that
+     * arrives while the worker is leaving does not change it.
+     */
+    fun leave(reason: String? = null) {
+        if (!running) return
+        // Set before the request, so the worker's goodbye reads it.
+        withdrawReason = reason
+        val own = leaving ?: return
+        own.requested.set(true)
+        wakeSignal.release()
     }
 
     /**
@@ -405,6 +549,7 @@ class LegAnnouncer(
         // Set before the interrupt, so the worker's goodbye reads it (zippie#522).
         withdrawReason = reason
         running = false
+        legOffered = false
         worker?.interrupt()
         worker = null
     }

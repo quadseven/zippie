@@ -2,6 +2,7 @@ package app.zippie.companion
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -449,6 +450,179 @@ class LegAnnouncerTest {
         waitUntil("the goodbye") { http.sent.size == 2 }
         assertEquals(listOf("announce", "withdraw:none"), http.sent.toList())
         announcer.stop()
+    }
+
+    /**
+     * zippie#911: a phone that goes to rest says goodbye ONCE and then sends
+     * nothing at all.
+     *
+     * TEN MINUTES OF SILENCE, at the production cadence, is forty passes. The
+     * interval is driven down to 20ms and the test then waits sixty of them, so
+     * a loop that was still alive - or a timer that was still armed - would
+     * have spoken many times over.
+     */
+    @Test
+    fun `leaving withdraws the leg once and then sends nothing at all`() {
+        val http = Ledger()
+        val passes = java.util.concurrent.atomic.AtomicInteger()
+        val announcer = LegAnnouncer(http, renewIntervalMs = 20)
+        announcer.start(config(), address = { "192.0.2.151" }, report = { passes.incrementAndGet() })
+        waitUntil("the announce") { http.sent.size == 1 }
+
+        announcer.leave(LegAnnouncer.WITHDRAW_NETWORK_LOST)
+        waitUntil("the goodbye") { http.sent.size == 2 }
+        waitUntil("the loop to end") { !announcer.isRunning }
+        val passesAtLeave = passes.get()
+
+        Thread.sleep(1_200)
+        assertEquals(listOf("announce", "withdraw:network_lost"), http.sent.toList())
+        assertEquals("a pass ran after the announcer left", passesAtLeave, passes.get())
+        assertFalse("the announcer is still running", announcer.isRunning)
+        assertFalse("the phone still counts itself a leg", announcer.hasLeg)
+    }
+
+    /**
+     * The goodbye of a resting phone is the one thing it sends, so it carries
+     * everything the router would otherwise never learn: why the leg went, and
+     * what this phone knows about itself. A phone at rest announces nothing.
+     */
+    @Test
+    fun `the goodbye on leaving carries the reason and the leg report`() {
+        val bodies = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val http = ConsolePost { url, _, body, _ ->
+            bodies.add(JSONObject(body))
+            ConsoleReply(200, """{"lease_s":45}""")
+        }
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            legReport = { LegReport("cellular_not_ready", "cellular_lost") },
+            report = {},
+        )
+        waitUntil("the announce") { bodies.size == 1 }
+        announcer.leave(LegAnnouncer.WITHDRAW_NETWORK_LOST)
+        waitUntil("the goodbye") { bodies.size == 2 }
+
+        val goodbye = bodies[1]
+        assertEquals("network_lost", goodbye.getString("reason"))
+        val report = goodbye.getJSONObject("leg_report")
+        assertEquals("cellular_not_ready", report.getString("state"))
+        assertEquals("cellular_lost", report.getString("reason"))
+        assertTrue(announcer.hasLeg.not())
+    }
+
+    @Test
+    fun `leaving with no leg sends nothing at all`() {
+        val http = Ledger()
+        val passes = java.util.concurrent.atomic.AtomicInteger()
+        val announcer = LegAnnouncer(http, renewIntervalMs = 20)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = LegAnnouncer.Gate { "cellular not bound" },
+            report = { passes.incrementAndGet() },
+        )
+        waitUntil("the first held pass") { passes.get() >= 1 }
+
+        announcer.leave(LegAnnouncer.WITHDRAW_NETWORK_LOST)
+        waitUntil("the loop to end") { !announcer.isRunning }
+        val passesAtLeave = passes.get()
+        Thread.sleep(400)
+        assertEquals("a phone with no leg sent something", emptyList<String>(), http.sent.toList())
+        assertEquals(passesAtLeave, passes.get())
+    }
+
+    /**
+     * The owner's word is read at the TOP of every pass, so a loop that starts
+     * while the phone must send nothing ends at once instead of announcing.
+     */
+    @Test
+    fun `a loop started while the phone must send nothing ends without sending`() {
+        val http = Ledger()
+        val passes = java.util.concurrent.atomic.AtomicInteger()
+        val announcer = LegAnnouncer(http, renewIntervalMs = 20)
+        announcer.start(
+            config(),
+            address = { "192.0.2.151" },
+            gate = object : LegAnnouncer.Gate {
+                override fun closedBecause(): String? = null
+                override fun muted(): Boolean = true
+            },
+            report = { passes.incrementAndGet() },
+        )
+        Thread.sleep(400)
+        assertEquals(emptyList<String>(), http.sent.toList())
+        assertEquals(0, passes.get())
+        assertFalse(announcer.isRunning)
+    }
+
+    /** Rest and offer again in one breath (the hold was found expired by the
+     *  very message that says mobile data is back): one goodbye, not two. */
+    @Test
+    fun `starting again while leaving says goodbye once`() {
+        val http = Ledger()
+        val announcer = LegAnnouncer(http, renewIntervalMs = 60_000)
+        announcer.start(config(), address = { "192.0.2.151" }, report = {})
+        waitUntil("the announce") { http.sent.size == 1 }
+        announcer.leave(LegAnnouncer.WITHDRAW_NETWORK_LOST)
+        announcer.start(config(), address = { "192.0.2.151" }, report = {})
+        waitUntil("the second announce") { http.sent.size == 3 }
+        Thread.sleep(200)
+        assertEquals(
+            listOf("announce", "withdraw:network_lost", "announce"),
+            http.sent.toList(),
+        )
+    }
+
+    /**
+     * An interrupt does not end a request that is under way, so the worker told
+     * to leave can still sit in its announcement when the new one has waited
+     * long enough. Its late goodbye would take the new leg away.
+     */
+    @Test
+    fun `a goodbye that comes too late is not sent`() {
+        for (told in listOf("leave", "stop")) {
+            val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val answer = CountDownLatch(1)
+            val old = java.util.concurrent.atomic.AtomicReference<Thread>()
+            val http = ConsolePost { url, _, _, _ ->
+                sent += url.substringAfterLast('/')
+                if (old.compareAndSet(null, Thread.currentThread())) {
+                    // Like a request on the wire: the interrupt stays set
+                    // and is only noticed once the reply is in.
+                    var interrupted = false
+                    var answered = false
+                    while (!answered) {
+                        try {
+                            answered = answer.await(20, TimeUnit.MILLISECONDS)
+                        } catch (e: InterruptedException) {
+                            interrupted = true
+                        }
+                    }
+                    if (interrupted) Thread.currentThread().interrupt()
+                }
+                ConsoleReply(200, """{"lease_s":45}""")
+            }
+            val announcer = LegAnnouncer(http, renewIntervalMs = 60_000, goodbyeWaitMs = 100)
+            announcer.start(config(), address = { "192.0.2.151" }, report = {})
+            waitUntil("the announce of the old worker") { sent.size == 1 }
+            if (told == "leave") announcer.leave(LegAnnouncer.WITHDRAW_NETWORK_LOST) else announcer.stop()
+            announcer.start(config(), address = { "192.0.2.151" }, report = {})
+            // At least two: the wake that came with leave() is still there for
+            // the new worker, which then renews once more straight away.
+            waitUntil("the announce of the new worker") { sent.size >= 2 }
+            answer.countDown()
+            waitUntil("the end of the old worker") { !old.get().isAlive }
+            assertEquals("after $told()", setOf("announce"), sent.toSet())
+            announcer.stop()
+        }
+    }
+
+    /** Two requests, and each may take its time to connect and again to read. */
+    @Test
+    fun `the wait for a goodbye covers what the old worker may still send`() {
+        assertTrue(LegAnnouncer.GOODBYE_WAIT_MS > 2L * 2L * LegAnnouncer.TIMEOUT_MS)
     }
 
     @Test

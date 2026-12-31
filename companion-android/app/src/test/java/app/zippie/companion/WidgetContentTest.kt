@@ -181,4 +181,28 @@ class WidgetContentTest {
             !content.detail.contains("travel-router"),
         )
     }
+
+    // ------------------------------------------------------- resting ----
+
+    @Test
+    fun `a resting phone reads as idle with no legs, however old its report`() {
+        // zippie#911: the relay stopped its heartbeat on purpose, so its record
+        // is old. Red "Not reporting" would blame the system for killing a
+        // relay that is waiting exactly as it should, and a leg row would
+        // describe a leg the phone has withdrawn.
+        val resting = RelayReport(
+            stats(cellularReady = false).copy(resting = true),
+            now - 60 * 60_000L,
+        )
+        val content = WidgetContent.from(resting, now)
+
+        assertEquals("No cell signal, resting", content.headline)
+        assertEquals(WidgetContent.Tone.IDLE, content.tone)
+        assertTrue("a withdrawn leg is not drawn", content.legs.isEmpty())
+    }
+
+    @Test
+    fun `a resting phone is idle on the tone it is given`() {
+        assertEquals(WidgetContent.Tone.IDLE, WidgetContent.toneOf(RelayVerdict.Resting))
+    }
 }

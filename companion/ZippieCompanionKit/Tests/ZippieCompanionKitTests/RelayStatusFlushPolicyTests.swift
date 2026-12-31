@@ -111,4 +111,45 @@ final class RelayStatusFlushPolicyTests: XCTestCase {
                            "live idle tunnel must remain healthy in supervision at +\(seconds)s")
         }
     }
+    /// #911: resting changes what the report MEANS while every counter stays
+    /// the same, so it has to be written at once, and the first heartbeat
+    /// after the phone offers again has to undo it at once. Otherwise the
+    /// screen keeps saying a phone is resting for up to the idle keepalive
+    /// after it has started relaying again.
+    func testRestingIsWrittenAtOnceAndTheFirstHeartbeatAfterwardsUndoesIt() throws {
+        let defaults = makeDefaults()
+        var policy = RelayStatusFlushPolicy(idleKeepaliveInterval: 60)
+        let stats = CellularRelay.Stats()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        XCTAssertTrue(RelayStatusStore.writeIfNeeded(stats, to: defaults, policy: &policy,
+                                                     at: t0, resting: false))
+        XCTAssertFalse(RelayStatusStore.writeIfNeeded(stats, to: defaults, policy: &policy,
+                                                      at: t0.addingTimeInterval(2), resting: false))
+
+        // The leg is withdrawn: same counters, one write.
+        XCTAssertTrue(RelayStatusStore.writeIfNeeded(stats, to: defaults, policy: &policy,
+                                                     at: t0.addingTimeInterval(4), resting: true))
+        XCTAssertTrue(try XCTUnwrap(RelayStatusStore.read(from: defaults)).resting)
+        XCTAssertFalse(RelayStatusStore.writeIfNeeded(stats, to: defaults, policy: &policy,
+                                                      at: t0.addingTimeInterval(600), resting: true),
+                       "a resting phone wrote a second report")
+
+        // Mobile data is back and nothing has been forwarded yet.
+        XCTAssertTrue(RelayStatusStore.writeIfNeeded(stats, to: defaults, policy: &policy,
+                                                     at: t0.addingTimeInterval(602), resting: false))
+        XCTAssertFalse(try XCTUnwrap(RelayStatusStore.read(from: defaults)).resting)
+    }
+
+
+    /// The router's answer (#713) and the rest (#911) travel in one report, and
+    /// neither may drop the other on its way through the app group.
+    func testOneReportCarriesTheAnswerAndTheRest() throws {
+        let defaults = makeDefaults()
+        let refused = RelayAnnounce(kind: .refused, reason: "no such leg")
+        RelayStatusStore.write(CellularRelay.Stats(), announce: refused, to: defaults, resting: true)
+        let read = try XCTUnwrap(RelayStatusStore.read(from: defaults))
+        XCTAssertEqual(read.announce, refused)
+        XCTAssertTrue(read.resting)
+    }
 }

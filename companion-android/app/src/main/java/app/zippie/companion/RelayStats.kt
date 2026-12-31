@@ -144,6 +144,16 @@ data class RelayStats(
     /** The first packet of the router that home has not answered yet, or null.
      *  See [LegReport.unansweredSince]. */
     val unansweredSinceMs: Long? = null,
+    /**
+     * The system reports no mobile data and the hold has run out, so this
+     * phone has withdrawn its leg and sends nothing (zippie#911).
+     *
+     * NOT A FAULT. It is the rule working, and the screen says so in its own
+     * words. Read BEFORE the staleness check: a resting relay stops its
+     * heartbeat on purpose, so its report grows old while the relay is exactly
+     * as it should be.
+     */
+    val resting: Boolean = false,
 ) {
     /** One line for the notification and the top of the relay section.
      *

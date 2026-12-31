@@ -56,6 +56,13 @@ sealed class RelayLiveness {
      */
     data class Frozen(val quietForMs: Long) : RelayLiveness()
 
+    /**
+     * Quiet on purpose: the relay stopped its heartbeat because the system
+     * reports no mobile data and the phone is resting (zippie#911). It is not
+     * frozen, and restarting it would not make it any less resting.
+     */
+    object Resting : RelayLiveness()
+
     /** True when supervision must do more than deliver another onStartCommand. */
     val needsHardRestart: Boolean get() = this is Frozen
 
@@ -75,6 +82,7 @@ sealed class RelayLiveness {
             frozenAfterMs: Long = FROZEN_AFTER_MS,
         ): RelayLiveness {
             if (report == null) return Absent
+            if (report.stats.resting) return Resting
             val quiet = nowMs - report.beatMs
             // A clock that went backwards must never read as frozen. Waiting one
             // more cycle costs 15 minutes; a restart loop costs the bond.

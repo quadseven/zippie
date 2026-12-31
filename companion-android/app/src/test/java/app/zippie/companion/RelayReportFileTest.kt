@@ -324,4 +324,45 @@ class RelayReportFileTest {
         s.publish(RelayReport(stoppedListening, updatedAtMs = 3_500L))
         assertFalse(RelayReportFile(path).read()!!.stats.listening)
     }
+
+    // ---- resting (zippie#911) ----------------------------------------------
+
+    /**
+     * Going to rest is the moment a widget most needs the record: it is when
+     * the phone stops refreshing that record at all, so a write that waited
+     * out the throttle would be the last one and would never be corrected.
+     */
+    @Test
+    fun `going to rest and waking again both write at once, and a fresh reader sees each`() {
+        val path = File(tmp.newFolder(), "relay_report.json")
+        val s = RelayReportFile(path, persistIntervalMs = 60_000L, idleKeepaliveMs = 60_000L)
+        val awake = reportAt(1_000L)
+
+        s.publish(awake)
+        // A counter moving one second later is throttled: the disk still has the first record.
+        s.publish(awake.copy(updatedAtMs = 1_000L, stats = awake.stats.copy(upBytes = 9_999L)))
+        assertEquals(4_096L, RelayReportFile(path).read()!!.stats.upBytes)
+
+        // The phone lies down.
+        s.publish(awake.copy(updatedAtMs = 1_001L, stats = awake.stats.copy(resting = true)))
+        val resting = RelayReportFile(path).read()!!
+        assertTrue(resting.stats.resting)
+        assertEquals(1_001L, resting.updatedAtMs)
+
+        // And wakes.
+        s.publish(awake.copy(updatedAtMs = 1_002L))
+        val woken = RelayReportFile(path).read()!!
+        assertFalse(woken.stats.resting)
+        assertEquals(1_002L, woken.updatedAtMs)
+    }
+
+    @Test
+    fun `a record written before the word existed is not resting`() {
+        val path = File(tmp.newFolder(), "status.json")
+        RelayReportFile(path).publish(reportAt(1_000L))
+        val legacy = org.json.JSONObject(path.readText())
+        legacy.remove("resting")
+        path.writeText(legacy.toString())
+        assertFalse(RelayReportFile(path).read()!!.stats.resting)
+    }
 }

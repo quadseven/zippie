@@ -413,6 +413,12 @@ class BootReceiver : BroadcastReceiver() {
                     BootLog.record(context, "boot", "$source: the frozen relay did not stop, not starting over it")
                     return
                 }
+            } else if (liveness is RelayLiveness.Resting) {
+                // A resting relay is quiet on purpose (zippie#911): it has
+                // withdrawn its leg and is waiting for the system's word that
+                // mobile data is back. It wakes by that message, not by this.
+                Log.i(TAG, "$source: relay already running and resting, untouched")
+                return
             } else if (report != null && report.isAnnounced) {
                 // Recovery leaves a running AND announcing relay untouched (#237).
                 Log.i(TAG, "$source: relay already running and announcing, untouched")

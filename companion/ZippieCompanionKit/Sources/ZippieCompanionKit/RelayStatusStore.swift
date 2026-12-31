@@ -53,30 +53,37 @@ public struct RelayStatus: Sendable, Equatable, Codable {
     /// extension's report still reads.
     public var announce: RelayAnnounce?
 
-    public init(stats: CellularRelay.Stats, updatedAt: Date, announce: RelayAnnounce? = nil) {
+    /// The extension withdrew this phone's leg because it had no mobile data
+    /// for the whole hold, and stopped everything that sends or ticks (#911).
+    ///
+    /// A resting report is stale within ten seconds and stays that way, which
+    /// is the point: nothing rewrites it. `RelayVerdict` and
+    /// `RelaySupervision` read this before they read the timestamp, so a
+    /// deliberate silence is never mistaken for a dead extension.
+    public var resting: Bool
+
+    public init(stats: CellularRelay.Stats, updatedAt: Date,
+                announce: RelayAnnounce? = nil, resting: Bool = false) {
         self.stats = stats
         self.updatedAt = updatedAt
         self.announce = announce
+        self.resting = resting
     }
 
     private enum CodingKeys: String, CodingKey {
-        case stats
-        case updatedAt
-        case announce
+        case stats, updatedAt, announce, resting
     }
 
+    /// A report written by an extension from before #911 carries no `resting`
+    /// key. A stored property with a default does NOT make the synthesized
+    /// decoder tolerate a missing key, so this is written out: an older report
+    /// decodes as not resting rather than failing to decode at all.
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        stats = try c.decode(CellularRelay.Stats.self, forKey: .stats)
-        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
-        announce = try c.decodeIfPresent(RelayAnnounce.self, forKey: .announce)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(stats, forKey: .stats)
-        try c.encode(updatedAt, forKey: .updatedAt)
-        try c.encodeIfPresent(announce, forKey: .announce)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        stats = try container.decode(CellularRelay.Stats.self, forKey: .stats)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        announce = try container.decodeIfPresent(RelayAnnounce.self, forKey: .announce)
+        resting = try container.decodeIfPresent(Bool.self, forKey: .resting) ?? false
     }
 
     /// How often the provider is expected to rewrite the record.
@@ -103,21 +110,36 @@ public struct RelayStatus: Sendable, Equatable, Codable {
 ///
 /// Flushes immediately on the first report or whenever any field of
 /// `CellularRelay.Stats` changes, and suppresses unchanged idle writes until
-/// `idleKeepaliveInterval` elapses.
+/// `idleKeepaliveInterval` elapses. A resting report is written once, when the
+/// phone goes to rest, and is never kept alive after that (#911).
 public struct RelayStatusFlushPolicy: Sendable {
     public let idleKeepaliveInterval: TimeInterval
     private var lastFlushedStats: CellularRelay.Stats?
     private var lastFlushedAt: Date?
+    /// Whether the last write said the phone was resting. Resting changes what
+    /// an otherwise identical report MEANS, so it is part of what the gate
+    /// compares (#911).
+    private var lastFlushedResting = false
 
     public init(idleKeepaliveInterval: TimeInterval = RelayStatus.idleKeepaliveInterval) {
         self.idleKeepaliveInterval = idleKeepaliveInterval
     }
 
-    public func shouldFlush(_ stats: CellularRelay.Stats, at now: Date = Date()) -> Bool {
+    public func shouldFlush(_ stats: CellularRelay.Stats, at now: Date = Date(),
+                            resting: Bool = false) -> Bool {
         guard let lastStats = lastFlushedStats, let lastAt = lastFlushedAt else {
             return true
         }
+        // THE RESTING REPORT IS WRITTEN ONCE (#911). Nothing ticks at rest, so
+        // there is no heartbeat to keep alive, and a keepalive write would only
+        // make a deliberate silence look like a live report.
+        if resting, lastFlushedResting {
+            return false
+        }
         if stats != lastStats {
+            return true
+        }
+        if resting != lastFlushedResting {
             return true
         }
         let elapsed = now.timeIntervalSince(lastAt)
@@ -127,9 +149,11 @@ public struct RelayStatusFlushPolicy: Sendable {
         return elapsed >= idleKeepaliveInterval
     }
 
-    public mutating func recordFlush(_ stats: CellularRelay.Stats, at now: Date = Date()) {
+    public mutating func recordFlush(_ stats: CellularRelay.Stats, at now: Date = Date(),
+                                     resting: Bool = false) {
         lastFlushedStats = stats
         lastFlushedAt = now
+        lastFlushedResting = resting
     }
 
     public mutating func reset() {
@@ -154,8 +178,9 @@ public enum RelayStatusStore {
     public static func write(_ stats: CellularRelay.Stats,
                              announce: RelayAnnounce? = nil,
                              to defaults: UserDefaults,
-                             at now: Date = Date()) {
-        let status = RelayStatus(stats: stats, updatedAt: now, announce: announce)
+                             at now: Date = Date(),
+                             resting: Bool = false) {
+        let status = RelayStatus(stats: stats, updatedAt: now, announce: announce, resting: resting)
         guard let data = try? JSONEncoder().encode(status) else { return }
         defaults.set(data, forKey: key)
     }
@@ -167,10 +192,11 @@ public enum RelayStatusStore {
                                      announce: RelayAnnounce? = nil,
                                      to defaults: UserDefaults,
                                      policy: inout RelayStatusFlushPolicy,
-                                     at now: Date = Date()) -> Bool {
-        guard policy.shouldFlush(stats, at: now) else { return false }
-        write(stats, announce: announce, to: defaults, at: now)
-        policy.recordFlush(stats, at: now)
+                                     at now: Date = Date(),
+                                     resting: Bool = false) -> Bool {
+        guard policy.shouldFlush(stats, at: now, resting: resting) else { return false }
+        write(stats, announce: announce, to: defaults, at: now, resting: resting)
+        policy.recordFlush(stats, at: now, resting: resting)
         return true
     }
 

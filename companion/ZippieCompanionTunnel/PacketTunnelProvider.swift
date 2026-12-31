@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 import ZippieCompanionKit
 import os
@@ -72,6 +73,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// it refreshes on its own task, so DNS never sits on the announce path:
     /// the announcer only ever reads the cached name.
     private let ispResolver = IspResolver(route: CellularDnsRoute())
+    /// The system's own word about mobile data (#911). Registered for as long
+    /// as the tunnel runs, resting included: it is a message rather than a
+    /// timer, and a phone that is resting is waiting for exactly one of them.
+    private var pathMonitor: NWPathMonitor?
+    /// The one writer for `MobileDataOffer`, its hold timer, and the queue that
+    /// carries out what it decides. Nil before the relay has started and after
+    /// the tunnel has stopped.
+    private var gate: MobileDataGate?
+    /// Whether this phone has withdrawn its leg to rest. Read on the way down,
+    /// where a resting phone has already said goodbye and must not say it
+    /// twice. Locked because a task writes it and the system's stop reads it.
+    private let resting = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     /// The last verdict this process logged. Touched only from the heartbeat
     /// Task, which is the single writer, so no lock: adding one here would
@@ -285,25 +298,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // saved name the answer depends on whether the console is answering.
         let presence = RouterPresence()
 
+        // ONE GATE OWNS THE RULE THAT DECIDES WHEN A PHONE WITH NO MOBILE DATA
+        // RESTS (#911). It is given the relay to read the count of answers from
+        // home, and this closure to carry out what it decides - one step at a
+        // time, never overlapping. Nothing else in this file feeds the rule or
+        // starts or stops anything on its account.
+        let gate = MobileDataGate(relay: relay) { [weak self] step in
+            guard let self else { return }
+            switch step {
+            case .rest:
+                await self.restForNoMobileData(relay: relay, config: config)
+            case .offer:
+                await self.offerAgain(relay: relay, config: config, presence: presence)
+            case .shutdown:
+                break
+            }
+        }
+        self.gate = gate
+
         // Heartbeat first, so even a start that fails halfway leaves an
         // observable trail in the app group rather than silence.
         let reporter = self.reporter
-        let heartbeat = Task { [weak self] in
-            while !Task.isCancelled {
-                let stats = await relay.currentStats()
-                await reporter.record(stats)
-                await reporter.flush()
-                // Supervision rides the heartbeat rather than owning a timer.
-                // Two timers would be two things to cancel on the way out, and
-                // this one has to stop the instant the heartbeat does - a
-                // supervisor still running against a relay that has been torn
-                // down would cancel a tunnel that is already going.
-                let wouldReconnect = await presence.wouldReconnect(config)
-                await self?.superviseSelf(since: startedAt, onDemandArmed: wouldReconnect)
-                try? await Task.sleep(nanoseconds: UInt64(RelayStatus.heartbeatInterval * 1_000_000_000))
-            }
-        }
-        self.heartbeat = heartbeat
+        startHeartbeat(relay: relay, config: config, presence: presence,
+                       startedAt: startedAt, gate: gate)
 
         setTunnelNetworkSettings(Self.inertNetworkSettings()) { error in
             if let error {
@@ -311,7 +328,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // and a tunnel that reports connected without settings is worse
                 // than one that refuses.
                 Self.log.error("setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
-                heartbeat.cancel()
+                self.heartbeat?.cancel()
                 completionHandler(error)
                 return
             }
@@ -323,46 +340,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     await reporter.record(initialStats)
                     await reporter.flush()
 
-                    // Listener readiness is asynchronous. Include its current
-                    // state with each lease, even while waiting or failed.
-                    if let announce = config.announceConfig {
-                        let resolver = self.ispResolver
-                        resolver.start()
-                        // The report closure cannot hop to the actor itself.
-                        // Each note waits for the one before it, so the last
-                        // outcome is the one that stays.
-                        let announceNotes = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
-                        await self.announcer.start(announce,
-                                                   address: { LocalAddress.wifiIPv4() },
-                                                   ispName: { resolver.name() },
-                                                   stats: { await relay.currentStats() },
-                                                   report: { outcome in
-                            switch outcome {
-                            case let .announced(lease):
-                                Self.log.log("announced as a leg, lease \(lease, privacy: .public)s")
-                            case let .refused(why):
-                                // The router's own words. It names the field.
-                                Self.log.error("router refused the announcement: \(why, privacy: .public)")
-                            case let .unreachable(why):
-                                // Expected off the router's network, and not
-                                // worth an error there.
-                                Self.log.debug("console unreachable: \(why, privacy: .public)")
-                            }
-                            let recorded = RelayAnnounce(outcome)
-                            announceNotes.withLock { last in
-                                let before = last
-                                last = Task {
-                                    await before?.value
-                                    await reporter.noteAnnounce(recorded)
-                                }
-                            }
-                        })
-                    } else if let issue = config.announcementIssue {
-                        Self.log.notice("\(issue.headline, privacy: .public)")
-                    }
-                    if RouterPresence.applies(to: config) {
-                        self.presenceWatch = self.watchForRouter(config, presence)
-                    }
+                    await self.startLeg(relay: relay, config: config, presence: presence)
+                    self.startWatchingMobileData(gate: gate)
                     Self.log.log("relay started")
                     completionHandler(nil)
                     if let access = config.privateAccess { self.addPrivateAccess(access) }
@@ -372,11 +351,185 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     // on arrival - fail the start rather than sit connected and
                     // deaf.
                     Self.log.error("relay start failed: \(error.localizedDescription, privacy: .public)")
-                    heartbeat.cancel()
+                    self.heartbeat?.cancel()
                     completionHandler(error)
                 }
             }
         }
+    }
+
+    // MARK: - no mobile data (#911)
+
+    /// The hold ran out with no mobile data: withdraw the leg and stop
+    /// everything that sends or ticks, then say so ONCE.
+    ///
+    /// Called only by the gate, which calls it once - a resting phone ignores
+    /// every further message until mobile data comes back. Nothing here keeps
+    /// a timer or a loop: what is left is the path monitor, which is the
+    /// system's own message rather than anything of ours, and the gate, which
+    /// has no timer left to run.
+    private func restForNoMobileData(relay: CellularRelay, config: RelayConfiguration) async {
+        resting.withLock { $0 = true }
+        Self.log.log("no mobile data for the whole hold: withdrawing the leg and resting")
+        heartbeat?.cancel()
+        heartbeat = nil
+        presenceWatch?.cancel()
+        presenceWatch = nil
+        ispResolver.stop()
+        // Read before the relay stops, so the goodbye says what the router
+        // needs to know - that cellular is not usable - rather than what a
+        // stopped relay looks like.
+        let stats = await relay.currentStats()
+        await relay.stop()
+        if let announce = config.announceConfig {
+            await announcer.stop(announce, report: LegReport.from(stats))
+        }
+        // ONE report, and it is the last thing written until the phone offers
+        // again: the heartbeat that would have rewritten it is already gone.
+        await reporter.setResting(true)
+        await reporter.flush()
+    }
+
+    /// Mobile data is back: start everything that was stopped, with no tap.
+    ///
+    /// Also called only by the gate, and only from a rest. The resting report
+    /// is undone here and the heartbeat's first pass writes it, so the screen
+    /// stops saying the phone is resting the moment it is not - a report only
+    /// the rest and offer paths set, which no counter update can quietly
+    /// change either way.
+    private func offerAgain(relay: CellularRelay, config: RelayConfiguration,
+                            presence: RouterPresence) async {
+        guard let gate = self.gate else { return }
+        resting.withLock { $0 = false }
+        await reporter.setResting(false)
+        Self.log.log("mobile data is back: offering the relay again")
+        do {
+            try await relay.start { _ in }
+        } catch {
+            // Almost always the UDP listener failing to bind again. There is
+            // no leg to announce, so nothing is announced; the heartbeat
+            // starts anyway, so the app can see what happened.
+            Self.log.error("relay restart failed: \(error.localizedDescription, privacy: .public)")
+            startHeartbeat(relay: relay, config: config, presence: presence,
+                           startedAt: Date(), gate: gate)
+            return
+        }
+        await startLeg(relay: relay, config: config, presence: presence)
+        startHeartbeat(relay: relay, config: config, presence: presence,
+                       startedAt: Date(), gate: gate)
+    }
+
+    // MARK: - what runs beside the relay
+
+    /// The heartbeat: the relay's counters into the app group, the count of
+    /// answers from home into the rule, and supervision - once per pass.
+    ///
+    /// Started at the beginning and again on every offer (#911), so it is one
+    /// function rather than two copies. `startedAt` is when THIS relay began
+    /// listening: after an offer that is the offer, because the silence of the
+    /// relay that rested hours ago is not evidence about the one that has just
+    /// come back.
+    private func startHeartbeat(relay: CellularRelay, config: RelayConfiguration,
+                                presence: RouterPresence, startedAt: Date,
+                                gate: MobileDataGate) {
+        let reporter = self.reporter
+        heartbeat?.cancel()
+        heartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                let stats = await relay.currentStats()
+                await reporter.record(stats)
+                await reporter.flush()
+                // The rule is told what home has answered. Whether that means
+                // anything is the rule's decision, not this loop's.
+                await gate.homeReplies(stats.downDatagrams)
+                // Supervision rides the heartbeat rather than owning a timer.
+                // Two timers would be two things to cancel on the way out, and
+                // this one has to stop the instant the heartbeat does - a
+                // supervisor still running against a relay that has been torn
+                // down would cancel a tunnel that is already going.
+                let wouldReconnect = await presence.wouldReconnect(config)
+                await self?.superviseSelf(since: startedAt, onDemandArmed: wouldReconnect)
+                try? await Task.sleep(nanoseconds: UInt64(RelayStatus.heartbeatInterval * 1_000_000_000))
+            }
+        }
+    }
+
+    /// The three things beside the relay that speak to the router: the carrier
+    /// name, the announcement lease, and the watch that ends the relay when
+    /// the router has gone. Started at the beginning and again on every offer
+    /// (#911), for the same reason the heartbeat is.
+    private func startLeg(relay: CellularRelay, config: RelayConfiguration,
+                          presence: RouterPresence) async {
+        // Listener readiness is asynchronous. Include its current
+        // state with each lease, even while waiting or failed.
+        if let announce = config.announceConfig {
+            let resolver = self.ispResolver
+            resolver.start()
+            let reporter = self.reporter
+            // The report closure cannot hop to the actor itself. Each note
+            // waits for the one before it, so the last outcome is the one
+            // that stays.
+            let announceNotes = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+            await self.announcer.start(announce,
+                                       address: { LocalAddress.wifiIPv4() },
+                                       ispName: { resolver.name() },
+                                       stats: { await relay.currentStats() },
+                                       report: { outcome in
+                switch outcome {
+                case let .announced(lease):
+                    Self.log.log("announced as a leg, lease \(lease, privacy: .public)s")
+                case let .refused(why):
+                    // The router's own words. It names the field.
+                    Self.log.error("router refused the announcement: \(why, privacy: .public)")
+                case let .unreachable(why):
+                    // Expected off the router's network, and not
+                    // worth an error there.
+                    Self.log.debug("console unreachable: \(why, privacy: .public)")
+                }
+                let recorded = RelayAnnounce(outcome)
+                announceNotes.withLock { last in
+                    let before = last
+                    last = Task {
+                        await before?.value
+                        await reporter.noteAnnounce(recorded)
+                    }
+                }
+            })
+        } else if let issue = config.announcementIssue {
+            Self.log.notice("\(issue.headline, privacy: .public)")
+        }
+        if RouterPresence.applies(to: config) {
+            self.presenceWatch = self.watchForRouter(config, presence)
+        }
+    }
+
+    /// Start listening to the system's own word about mobile data (#911).
+    ///
+    /// The monitor asks about the CELLULAR interface and nothing else, so
+    /// "satisfied" means this phone has mobile data - not that it has a network.
+    /// It is never cancelled for resting: the message that mobile data is back
+    /// is the only thing that ends a rest.
+    private func startWatchingMobileData(gate: MobileDataGate) {
+        let monitor = NWPathMonitor(requiredInterfaceType: .cellular)
+        // ONE AT A TIME, IN THE ORDER THE SYSTEM SAID THEM. Each message
+        // starts a task of its own, and nothing promises two tasks reach the
+        // gate in the order they were made. Applied out of order, "lost" after
+        // "available" leaves the phone holding a leg it withdraws a minute
+        // later with mobile data in reach and no further message to correct
+        // it - the path has not changed again, so the system has nothing more
+        // to say. So each message waits for the one before it.
+        let tail = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+        monitor.pathUpdateHandler = { path in
+            let available = path.status == .satisfied
+            let previous = tail.withLock { $0 }
+            let message = Task {
+                _ = await previous?.value
+                await gate.mobileData(available)
+            }
+            tail.withLock { $0 = message }
+        }
+        monitor.start(queue: DispatchQueue(label: "app.zippie.companion.mobile-data"))
+        pathMonitor = monitor
     }
 
     // MARK: - watching its own datapath
@@ -407,8 +560,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// reach it. Nothing here judges anything; it supplies the two facts only a
     /// live extension has and carries out the answer.
     private func superviseSelf(since startedAt: Date, onDemandArmed: Bool) async {
+        // A rest already under way (#911). `restForNoMobileData` says so
+        // before it stops anything, so a pass that was in flight when the hold
+        // ran out has nothing to judge: the relay is being stopped on purpose,
+        // and the report it would read is not yet the resting one.
+        guard !resting.withLock({ $0 }) else { return }
         let now = Date()
-        let report = RelayStatus(stats: await reporter.snapshot(), updatedAt: now)
+        let report = await reporter.status(at: now)
         let defaults = RelayConfiguration.sharedDefaults
         let verdict = RelaySupervision.evaluate(run: .running,
                                                 report: report,
@@ -503,8 +661,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if clientTunnel == nil, ownEnding == nil { RelayOwnerStop.record(to: shared) }
             }
         }
-        presenceWatch?.cancel()
-        presenceWatch = nil
+        // The system's word about mobile data stops here. The gate is told
+        // below, where the stop can wait for it.
+        pathMonitor?.cancel()
+        pathMonitor = nil
         // Client mode owns sockets and a datapath goroutine; leaving them
         // running after a stop would hold the radio and the loopback port,
         // and the NEXT start would fail to bind for reasons that point
@@ -524,20 +684,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             goodbye = config.announceConfig
         }
         let why = ownEnding ?? (supervisedRestart ? .relayFailed : RelayStopReason(reason))
-        // Stopped whatever the mode: a resolver left running would keep
-        // querying over the radio for a relay that is gone.
-        ispResolver.stop()
-        heartbeat?.cancel()
-        heartbeat = nil
+        let gate = self.gate
+        self.gate = nil
         let relay = self.relay
         self.relay = nil
         let reporter = self.reporter
         let announcer = self.announcer
         Task {
+            // A rest or an offer already under way finishes first (#911), so
+            // this teardown cannot race one and leave half of it running. The
+            // gate accepts nothing after this returns.
+            await gate?.shutdown()
+            // Stopped whatever the mode: a resolver left running would keep
+            // querying over the radio for a relay that is gone.
+            self.presenceWatch?.cancel()
+            self.presenceWatch = nil
+            self.ispResolver.stop()
+            self.heartbeat?.cancel()
+            self.heartbeat = nil
             await relay?.stop()
             // BEFORE THE COMPLETION HANDLER, which lets the system end this
-            // process. Bounded, because the router may be gone (#691).
-            if let goodbye { await announcer.stop(goodbye, report: .stopped(why)) }
+            // process. Bounded, because the router may be gone (#691). A phone
+            // that is resting has already withdrawn its leg, and a second
+            // goodbye would be a second withdraw.
+            let alreadyWithdrawn = self.resting.withLock { $0 }
+            if let goodbye, !alreadyWithdrawn { await announcer.stop(goodbye, report: .stopped(why)) }
             // Clear rather than write a zeroed report: absent means "nothing is
             // running", a zeroed report would read as "running and carrying
             // nothing", and those need different fixes.
@@ -553,13 +724,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let reporter = self.reporter
         let relay = self.relay
         Task {
-            let stats: CellularRelay.Stats
             if let relay {
-                stats = await relay.currentStats()
-            } else {
-                stats = await reporter.snapshot()
+                let stats = await relay.currentStats()
+                await reporter.record(stats)
             }
-            let status = await reporter.status(stats)
+            // Built by the reporter, which is the one thing that knows whether
+            // the phone is resting: an answer that dropped that would show a
+            // resting phone as a relay whose counters are a corpse.
+            let status = await reporter.status()
             completionHandler?(try? JSONEncoder().encode(status))
         }
     }
@@ -719,6 +891,10 @@ enum TunnelSupervisionError: LocalizedError {
 actor RelayStatusReporter {
     private let defaults: UserDefaults?
     private var latest = CellularRelay.Stats()
+    /// Whether the phone has withdrawn its leg and is resting (#911). Set only
+    /// by the rest and offer paths, never by a counter update, so a heartbeat
+    /// pass or an app message cannot quietly un-rest a resting phone.
+    private var resting = false
     private var announce: RelayAnnounce?
     /// True from the start of a relay to its stop. A note runs in a task of its
     /// own and can arrive after the stop, when a new report would say that a
@@ -733,18 +909,25 @@ actor RelayStatusReporter {
 
     func record(_ stats: CellularRelay.Stats) { latest = stats }
 
-    func snapshot() -> CellularRelay.Stats { latest }
+    /// The router's last answer goes with the leg: a resting phone withdrew it.
+    func setResting(_ value: Bool) {
+        resting = value
+        if value { announce = nil }
+    }
 
-    /// The report the app reads over the message channel, outcome included.
-    func status(_ stats: CellularRelay.Stats, at now: Date = Date()) -> RelayStatus {
-        latest = stats
-        return RelayStatus(stats: stats, updatedAt: now, announce: announce)
+    /// The report as it stands, outcome included, for this process's own
+    /// supervision and for the app's message.
+    func status(at now: Date = Date()) -> RelayStatus {
+        RelayStatus(stats: latest, updatedAt: now, announce: announce, resting: resting)
     }
 
     /// Store the announcer's outcome and write it now. A later stats flush
     /// must keep this value, or the next heartbeat would wipe it.
     func noteAnnounce(_ announce: RelayAnnounce, at now: Date = Date()) {
         guard running else { return }
+        // A note from before the rest must not bring the withdrawn leg back,
+        // nor write a report that says this phone is not resting (#911).
+        guard !resting else { return }
         self.announce = announce
         guard let defaults else { return }
         RelayStatusStore.write(latest, announce: announce, to: defaults, at: now)
@@ -753,7 +936,8 @@ actor RelayStatusReporter {
 
     func flush(at now: Date = Date()) {
         guard let defaults else { return }
-        RelayStatusStore.writeIfNeeded(latest, announce: announce, to: defaults, policy: &flushPolicy, at: now)
+        RelayStatusStore.writeIfNeeded(latest, announce: announce, to: defaults, policy: &flushPolicy,
+                                       at: now, resting: resting)
     }
 
     func clear() {

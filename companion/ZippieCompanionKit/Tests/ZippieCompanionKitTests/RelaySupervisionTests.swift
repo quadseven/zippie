@@ -433,4 +433,23 @@ final class RelaySupervisionTests: XCTestCase {
 
         XCTAssertFalse(r.acts, r.why)
     }
+
+    /// #911: a phone resting with no mobile data has stopped its heartbeat on
+    /// purpose, so its report is stale for as long as it rests. Judging that
+    /// silence as a dead extension would restart a phone that is doing exactly
+    /// what it should - and the restart would find no mobile data either.
+    func testARestingReportStandsDownEvenThoughItsHeartbeatStopped() {
+        let stats = report(age: 3600) { $0.cellularReady = false }.stats
+        let resting = RelayStatus(stats: stats, updatedAt: now.addingTimeInterval(-3600),
+                                  resting: true)
+        let v = RelaySupervision.evaluate(run: .running, report: resting,
+                                          runningSince: running(7200), now: now)
+
+        guard case let .standDown(why) = v else {
+            return XCTFail("a resting phone was judged as a fault: \(v)")
+        }
+        XCTAssertFalse(v.isFault)
+        XCTAssertTrue(why.contains("no mobile data"), why)
+        XCTAssertFalse(v.remedy(for: .app, onDemandArmed: true, lastRemedyAt: nil, now: now).acts)
+    }
 }

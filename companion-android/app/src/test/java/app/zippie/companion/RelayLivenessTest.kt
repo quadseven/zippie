@@ -83,4 +83,21 @@ class RelayLivenessTest {
         val dead = RelayReport(RelayStats(listening = true), updatedAtMs = 5_000_000L, beatMs = 80_000L)
         assertEquals(RelayLiveness.Frozen(12_000L), RelayLiveness.evaluate(dead, nowMs = 92_000L))
     }
+
+    @Test
+    fun `a resting relay is quiet on purpose, not frozen`() {
+        // zippie#911: with no mobile data the relay withdraws its leg and stops
+        // its heartbeat. The very record that reads as frozen here is the one
+        // the same test above calls frozen, so the two cannot be confused:
+        // restarting a resting relay would not bring mobile data back, it
+        // would only tear down a service that is waiting correctly.
+        val resting = RelayReport(
+            RelayStats(listening = true, resting = true),
+            updatedAtMs = 5_000_000L,
+            beatMs = 80_000L,
+        )
+        val v = RelayLiveness.evaluate(resting, nowMs = 92_000L)
+        assertEquals(RelayLiveness.Resting, v)
+        assertFalse(v.needsHardRestart)
+    }
 }

@@ -255,9 +255,7 @@ struct RelayScreen: View {
                     value: routerInboundText,
                     tone: shownStats.lastRouterInboundAt == nil ? Ink.degraded : Ink.primary)
             Hairline()
-            Readout(label: "Cellular",
-                    value: shownStats.cellularReady ? "ready" : "not ready",
-                    tone: shownStats.cellularReady ? Ink.primary : Ink.down)
+            cellularRow
             // Shown only when non-zero (#92) - the same reason the rows below
             // it are. A retry firing is evidence Network.framework's own
             // .waiting recovery did not, so it belongs beside the other
@@ -282,6 +280,26 @@ struct RelayScreen: View {
             ForEach(Array(faultLines.enumerated()), id: \.offset) { _, line in
                 Note(text: line.text, tone: line.alarming ? .warning : .plain)
             }
+        }
+    }
+
+    /// Whether the report says this phone has withdrawn its leg because it had
+    /// no mobile data, and is resting until it comes back (#911).
+    private var resting: Bool { shownReport?.resting ?? false }
+
+    /// The Cellular row, in the phone's own terms.
+    ///
+    /// A phone resting with no mobile data is not a fault to paint red: it
+    /// withdrew its leg on purpose and is waiting for mobile data to come
+    /// back, which is what the headline says too. The fault colour is left to
+    /// a phone that is trying to relay and cannot.
+    @ViewBuilder private var cellularRow: some View {
+        if resting {
+            Readout(label: "Cellular", value: "resting", tone: Ink.primary)
+        } else {
+            Readout(label: "Cellular",
+                    value: shownStats.cellularReady ? "ready" : "not ready",
+                    tone: shownStats.cellularReady ? Ink.primary : Ink.down)
         }
     }
 
