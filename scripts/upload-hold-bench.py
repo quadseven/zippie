@@ -38,16 +38,18 @@ SLOW_MS = 100.0  # above the line's rest
 # 7001 takes an upload, 7002 gives a download. The first three seconds are not counted.
 SINK = """
 import socket, threading, time
+def take(c):
+    got, start, last = 0, None, 0
+    try:
+        while data := c.recv(65536):
+            last = time.time(); start = start or last
+            if last - start > 3: got += len(data)
+    except OSError: pass
+    if got: open("/run/upload", "w").write(str(got * 8 / 1e6 / (last - start - 3)))
+# A thread for each: one that was cut off with its agent never ends.
 def up():
     s = socket.create_server(("", 7001))
-    while True:
-        c, _ = s.accept(); got, start, last = 0, None, 0
-        try:
-            while data := c.recv(65536):
-                last = time.time(); start = start or last
-                if last - start > 3: got += len(data)
-        except OSError: pass
-        if got: open("/run/upload", "w").write(str(got * 8 / 1e6 / (last - start - 3)))
+    while True: threading.Thread(target=take, args=(s.accept()[0],), daemon=True).start()
 def give(c):
     try:
         while True: c.sendall(b"x" * 65536)
@@ -165,6 +167,7 @@ class Play:
         return times + [5000.0] * (count - len(times))
 
     def hold_now(self, what):
+        on("device", "pkill -f [7]001; true")
         self.upload(60)
         must(what, wait(20, held), queue() + str(says()))
 
