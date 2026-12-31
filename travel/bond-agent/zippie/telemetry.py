@@ -745,6 +745,12 @@ def _samples(status: dict, deltas: _Deltas | None = None) -> list[tuple[str, flo
     out.append(("home_endpoint_private", 1 if status.get("home_ip_private") else 0, bond))
     out.append(("home_endpoint_resolved", 1 if status.get("home_ip") else 0, bond))
 
+    # Names for the clients behind the router (#729). Nothing before the first
+    # question, so a start never reads as a failure.
+    names_ok = (status.get("resolver_watchdog") or {}).get("names_ok")
+    if names_ok is not None:
+        out.append(("client_names_ok", 1 if names_ok else 0, bond))
+
     # WATCHDOG, as numbers. It already emits events, which give a timeline and
     # cannot be alerted on. `rearms_used` reaching its cap means the next trip
     # stays down until a human intervenes - worth knowing BEFORE that happens.

@@ -1988,21 +1988,9 @@ def _dns_question(name: str) -> bytes:
     return wire + b"\x00\x00\x01\x00\x01"
 
 
-def resolver_query_answers(
-    host: str = "127.0.0.1",
-    port: int = 5342,
-    name: str = "example.com",
-    timeout_s: float = 2.0,
-) -> bool:
-    """Does a real lookup through the resolver client's own listener succeed?
-
-    `resolver_port_answers` sends the root name, which a forwarder can answer
-    without asking its upstream, so it passed all three times the client wedged
-    on 2026-12-21 (every forwarded query timing out while the process ran). This
-    asks for a real name and judges the reply: the transaction id must match and
-    the code must be NOERROR or NXDOMAIN. SERVFAIL, REFUSED, a wrong id, or
-    silence is a failure.
-    """
+def _dns_ask(host: str, port: int, name: str, timeout_s: float) -> tuple[int, int] | None:
+    """One real lookup: the reply's code and its number of answers, or None for
+    silence, a wrong transaction id, or something that is not a reply."""
     import secrets
     import socket
 
@@ -2015,16 +2003,56 @@ def resolver_query_answers(
         sock.sendto(txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question, (host, port))
         data, _ = sock.recvfrom(512)
     except OSError:
-        return False
+        return None
     finally:
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
-    return (
-        len(data) >= 12 and data[:2] == txid and bool(data[2] & 0x80) and data[3] & 0x0F in (0, 3)
-    )
+    if len(data) < 12 or data[:2] != txid or not data[2] & 0x80:
+        return None
+    return data[3] & 0x0F, int.from_bytes(data[6:8], "big")
+
+
+def resolver_query_answers(
+    host: str = "127.0.0.1",
+    port: int = 5342,
+    name: str = "example.com",
+    timeout_s: float = 2.0,
+) -> bool:
+    """Does a real lookup through the resolver client's own listener succeed?
+
+    `resolver_port_answers` sends the root name, which a forwarder can answer
+    without asking its upstream, so it passed all three times the client wedged
+    on 2026-12-21 (every forwarded query timing out while the process ran). This
+    asks for a name that exists: the code must be NOERROR and there must be an
+    answer. "No such name", SERVFAIL, REFUSED, a wrong id, or silence is a
+    failure.
+
+    NEVER POINT THIS AT PORT 53. dnsmasq answers a repeated name from memory for
+    as long as it lives, also while the client behind it hangs (#729).
+    """
+    reply = _dns_ask(host, port, name, timeout_s)
+    return reply is not None and reply[0] == 0 and reply[1] > 0
+
+
+def client_names_answer(
+    host: str = "127.0.0.1",
+    port: int = 53,
+    name: str = "example.com",
+    timeout_s: float = 2.0,
+) -> bool:
+    """Does a name resolve where a client behind the router asks for it (#729)?
+
+    dnsmasq remembers answers, so each question is for a name nobody asked
+    before. "No such name" is then the good answer: somebody beyond dnsmasq gave
+    it. SERVFAIL, REFUSED, a wrong id, or silence is a failure.
+    """
+    import secrets
+
+    reply = _dns_ask(host, port, f"{secrets.token_hex(8)}.{name}", timeout_s)
+    return reply is not None and reply[0] in (0, 3)
 
 
 # Bumped whenever the agent itself reloads the network or the firewall. The
@@ -2060,6 +2088,8 @@ class ResolverWatchdog:
         upstream_interval_s: float = 60.0,
         upstream_window_s: float = 300.0,
         upstream_failures: int = 3,
+        names_check: Callable[[], bool] | None = None,
+        names_interval_s: float = 300.0,
         reload_counter: Callable[[], int] | None = None,
         reload_kick_min_interval_s: float = 60.0,
     ) -> None:
@@ -2114,6 +2144,22 @@ class ResolverWatchdog:
                 )
 
         self._upstream_check = upstream_check
+        # The client's side of the same question, through dnsmasq on port 53. It
+        # is shown and logged and restarts nothing: the client it would kick may
+        # be healthy while dnsmasq is what fails.
+        if names_check is None and upstream_name:
+
+            def names_check() -> bool:
+                return client_names_answer(
+                    "127.0.0.1", 53, upstream_name, timeout_s=self.query_timeout_s
+                )
+
+        self._names_check = names_check
+        # Every question is a new name in the resolver's log: about 8,600 a month
+        # at five minutes, 43,000 at the upstream question's one.
+        self.names_interval_s = max(1.0, float(names_interval_s))
+        self._last_names_probe: float | None = None
+        self.names_ok: bool | None = None
         self._reload_counter = reload_counter or (lambda: _reload_events)
         self._reloads_acted_on = self._reload_counter()
         self.reload_kick_min_interval_s = max(0.0, float(reload_kick_min_interval_s))
@@ -2195,6 +2241,26 @@ class ResolverWatchdog:
             log.warning("resolver_watchdog_restart: %s", reason)
         return True
 
+    def _names_tick(self, now: float) -> None:
+        if self._names_check is None:
+            return
+        # The questions run in the agent's control loop, and an unanswered one
+        # holds it for the whole timeout. So this one never shares a tick with
+        # the upstream's.
+        if self._last_upstream_probe == now:
+            return
+        if (
+            self._last_names_probe is not None
+            and now - self._last_names_probe < self.names_interval_s
+        ):
+            return
+        self._last_names_probe = now
+        before, self.names_ok = self.names_ok, bool(self._names_check())
+        if not self.names_ok:
+            log.warning("resolver: names do not resolve for clients behind the router")
+        elif before is False:
+            log.info("resolver: names resolve again for clients behind the router")
+
     def _upstream_tick(self, now: float) -> None:
         if self._upstream_check is None:
             return
@@ -2254,6 +2320,7 @@ class ResolverWatchdog:
         before = self.restart_count
         self.check(now=now)
         self._upstream_tick(now)
+        self._names_tick(now)
         self._reload_tick(now)
         return self.restart_count > before
 

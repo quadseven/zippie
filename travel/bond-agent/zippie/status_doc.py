@@ -201,6 +201,7 @@ class StatusSnapshot:
     resolver_watchdog_consecutive_failures: int = 0
     resolver_watchdog_last_result: str | None = None
     resolver_watchdog_last_failure: str | None = None
+    resolver_watchdog_names_ok: bool | None = None
     bearer_rollback: dict[str, object] = field(default_factory=dict)
     # (name, reason) for every phone goodbye whose reason is still kept (#651).
     withdrawn: tuple[tuple[str, str], ...] = ()
@@ -488,6 +489,9 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
             "last_failure": snap.resolver_watchdog_last_failure,
             "consecutive_failures": snap.resolver_watchdog_consecutive_failures,
             "restarts": snap.resolver_watchdog_restarts,
+            # Whether a name nobody asked before resolves on port 53, where the
+            # clients behind the router ask (#729). None until it was asked.
+            "names_ok": snap.resolver_watchdog_names_ok,
         },
         # A bond with one dying leg beats an idle healthy WAN (#124).
         # True means zippie's own route is deliberately withdrawn
