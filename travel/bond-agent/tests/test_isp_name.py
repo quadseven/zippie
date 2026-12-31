@@ -280,6 +280,7 @@ def test_control_loop_resolves_names_after_current_path_health_probe(monkeypatch
         "sample_counters",
         "apply_policy",
         "_update_bond_shaper_rate",
+        "_tell_upload_queue",
         "sync_transport",
         "_resolve_home_ip",
         "write_status_file",
