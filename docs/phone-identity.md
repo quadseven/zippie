@@ -1,6 +1,6 @@
 # How a phone proves who it is to the router
 
-The design behind epic #167 on one page: each phone holds its own certificate
+The design behind epic [#167](https://github.com/quadseven/zippie/issues/167) on one page: each phone holds its own certificate
 instead of one token shared by all. It says what is decided, what is built and
 what is open. How to set it up is in
 [architecture.md](architecture.md#router-console-device-authorization).
@@ -27,12 +27,12 @@ them, and the router cannot tell which phone made a change.
 
 | Question | Answer | Where |
 |---|---|---|
-| May the travel router issue certificates? | No. A stolen router could enroll phones that stay trusted after the theft. | #159, D36 in [DECISIONS.md](../DECISIONS.md) |
-| What must work with no way home? | Everything a phone does that already has its certificate. Enrolling a new phone may need the internet once. | #160 |
-| Is another project's pairing reused? | The question is closed: it was about a credential that is not a certificate, and this one is. | #161 |
-| How does a revocation reach a router that is offline? | By the end of the certificate: one that is not renewed stops working. On the router itself, the entry in its list can be set to `revoked` at once. Worst case without that: the rest of the certificate's life. | #162 |
-| How do we leave the shared token without a lockout? | Both are accepted until every phone in the list is `migrated`. Then the token is refused, and a switch on the router can accept it again, for one hour by default and a day at most. | #163, #344 |
-| Does the router need an extra crypto package to check signatures? | No. Python's own `ssl` checks the certificate, so there is nothing to vendor. | #164 |
+| May the travel router issue certificates? | No. A stolen router could enroll phones that stay trusted after the theft. | [#159](https://github.com/quadseven/zippie/issues/159), D36 in [DECISIONS.md](../DECISIONS.md) |
+| What must work with no way home? | Everything a phone does that already has its certificate. Enrolling a new phone may need the internet once. | [#160](https://github.com/quadseven/zippie/issues/160) |
+| Is another project's pairing reused? | The question is closed: it was about a credential that is not a certificate, and this one is. | [#161](https://github.com/quadseven/zippie/issues/161) |
+| How does a revocation reach a router that is offline? | By the end of the certificate: one that is not renewed stops working. On the router itself, the entry in its list can be set to `revoked` at once. Worst case without that: the rest of the certificate's life. | [#162](https://github.com/quadseven/zippie/issues/162) |
+| How do we leave the shared token without a lockout? | Both are accepted until every phone in the list is `migrated`. Then the token is refused, and a switch on the router can accept it again, for one hour by default and a day at most. | [#163](https://github.com/quadseven/zippie/issues/163), [#344](https://github.com/quadseven/zippie/issues/344) |
+| Does the router need an extra crypto package to check signatures? | No. Python's own `ssl` checks the certificate, so there is nothing to vendor. | [#164](https://github.com/quadseven/zippie/issues/164) |
 
 ## When a certificate ends while the router is offline
 
@@ -45,9 +45,9 @@ never reaches the end. If it does reach it:
 - The status page still answers, without a certificate.
 - The router does not extend it and does not make an exception. The phone
   enrolls again with a new PIN as soon as it can reach home; that needs the PIN
-  but not physical access (#160, #175).
+  but not physical access ([#160](https://github.com/quadseven/zippie/issues/160), [#175](https://github.com/quadseven/zippie/issues/175)).
 - If the bond needs that phone before then, the operator can switch the shared
-  token back on at the router, for an hour by default (#344).
+  token back on at the router, for an hour by default ([#344](https://github.com/quadseven/zippie/issues/344)).
 
 The router judges the date by its own clock, so a router that starts with a wrong
 clock can refuse a good certificate until it has the time.
@@ -57,8 +57,8 @@ clock can refuse a good certificate until it has the time.
 | Part | State |
 |---|---|
 | HTTPS on the router's console, beside HTTP | built and tested |
-| Certificate check, list of phones, revocation, `by=device:<id>` in the log | built and tested (#352) |
-| Switch back to the shared token | built and tested; not yet proven in the field (#344) |
+| Certificate check, list of phones, revocation, `by=device:<id>` in the log | built and tested ([#352](https://github.com/quadseven/zippie/issues/352)) |
+| Switch back to the shared token | built and tested; not yet proven in the field ([#344](https://github.com/quadseven/zippie/issues/344)) |
 | Android's network rules name no address | done |
 | Issuing at home after approval, and renewal | not built; by hand with `openssl` today |
 | The iPhone and Android apps present a certificate | not built; both still use the shared token |
