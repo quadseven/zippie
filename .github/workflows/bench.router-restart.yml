@@ -10,6 +10,7 @@ name: Bench · install on the router
 #   dies, unloadable, deaf, late   four bad versions: the router goes back by itself
 #   power-*  the router's plug is pulled during an install
 #   cap      upload-cap-trial.sh: the cap holds, and it goes by itself
+#   hold     the upload hold of the commit this runs on: it helps, and it never stays behind
 #
 # Start it by hand before an install. OLD is the commit that runs on the router, NEW the
 # one to install.
@@ -31,6 +32,8 @@ on:
     paths:
       - 'scripts/router-restart-bench.py'
       - 'scripts/upload-cap-*'
+      - 'scripts/upload-hold-bench.py'
+      - 'travel/bond-agent/zippie/upload_*.py'
       - '.github/workflows/bench.router-restart.yml'
 
 permissions:
@@ -48,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [rounds, good, dies, unloadable, deaf, late, power-good, power-dies, power-copy, cap]
+        part: [rounds, good, dies, unloadable, deaf, late, power-good, power-dies, power-copy, cap, hold]
     env:
       OLD: ${{ inputs.old || 'b269cf723fbd8af419b3fbbae46f5e19db814d2e' }}
       NEW: ${{ inputs.new || '31056d6b88e7af9e2f575823ec6e3aabf2c62cb0' }}
@@ -66,6 +69,8 @@ jobs:
       - name: Lay out both versions and build the router's engine
         run: |
           set -euo pipefail
+          # The hold is judged as it is here, not as it was in a release.
+          if [ "$PART" = hold ]; then NEW=$(git rev-parse HEAD); fi
           for v in "$OLD" "$NEW"; do [[ "$v" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$v is no full commit id"; exit 1; }; done
           mkdir -p "$RUNNER_TEMP/old" "$RUNNER_TEMP/new"
           git archive "$OLD" | tar -x -C "$RUNNER_TEMP/old"
@@ -82,10 +87,10 @@ jobs:
           # The power parts set the clock, and nothing may set it back meanwhile.
           sudo systemctl stop chrony chronyd systemd-timesyncd 2>/dev/null || true
           sudo modprobe sch_netem || echo "no delay on this machine"
-          if [ "$PART" = cap ]; then
+          if [ "$PART" = cap ] || [ "$PART" = hold ]; then
             sudo modprobe sch_htb
             sudo modprobe sch_fq_codel || echo "fq_codel is built in"
-            set -- scripts/upload-cap-bench.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/engine"
+            set -- "scripts/upload-$PART-bench.py" "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/engine"
           else
             set -- scripts/router-restart-bench.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/engine" "$LOAD" 3 "$PART"
           fi
