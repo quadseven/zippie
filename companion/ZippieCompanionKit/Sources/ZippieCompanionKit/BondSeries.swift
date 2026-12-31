@@ -30,13 +30,15 @@ public struct BondSeries: Decodable, Sendable, Equatable {
         /// an Int property throw, and that would take the WHOLE series down
         /// rather than one field.
         public let weight: Double?
+        /// The agent's verdict at that tick (#369). Nil from an older router.
+        public let contributing: Bool?
 
         enum CodingKeys: String, CodingKey {
             case txBps = "tx_bps"
             case rxBps = "rx_bps"
             case rttMs = "rtt_ms"
             case lossPct = "loss_pct"
-            case state, weight
+            case state, weight, contributing
         }
 
         public init(txBps: Double? = nil,
@@ -44,13 +46,15 @@ public struct BondSeries: Decodable, Sendable, Equatable {
                     rttMs: Double? = nil,
                     lossPct: Double? = nil,
                     state: String? = nil,
-                    weight: Double? = nil) {
+                    weight: Double? = nil,
+                    contributing: Bool? = nil) {
             self.txBps = txBps
             self.rxBps = rxBps
             self.rttMs = rttMs
             self.lossPct = lossPct
             self.state = state
             self.weight = weight
+            self.contributing = contributing
         }
     }
 
@@ -126,7 +130,8 @@ public struct BondSeries: Decodable, Sendable, Equatable {
                                     rttMs: sample.rttMs,
                                     lossPct: sample.lossPct,
                                     weight: sample.weight,
-                                    state: sample.state)
+                                    state: sample.state,
+                                    contributing: sample.contributing)
         }
         return LegTrack(leg: leg, readings: readings, pointCount: ordered.count)
     }
@@ -144,22 +149,27 @@ public struct LegTrack: Sendable, Equatable {
         public let lossPct: Double?
         public let weight: Double?
         public let state: String?
+        public let contributing: Bool?
 
         public init(at: Date,
                     rttMs: Double? = nil,
                     lossPct: Double? = nil,
                     weight: Double? = nil,
-                    state: String? = nil) {
+                    state: String? = nil,
+                    contributing: Bool? = nil) {
             self.at = at
             self.rttMs = rttMs
             self.lossPct = lossPct
             self.weight = weight
             self.state = state
+            self.contributing = contributing
         }
 
-        /// Carrying, in the same sense the status screen uses it: in the bond
-        /// with weight, not merely reachable.
-        public var isCarrying: Bool { (weight ?? 0) > 0 && state == "up" }
+        /// The agent's verdict at that tick, displayed rather than decided
+        /// (#369). A router too old to record it falls back to weight and state.
+        public var isCarrying: Bool {
+            contributing ?? ((weight ?? 0) > 0 && state == "up")
+        }
     }
 
     /// The three values that answer "is this leg any good". Deliberately a
