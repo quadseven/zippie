@@ -89,6 +89,25 @@ REARM_WINDOW=86400     # 24h
 SOLE_REARM_AFTER=5     # ~5 minutes
 ZIPPIE_IFACE="${ZIPPIE_IFACE:-pbz0}"
 
+# The upload hold (zippie/upload_queue.py) belongs to a living agent. It writes the
+# uptime after each pass; an old one, or none, means nobody looks after the hold.
+# Uptime and not the clock, which jumps after a start. First in this file, because
+# everything below can end early.
+UPLOAD_HOLD_BEAT="${ZIPPIE_UPLOAD_HOLD_BEAT:-/tmp/zippie-upload-hold.beat}"
+UPLOAD_HOLD_OLD_S=15
+clear_dead_upload_hold() {
+    tc qdisc show dev "$ZIPPIE_IFACE" 2>/dev/null | grep -q '^qdisc htb 7a: root' || return 0
+    _up=$(cut -d. -f1 "${ZIPPIE_UPTIME_FILE:-/proc/uptime}")
+    _beat=$(cat "$UPLOAD_HOLD_BEAT" 2>/dev/null)
+    case "$_beat" in
+        ''|*[!0-9]*) ;;
+        *) [ "$_beat" -le "$((_up + 1))" ] && [ $((_up - _beat)) -le "$UPLOAD_HOLD_OLD_S" ] && return 0 ;;
+    esac
+    tc qdisc del dev "$ZIPPIE_IFACE" root handle 7a: 2>/dev/null &&
+        logger -t zippie-watchdog "took away an upload hold that no agent looked after"
+}
+clear_dead_upload_hold
+
 # Safe mode is an operator hold, not a watchdog trip. Leave its counters and
 # re-arm budget untouched until the marker is removed.
 [ -e "$WD_PERSIST/safe-mode" ] && exit 0

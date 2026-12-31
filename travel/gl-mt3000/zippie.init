@@ -238,4 +238,8 @@ stop_service() {
   done
   # After the agents, or one of them would start another engine.
   end_engine
+  # An agent that was killed cannot take its upload hold away.
+  if tc qdisc show dev pbz0 2>/dev/null | grep -q '^qdisc htb 7a: root'; then
+    tc qdisc del dev pbz0 root handle 7a: && logger -t zippie-stop "took the upload hold away"
+  fi
 }

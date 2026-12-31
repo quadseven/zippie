@@ -407,6 +407,10 @@ if ! timeout -k 5 45 /etc/init.d/zippie stop 2>/dev/null 9>&- ||
 fi
 
 sleep 2 9>&-
+# The restored agent and watchdog may be older than the upload hold and never clear it.
+if tc qdisc show dev pbz0 2>/dev/null | grep -q '^qdisc htb 7a: root'; then
+  tc qdisc del dev pbz0 root handle 7a: && logger -t "${TAG}" "took the upload hold away"
+fi
 timeout -k 5 15 /etc/init.d/zippie start 9>&- || logger -t "${TAG}" "start did not finish cleanly; waiting for the restored agent anyway"
 # An old agent that would not die still answers, and its answer is no restore. So it is
 # neither waited for nor counted: the next retry stops, kills and starts once more.
