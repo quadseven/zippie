@@ -194,6 +194,9 @@ Two complementary layers:
 
 ### Router console device authorization
 
+Why it works this way, and what is still open, is in
+[phone-identity.md](phone-identity.md).
+
 Home issues the phone certificates and owns the authorization records. Use an
 authenticated router administration channel, such as SSH with the router host
 key verified, to install the home CA's PEM bundle and the records on the router.
