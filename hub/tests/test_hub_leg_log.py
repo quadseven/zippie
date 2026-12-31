@@ -40,11 +40,17 @@ def clock(monkeypatch):
 
 @pytest.fixture
 def leg_lines(caplog):
-    """The leg lines logged so far, in order."""
+    """The lines about changes so far, in order. leg_traffic, which comes every
+    minute whatever changes, has test_hub_leg_traffic.py."""
     caplog.set_level(logging.INFO, logger="zippie.hub")
 
     def lines() -> list[str]:
-        return [r.getMessage() for r in caplog.records if " leg=" in r.getMessage()]
+        said = [r.getMessage() for r in caplog.records]
+        return [
+            line
+            for line in said
+            if " leg=" in line and not line.startswith("leg_traffic ")
+        ]
 
     return lines
 

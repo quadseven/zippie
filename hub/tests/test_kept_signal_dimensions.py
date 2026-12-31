@@ -17,6 +17,10 @@ level - and the five line kinds come out. The assertion is over what the
 lines carry: their exact key vocabulary, value shapes, and the absence of
 every hostile field the document offered. Three signals, five line kinds;
 both counts are named where they are used.
+
+`leg_traffic` (#660) is no kept signal. It carries byte counters as values,
+which is its purpose, and test_hub_leg_traffic.py holds it to the same rule for
+names: the router and a bounded leg name, never an address or free text.
 """
 
 from __future__ import annotations

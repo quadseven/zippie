@@ -1338,6 +1338,59 @@ def _leg_count(row: dict, field: str) -> int | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# WHAT EACH LEG MOVED, ONCE A MINUTE (#660).
+#
+#   leg_traffic   one line per leg of a router that answers: its byte counters,
+#                 its round trip, and what the phone says it heard
+#
+# Two readings at least a minute apart prove that a leg carries: the counters
+# rise and a round trip is measured. leg_change cannot show that. It is silent
+# while a leg holds, and it carries no counter on purpose
+# (test_kept_signal_dimensions.py). So this is a line of its own.
+#
+# tx_bytes and rx_bytes are the router's. from_router counts what the phone
+# received, so a phone that hears nothing reads apart from one that does not
+# answer. A phone renews its lease every 15 seconds, so from_router in two of
+# these lines comes from different renewals. A value nobody measured is `none`.
+# ---------------------------------------------------------------------------
+
+LEG_TRAFFIC_INTERVAL_S = 60.0
+# What the router lets through (_RELAY_LABELS in dynamic.py). Any other word
+# reads `other`, because a report must not write free text into the log.
+_LISTENER_STATES = frozenset(
+    {"starting", "ready", "waiting", "failed", "cancelled", "unknown"}
+)
+
+
+def _count_word(value: object) -> str:
+    return str(value) if type(value) is int and value >= 0 else "none"
+
+
+def leg_traffic_lines(router: str, status: dict) -> list[str]:
+    """One line per leg in this report. Must not raise: it runs on the poll loop."""
+    lines = []
+    for leg, row in list(_leg_log_rows(status).items())[:CLIENT_LEG_MAX]:
+        reading = _leg_reading(row)
+        stats = row.get("relay_stats")
+        stats = stats if isinstance(stats, dict) else {}
+        listener = stats.get("listener")
+        if not isinstance(listener, str):
+            listener = "none"
+        elif listener not in _LISTENER_STATES:
+            listener = "other"
+        lines.append(
+            f"leg_traffic router={log_value(router)} leg={leg} "
+            f"state={reading.state} carrying={reading.carrying} "
+            f"rtt_ms={_leg_rtt(row)} "
+            f"tx_bytes={_count_word(_leg_count(row, 'tx_bytes'))} "
+            f"rx_bytes={_count_word(_leg_count(row, 'rx_bytes'))} "
+            f"listener={listener} "
+            f"from_router={_count_word(stats.get('from_router'))}"
+        )
+    return lines
+
+
 def _leg_sample(row: dict) -> LegSample:
     reading = _leg_reading(row)
     rtt = row.get("rtt_ms")
@@ -1854,6 +1907,7 @@ class Registry:
         self._clients: dict[str, dict] = {}
         self._live_at = float("-inf")
         self._leg_log = LegLog()
+        self._traffic_at: dict[str, float] = {}
         started = time.time()
         self._leg_history = {name: LegHistory(started) for name in self._routers}
         self.series_cache = SeriesCache()
@@ -1895,9 +1949,12 @@ class Registry:
                 self._leg_history[name].observe(status, now)
             if status is not None and name in self._routers:
                 self._history["router", name].observe(status, now)
-                leg_lines = self._leg_log.observe(
-                    "router", name, status, time.monotonic()
-                )
+                tick = time.monotonic()
+                leg_lines = self._leg_log.observe("router", name, status, tick)
+                last = self._traffic_at.get(name)
+                if last is None or tick - last >= LEG_TRAFFIC_INTERVAL_S:
+                    self._traffic_at[name] = tick
+                    leg_lines += leg_traffic_lines(name, status)
             self._router_state[name] = {
                 "status": status,
                 "at": now,
