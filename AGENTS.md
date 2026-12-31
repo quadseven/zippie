@@ -320,3 +320,13 @@ One line per trap that holds for the whole repo: the trap, the symptom, the fix.
 
 - `python3 -c` and `python3 -m` look in the current folder before `PYTHONPATH`, so an import check of a copied package passes on a broken copy when it starts in a folder that holds a good one (#783). Change into the copy first, and give the check a broken copy in its test.
 - To prove that a test fails without its fix, use `python -B` and clear `__pycache__`: a `.pyc` from the same second serves the old code, and the test seems to work.
+
+### What the reviewer found here
+
+Each kind was raised and then mended on at least three pull requests between 2026-12-17 and 2026-12-31. At most five lines; a new one takes an old one's place.
+
+- Before you open the pull request, read its text against the last commit: every name, number, commit and "all tests pass" must be true of that head, and what you did not deliver stands as a plain `Deferred:` or `After the merge:` line, never as an open box (`unsupported-claim`, #856, #869, #951).
+- Write the expected value of a test by hand from the rule or the ticket, or take it from captured real output, never from the constant or the function under test, and let the test see more than one input (`unsourced-test-oracle`, #818, #846, #876).
+- For each new branch, test the empty, the missing and the failed case, and let a missing input fail the test: a `guard ... else { return }` or an `importorskip` passes without checking anything (`missing-test-coverage`, #689, #731, #907).
+- Hold the lock from the question to the write, but never over a network, a file share or another slow call: do that outside, take the lock again and ask once more before the write. Ask also what a thread or task still running does after stop (`race-condition`, #822, #870, #906).
+- When you change a value or what a script does, search for the comment and the README line that describe it and change them in the same commit (`doc-code-claim-drift`, #745, #827, #850).
