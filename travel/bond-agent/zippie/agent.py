@@ -3491,6 +3491,7 @@ class BondAgent:
             lease_s=lease_s,
             relay_stats=relay_stats,
             leg_report=self.dynamic.report_snapshot(path.name, endpoint),
+            announced_by_device=self.dynamic.device_snapshot(path.name, endpoint),
             shadowed_interfaces=tuple(path.shadowed_interfaces),
             link_id=pid,
             linked=pid is not None and pid in self._transport_links,

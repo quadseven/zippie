@@ -193,6 +193,9 @@ class DynamicLeg:
     leg_report: dict | None = None
     leg_report_at: float = 0.0
     managed: bool = False
+    # The phone whose certificate made this announce (#167). None for the shared
+    # token, which every phone holds and which therefore names nobody.
+    device_id: str | None = None
     announced_at: float = 0.0
     neighbor: str | None = data_field(default=None, repr=False)
     lease_until: float = 0.0
@@ -396,6 +399,7 @@ class DynamicLegs:
         relay_stats: object = None,
         leg_report: object = None,
         managed: bool = False,
+        device_id: str | None = None,
         roaming: object = None,
         roaming_allowed: object = None,
     ) -> DynamicLeg:
@@ -451,6 +455,7 @@ class DynamicLegs:
                 lease_until=now + lease,
                 expires_at=now + lease,
                 managed=managed,
+                device_id=device_id,
                 announced_at=now,
             )
             self._legs[name] = leg
@@ -629,6 +634,14 @@ class DynamicLegs:
             if remaining and leg.relay_endpoint == endpoint and leg.relay_stats:
                 return remaining, leg.relay_stats.copy()
             return remaining, None
+
+    def device_snapshot(self, name: str, endpoint: str = "") -> str | None:
+        """The device whose certificate holds the current lease, if one does."""
+        with self._lock:
+            leg = self._legs.get(name)
+            if leg is None or leg.relay_endpoint != endpoint or not leg.available(self._clock()):
+                return None
+            return leg.device_id
 
     def report_snapshot(self, name: str, endpoint: str = "") -> dict | None:
         """The relay's latest report with its age, for the current lease only.
