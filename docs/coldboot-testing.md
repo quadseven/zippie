@@ -7,10 +7,13 @@ reach.
 ## What it tests
 
 The ethernet is taken away and the phone has to carry the bond alone. Two
-shapes:
+shapes run unattended:
 
 - **phone cold** - reboot the Pixel, drop the ethernet while it boots
 - **both cold** - reboot the Pixel AND the router, ethernet down across both
+
+A third shape, a router that was really without power and has no cable, needs a
+person: see [From a real power-off, with no cable](#from-a-real-power-off-with-no-cable).
 
 Both-cold is the scenario that failed on 2026-08-16: the watchdog tore down a
 bond that was carrying perfectly, because it never asked whether anything was
@@ -59,6 +62,92 @@ anything that outlives the connection.
 Both refuse to start unless the phone leg is already carrying and the failsafe
 cron is installed. Rebooting the phone when the bond is already dead is an
 outage, not a test.
+
+## From a real power-off, with no cable
+
+The cycles above cut a cable that is plugged in and restart the router with
+sysrq. Neither is what happens in a car park, where the power was off and there
+is no cable at all. This procedure is for that case. It needs a person for two
+moves, power off and power on, and nobody touches a phone.
+
+`autotest.sh` cannot judge this one. It takes a wired uplink away and gives it
+back, and here there is none to take. Arm nothing for this test.
+
+**Before.** Each line is a reason to stop, not a preference.
+
+1. Someone stands at the router with an ethernet cable that has internet. That
+   cable is the way back: plugged into the WAN port it ends the deadlock of
+   #18. Do not run this on a router nobody can reach.
+2. The phones that should carry are on their own power, relay on, and carrying
+   now: `contributing` is true for them in `/api/status`. A phone that does not
+   carry before the test proves nothing after it.
+3. No test campaign is armed: `/etc/zippie/state/autotest-until` does not exist
+   on the router, and `/etc/zippie/state/autotest` starts with `idle` or does
+   not exist.
+4. A laptop is ready to join the router's Wi-Fi. The console answers on the
+   router's own LAN address, so it can be read while there is no internet.
+5. Write down which uplinks exist. If the router can also join a Wi-Fi as a
+   repeater, that leg may form the bond without any phone. Then the run says
+   nothing about the phones; put the router out of that Wi-Fi's reach first.
+
+**The run.**
+
+1. Pull the ethernet cable out of the router.
+2. Pull the router's power. Write down the time. Wait 60 seconds.
+3. Put the power back. Write down the time: this is t0. Do not touch a phone
+   from here to the end, also not to look at it.
+4. Join the laptop to the router's Wi-Fi and start the recorder. It writes one
+   line every 15 seconds and ends by itself after 15 minutes, the same limit
+   `autotest.sh` gives a cold boot.
+
+```sh
+ROUTER=<router-lan-address>
+for i in $(seq 60); do
+  printf '%s ' "$(date -u +%H:%M:%SZ)"
+  curl -sS --max-time 5 "http://$ROUTER:8787/api/status" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    print("no answer")
+    raise SystemExit
+print("agent_up=%ss" % d.get("uptime_s"), *(
+    "%s:contributing=%s,rx=%s" % (p["name"], p.get("contributing"), p.get("link_rx_bytes"))
+    for p in d.get("paths", [])))'
+  sleep 15
+done | tee coldpower.log
+```
+
+5. When it ends, save the router's own account before the log wraps:
+   `cat /proc/uptime` and `logread | grep -E 'leg announced|link up'`.
+
+**PASS**, all four:
+
+- `/proc/uptime` is no longer than the time since t0, so the router did boot.
+- Within 15 minutes a phone leg shows `contributing=True` with `rx` higher than
+  on the line before, on three lines in a row. Weight or `contributing` without
+  a rising `rx` does not count, for the reason given in the next section.
+- A device on the router's Wi-Fi opens a page on the internet.
+- No phone was touched. On Android, read `adb shell dumpsys power` and
+  `adb shell cat /proc/uptime` one after the other, after the recorder ended.
+  `mLastUserActivityTime` counts milliseconds since the phone started, not
+  clock time: the phone's uptime less that value is how long ago the last touch
+  was, and it must be longer than the time since t0.
+
+Anything else is a FAIL. Plug the cable in, then keep `coldpower.log` and the
+router's log. For an Android phone that never came back, take the capture in
+[Distinguishing SSID refusal from failure to scan](#distinguishing-ssid-refusal-from-failure-to-scan)
+before anyone wakes it.
+
+**Write down every run**, also a failed one, in [state-of-play.md](state-of-play.md):
+the date, the agent's build, which legs existed, the seconds from t0 to the
+first line that counts, and PASS or FAIL. A restart of the agent, a sysrq
+restart or a cable cut with `ifdown` is a different test and is not entered as
+this one.
+
+As of 2026-12-31 this procedure has not been run. The nearest measurement is
+the sysrq cold boot of 2026-09-01 in that document: a phone carried alone 112
+seconds after the restart.
 
 ## What counts as a PASS
 
