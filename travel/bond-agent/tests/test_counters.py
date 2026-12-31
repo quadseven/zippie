@@ -193,3 +193,23 @@ def test_series_records_none_rates_without_crashing():
     store.append([_P("hotspot", tx_bps=None, rx_bps=None)])
     pt = store.to_dict()["points"][0]
     assert pt["paths"]["hotspot"]["tx_bps"] is None
+
+
+def test_a_history_point_holds_the_agents_verdict_beside_the_weight():
+    """A leg can keep its weight while it carries nothing, so a reader of the
+    history needs the verdict itself (#369)."""
+    store = SeriesStore(maxlen=3)
+    store.append(
+        [_P("hotspot", weight=32), _P("ethernet", weight=32)],
+        contributing={"hotspot": True, "ethernet": False},
+    )
+    paths = store.to_dict()["points"][0]["paths"]
+    assert paths["hotspot"]["contributing"] is True
+    assert paths["ethernet"]["contributing"] is False
+
+
+def test_a_history_point_without_a_verdict_says_so():
+    """No verdict is null, not false: false would claim a measurement."""
+    store = SeriesStore(maxlen=3)
+    store.append([_P("hotspot", weight=32)])
+    assert store.to_dict()["points"][0]["paths"]["hotspot"]["contributing"] is None

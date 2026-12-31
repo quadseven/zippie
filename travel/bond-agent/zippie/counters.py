@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from typing import Any, Deque, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Mapping, Optional, Tuple
 
 SYSFS = "/sys/class/net/{iface}/statistics/{field}"
 
@@ -187,9 +187,19 @@ class SeriesStore:
     def __init__(self, maxlen: int = DEFAULT_SERIES_POINTS) -> None:
         self._points: Deque[Dict[str, Any]] = deque(maxlen=maxlen)
 
-    def append(self, paths: list, wall: Optional[float] = None) -> None:
-        """Record one tick. `paths` is a list of PathRuntime-like objects."""
+    def append(
+        self,
+        paths: list,
+        wall: Optional[float] = None,
+        contributing: Optional[Mapping[str, bool]] = None,
+    ) -> None:
+        """Record one tick. `paths` is a list of PathRuntime-like objects.
+
+        `contributing` is the agent's leg verdict by leg name (#369). It is
+        recorded because weight alone cannot say whether a leg carried.
+        """
         wall = time.time() if wall is None else wall
+        verdicts = contributing or {}
         entry: Dict[str, Any] = {"t": int(wall * 1000), "paths": {}}
         for p in paths:
             entry["paths"][p.name] = {
@@ -199,6 +209,7 @@ class SeriesStore:
                 "loss_pct": getattr(p, "loss_pct", None),
                 "state": getattr(getattr(p, "shown_state", None), "value", None),
                 "weight": getattr(p, "effective_weight", 0),
+                "contributing": verdicts.get(p.name),
             }
         self._points.append(entry)
 

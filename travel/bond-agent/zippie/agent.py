@@ -2221,7 +2221,13 @@ class BondAgent:
                 path.tx_bps = s["tx_bps"]
                 path.rx_bps = s["rx_bps"]
         try:
-            self._series.append(self.paths)
+            verdicts = {
+                path.name: self._leg_activity_facts(path, self._transport_ids.get(path.name))[
+                    "contributing"
+                ]
+                for path in self.paths
+            }
+            self._series.append(self.paths, contributing=verdicts)
         except Exception as exc:  # noqa: BLE001
             log.debug("series append: %s", exc)
 
