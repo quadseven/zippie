@@ -32,7 +32,7 @@ public enum WidgetTimeline {
         -> [(date: Date, content: WidgetContent)] {
         var dates = [now]
         if let report, !report.isStale(asOf: now) {
-            let expires = report.updatedAt.addingTimeInterval(RelayStatus.stalenessThreshold + 1)
+            let expires = report.updatedAt.addingTimeInterval(report.staleAfter + 1)
             if let bond, !bond.isStale(asOf: now) {
                 let stale = bond.updatedAt.addingTimeInterval(WidgetBondSnapshot.stalenessThreshold + 1)
                 if stale < expires { dates.append(stale) }

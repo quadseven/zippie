@@ -56,22 +56,30 @@ public struct RelayStatus: Sendable, Equatable, Codable {
     /// The extension withdrew this phone's leg because it had no mobile data
     /// for the whole hold, and stopped everything that sends or ticks (#911).
     ///
-    /// A resting report is stale within ten seconds and stays that way, which
+    /// A resting report is soon stale and stays that way, which
     /// is the point: nothing rewrites it. `RelayVerdict` and
     /// `RelaySupervision` read this before they read the timestamp, so a
     /// deliberate silence is never mistaken for a dead extension.
     public var resting: Bool
 
+    /// The beat this report was written at: `heartbeatInterval`, or
+    /// `LegPace.idleBeat` on an idle leg (#911). It travels with the report
+    /// because the limits depend on it: ten quiet seconds are a fault at the
+    /// fast beat and nothing at all at the slow one.
+    public var every: TimeInterval
+
     public init(stats: CellularRelay.Stats, updatedAt: Date,
-                announce: RelayAnnounce? = nil, resting: Bool = false) {
+                announce: RelayAnnounce? = nil, resting: Bool = false,
+                every: TimeInterval = RelayStatus.heartbeatInterval) {
         self.stats = stats
         self.updatedAt = updatedAt
         self.announce = announce
         self.resting = resting
+        self.every = every
     }
 
     private enum CodingKeys: String, CodingKey {
-        case stats, updatedAt, announce, resting
+        case stats, updatedAt, announce, resting, every
     }
 
     /// A report written by an extension from before #911 carries no `resting`
@@ -84,6 +92,10 @@ public struct RelayStatus: Sendable, Equatable, Codable {
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
         announce = try container.decodeIfPresent(RelayAnnounce.self, forKey: .announce)
         resting = try container.decodeIfPresent(Bool.self, forKey: .resting) ?? false
+        // A build that knew one beat only wrote at it. Held between the two
+        // beats, so a damaged number cannot keep a dead relay looking alive.
+        let written = try container.decodeIfPresent(TimeInterval.self, forKey: .every) ?? Self.heartbeatInterval
+        every = min(max(written, Self.heartbeatInterval), LegPace.idleBeat)
     }
 
     /// How often the provider is expected to rewrite the record.
@@ -100,9 +112,14 @@ public struct RelayStatus: Sendable, Equatable, Codable {
     /// tunnel never reads as stale or heartbeat-stopped.
     public static let idleKeepaliveInterval: TimeInterval = 4 * heartbeatInterval
 
-    public func isStale(asOf now: Date = Date(),
-                        threshold: TimeInterval = RelayStatus.stalenessThreshold) -> Bool {
-        now.timeIntervalSince(updatedAt) > threshold
+    /// From this age on the screen says "not reporting". At the idle beat two
+    /// whole beats may be missed.
+    public var staleAfter: TimeInterval {
+        every > Self.heartbeatInterval ? 3 * every : Self.stalenessThreshold
+    }
+
+    public func isStale(asOf now: Date = Date(), threshold: TimeInterval? = nil) -> Bool {
+        now.timeIntervalSince(updatedAt) > threshold ?? staleAfter
     }
 }
 
@@ -120,13 +137,19 @@ public struct RelayStatusFlushPolicy: Sendable {
     /// an otherwise identical report MEANS, so it is part of what the gate
     /// compares (#911).
     private var lastFlushedResting = false
+    /// The beat the last write named. It changes the limits a reader applies,
+    /// so a new beat is written at once: left to the keepalive, the stored
+    /// report would still name the fast beat and read as "not reporting" before
+    /// the next slow one (#911).
+    private var lastFlushedEvery: TimeInterval?
 
     public init(idleKeepaliveInterval: TimeInterval = RelayStatus.idleKeepaliveInterval) {
         self.idleKeepaliveInterval = idleKeepaliveInterval
     }
 
     public func shouldFlush(_ stats: CellularRelay.Stats, at now: Date = Date(),
-                            resting: Bool = false) -> Bool {
+                            resting: Bool = false,
+                            every: TimeInterval = RelayStatus.heartbeatInterval) -> Bool {
         guard let lastStats = lastFlushedStats, let lastAt = lastFlushedAt else {
             return true
         }
@@ -139,7 +162,7 @@ public struct RelayStatusFlushPolicy: Sendable {
         if stats != lastStats {
             return true
         }
-        if resting != lastFlushedResting {
+        if resting != lastFlushedResting || every != lastFlushedEvery {
             return true
         }
         let elapsed = now.timeIntervalSince(lastAt)
@@ -150,10 +173,12 @@ public struct RelayStatusFlushPolicy: Sendable {
     }
 
     public mutating func recordFlush(_ stats: CellularRelay.Stats, at now: Date = Date(),
-                                     resting: Bool = false) {
+                                     resting: Bool = false,
+                                     every: TimeInterval = RelayStatus.heartbeatInterval) {
         lastFlushedStats = stats
         lastFlushedAt = now
         lastFlushedResting = resting
+        lastFlushedEvery = every
     }
 
     public mutating func reset() {
@@ -179,8 +204,9 @@ public enum RelayStatusStore {
                              announce: RelayAnnounce? = nil,
                              to defaults: UserDefaults,
                              at now: Date = Date(),
-                             resting: Bool = false) {
-        let status = RelayStatus(stats: stats, updatedAt: now, announce: announce, resting: resting)
+                             resting: Bool = false,
+                             every: TimeInterval = RelayStatus.heartbeatInterval) {
+        let status = RelayStatus(stats: stats, updatedAt: now, announce: announce, resting: resting, every: every)
         guard let data = try? JSONEncoder().encode(status) else { return }
         defaults.set(data, forKey: key)
     }
@@ -193,10 +219,11 @@ public enum RelayStatusStore {
                                      to defaults: UserDefaults,
                                      policy: inout RelayStatusFlushPolicy,
                                      at now: Date = Date(),
-                                     resting: Bool = false) -> Bool {
-        guard policy.shouldFlush(stats, at: now, resting: resting) else { return false }
-        write(stats, announce: announce, to: defaults, at: now, resting: resting)
-        policy.recordFlush(stats, at: now, resting: resting)
+                                     resting: Bool = false,
+                                     every: TimeInterval = RelayStatus.heartbeatInterval) -> Bool {
+        guard policy.shouldFlush(stats, at: now, resting: resting, every: every) else { return false }
+        write(stats, announce: announce, to: defaults, at: now, resting: resting, every: every)
+        policy.recordFlush(stats, at: now, resting: resting, every: every)
         return true
     }
 

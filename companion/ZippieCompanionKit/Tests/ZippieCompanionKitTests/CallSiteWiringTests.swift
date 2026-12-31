@@ -920,6 +920,25 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(beat, "await gate.homeReplies(stats.downDatagrams)",
                     "the heartbeat that just started does not feed the rule")
 
+        // THE PACE (#911): judged first, named in the report that is written
+        // next, and then waited for. A fixed sleep would undo it.
+        var from = beat.startIndex
+        for needle in ["pace.beat(at: (clock.now - origin) / .seconds(1), totalBytes: stats.upBytes + stats.downBytes)",
+                       "self?.ispResolver.setIdle(pace.isIdle)",
+                       "await reporter.setEvery(pace.every)",
+                       "await reporter.flush()",
+                       "await relay.pause(for: pace.every, orUntilBytes: pace.busyAtBytes)"] {
+            from = try XCTUnwrap(beat.range(of: needle, range: from..<beat.endIndex),
+                                 "missing or out of order: \(needle)").upperBound
+        }
+        assertDoesNotContain(beat, "Task.sleep", "the heartbeat waits a fixed time")
+        assertCalls(ext, "if available { resolver.networkChanged() }",
+                    "an idle leg keeps the old network's name for a quarter of an hour")
+        // The announcement and its lease do not know the pace.
+        assertDoesNotContain(leg, "pace", "an idle leg announces slower")
+        XCTAssertEqual(LegAnnouncer.renewInterval, 15)
+        XCTAssertEqual(LegAnnouncer.leaseSeconds, 45)
+
         // A heartbeat pass that was already under way when the hold ran out
         // must not judge a relay that is being stopped on purpose.
         assertCalls(ext, "guard !resting.withLock({ $0 }) else { return }",
@@ -932,6 +951,19 @@ final class CallSiteWiringTests: XCTestCase {
                     "a rest or an offer under way can finish after the stop and leave things running")
         assertCalls(gate, "guard draining else { return }",
                     "shutdown returns while somebody else is still carrying out a rest or an offer")
+    }
+
+    /// A screen that asks in a loop does so only while the app is in front
+    /// (#911). `.task` alone ends with the view, not with the app.
+    func testEveryScreenThatAsksInALoopStopsInTheBackground() throws {
+        for (file, loops) in [("RelayScreen", 2), ("PrivatePagesSection", 1), ("LegHistory", 1)] {
+            let screen = codeOnly(try source("ZippieCompanionApp/Design/\(file).swift"), commentPrefix: "//")
+            let gated = "        .task(id: scenePhase) {\n            guard scenePhase == .active else { return }\n"
+            XCTAssertEqual(screen.components(separatedBy: gated).count - 1, loops, file)
+            assertDoesNotContain(screen, ".task {", "\(file) asks on in the background")
+        }
+        let model = codeOnly(try source("ZippieCompanionApp/Design/BondModel.swift"), commentPrefix: "//")
+        assertCalls(model, "case .pause:\n            stopPolling()", "the first screen asks on in the background")
     }
 
     /// The sentence and its colour. `RelayVerdict` says it; the screen has to
