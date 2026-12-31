@@ -50,6 +50,10 @@ hub's own log; delivery to a backend waits for the backend choice, which
 Beside them the hub logs `leg_traffic`, one line a minute per leg of a router
 that answers, with the byte counters, the round trip and what the phone heard
 (#660). It is a reading for field checks and no kept signal: no alert reads it.
+In the same minute `agent_run` says how long the router's agent has run (#944).
+After a silence, a number that began again means that the router or its agent
+started anew; one that rose means that it was only out of reach. It is no kept
+signal either.
 
 The dimension rule holds for all of them: only the router and a bounded name
 of the link, never a connection, packet, client or endpoint. Pinned by
