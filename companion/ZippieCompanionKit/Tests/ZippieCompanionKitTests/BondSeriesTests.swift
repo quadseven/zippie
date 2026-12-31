@@ -89,6 +89,19 @@ final class BondSeriesTests: XCTestCase {
                      + "fact, which is the failure this app exists to show")
     }
 
+    /// A slow leg that carries is still carrying, and a leg that kept its
+    /// weight while no bytes arrived is not (#369).
+    func testTheRecordedVerdictOutranksWeightAndState() throws {
+        let json = """
+        {"points":[{"t":1,"paths":{
+          "slow":{"weight":24,"state":"degraded","contributing":true},
+          "silent":{"weight":32,"state":"up","contributing":false}}}]}
+        """
+        let s = try JSONDecoder().decode(BondSeries.self, from: Data(json.utf8))
+        XCTAssertEqual(s.track(for: "slow").readings.first?.isCarrying, true)
+        XCTAssertEqual(s.track(for: "silent").readings.first?.isCarrying, false)
+    }
+
     func testAnUnknownFieldDoesNotTakeTheWindowDown() throws {
         let json = """
         {"points":[{"t":1,"paths":{"a":{"rtt_ms":5,"future_field":"x"}}}],"whats_this":true}
