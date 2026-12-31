@@ -95,8 +95,26 @@ def quiet_port():
 
 
 class Router:
-    def __init__(self, folder):
+    def __init__(self, folder, fake_clock=False):
         self.folder, self.port, self.keeper = folder, quiet_port(), None
+        self.fake_uptime = folder / "uptime" if fake_clock else None
+        self.keeper_script = KEEPER
+        if fake_clock:
+            source = KEEPER.read_text()
+            real_clock = """now() {
+  # Not `date`: the clock jumps when the router gets its time.
+  read -r _up _ < /proc/uptime
+  echo "${_up%%.*}"
+}"""
+            fake_clock_source = """now() {
+  read -r _up _ < "${ZIPPIE_TEST_UPTIME_FILE}"
+  echo "${_up%%.*}"
+}"""
+            assert source.count(real_clock) == 1, "keeper clock source changed"
+            self.keeper_script = folder / "agent-keeper-test.sh"
+            self.keeper_script.write_text(source.replace(real_clock, fake_clock_source, 1))
+            self.keeper_script.chmod(0o755)
+            self.fake_uptime.write_text("100.0 0.0\n")
         self.live = self.package(folder / "live", "answers")
         self.saved = self.package(folder / "saved", "answers")
         (self.saved / "config").write_text(SETTING)
@@ -117,7 +135,7 @@ class Router:
             "ZIPPIE_SAVED": str(self.saved),
             "ZIPPIE_RUN_DIR": str(folder / "run"),
             "ZIPPIE_KEEPER_RUN": str(folder / "run"),
-            "ZIPPIE_KEEPER": str(KEEPER),
+            "ZIPPIE_KEEPER": str(self.keeper_script),
             "ZIPPIE_ENGINE_RECORD": str(folder / "run" / "datapath.engine"),
             "ZIPPIE_ENV_FILE": str(folder / "env"),
             "ZIPPIE_STATUS_URL": f"http://127.0.0.1:{self.port}/api/status",
@@ -127,6 +145,8 @@ class Router:
             "ZIPPIE_STOP_S": "2",
             "ZIPPIE_AGAIN_S": "1",
         }
+        if fake_clock:
+            self.env["ZIPPIE_TEST_UPTIME_FILE"] = str(self.fake_uptime)
 
     @staticmethod
     def package(root, does):
@@ -138,7 +158,7 @@ class Router:
         return root
 
     def start(self):
-        self.keeper = subprocess.Popen([str(KEEPER)], env=self.env)
+        self.keeper = subprocess.Popen([str(self.keeper_script)], env=self.env)
 
     def page(self):
         try:
@@ -161,8 +181,40 @@ class Router:
         """One that has lived long enough to count as back, by the keeper's own clock."""
         pid = self.waits_for(name)
         wait_for("the keeper's answer", lambda: f"({pid}) answers" in self.log() or time.sleep(0.1))
-        time.sleep(int(self.env["ZIPPIE_AWAY_S"]) + 1)
+        if self.fake_uptime is None:
+            time.sleep(int(self.env["ZIPPIE_AWAY_S"]) + 1)
+        else:
+            self.advance_clock(int(self.env["ZIPPIE_AWAY_S"]) + 1)
         return pid
+
+    def advance_clock(self, seconds):
+        if self.fake_uptime is None:
+            raise AssertionError("this router does not have a fake clock")
+        uptime = int(float(self.fake_uptime.read_text().split()[0]))
+        self.fake_uptime.write_text(f"{uptime + seconds}.0 0.0\n")
+
+    def retry_after_failed_agent(self, ended_pid, name):
+        """Check the failed retry's deadline with a fake clock."""
+        wait_for("the first agent to end", lambda: f"({ended_pid}) ended" in self.log())
+        time.sleep(0.1)  # Let the keeper set its next deadline after logging the end.
+        starts = len(self.starts())
+        self.advance_clock(int(self.env["ZIPPIE_AGAIN_S"]))
+        wait_for("the retry agent to start", lambda: len(self.starts()) > starts)
+        remaining = int(self.env["ZIPPIE_AWAY_S"]) - int(self.env["ZIPPIE_AGAIN_S"])
+        self.advance_clock(remaining - 1)
+        time.sleep(1.1)  # The keeper's poll is one second; the fake clock stays fixed.
+        assert not any(start[0] == name for start in self.starts()), (
+            "the previous agent started before the away window"
+        )
+        self.advance_clock(1)
+        return self.waits_for(name, seconds=5)
+
+    def retry_after_settled_agent(self, ended_pid, name, not_pid=None):
+        """Advance to the first retry after a settled agent ends."""
+        wait_for("the first agent to end", lambda: f"({ended_pid}) ended" in self.log())
+        time.sleep(0.1)  # Let the keeper set its next deadline after logging the end.
+        self.advance_clock(int(self.env["ZIPPIE_AGAIN_S"]))
+        return self.waits_for(name, not_pid=not_pid, seconds=2)
 
     def starts(self):
         path = self.folder / "starts"
@@ -213,15 +265,21 @@ def router(tmp_path):
     made.end()
 
 
+@pytest.fixture()
+def fast_router(tmp_path):
+    made = Router(tmp_path, fake_clock=True)
+    yield made
+    made.end()
+
+
 @pytest.mark.parametrize("fault", ["fails", "hangs", "breaks"])
-def test_an_agent_that_does_not_come_back_is_replaced_by_the_previous(router, fault):
+def test_an_agent_that_does_not_come_back_is_replaced_by_the_previous(fast_router, fault):
+    router = fast_router
     router.start()
     first = router.settled("live")
     (router.live / "does").write_text(fault)
-    gone = time.monotonic()
     os.kill(first, signal.SIGKILL)
-    pid = router.waits_for("saved")
-    assert 5 <= time.monotonic() - gone < 18
+    pid = router.retry_after_failed_agent(first, "saved")
     assert router.starts()[-1][2:] == [
         str(router.saved / "config"),
         "up",
@@ -235,8 +293,9 @@ def test_an_agent_that_does_not_come_back_is_replaced_by_the_previous(router, fa
     assert (router.folder / "state" / "used").read_text().count("\n") == 1
 
 
-def test_going_back_to_the_previous_agent_is_no_cut(router, go_binary, socket_path):  # noqa: F811
+def test_going_back_to_the_previous_agent_is_no_cut(fast_router, go_binary, socket_path):  # noqa: F811
     """With the real engine, and a packet every 10 ms through all of it."""
+    router = fast_router
     ends = [FarEnd() for _ in range(3)]
     for end in ends:
         end.payloads = Stamped()
@@ -269,7 +328,7 @@ def test_going_back_to_the_previous_agent_is_no_cut(router, go_binary, socket_pa
         time.sleep(0.3)
         (router.live / "does").write_text("fails")
         os.kill(first, signal.SIGKILL)
-        router.waits_for("saved")
+        router.retry_after_failed_agent(first, "saved")
         time.sleep(0.5)
         assert int(record.read_text().split()[0]) == engine and alive(engine)
         assert legs_of(socket_path) == legs and len(legs) == 3
@@ -291,12 +350,16 @@ def test_going_back_to_the_previous_agent_is_no_cut(router, go_binary, socket_pa
     assert longest < 0.5
 
 
-def test_an_agent_that_comes_back_in_time_stays(router):
+def test_an_agent_that_comes_back_in_time_stays(fast_router):
+    router = fast_router
     router.env["ZIPPIE_AWAY_S"] = "12"  # a busy machine starts it slowly
+    router.env["ZIPPIE_FIRST_S"] = (
+        "4"  # settling passes the first deadline before the process ends.
+    )
     router.start()
     first = router.settled("live")
     os.kill(first, signal.SIGKILL)
-    router.waits_for("live", not_pid=first)
+    router.retry_after_settled_agent(first, "live", not_pid=first)
     assert {name for name, *_ in router.starts()} == {"live"}
 
 
@@ -414,17 +477,37 @@ def test_a_keeper_that_was_killed_leaves_no_agent_in_the_way(router):
     assert {name for name, *_ in router.starts()} == {"live"}
 
 
-def test_an_outage_is_written_down_once(router):
+def test_an_outage_is_written_down_once(fast_router):
     """Neither answers: the line on flash is for the outage, not for every change."""
+    router = fast_router
     router.env["ZIPPIE_FIRST_S"] = "4"
     (router.live / "does").write_text("fails")
     (router.saved / "does").write_text("fails")
     router.start()
+    wait_for("the first live process", lambda: bool(router.starts()))
+    router.advance_clock(int(router.env["ZIPPIE_FIRST_S"]) - 1)
+    time.sleep(1.1)  # Let the keeper poll while the first deadline is still in the future.
+    assert "starting the previous" not in router.log()
+    router.advance_clock(1)
+    wait_for("the first fallback", lambda: router.log().count("starting the previous") == 1, 3)
+    time.sleep(0.1)  # Let the keeper set the next deadline after logging the change.
+    router.advance_clock(int(router.env["ZIPPIE_AWAY_S"]) - 1)
+    time.sleep(1.1)  # Let the keeper poll while the second deadline is still in the future.
+    assert router.log().count("starting the previous") == 1
+    router.advance_clock(1)
     wait_for(
-        "two changes",
-        lambda: router.log().count("starting the previous") == 2 or time.sleep(0.2),
-        30,
+        "the previous agent to fail",
+        lambda: "the previous agent does not answer either" in router.log(),
+        3,
     )
+    time.sleep(0.1)  # Let the keeper set the installed-agent deadline after logging the failure.
+    router.advance_clock(int(router.env["ZIPPIE_AWAY_S"]) - 1)
+    time.sleep(
+        1.1
+    )  # Let the keeper poll while the installed-agent deadline is still in the future.
+    assert router.log().count("starting the previous") == 1
+    router.advance_clock(1)
+    wait_for("the second fallback", lambda: router.log().count("starting the previous") == 2, 3)
     assert (router.folder / "state" / "used").read_text().count("\n") == 1
 
 
