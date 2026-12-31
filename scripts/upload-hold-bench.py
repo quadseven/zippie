@@ -100,10 +100,18 @@ def held():
     return "qdisc htb 7a: root" in queue()
 
 
+def status():
+    return json.loads(on("router", "curl -sm 5 http://127.0.0.1:8787/api/status"))
+
+
 def says():
-    return json.loads(on("router", "curl -sm 5 http://127.0.0.1:8787/api/status"))[
-        "upload_hold"
-    ]
+    return status()["upload_hold"]
+
+
+def on_go():
+    """A new agent whose engine refuses its settings goes on with Python and stays up."""
+    engine = status()["datapath_engine"]
+    must(f"the engine that carries the bond is go: {engine}", engine == "go")
 
 
 class Play:
@@ -155,6 +163,7 @@ class Play:
         times.sort()
         self.rows.append((what, arrived, times[len(times) // 2], times[-1], slow))
         print(self.rows[-1], says(), flush=True)
+        on_go()
         return arrived, slow
 
     @staticmethod
@@ -286,11 +295,12 @@ class Play:
         on("router", "sh /etc/zippie/deploy-rollback.sh", timeout=600)
         must("after the way back it is gone", not held(), queue())
         self.bench.settled(start, 90)
-        status = on("router", "curl -sm 5 http://127.0.0.1:8787/api/status")
-        must("and the old agent runs", "upload_hold" not in json.loads(status), status)
+        now = status()
+        must("and the old agent runs", "upload_hold" not in now, str(now)[:2000])
 
     def kill_while_held(self):
         self.hold_now("held before the agent is killed")
+        on_go()
         on("router", "kill -9 $(cat /run/supervise.pid) $(cat /run/agent.pid)")
         must("it outlives a killed agent, so somebody has to clear it", held(), queue())
 
