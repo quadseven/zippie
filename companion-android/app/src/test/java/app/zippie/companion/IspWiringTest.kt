@@ -72,7 +72,7 @@ class IspWiringTest {
         val relay = source("RelayService")
         val heartbeat =
             relay.substringAfter("private fun startHeartbeat()").substringBefore("private fun note(")
-        assertTrue("discovery does not run from the heartbeat", heartbeat.contains("ispResolver.update()"))
+        assertTrue("discovery does not run from the heartbeat", heartbeat.contains("ispResolver.update(pace.idle)"))
 
         val announcing =
             relay.substringAfter("private fun startAnnouncing()")

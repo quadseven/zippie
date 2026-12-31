@@ -1,6 +1,7 @@
 package app.zippie.companion
 
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -206,6 +207,30 @@ class MobileDataWiringTest {
             "the rule belongs to the callback thread, so the count is handed over",
             heartbeat.contains("callbackHandler?.post { offer.homeReplies(downDatagrams.get()) }"),
         )
+    }
+
+    @Test
+    fun `the heartbeat runs at the leg's pace and every relayed datagram can end its pause`() {
+        val heartbeat = body(service, "private fun startHeartbeat(")
+        indexAfter(heartbeat, "pace.reset()")
+        val judged = indexAfter(heartbeat, "pace.beat(SystemClock.elapsedRealtime(), relayedBytes())")
+        val written = indexAfter(heartbeat, "publish()", judged)
+        indexAfter(heartbeat, "ispResolver.update(pace.idle)", written)
+        indexAfter(heartbeat, "pace.await(pauseMs)", written)
+        assertFalse("a fixed pause would undo the pace", heartbeat.contains("Thread.sleep("))
+        assertTrue(body(service, "private fun publish(").contains("everyMs = pace.everyMs"))
+        for ((pump, counter) in listOf("pumpUp" to "upBytes", "pumpDown" to "downBytes")) {
+            val code = body(service, "private fun $pump(")
+            indexAfter(code, "pace.traffic(relayedBytes())", indexAfter(code, "$counter.addAndGet("))
+        }
+    }
+
+    @Test
+    fun `the announcement does not know the pace`() {
+        assertFalse(codeOnly(source("app/src/main/java/app/zippie/companion/LegAnnouncer.kt")).contains("LegPace"))
+        assertFalse(body(service, "private fun startAnnouncing(").contains("pace."))
+        assertEquals(15_000L, LegAnnouncer.RENEW_INTERVAL_MS)
+        assertEquals(45.0, LegAnnouncer.LEASE_S, 0.0)
     }
 
     // ---- nothing may announce while it may not -------------------------------

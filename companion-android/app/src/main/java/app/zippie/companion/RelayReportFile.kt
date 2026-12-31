@@ -66,6 +66,7 @@ class RelayReportFile(
      *  "writes immediately" note on [publish]. */
     @Volatile private var lastWrittenAtMs: Long? = null
     @Volatile private var lastWrittenStats: RelayStats? = null
+    @Volatile private var lastWrittenEveryMs: Long? = null
 
     /**
      * Record the relay's latest report using change-gated persistence.
@@ -90,6 +91,7 @@ class RelayReportFile(
             writeAtomic(encode(report))
             lastWrittenAtMs = report.updatedAtMs
             lastWrittenStats = report.stats
+            lastWrittenEveryMs = report.everyMs
         } catch (e: IOException) {
             // Best-effort. lastWrittenAtMs deliberately NOT updated: the
             // write did not land, so the next heartbeat should try again
@@ -103,6 +105,10 @@ class RelayReportFile(
         val lastAt = lastWrittenAtMs ?: return true
         val lastStats = lastWrittenStats ?: return true
         if (isStateTransition(lastStats, report.stats)) return true
+        // THE BEAT CHANGED, SO THE LIMITS DID (zippie#911). Left to the
+        // throttle, the last record on disk would still name the fast beat, and
+        // a healthy leg would read as "not reporting" before the next slow one.
+        if (report.everyMs != lastWrittenEveryMs) return true
         val elapsed = report.updatedAtMs - lastAt
         if (elapsed < 0) return true
         val threshold = if (report.stats != lastStats) persistIntervalMs else idleKeepaliveMs
@@ -123,6 +129,7 @@ class RelayReportFile(
     fun clear() {
         lastWrittenAtMs = null
         lastWrittenStats = null
+        lastWrittenEveryMs = null
         try {
             file.delete()
         } catch (e: SecurityException) {
@@ -233,6 +240,7 @@ class RelayReportFile(
             val o = JSONObject()
             o.put("version", VERSION)
             o.put("updatedAtMs", report.updatedAtMs)
+            o.put("everyMs", report.everyMs)
             o.put("listening", s.listening)
             o.put("cellularReady", s.cellularReady)
             o.put("resting", s.resting)
@@ -313,7 +321,12 @@ class RelayReportFile(
                 announceOutcome = o.outcomeOrNull("announceOutcome"),
                 lastRouterInboundAtMs = o.longOrNull("lastRouterInboundAtMs"),
             )
-            return RelayReport(stats, updatedAtMs)
+            // A record from a build that knew one beat only was written at it.
+            // Held between the two beats, so a damaged number cannot keep a dead
+            // relay looking alive.
+            val everyMs = (o.longOrNull("everyMs") ?: RelayReport.HEARTBEAT_MS)
+                .coerceIn(RelayReport.HEARTBEAT_MS, LegPace.IDLE_BEAT_MS)
+            return RelayReport(stats, updatedAtMs, everyMs = everyMs)
         }
     }
 }

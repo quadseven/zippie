@@ -279,6 +279,9 @@ class RelayService : Service() {
     /** The heartbeat thread, so rest can end it and an offer can start it. */
     @Volatile private var heartbeatThread: Thread? = null
 
+    /** The heartbeat's pace: slower while the leg is idle (zippie#911). */
+    private val pace = LegPace()
+
     private var notificationText: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -1239,6 +1242,7 @@ class RelayService : Service() {
                 faults.worked(FaultSource.CELL_SEND)
                 upDatagrams.incrementAndGet()
                 upBytes.addAndGet(rxPacket.length.toLong())
+                pace.traffic(relayedBytes())
                 // BOTH directions count against the cap. The carrier bills for
                 // the download too, and on a phone that is the larger half.
                 ledger.record(rxPacket.length.toLong())
@@ -1299,6 +1303,7 @@ class RelayService : Service() {
                 faults.worked(FaultSource.LAN_SEND)
                 downDatagrams.incrementAndGet()
                 downBytes.addAndGet(rxPacket.length.toLong())
+                pace.traffic(relayedBytes())
                 ledger.record(rxPacket.length.toLong())
             } catch (e: Exception) {
                 downDroppedSendError.incrementAndGet()
@@ -1331,13 +1336,14 @@ class RelayService : Service() {
     // ---- reporting -------------------------------------------------------
 
     /**
-     * Rewrites the report on a fixed interval even when nothing changed, so a
-     * dead pump reads as "not reporting" rather than leaving its last counters
+     * Rewrites the report on an interval even when nothing changed, 2 seconds
+     * in use and 10 while the leg is idle ([LegPace]), so a dead pump reads as "not reporting" rather than leaving its last counters
      * on screen looking current. It is also where the byte counters are
      * persisted, because a process kill gives no warning.
      */
     private fun startHeartbeat() {
         heartbeatThread?.interrupt()
+        pace.reset()
         val next = Thread({
             var sinceSaveMs = 0L
             val mine = Thread.currentThread()
@@ -1349,19 +1355,23 @@ class RelayService : Service() {
                 // so packet threads calling publish() never invoke PowerManager
                 // Binder IPC.
                 batteryExemptionCache.get()
+                // Judged before the report is written: the report says which
+                // beat follows it, and its limits depend on that.
+                pace.beat(SystemClock.elapsedRealtime(), relayedBytes())
+                val pauseMs = pace.everyMs
                 publish()
-                ispResolver.update()
+                ispResolver.update(pace.idle)
                 // Answers from home empty the wait that earlier silent rejoins
                 // built up. The rule belongs to the callback thread, so the
                 // count is handed over rather than read across threads.
                 callbackHandler?.post { offer.homeReplies(downDatagrams.get()) }
-                sinceSaveMs += RelayReport.HEARTBEAT_MS
+                sinceSaveMs += pauseMs
                 if (sinceSaveMs >= LEDGER_SAVE_INTERVAL_MS) {
                     saveLedger()
                     sinceSaveMs = 0
                 }
                 try {
-                    Thread.sleep(RelayReport.HEARTBEAT_MS)
+                    pace.await(pauseMs)
                 } catch (e: InterruptedException) {
                     break
                 }
@@ -1370,6 +1380,8 @@ class RelayService : Service() {
         heartbeatThread = next
         next.start()
     }
+
+    private fun relayedBytes(): Long = upBytes.get() + downBytes.get()
 
     private fun note(message: String, source: FaultSource) {
         errors.incrementAndGet()
@@ -1459,7 +1471,7 @@ class RelayService : Service() {
 
     private fun publish() {
         val stats = snapshot()
-        RelayStatusStore.publish(this, stats)
+        RelayStatusStore.publish(this, stats, everyMs = pace.everyMs)
         val text = stats.summary
         // Only when the words change. Rewriting an identical notification a few
         // times a second is work the system does not need.
