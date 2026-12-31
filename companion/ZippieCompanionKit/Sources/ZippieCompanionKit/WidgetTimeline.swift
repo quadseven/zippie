@@ -156,8 +156,8 @@ public enum WidgetTimeline {
     ///   idle, degraded or down - it is being deliberately withheld, and any of
     ///   those three words sends someone looking for a fault that does not
     ///   exist.
-    /// - Carrying is `Path.isCarrying`, never weight alone. That getter already
-    ///   encodes both halves: weight above zero AND `inBond` not false.
+    /// - Carrying is `Path.isCarrying`, never weight alone. That getter reads
+    ///   the agent's own verdict (#369).
     /// - `inBond == false` is the router saying it holds no link, which is a
     ///   decision rather than a health verdict, so it gets its own word.
     /// - Only then is `state == "down"` a fault.
