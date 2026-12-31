@@ -197,3 +197,47 @@ def test_a_five_minute_upload_on_a_bad_link_does_not_become_the_rest() -> None:
     played = calm_then_upload()
     played.extra_ms = 20
     assert played.run(300).hold.rest_ms == pytest.approx(5, abs=1)
+
+
+def longest_hold(played: Link) -> float:
+    longest = run = 0.0
+    for _, limit, _, _ in played.log:
+        run = run + TICK if limit else 0.0
+        longest = max(longest, run)
+    return longest
+
+
+def test_a_way_that_stays_a_little_slower_does_not_keep_the_hold() -> None:
+    played = calm_then_upload(link=80_000, offered=20_000)
+    played.extra_ms = 150
+    played.run(15)
+    assert played.held()
+    played.extra_ms = 20  # between calm and slow, for good
+    played.run(600)
+    assert longest_hold(played) <= uh.NO_CALM_S + 15 + 2 * TICK
+    assert not played.held()
+
+
+def test_a_download_that_swings_does_not_restart_the_clock() -> None:
+    played = calm_then_upload(link=80_000, offered=20_000)
+    played.extra_ms = 145  # slow all the time, and not from the upload
+    for i in range(75):
+        played.download = 100_000 if i % 2 else 10_000
+        played.run(8)
+    assert longest_hold(played) <= uh.NO_CALM_S + 2 * TICK
+
+
+def test_in_between_the_limit_goes_up_slowly() -> None:
+    played = calm_then_upload(link=80_000, offered=20_000)
+    played.extra_ms = 150
+    played.run(8)
+    low = played.hold.limit_kbit
+    played.extra_ms = 20
+    played.run(20)
+    assert low is not None
+    assert played.hold.limit_kbit is not None
+    assert low * 1.2 < played.hold.limit_kbit < low * 1.8
+
+
+def test_a_long_jam_that_the_hold_does_cure_is_held_to_its_end() -> None:
+    assert longest_hold(calm_then_upload().run(300)) > 280

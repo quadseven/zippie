@@ -30,6 +30,8 @@ CUT = 0.7
 CUT_EVERY_S = 0.6
 RAISE = 1.1
 RAISE_EVERY_S = 1.0
+# Between calm and slow the limit goes up too, or the hold would stand there for ever.
+RAISE_SLOWLY_EVERY_S = 5.0
 FLOOR_KBIT = 2000.0
 # The answers to a download need about 6 percent of it (#763).
 ANSWER_ROOM = 0.1
@@ -38,6 +40,9 @@ CALM_FOR_S = 10.0
 IDLE_SHARE = 0.5
 OPEN_FACTOR = 2.0
 USELESS_S = 20.0
+# The clock above starts again when the floor moves, and between calm and slow it
+# does not run at all. This one runs from the last calm reading, whatever happens.
+NO_CALM_S = 60.0
 USELESS_REST_S = 60.0
 REST_MEMORY_S = 1800.0
 REST_BUCKET_S = 60.0
@@ -118,6 +123,7 @@ class UploadHold:
     _first_kbit: float = 0.0
     _changed_at: float = 0.0
     _calm_since: float | None = None
+    _last_calm: float = 0.0
     _at_floor_since: float | None = None
     _no_hold_before: float = float("-inf")
 
@@ -158,6 +164,7 @@ class UploadHold:
             and r.now >= self._no_hold_before
         ):
             self._first_kbit = r.upload_kbit
+            self._last_calm = r.now
             self.why = "the first hop is slow under upload"
             self._set(r, r.upload_kbit * CUT, floor)
         return self.limit_kbit
@@ -165,27 +172,40 @@ class UploadHold:
     def _hold(self, r: Reading, above: float, floor: float) -> float | None:
         assert self.limit_kbit is not None
         waited = r.now - self._changed_at
+        if above < CALM_MS:
+            self._last_calm = r.now
+        elif r.now - self._last_calm >= NO_CALM_S:
+            return self._useless(r)
         if above > CLIMB_MS:
             self._calm_since = None
             if self._at_floor_since is not None and r.now - self._at_floor_since >= USELESS_S:
-                self._no_hold_before = r.now + USELESS_REST_S
-                return self._let_go("it did not help")
+                return self._useless(r)
             if self._climbing >= CLIMB_PASSES and waited >= CUT_EVERY_S:
                 self._set(r, self.limit_kbit * CUT, floor)
             return self.limit_kbit
         if above >= CALM_MS:
             self._calm_since = None
-            return self.limit_kbit
+            return self._open_a_little(r, floor, waited, RAISE_SLOWLY_EVERY_S)
         if self._calm_since is None:
             self._calm_since = r.now
         idle = r.upload_kbit < self.limit_kbit * IDLE_SHARE
         if r.now - self._calm_since >= CALM_FOR_S and idle:
             return self._let_go("calm")
-        if waited >= RAISE_EVERY_S:
+        return self._open_a_little(r, floor, waited, RAISE_EVERY_S)
+
+    def _open_a_little(
+        self, r: Reading, floor: float, waited: float, every_s: float
+    ) -> float | None:
+        assert self.limit_kbit is not None
+        if waited >= every_s:
             self._set(r, self.limit_kbit * RAISE, floor)
             if self.limit_kbit >= self._first_kbit * OPEN_FACTOR:
                 return self._let_go("open again")
         return self.limit_kbit
+
+    def _useless(self, r: Reading) -> None:
+        self._no_hold_before = r.now + USELESS_REST_S
+        return self._let_go("it did not help")
 
     def _set(self, r: Reading, kbit: float, floor: float) -> None:
         self.limit_kbit = max(kbit, floor)
