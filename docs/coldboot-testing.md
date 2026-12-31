@@ -89,13 +89,19 @@ back, and here there is none to take. Arm nothing for this test.
 5. Write down which uplinks exist. If the router can also join a Wi-Fi as a
    repeater, that leg may form the bond without any phone. Then the run says
    nothing about the phones; put the router out of that Wi-Fi's reach first.
+6. For each Android phone, write down `mLastUserActivityTime` from
+   `adb shell dumpsys power`, and `adb shell cat /proc/uptime`. From here on
+   nobody touches that phone.
+7. No deploy, install or firmware write runs on the router, and none ended in
+   the last ten minutes. Power cut in the middle of a write can leave a router
+   that does not start.
 
 **The run.**
 
 1. Pull the ethernet cable out of the router.
 2. Pull the router's power. Write down the time. Wait 60 seconds.
-3. Put the power back. Write down the time: this is t0. Do not touch a phone
-   from here to the end, also not to look at it.
+3. Put the power back. Write down the time: this is t0. Still nobody touches a
+   phone, also not to look at it, until the recorder has ended.
 4. Join the laptop to the router's Wi-Fi and start the recorder. It writes one
    line every 15 seconds and ends by itself after 15 minutes, the same limit
    `autotest.sh` gives a cold boot.
@@ -128,11 +134,11 @@ done | tee coldpower.log
   on the line before, on three lines in a row. Weight or `contributing` without
   a rising `rx` does not count, for the reason given in the next section.
 - A device on the router's Wi-Fi opens a page on the internet.
-- No phone was touched. On Android, read `adb shell dumpsys power` and
-  `adb shell cat /proc/uptime` one after the other, after the recorder ended.
-  `mLastUserActivityTime` counts milliseconds since the phone started, not
-  clock time: the phone's uptime less that value is how long ago the last touch
-  was, and it must be longer than the time since t0.
+- No phone was touched. On Android, read the two values of step 6 under
+  "Before" once more, after the recorder ended. `mLastUserActivityTime` must be
+  the same number, and `/proc/uptime` must be higher, so the phone did not
+  restart in between. Do not work out from them how long ago the last touch was:
+  the two clocks differ by the time the phone slept.
 
 Anything else is a FAIL. Plug the cable in, then keep `coldpower.log` and the
 router's log. For an Android phone that never came back, take the capture in
