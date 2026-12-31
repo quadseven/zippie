@@ -7,10 +7,15 @@ USE_PROCD=1
 # An operator can create this persistent marker before rebooting a router with
 # a suspect config. Remove it and start the service to resume the bond.
 ZIPPIE_SAFE_MODE_FILE="${ZIPPIE_SAFE_MODE_FILE:-/etc/zippie/safe-mode}"
-EXTRA_COMMANDS="${EXTRA_COMMANDS:-} boot_rollback"
+EXTRA_COMMANDS="${EXTRA_COMMANDS:-} boot_rollback restart_agent"
+KEEPER="${ZIPPIE_KEEPER:-/etc/zippie/agent-keeper.sh}"
+KEEPER_RUN="${ZIPPIE_KEEPER_RUN:-/run/zippie}"
+LIVE_CONFIG="${ZIPPIE_LIVE_CONFIG:-/etc/zippie/zippie.toml}"
 BOOT_ROLLBACK_GRACE_S=90
 ROLLBACK_SCRIPT=/etc/zippie/deploy-rollback.sh
 IDENTITY_CHECK="${ZIPPIE_IDENTITY_CHECK:-/etc/zippie/identity-check.sh}"
+BOOT_RECORD="${ZIPPIE_BOOT_RECORD:-/etc/zippie/boot-record.sh}"
+BOOT_WAIT="${ZIPPIE_BOOT_WAIT:-/etc/zippie/boot-wait.sh}"
 AUTHORIZED_KEYS="${ZIPPIE_AUTHORIZED_KEYS:-/etc/dropbear/authorized_keys}"
 # Keep the rollback helper's path in the cron entry: its existing disarm and
 # retry logic recognizes that path. This entry belongs only to boot catch-up.
@@ -40,12 +45,34 @@ undo_key_swap() {
   ( . "$IDENTITY_CHECK"; keys_undo "$AUTHORIZED_KEYS" )
 }
 
+# Why the router started again (boot-record.sh). Bounded, and never a reason not to
+# start or not to go down: a shutdown that hung here would need a hand on the plug.
+boot_record() {
+  [ -x "$BOOT_RECORD" ] || return 0
+  timeout 10 "$BOOT_RECORD" "$@" || logger -t zippie "could not write the boot record"
+}
+
+# Devices wait for the bond after a start of the router, 45 s at most (boot-wait.sh).
+# In the background: it runs until the bond carries, and nothing here depends on it.
+boot_wait() {
+  [ -x "$BOOT_WAIT" ] || return 0
+  "$BOOT_WAIT" boot </dev/null >/dev/null 2>&1 &
+}
+
 boot() {
+  boot_record boot
   undo_key_swap || logger -t zippie "could not undo an unconfirmed login key swap"
   if [ ! -e "$ZIPPIE_SAFE_MODE_FILE" ]; then
     schedule_boot_rollback || logger -t zippie "could not schedule boot rollback catch-up"
+    boot_wait
   fi
   start "$@"
+}
+
+# procd calls this, and not stop, when the router goes down because somebody asked.
+shutdown() {
+  boot_record asked "a shutdown or restart by command"
+  stop
 }
 
 boot_rollback() {
@@ -60,13 +87,76 @@ boot_rollback() {
   "$ROLLBACK_SCRIPT" retry
 }
 
+# THE ENGINE OUTLIVES THE AGENT (#806), so `stop` has to end it by itself, from here
+# and not from `zippie down`: a rollback puts the old package back BEFORE it stops, and
+# that package may know nothing of an engine that is still running. Left alive it holds
+# the port, and the restored agent cannot start its own.
+#
+# The number alone is not enough, because the kernel gives it out again. The record holds
+# the start time beside it, and only the process with both is ended.
+ENGINE_RECORD="${ZIPPIE_ENGINE_RECORD:-/run/zippie/datapath.engine}"
+
+engine_runs() {
+  # Field 22 of the stat line, counted behind the name, which may hold blanks.
+  _stat=$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null) || return 1
+  set -- "$2" $_stat
+  [ "$2" != "Z" ] && [ "${21}" = "$1" ]
+}
+
+end_engine() {
+  [ -r "$ENGINE_RECORD" ] || return 0
+  read -r _pid _born _rest < "$ENGINE_RECORD"
+  case "$_pid$_born" in ''|*[!0-9]*) return 0 ;; esac
+  if engine_runs "$_pid" "$_born"; then
+    kill "$_pid" 2>/dev/null
+    for _try in 1 2 3; do
+      engine_runs "$_pid" "$_born" || break
+      sleep 1
+    done
+    engine_runs "$_pid" "$_born" && kill -9 "$_pid" 2>/dev/null
+    logger -t zippie-stop "ended the packet engine ($_pid)"
+  fi
+  rm -f "$ENGINE_RECORD" "${ENGINE_RECORD%.engine}.sock"
+}
+
+# The keeper goes back to the previous agent when the new one does not answer. Only
+# with an engine that outlives the agent: without one, every try would cut the bond.
+wants_keeper() {
+  [ -x "$KEEPER" ] &&
+    grep -Eq '^[[:space:]]*engine_outlives_agent[[:space:]]*=[[:space:]]*true' "$LIVE_CONFIG" 2>/dev/null
+}
+
+keeper_runs() {
+  read -r _keeper 2>/dev/null < "$KEEPER_RUN/keeper.pid"
+  case "$_keeper" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_keeper" -gt 1 ] && grep -q agent-keeper "/proc/$_keeper/cmdline" 2>/dev/null
+}
+
+# A new agent, and nothing else: the engine, the tunnel and the route stay. `restart`
+# is still the whole service.
+restart_agent() {
+  if keeper_runs; then
+    kill -USR1 "$_keeper"
+    return $?
+  fi
+  echo "no keeper runs, so the agent cannot be restarted alone; nothing was done" >&2
+  return 1
+}
+
 start_service() {
   if [ -e "$ZIPPIE_SAFE_MODE_FILE" ]; then
     logger -t zippie "safe mode active; agent start skipped"
     return 0
   fi
   procd_open_instance
-  procd_set_param command /usr/bin/zippie up --wifi-secrets /etc/zippie/wifi-secrets.json
+  if wants_keeper; then
+    rm -f "$KEEPER_RUN/keeper.stop"
+    procd_set_param command "$KEEPER"
+    # Longer than the keeper waits for its agent, or both would be killed.
+    procd_set_param term_timeout 15
+  else
+    procd_set_param command /usr/bin/zippie up --wifi-secrets /etc/zippie/wifi-secrets.json
+  fi
   procd_set_param respawn 3600 5 0
   procd_set_param stdout 1
   procd_set_param stderr 1
@@ -120,6 +210,13 @@ stop_service() {
   # do not agree on the code, and the distinction does not change what happens
   # next. Output is relayed to syslog afterwards, from a file, so logging can
   # never sit between the teardown and its own status again.
+  # The keeper would start another agent as soon as the sweep below ends this one.
+  # By the setting too, since the keeper's file may be gone, and by the keeper, since
+  # the setting may have been turned off under it.
+  if wants_keeper || keeper_runs; then
+    mkdir -p "$KEEPER_RUN" && : > "$KEEPER_RUN/keeper.stop"
+  fi
+
   _out=/tmp/zippie-stop.$$
   if timeout 25 /usr/bin/zippie down >"$_out" 2>&1; then
     logger -t zippie-stop "teardown finished cleanly"
@@ -139,4 +236,6 @@ stop_service() {
   for p in $(ps w | grep "[p]ython3 -m zippie" | awk '{print $1}'); do
     kill -9 "$p" 2>/dev/null && logger -t zippie-stop "SIGKILLed stray $p"
   done
+  # After the agents, or one of them would start another engine.
+  end_engine
 }

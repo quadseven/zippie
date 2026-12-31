@@ -175,7 +175,7 @@ def test_multipath_client_bundle(tmp_path: Path):
                     "name": "starlink",
                     "private_key": "K1",
                     "public_key": "P1",
-                    "address_cidr": "10.66.0.2/32",
+                    "address_cidr": "198.51.100.2/32",
                     "port": 51820,
                     "weight": 100,
                     "priority": 10,
@@ -185,7 +185,7 @@ def test_multipath_client_bundle(tmp_path: Path):
                     "name": "tmobile",
                     "private_key": "K2",
                     "public_key": "P2",
-                    "address_cidr": "10.66.0.3/32",
+                    "address_cidr": "198.51.100.3/32",
                     "port": 51821,
                     "weight": 80,
                     "priority": 20,
@@ -200,7 +200,7 @@ def test_multipath_client_bundle(tmp_path: Path):
     agent, raw = load_client_bundle(p)
     assert len(agent.paths) == 2
     assert agent.paths[0].private_key == "K1"
-    assert agent.paths[1].address_cidr == "10.66.0.3/32"
+    assert agent.paths[1].address_cidr == "198.51.100.3/32"
     assert agent.home.server_public_key == "SPUB"
     assert raw["client"]["name"] == "pi"
 
@@ -216,7 +216,7 @@ def test_legacy_client_bundle(tmp_path: Path):
             "name": "pi",
             "private_key": "CPRIV",
             "public_key": "CPUB",
-            "address_cidr": "10.66.0.2/32",
+            "address_cidr": "198.51.100.2/32",
         },
         "config": {
             "policy": {"mode": "failover"},

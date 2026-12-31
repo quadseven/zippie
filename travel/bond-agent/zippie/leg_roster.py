@@ -575,7 +575,7 @@ class LegRoster:
         # including it makes the answer self-referential - a phone sitting at
         # tier 2 would compute min(...) = 2 from its own tier and conclude it
         # was already right, no matter where the physical legs had moved to.
-        candidates = [p for p in paths if p.name != exclude]
+        candidates = [p for p in paths if p.name != exclude and p.config.enabled]
         live = [p for p in candidates if p.interface and p.state is not PathState.DOWN]
         if not live:
             live = [p for p in candidates if p.interface]

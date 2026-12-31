@@ -84,7 +84,7 @@ final class RelaySourceGuardTests: XCTestCase {
     }
 
     func testLanSourcesAreAccepted() {
-        for ip in ["10.99.0.1", "192.168.8.1", "172.16.0.1", "172.31.255.254",
+        for ip in ["10.99.0.1", "192.168.99.1", "172.16.0.1", "172.31.255.254", // leak-guard-allow: made up, the test needs a private one
                    "169.254.1.1", "127.0.0.1"] {
             XCTAssertTrue(
                 CellularRelay.isLocalEndpoint(endpoint(ip)),

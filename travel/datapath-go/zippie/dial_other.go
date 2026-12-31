@@ -14,6 +14,9 @@ import (
 // unpinned socket looks like a working bond and is not one, which is exactly
 // the failure this whole design exists to avoid.
 func dial(ep LinkEndpoint) (*net.UDPConn, error) {
+	if ep.Pin != nil {
+		return nil, fmt.Errorf("link %s: only Android pins a socket through the app", ep.Name)
+	}
 	if ep.Device != "" {
 		return nil, fmt.Errorf(
 			"link %s wants device %q but SO_BINDTODEVICE is Linux-only; "+

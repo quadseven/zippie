@@ -250,13 +250,18 @@ class MobileDataWiringTest {
     fun `the announcer's gate is muted while the phone may not announce`() {
         val startAnnouncing = body(service, "private fun startAnnouncing(")
         assertTrue(startAnnouncing.contains("override fun muted(): Boolean = !mayAnnounce"))
-        // Rest first, then the data cap, then the socket: a resting phone says
-        // why it is not announcing in its own words.
-        val resting = indexAfter(startAnnouncing, "offer.isResting -> RESTING")
-        val cap = indexAfter(startAnnouncing, "ledger.verdict().reason != null", resting)
+        // Rest first, then AnnounceHold's own order: a resting phone says why
+        // it is not announcing in its own words.
+        val resting = indexAfter(startAnnouncing, "if (offer.isResting) {")
         // A gap shorter than the hold KEEPS the leg, so the gate stays open
-        // for a phone that has one.
-        indexAfter(startAnnouncing, "cellularReady || (offer.keepsLeg && announcer.hasLeg) -> null", cap)
+        // for a phone that has one. RoamingTest holds what ends it all the same.
+        val gap = indexAfter(startAnnouncing, "AnnounceHold.throughGap(", resting)
+        val hold = indexAfter(startAnnouncing, "AnnounceHold.closedBecause(ledger.verdict().reason,", gap)
+        indexAfter(startAnnouncing, "keepsLeg = offer.keepsLeg && announcer.hasLeg", hold)
+        assertTrue(
+            "the goodbye of a phone going to rest names the lost network, not the data cap",
+            startAnnouncing.contains("if (closed == RESTING) LegAnnouncer.WITHDRAW_NETWORK_LOST"),
+        )
     }
 
     @Test

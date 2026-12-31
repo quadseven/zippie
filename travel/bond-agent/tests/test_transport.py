@@ -45,7 +45,7 @@ class FakeSocket:
             raise BlockingIOError()
         return self._inbox.pop(0)
 
-    def deliver(self, data, addr=("10.0.0.9", 51900)):
+    def deliver(self, data, addr=("192.0.2.9", 51900)):
         self._inbox.append((data, addr))
 
     def setblocking(self, _):
@@ -127,8 +127,8 @@ class TestLinkMembership:
         the default route -- N sockets, one actual path, and a bond that only
         looks like one."""
         t, created = _transport()
-        t.add_link(LinkEndpoint(0, "starlink", "eth1", ("10.0.0.9", 51900)))
-        t.add_link(LinkEndpoint(1, "lte", "wwan0", ("10.0.0.9", 51901)))
+        t.add_link(LinkEndpoint(0, "starlink", "eth1", ("192.0.2.9", 51900)))
+        t.add_link(LinkEndpoint(1, "lte", "wwan0", ("192.0.2.9", 51901)))
         devices = [s.device for s in created if s.device]
         assert devices == ["eth1", "wwan0"]
         assert [s.options for s in created if s.device] == [
@@ -145,15 +145,15 @@ class TestLinkMembership:
             return FakeSocket(device, bind)
 
         t = Transport(("127.0.0.1", 51820), socket_factory=boom, selector_factory=_FakeSelector)
-        t.add_link(LinkEndpoint(0, "lte", "wwan0", ("10.0.0.9", 51901)))
+        t.add_link(LinkEndpoint(0, "lte", "wwan0", ("192.0.2.9", 51901)))
         assert len(t.scheduler.healthy_paths) == 0
         t.close()
 
     def test_links_can_be_added_and_removed_mid_stream(self):
         t, _ = _transport()
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
         t.send_payload(b"x" * 40)
-        t.add_link(LinkEndpoint(1, "b", None, ("10.0.0.9", 2)))
+        t.add_link(LinkEndpoint(1, "b", None, ("192.0.2.9", 2)))
         t.send_payload(b"x" * 40)
         t.remove_link(0)
         t.send_payload(b"x" * 40)
@@ -161,7 +161,7 @@ class TestLinkMembership:
 
     def test_removing_a_link_closes_its_socket(self):
         t, created = _transport()
-        t.add_link(LinkEndpoint(0, "a", "eth1", ("10.0.0.9", 1)))
+        t.add_link(LinkEndpoint(0, "a", "eth1", ("192.0.2.9", 1)))
         sock = [s for s in created if s.device == "eth1"][0]
         t.remove_link(0)
         assert sock.closed, "leaking a socket per removed link would exhaust fds"
@@ -170,8 +170,8 @@ class TestLinkMembership:
 class TestSending:
     def test_wireguard_keepalive_is_single_and_not_client_payload(self):
         t, _ = _transport()
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
-        t.add_link(LinkEndpoint(1, "b", None, ("10.0.0.9", 2)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
+        t.add_link(LinkEndpoint(1, "b", None, ("192.0.2.9", 2)))
 
         keepalive = b"\x04\x00\x00\x00" + bytes(28)
         assert t.send_payload(keepalive) == 1
@@ -181,7 +181,7 @@ class TestSending:
     def test_real_packet_wakes_an_idle_transport_immediately(self):
         clock = _Clock()
         t, _ = _transport(_clock=clock)
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
         clock.advance(61.0)
         assert t.client_idle_for_s() == pytest.approx(61.0)
 
@@ -204,22 +204,22 @@ class TestSending:
 
     def test_small_packets_are_duplicated_across_every_link(self):
         t, _ = _transport()
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
-        t.add_link(LinkEndpoint(1, "b", None, ("10.0.0.9", 2)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
+        t.add_link(LinkEndpoint(1, "b", None, ("192.0.2.9", 2)))
         assert t.send_payload(b"voice") == 2
 
     def test_bulk_packets_go_out_once(self):
         t, _ = _transport()
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
-        t.add_link(LinkEndpoint(1, "b", None, ("10.0.0.9", 2)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
+        t.add_link(LinkEndpoint(1, "b", None, ("192.0.2.9", 2)))
         assert t.send_payload(b"x" * 1400) == 1
 
     def test_a_failing_link_is_marked_unhealthy_and_the_send_continues(self):
         """A link dying mid-flight is the NORMAL case. It must not raise, and
         the scheduler must stop choosing it."""
         t, created = _transport()
-        t.add_link(LinkEndpoint(0, "dying", None, ("10.0.0.9", 1)))
-        t.add_link(LinkEndpoint(1, "good", None, ("10.0.0.9", 2)))
+        t.add_link(LinkEndpoint(0, "dying", None, ("192.0.2.9", 1)))
+        t.add_link(LinkEndpoint(1, "good", None, ("192.0.2.9", 2)))
         created[1].fail = True  # index 0 is the local socket
 
         sent = t.send_payload(b"voice")
@@ -229,7 +229,7 @@ class TestSending:
 
     def test_no_healthy_link_is_counted_not_raised(self):
         t, _ = _transport()
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
         t.set_link_health(0, False)
         assert t.send_payload(b"x") == 0
         assert t.stats.no_path == 1
@@ -260,8 +260,8 @@ class TestRetransmit:
         three -- the whole point of tracking which link to avoid."""
         clock = _Clock()
         t, created = _transport(_clock=clock)
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
-        t.add_link(LinkEndpoint(1, "b", None, ("10.0.0.9", 2)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
+        t.add_link(LinkEndpoint(1, "b", None, ("192.0.2.9", 2)))
 
         # Force a single copy so we know which link it went out on.
         t.classifier.config = ClassifierConfig(duplicate_enabled=False)
@@ -279,7 +279,7 @@ class TestRetransmit:
 
     def test_a_nack_for_an_unknown_sequence_is_harmless(self):
         t, _ = _transport()
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
         t._on_link_data(Frame(seq=999999, path_id=0, payload=b"", flags=FLAG_NACK).pack())
         assert t.stats.nacks_received == 1  # counted, not crashed
 
@@ -386,8 +386,8 @@ class TestLoopResilience:
 
     def test_close_releases_every_socket(self):
         t, created = _transport()
-        t.add_link(LinkEndpoint(0, "a", "eth1", ("10.0.0.9", 1)))
-        t.add_link(LinkEndpoint(1, "b", "wwan0", ("10.0.0.9", 2)))
+        t.add_link(LinkEndpoint(0, "a", "eth1", ("192.0.2.9", 1)))
+        t.add_link(LinkEndpoint(1, "b", "wwan0", ("192.0.2.9", 2)))
         t.close()
         assert all(s.closed for s in created)
 
@@ -396,8 +396,8 @@ class TestEndToEndThroughTheLoop:
     def test_a_wireguard_datagram_crosses_and_comes_back(self):
         """The full round trip through the real send/receive paths."""
         t, created = _transport()
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
-        t.add_link(LinkEndpoint(1, "b", None, ("10.0.0.9", 2)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
+        t.add_link(LinkEndpoint(1, "b", None, ("192.0.2.9", 2)))
         local = created[0]
 
         # WireGuard sends us a datagram on the loopback port.
@@ -415,7 +415,7 @@ class TestEndToEndThroughTheLoop:
 
     def test_stats_report_every_layer(self):
         t, _ = _transport()
-        t.add_link(LinkEndpoint(0, "a", None, ("10.0.0.9", 1)))
+        t.add_link(LinkEndpoint(0, "a", None, ("192.0.2.9", 1)))
         t.send_payload(b"x" * 40)
         s = t.stats_dict()
         for key in ("transport", "reassembly", "retransmit", "nacks", "classifier"):
@@ -436,7 +436,7 @@ class TestPerLinkKeepalives:
 
     def _ka(self, t, created, *, count=2):
         for i in range(count):
-            t.add_link(LinkEndpoint(i, f"leg{i}", f"dev{i}", ("10.0.0.9", 51902)))
+            t.add_link(LinkEndpoint(i, f"leg{i}", f"dev{i}", ("192.0.2.9", 51902)))
         return [s for s in created if s.device]
 
     @staticmethod
@@ -639,7 +639,7 @@ class TestReceivingRestoresHealth:
     def _wired(self):
         t, created = _transport(roam=True, wg_peer=("127.0.0.1", 51900))
         t.add_link(
-            LinkEndpoint(0, "wan", None, ("10.0.0.9", 51902), 100, listen=("0.0.0.0", 51931))
+            LinkEndpoint(0, "wan", None, ("192.0.2.9", 51902), 100, listen=("0.0.0.0", 51931))  # noqa: S104 - no socket is opened here
         )
         return t, next(s for s in created if s.bind == ("0.0.0.0", 51931))
 

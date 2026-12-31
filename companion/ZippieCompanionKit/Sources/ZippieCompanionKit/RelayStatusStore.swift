@@ -1,5 +1,35 @@
 import Foundation
 
+/// The announcer's outcome, carried on the relay report so the app can show
+/// it without parsing a log line (zippie#713).
+public struct RelayAnnounce: Sendable, Equatable, Codable {
+    public enum Kind: String, Sendable, Codable {
+        case accepted
+        case refused
+        case unreachable
+    }
+
+    public var kind: Kind
+    public var reason: String?
+
+    public init(kind: Kind, reason: String? = nil) {
+        self.kind = kind
+        self.reason = reason
+    }
+
+    /// The outcome itself. Accepted carries no reason.
+    public init(_ outcome: LegAnnouncer.Outcome) {
+        switch outcome {
+        case .announced:
+            self.init(kind: .accepted, reason: nil)
+        case .refused(let why):
+            self.init(kind: .refused, reason: why)
+        case .unreachable(let why):
+            self.init(kind: .unreachable, reason: why)
+        }
+    }
+}
+
 /// A relay report plus the time it was written.
 ///
 /// The timestamp is not decoration. Once the relay moves into the Network
@@ -18,6 +48,10 @@ import Foundation
 public struct RelayStatus: Sendable, Equatable, Codable {
     public var stats: CellularRelay.Stats
     public var updatedAt: Date
+    /// Nil when this report was written before the outcome was stored, or
+    /// when the relay has not announced. Missing on decode so an older
+    /// extension's report still reads.
+    public var announce: RelayAnnounce?
 
     /// The extension withdrew this phone's leg because it had no mobile data
     /// for the whole hold, and stopped everything that sends or ticks (#911).
@@ -28,14 +62,16 @@ public struct RelayStatus: Sendable, Equatable, Codable {
     /// deliberate silence is never mistaken for a dead extension.
     public var resting: Bool
 
-    public init(stats: CellularRelay.Stats, updatedAt: Date, resting: Bool = false) {
+    public init(stats: CellularRelay.Stats, updatedAt: Date,
+                announce: RelayAnnounce? = nil, resting: Bool = false) {
         self.stats = stats
         self.updatedAt = updatedAt
+        self.announce = announce
         self.resting = resting
     }
 
     private enum CodingKeys: String, CodingKey {
-        case stats, updatedAt, resting
+        case stats, updatedAt, announce, resting
     }
 
     /// A report written by an extension from before #911 carries no `resting`
@@ -46,6 +82,7 @@ public struct RelayStatus: Sendable, Equatable, Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         stats = try container.decode(CellularRelay.Stats.self, forKey: .stats)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        announce = try container.decodeIfPresent(RelayAnnounce.self, forKey: .announce)
         resting = try container.decodeIfPresent(Bool.self, forKey: .resting) ?? false
     }
 
@@ -139,10 +176,11 @@ public enum RelayStatusStore {
     /// never observe a half-updated report - four counters written one at a
     /// time can be read mid-write and show up 12 / down 0 for a frame.
     public static func write(_ stats: CellularRelay.Stats,
+                             announce: RelayAnnounce? = nil,
                              to defaults: UserDefaults,
                              at now: Date = Date(),
                              resting: Bool = false) {
-        let status = RelayStatus(stats: stats, updatedAt: now, resting: resting)
+        let status = RelayStatus(stats: stats, updatedAt: now, announce: announce, resting: resting)
         guard let data = try? JSONEncoder().encode(status) else { return }
         defaults.set(data, forKey: key)
     }
@@ -151,12 +189,13 @@ public enum RelayStatusStore {
     /// `policy` when the write lands. Returns true when a write was performed.
     @discardableResult
     public static func writeIfNeeded(_ stats: CellularRelay.Stats,
+                                     announce: RelayAnnounce? = nil,
                                      to defaults: UserDefaults,
                                      policy: inout RelayStatusFlushPolicy,
                                      at now: Date = Date(),
                                      resting: Bool = false) -> Bool {
         guard policy.shouldFlush(stats, at: now, resting: resting) else { return false }
-        write(stats, to: defaults, at: now, resting: resting)
+        write(stats, announce: announce, to: defaults, at: now, resting: resting)
         policy.recordFlush(stats, at: now, resting: resting)
         return true
     }

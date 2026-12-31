@@ -682,21 +682,42 @@ def fetch_configuration(
 
 
 def _sync_bindings(files: dict[str, str], state_dir: Path) -> None:
-    from zippie.dynamic import RELAY_FILE, relay_bindings
+    """The roster, already validated, into the file the announce route reads."""
+    from zippie.dynamic import RELAY_FILE
 
     path = state_dir / RELAY_FILE
     raw = files.get("relay-roster", "[]")
     try:
-        relay_bindings(raw)
-    except ValueError as exc:
-        raise Refused("invalid managed relay roster") from exc
-    try:
-        if path.read_text(encoding="utf-8") == raw and path.stat().st_mode & 0o777 == 0o600:
+        # Bytes, because a damaged file need not be text and is repaired too.
+        if path.read_bytes() == raw.encode("utf-8") and path.stat().st_mode & 0o777 == 0o600:
             return
     except FileNotFoundError:
         if "relay-roster" not in files:
             return
+    except OSError:
+        pass
     write_secret(path, raw)
+
+
+def _refuse_bad_roster(token: str | None, files: dict[str, str]) -> None:
+    """The roster must parse, and name no phone's token that is the console's too.
+
+    An announce token renews that phone's own leg and nothing else, while the
+    console token guards every console write. Compared through the parser the
+    announce route uses, so the roster's JSON spelling cannot hide a match. A
+    bond key needs no line here: _CONSOLE_TOKEN already refuses its shape.
+    """
+    from zippie.dynamic import relay_bindings
+
+    try:
+        bindings = relay_bindings(files.get("relay-roster", "[]"))
+    except ValueError as exc:
+        raise Refused("invalid managed relay roster") from exc
+    if token is not None and any(token == announce for _, announce in bindings.values()):
+        raise Refused(
+            f"{CONSOLE_TOKEN} is also a relay's announce token. Refusing rather "
+            "than applying - the local token stays in force."
+        )
 
 
 def _sync_console_token(token: str | None, state_dir: Path) -> str:
@@ -713,7 +734,8 @@ def _sync_console_token(token: str | None, state_dir: Path) -> str:
         return ""
     path = state_dir / CONSOLE_TOKEN_FILE
     try:
-        if path.read_text(encoding="utf-8") == token and path.stat().st_mode & 0o777 == 0o600:
+        # Bytes, because a damaged file need not be text and is repaired too.
+        if path.read_bytes() == token.encode("ascii") and path.stat().st_mode & 0o777 == 0o600:
             return ""
     except OSError:
         pass
@@ -737,39 +759,64 @@ def refresh(
     They are different credentials with different jobs and are deliberately not
     the same argument.
 
-    Returns a one-line human summary. Raises Refused or Unreachable, and in
-    EVERY failing case both files are exactly as they were - which is the whole
-    contract this module exists to keep.
+    Returns a one-line human summary. Raises Unreachable, or Refused for an
+    answer that fails validation, and then every file is exactly as it was -
+    which is the whole contract this module exists to keep. ONE Refused comes
+    later: a phone roster or console token that cannot be written. The keys are
+    settled by then, its message says so, and the next poll tries again.
     """
     files, revision = fetch_configuration(base_url, identity_key, certificate_pem)
     keys = datapath_keys(files)
     token = console_token(files)
+    _refuse_bad_roster(token, files)
     existing = read_keys(keys_path)
-    # An unchanged transport key does not imply an unchanged phone roster.
-    _sync_bindings(files, state_dir or keys_path.parent / "state")
-    # The console token repairs even when the keys are unchanged (#650), so
-    # its sync sits before the unchanged short-circuit, and its note rides
-    # whichever summary this poll ends with. Both validations above ran
-    # before the first byte was written, so a refusal still leaves every
-    # file exactly as it was.
-    token_note = _sync_console_token(token, state_dir or keys_path.parent / "state")
+    state = state_dir or keys_path.parent / "state"
+    summary = _apply_datapath_keys(existing, keys, revision, keys_path, bond_key_path)
+    # THE KEY FIRST. It is the router's only uplink, so no other file that will
+    # not take a write may stop a rotation. Both run on every poll, because an
+    # unchanged key does not imply an unchanged roster or console token (#650).
+    failures = []
+    try:
+        _sync_bindings(files, state)
+    except OSError as failed:
+        failures.append(f"relay-roster could not be written ({_reason(failed)})")
+    try:
+        summary += _sync_console_token(token, state)
+    except OSError as failed:
+        failures.append(f"{CONSOLE_TOKEN} could not be written ({_reason(failed)})")
+    if failures:
+        raise Refused(f"{'; '.join(failures)}. The datapath key is settled: {summary}")
+    return summary
+
+
+def _reason(failed: OSError) -> str:
+    return f"{type(failed).__name__}: {failed.strerror}"
+
+
+def _apply_datapath_keys(
+    existing: dict, keys: dict[str, str], revision: str, keys_path: Path, bond_key_path: Path
+) -> str:
+    """Write the validated keys if they changed, and say what happened."""
     held = existing.get(KEYS_SECTION, {})
 
     # COMPARED BY DIGEST AGAINST THE RECORD, and then confirmed against the FILE.
     # The record alone would say "unchanged" for a key file somebody deleted or
     # truncated by hand, which is the state where re-writing it matters most.
-    on_disk = ""
+    # Bytes, because a damaged file need not be text and is re-written too.
+    on_disk = b""
     if bond_key_path.is_file():
         try:
-            on_disk = bond_key_path.read_text(encoding="utf-8").strip()
+            on_disk = bond_key_path.read_bytes().strip()
         except OSError:
-            on_disk = ""
-    if held.get("current_digest") == _digest(keys[CURRENT]) and on_disk == keys[CURRENT]:
+            on_disk = b""
+    if held.get("current_digest") == _digest(keys[CURRENT]) and on_disk == keys[CURRENT].encode(
+        "ascii"
+    ):
         # NOT REWRITTEN WHEN NOTHING CHANGED, for the same reason the deploy does
         # not rewrite an unchanged zippie.toml: a file whose mtime moves on every
         # poll teaches an operator reading `ls -l` that the key rotated when it
         # did not.
-        return f"unchanged (revision {revision}, current {_digest(keys[CURRENT])}{token_note})"
+        return f"unchanged (revision {revision}, current {_digest(keys[CURRENT])})"
 
     # THE SECRET FIRST, THE RECORD SECOND. If the record were written first and
     # the key write then failed, the next poll would read "unchanged" and never
@@ -789,7 +836,7 @@ def refresh(
     return (
         f"updated (revision {revision}, current {_digest(keys[CURRENT])}"
         + (f", previous {_digest(keys[PREVIOUS])}" if PREVIOUS in keys else "")
-        + f") -> {bond_key_path}{note}{token_note}"
+        + f") -> {bond_key_path}{note}"
     )
 
 

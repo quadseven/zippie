@@ -141,4 +141,15 @@ final class RelayStatusFlushPolicyTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(RelayStatusStore.read(from: defaults)).resting)
     }
 
+
+    /// The router's answer (#713) and the rest (#911) travel in one report, and
+    /// neither may drop the other on its way through the app group.
+    func testOneReportCarriesTheAnswerAndTheRest() throws {
+        let defaults = makeDefaults()
+        let refused = RelayAnnounce(kind: .refused, reason: "no such leg")
+        RelayStatusStore.write(CellularRelay.Stats(), announce: refused, to: defaults, resting: true)
+        let read = try XCTUnwrap(RelayStatusStore.read(from: defaults))
+        XCTAssertEqual(read.announce, refused)
+        XCTAssertTrue(read.resting)
+    }
 }

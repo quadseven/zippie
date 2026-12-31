@@ -28,6 +28,8 @@
     <string name="mc_home_port_desc">UDP port of the home transport. 1-65535; anything else is ignored.</string>
     <string name="mc_listen_port_title">Relay listen port</string>
     <string name="mc_listen_port_desc">UDP port the router dials on this phone. 1-65535; anything else is ignored, because binding 0 takes a random port and the router would dial one nothing is on.</string>
+    <string name="mc_client_title">Client mode identity</string>
+    <string name="mc_client_desc">JSON with client_id, key_hex, host, port, address and dns, from the pairing of this phone. It holds a key. Without it client mode refuses to start.</string>
     <string name="mc_autostart_title">Start relaying automatically</string>
     <string name="mc_relay_title">Contribute to Zippie</string>
     <string name="mc_relay_desc">Set to off to take this phone out of relaying. Absent leaves the owner\'s switch in charge. Muster\'s off cannot be undone from the phone.</string>

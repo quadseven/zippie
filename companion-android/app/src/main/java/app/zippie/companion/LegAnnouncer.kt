@@ -133,6 +133,7 @@ class LegAnnouncer(
         const val WITHDRAW_SERVICE_STOPPED = "service_stopped"
         const val WITHDRAW_NETWORK_LOST = "network_lost"
         const val WITHDRAW_DATA_CAP = "data_cap"
+        const val WITHDRAW_ROAMING = "roaming"
 
         /** What [Outcome.Held] says when a worker told to leave has no gate of
          *  its own to explain why. */
@@ -192,6 +193,7 @@ class LegAnnouncer(
         address: String?,
         ispName: String? = null,
         legReport: LegReport? = null,
+        roaming: Roaming? = null,
     ): Outcome {
         if (!config.isUsable) return Outcome.Refused("announcer is not configured")
         if (address.isNullOrEmpty()) {
@@ -211,6 +213,9 @@ class LegAnnouncer(
         // Sent only when there is one, so an announce without a report is
         // byte-for-byte what it was and an older router never sees the key.
         if (legReport != null) body.put("leg_report", legReport.toJson())
+        // The router refuses a phone that roams, unless its owner allowed it here.
+        roaming?.roaming?.let { body.put("roaming", it) }
+        if (roaming?.allowed == true) body.put("roaming_allowed", true)
         return send(ANNOUNCE_PATH, body, config)
     }
 
@@ -282,6 +287,7 @@ class LegAnnouncer(
         gate: Gate = Gate.OPEN,
         ispName: () -> String? = { null },
         legReport: () -> LegReport? = { null },
+        roaming: () -> Roaming? = { null },
         report: (Outcome) -> Unit,
     ) {
         // THE SAME LEG IS NOT WITHDRAWN TO BE ANNOUNCED AGAIN (#777). The old
@@ -312,7 +318,7 @@ class LegAnnouncer(
         val superseded = AtomicBoolean(false).also { replaced = it }
         val ownLeaving = Leaving().also { leaving = it }
         worker = Thread(
-            { loop(address, gate, ispName, legReport, report, superseded, ownLeaving, inherited, waitForGoodbye) },
+            { loop(address, gate, ispName, legReport, roaming, report, superseded, ownLeaving, inherited, waitForGoodbye) },
             "zippie-relay-announce",
         ).apply {
             isDaemon = true
@@ -392,6 +398,7 @@ class LegAnnouncer(
         gate: Gate,
         ispName: () -> String?,
         legReport: () -> LegReport?,
+        roaming: () -> Roaming?,
         report: (Outcome) -> Unit,
         superseded: AtomicBoolean,
         ownLeaving: Leaving,
@@ -434,7 +441,7 @@ class LegAnnouncer(
                 if (closed == null) {
                     announced = true
                     legOffered = true
-                    report(announce(current, address(), ispName(), legReport()))
+                    report(announce(current, address(), ispName(), legReport(), roaming()))
                 } else {
                     // HELD IS NOT SILENT. The withdraw goes out on every pass
                     // with the phone's own reason, so the router can say why

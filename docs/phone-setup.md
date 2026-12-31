@@ -6,10 +6,9 @@ in **Contributor mode**, where the phone joins the travel router's LAN Wi-Fi
 router's bond.
 
 > **Standalone Client mode status:** Standalone Client mode (bonding a phone's
-> own Wi-Fi and cellular away from the travel router) is **planned and not
-> runnable yet**. It remains blocked on `#31` (client home enrollment), `#138`
-> (phone client wiring to `zippie-clienthome`), and `#2246` (Android datapath
-> wiring). See [docs/ios-client-mode.md](ios-client-mode.md),
+> own Wi-Fi and cellular away from the travel router) is **not proven on any
+> phone yet**. The Android app has its datapath (`#139`) and takes the phone's
+> identity from a managed setting; the iPhone is `#138`. See [docs/ios-client-mode.md](ios-client-mode.md),
 > [ZippieVpnService.kt](../companion-android/app/src/main/java/app/zippie/companion/ZippieVpnService.kt),
 > and [ADR 0022](adr/0022-zippie-companion-client-mode.md) for current status.
 
@@ -77,6 +76,8 @@ dashboard starts:
 - Default Linux (`state_dir = "/var/lib/zippie"`):
   `/var/lib/zippie/console_token`
 
+A router that refreshes from muster takes the token from policy instead when `app-config` sets `console.token` under `zippie.datapath`. Each refresh rewrites the file if it is missing, has the wrong mode or holds another value, so a wiped router gets the same token back. Without that key the token the agent created stays.
+
 Read the token over SSH:
 
 ```bash
@@ -129,6 +130,16 @@ On an older build, open the **Status** tab and tap the **Diagnostics** stethosco
 5. Tap **Start contributing**. Without a stored token the app relays locally
    without announcing, so the router will not add it as a leg until the token
    is saved.
+
+### A phone that roams
+
+A phone on another carrier's network is not used, because its data there may cost extra or be limited.
+
+**Android** does this by itself. The app reads what Android says of the cellular network (`NET_CAPABILITY_NOT_ROAMING`). The moment the phone starts to roam it carries nothing more for the bond, takes its leg away and says so on the **Relay** screen; when the roaming ends it comes back by itself. **Relay while roaming** on that screen allows it by hand and is off by default. Each announcement carries `roaming` and, when the switch is on, `roaming_allowed`. A router with this version refuses a leg that says it roams without that permission, so it is no reserve either. Two limits: the app looks up the home host once on every cellular network it gets, also a roaming one, and it believes Android, whose word comes from the carrier.
+
+**The iPhone cannot do this.** Apple gives an app no way to know: [`NWPath`](https://developer.apple.com/documentation/network/nwpath) and [`CTTelephonyNetworkInfo`](https://developer.apple.com/documentation/coretelephony/cttelephonynetworkinfo) have nothing about roaming, and `CTCarrier`, which describes the home carrier, is [deprecated with no replacement](https://developer.apple.com/forums/thread/714876). Before a trip, switch off **Data Roaming** for the line in the iPhone's cellular settings, or stop the relay by hand.
+
+To take any leg out by hand, set `enabled` to `false` for it in the router's console. The router then drops the link, and with it the keepalives.
 
 ## 4. Verify leg announcement and carrying state
 

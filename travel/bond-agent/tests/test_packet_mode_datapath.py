@@ -12,6 +12,7 @@ These tests pin the two things that make it real:
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 from zippie import net, policy
@@ -39,7 +40,7 @@ def _cfg(tmp_path: Path, datapath: str = "packet", mtus=(1420, 1280)):
             "home": {
                 "endpoint": "home.example:51900",
                 "server_public_key": "c2VydmVy",
-                "address_cidr": "10.66.0.10/24",
+                "address_cidr": "198.51.100.10/24",
                 "ports": [51900, 51901],
             },
             "policy": {"datapath": datapath, "transport_port": 51830, "mode": "aggregate"},
@@ -109,7 +110,11 @@ def test_every_route_install_site_honours_the_datapath(tmp_path):
         "a route-install site is calling multipath_nexthops directly and will "
         "bypass the packet-mode branch"
     )
-    assert body.count("hops = self._nexthops()") == 3
+    # apply_policy, and the one reroute both withdraw paths share (#375).
+    assert body.count("hops = self._nexthops()") == 2
+    assert "hops = self._nexthops()" in inspect.getsource(BondAgent._reroute_after_withdrawal)
+    for handler in (BondAgent._on_uplink_addr_loss, BondAgent._on_uplink_route_loss):
+        assert "self._reroute_after_withdrawal(withdrawal)" in inspect.getsource(handler)
 
 
 # ----------------------------------------------------------- the one tunnel --
@@ -264,13 +269,13 @@ def test_packet_mode_adopts_a_per_leg_identity_when_there_is_no_top_level_key(
     a.config.private_key = ""
     a.config.home.address_cidr = ""
     a.paths[0].config.private_key = "bGVnMA=="
-    a.paths[0].config.address_cidr = "10.66.0.5/32"
+    a.paths[0].config.address_cidr = "198.51.100.5/32"
     a.paths[1].config.private_key = "bGVnMQ=="
-    a.paths[1].config.address_cidr = "10.66.0.6/32"
+    a.paths[1].config.address_cidr = "198.51.100.6/32"
 
     a.ensure_tunnels()
     assert written["private_key"] == "bGVnMA=="
-    assert written["address"] == "10.66.0.5/32"
+    assert written["address"] == "198.51.100.5/32"
 
 
 def test_adopted_identity_is_a_pair_never_two_halves(tmp_path, monkeypatch):
@@ -280,7 +285,7 @@ def test_adopted_identity_is_a_pair_never_two_halves(tmp_path, monkeypatch):
     At home that is peer X speaking with peer Y's inner source, and cryptokey
     routing silently drops every data packet while handshakes and keepalives
     (no inner IP) sail through - live on the travel router 2026-08-02:
-    'Packet has unallowed src IP (10.66.0.2) from peer ... (127.0.0.1:51831)'.
+    'Packet has unallowed src IP (198.51.100.2) from peer ... (127.0.0.1:51831)'.
     The tunnel LOOKED established and moved nothing, in both directions."""
     written = {}
     monkeypatch.setattr(net, "write_wg_config", lambda path, **kw: written.update(kw))
@@ -291,11 +296,11 @@ def test_adopted_identity_is_a_pair_never_two_halves(tmp_path, monkeypatch):
     # condition on the travel router, and the one the sibling tests fake away.
     assert a.config.home.address_cidr, "precondition: the default must exist"
     a.paths[0].config.private_key = "bGVnMA=="
-    a.paths[0].config.address_cidr = "10.66.0.5/32"
+    a.paths[0].config.address_cidr = "198.51.100.5/32"
 
     a.ensure_tunnels()
     assert written["private_key"] == "bGVnMA=="
-    assert written["address"] == "10.66.0.5/32", (
+    assert written["address"] == "198.51.100.5/32", (
         "adopted the leg's key but not its address - mixed identity halves"
     )
 
@@ -311,12 +316,12 @@ def test_adopted_identity_is_stable_when_a_leg_goes_down(tmp_path, monkeypatch):
     a.config.home.address_cidr = ""
     for i, p in enumerate(a.paths):
         p.config.private_key = f"bGVn{i}"
-        p.config.address_cidr = f"10.66.0.{5 + i}/32"
+        p.config.address_cidr = f"198.51.100.{5 + i}/32"
     a.paths[0].state = PathState.DOWN
     a.paths[0].effective_weight = 0
 
     a.ensure_tunnels()
-    assert written["address"] == "10.66.0.5/32", "identity must not follow liveness"
+    assert written["address"] == "198.51.100.5/32", "identity must not follow liveness"
 
 
 def test_sync_transport_adds_links_without_per_leg_tunnels(tmp_path):
@@ -796,7 +801,7 @@ def _pin_agent(tmp_path, monkeypatch, carrying=True):
     )
     monkeypatch.setattr(net, "unpin_host_route", lambda ip: unpins.append(ip))
     a = _agent(tmp_path)
-    monkeypatch.setattr(a, "_default_gw", lambda i: "10.3.0.1")
+    monkeypatch.setattr(a, "_default_gw", lambda i: "192.0.2.3")
     return a, pins, unpins
 
 
@@ -805,8 +810,8 @@ def test_the_home_endpoint_is_pinned_off_the_tunnel(tmp_path, monkeypatch):
     PUBLIC home address - resolve into the tunnel it is supposed to carry.
     Measured live 2026-08-02:
 
-        ip route get 203.0.113.33             -> dev pbz0 src 10.66.0.2
-        ip route get 203.0.113.33 oif apclix0 -> via 10.3.0.1 dev apclix0
+        ip route get 203.0.113.33             -> dev pbz0 src 198.51.100.2
+        ip route get 203.0.113.33 oif apclix0 -> via 192.0.2.3 dev apclix0
 
     `_ensure_packet_tunnel` asserted this could not happen because "the
     endpoint is LOOPBACK" - true of pbz0's peer, false of the transport's.
@@ -817,7 +822,7 @@ def test_the_home_endpoint_is_pinned_off_the_tunnel(tmp_path, monkeypatch):
     ip, dev, gw = pins[-1]
     assert ip == "203.0.113.33"
     assert dev != PACKET_IFACE, "pinned THROUGH the tunnel - that is the bug"
-    assert gw == "10.3.0.1"
+    assert gw == "192.0.2.3"
 
 
 def test_the_pin_lands_before_the_route(tmp_path, monkeypatch):
@@ -1271,7 +1276,7 @@ def _relay_agent(tmp_path, endpoints):
             "home": {
                 "endpoint": "home.example:51902",
                 "server_public_key": "c2VydmVy",
-                "address_cidr": "10.66.0.10/24",
+                "address_cidr": "198.51.100.10/24",
                 "ports": [51900],
             },
             "policy": {"datapath": "packet", "transport_port": 51830, "mode": "aggregate"},
@@ -1349,7 +1354,7 @@ def test_two_physical_paths_still_cannot_claim_one_uplink(tmp_path, monkeypatch)
             "home": {
                 "endpoint": "home.example:51902",
                 "server_public_key": "c2VydmVy",
-                "address_cidr": "10.66.0.10/24",
+                "address_cidr": "198.51.100.10/24",
                 "ports": [51900],
             },
             "policy": {"datapath": "packet", "transport_port": 51830, "mode": "aggregate"},

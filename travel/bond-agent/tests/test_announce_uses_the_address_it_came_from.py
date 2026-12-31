@@ -4,10 +4,10 @@ MEASURED, not imagined (#252). On 2026-08-19 an iPhone was cabled onto the
 router's LAN with a USB-C ethernet adapter while still joined to the house
 wifi. It announced, and the agent logged:
 
-    leg announced name=iphone-8fe5 endpoint=10.0.0.22:51999 by=10.99.0.241
+    leg announced name=iphone-8fe5 endpoint=<its wifi address>:51999 by=<its cable address>
 
-The announce ARRIVED from 10.99.0.241 - the ethernet address, on this router's
-own LAN - and CLAIMED 10.0.0.22, which is the house network behind a different
+The announce ARRIVED from the ethernet address, on this router's own LAN - and
+CLAIMED the wifi address, which is the house network behind a different
 router. The claim won. The leg was dialled somewhere that could never answer,
 sat at weight 0 and out of the bond, and the status page said nothing about
 why. A link that is working and invisible is this project's worst failure
@@ -50,7 +50,7 @@ def _agent(tmp_path):
                 "home": {
                     "endpoint": "home.example:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "transport_port": 51830, "mode": "aggregate"},
@@ -90,7 +90,8 @@ def _announce(base, token, **body):
 # and the live server below can only ever be reached from loopback. Testing the
 # preference through HTTP alone would test one row of this and call it done.
 
-CLAIMED_WIFI = "10.0.0.22"  # the house LAN, behind a different router
+# The house LAN, behind a different router.
+CLAIMED_WIFI = "10.99.30.11"  # leak-guard-allow: made up, the test needs a private one
 OBSERVED_LAN = "10.99.0.241"  # this router's LAN, where the packet came from
 
 
@@ -125,7 +126,8 @@ def test_no_claim_and_no_usable_source_stays_empty():
 def test_the_claim_is_never_trusted_over_a_usable_source_even_if_it_looks_local():
     """Both private, still different. The packet is evidence and the body is a
     guess, so 'they are both RFC1918' does not make the guess as good."""
-    assert announce_host("192.168.1.50", OBSERVED_LAN) == OBSERVED_LAN
+    other = "192.168.99.50"  # leak-guard-allow: made up, the test needs a private one
+    assert announce_host(other, OBSERVED_LAN) == OBSERVED_LAN
 
 
 # ---- and end to end, over a real socket ----------------------------------

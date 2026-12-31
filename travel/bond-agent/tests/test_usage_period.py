@@ -354,7 +354,7 @@ def _agent(tmp_path, paths=None):
                 "home": {
                     "endpoint": "home.example:51900",
                     "server_public_key": "c2VydmVy",
-                    "address_cidr": "10.66.0.10/24",
+                    "address_cidr": "198.51.100.10/24",
                     "ports": [51900],
                 },
                 "policy": {"datapath": "packet", "transport_port": 51830, "mode": "prefer"},
@@ -427,9 +427,9 @@ def test_the_control_loop_rolls_a_boundary_crossed_while_running(tmp_path):
     with (
         mock.patch.object(type(a), "match_interfaces", lambda self: None),
         mock.patch.object(type(a), "ensure_tunnels", lambda self: None),
-        mock.patch.object(type(a), "probe_paths", lambda self: None),
-        mock.patch.object(type(a), "sample_counters", lambda self: None),
-        mock.patch.object(type(a), "apply_policy", lambda self: None),
+        mock.patch.object(type(a), "probe_paths", lambda self, *_tunnels: None),
+        mock.patch.object(type(a), "sample_counters", lambda self, *_tunnels: None),
+        mock.patch.object(type(a), "apply_policy", lambda self, *_tunnels: None),
     ):
         a.loop_once()
         assert a.paths[0].usage_gb == pytest.approx(9.5), "a tick inside the period reset usage"

@@ -17,7 +17,7 @@ class BondViewModelEndpointConfigTest {
         val result = validateEndpointSettings(
             homeHost = "   ",
             homePortRaw = "51902",
-            consoleLanHost = "192.168.8.1:8787", // leak-guard-allow: standard GL-MT3000 LAN test literal
+            consoleLanHost = "192.168.99.1:8787", // leak-guard-allow: made-up LAN address
         )
         assertTrue(result is EndpointValidation.Invalid)
         assertEquals("Home host cannot be empty.", (result as EndpointValidation.Invalid).message)
@@ -29,7 +29,7 @@ class BondViewModelEndpointConfigTest {
             val result = validateEndpointSettings(
                 homeHost = "home.example",
                 homePortRaw = badPort,
-                consoleLanHost = "192.168.8.1:8787", // leak-guard-allow: standard GL-MT3000 LAN test literal
+                consoleLanHost = "192.168.99.1:8787", // leak-guard-allow: made-up LAN address
             )
             assertTrue("expected invalid for port $badPort", result is EndpointValidation.Invalid)
             assertEquals(
@@ -48,9 +48,9 @@ class BondViewModelEndpointConfigTest {
             "router.example.com:8787",
             "192.169.0.1:8787",
             "172.32.0.1:8787",
-            "192.168.8.1", // leak-guard-allow: standard GL-MT3000 LAN test literal
-            "192.168.8.1:0", // leak-guard-allow: standard GL-MT3000 LAN test literal
-            "192.168.8.1:65536", // leak-guard-allow: standard GL-MT3000 LAN test literal
+            "192.168.99.1", // leak-guard-allow: made-up LAN address
+            "192.168.99.1:0", // leak-guard-allow: made-up LAN address
+            "192.168.99.1:65536", // leak-guard-allow: made-up LAN address
         )) {
             val result = validateEndpointSettings(
                 homeHost = "home.example",
@@ -66,13 +66,13 @@ class BondViewModelEndpointConfigTest {
         val mt3000 = validateEndpointSettings(
             homeHost = " home.example ",
             homePortRaw = " 51902 ",
-            consoleLanHost = " 192.168.8.1:8787 ", // leak-guard-allow: standard GL-MT3000 LAN test literal
+            consoleLanHost = " 192.168.99.1:8787 ", // leak-guard-allow: made-up LAN address
         )
         assertEquals(
             EndpointValidation.Valid(
                 homeHost = "home.example",
                 homePort = 51902,
-                consoleLanHost = "192.168.8.1:8787", // leak-guard-allow: standard GL-MT3000 LAN test literal
+                consoleLanHost = "192.168.99.1:8787", // leak-guard-allow: made-up LAN address
             ),
             mt3000,
         )
@@ -80,13 +80,13 @@ class BondViewModelEndpointConfigTest {
         val openwrt = validateEndpointSettings(
             homeHost = "home.example",
             homePortRaw = "51903",
-            consoleLanHost = "192.168.1.1:8787", // leak-guard-allow: standard OpenWrt LAN test literal
+            consoleLanHost = "192.168.98.1:8787", // leak-guard-allow: made-up LAN address
         )
         assertEquals(
             EndpointValidation.Valid(
                 homeHost = "home.example",
                 homePort = 51903,
-                consoleLanHost = "192.168.1.1:8787", // leak-guard-allow: standard OpenWrt LAN test literal
+                consoleLanHost = "192.168.98.1:8787", // leak-guard-allow: made-up LAN address
             ),
             openwrt,
         )
@@ -107,7 +107,7 @@ class BondViewModelEndpointConfigTest {
         val valid = validateEndpointSettings(
             homeHost = "home.example",
             homePortRaw = "51904",
-            consoleLanHost = "192.168.8.1:8787", // leak-guard-allow: standard GL-MT3000 LAN test literal
+            consoleLanHost = "192.168.99.1:8787", // leak-guard-allow: made-up LAN address
         ) as EndpointValidation.Valid
 
         var saved: RelayConfiguration? = null
@@ -128,7 +128,7 @@ class BondViewModelEndpointConfigTest {
             listenPort = 51999,
             homeHost = "home.example",
             homePort = 51904,
-            consoleLanHost = "192.168.8.1:8787", // leak-guard-allow: standard GL-MT3000 LAN test literal
+            consoleLanHost = "192.168.99.1:8787", // leak-guard-allow: made-up LAN address
             consoleUrl = "https://console.example/api/status",
             dailyBudgetBytes = 1_000_000L,
             monthlyBudgetBytes = 5_000_000L,
@@ -145,18 +145,18 @@ class BondViewModelEndpointConfigTest {
         val local = RelayConfiguration(
             homeHost = "local.example",
             homePort = 51902,
-            consoleLanHost = "192.168.8.1:8787", // leak-guard-allow: standard GL-MT3000 LAN test literal
+            consoleLanHost = "192.168.99.1:8787", // leak-guard-allow: made-up LAN address
             announceToken = "local-token",
         )
         val merged = ManagedConfig.merge(
             local,
             mapOf(
                 ManagedConfig.KEY_HOME_HOST to "managed.example",
-                ManagedConfig.KEY_CONSOLE_LAN_HOST to "192.168.1.1:8787", // leak-guard-allow: standard OpenWrt LAN test literal
+                ManagedConfig.KEY_CONSOLE_LAN_HOST to "192.168.98.1:8787", // leak-guard-allow: made-up LAN address
             ),
         )
         assertEquals("managed.example", merged.homeHost)
-        assertEquals("192.168.1.1:8787", merged.consoleLanHost) // leak-guard-allow: standard OpenWrt LAN test literal
+        assertEquals("192.168.98.1:8787", merged.consoleLanHost) // leak-guard-allow: made-up LAN address
         assertEquals(51902, merged.homePort)
         assertEquals("local-token", merged.announceToken)
     }

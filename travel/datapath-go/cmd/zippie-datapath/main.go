@@ -76,6 +76,8 @@ func main() {
 	memoryLimit := flag.Int64("memory-limit-mib", 0, "soft limit on this process's memory; 0 sets none")
 	exitOnStdinClose := flag.Bool("exit-on-stdin-close", false,
 		"stop when standard input closes, which is how the engine notices that its agent has died")
+	aloneFor := flag.Duration("exit-when-alone-for", 0,
+		"travel: stop when no agent has used the control socket for this long; 0 never does")
 	join := flag.String("join", "",
 		"open every port beside the engine that already holds it, as its successor of this colour: even or odd")
 	flag.Parse()
@@ -197,10 +199,23 @@ func main() {
 			close(stdinClosed)
 		}()
 	}
+	alone := make(chan struct{})
+	if *aloneFor > 0 && srv != nil {
+		go func() {
+			// An agent that restarts finds this engine and takes it over. One that
+			// never comes back must not leave it running with legs nobody judges.
+			for srv.SilentFor() < *aloneFor {
+				time.Sleep(*aloneFor / 10)
+			}
+			log.Printf("no agent for %s", *aloneFor)
+			close(alone)
+		}()
+	}
 	go func() {
 		select {
 		case <-sig:
 		case <-stdinClosed:
+		case <-alone:
 		}
 		log.Print("shutting down")
 		if srv != nil {

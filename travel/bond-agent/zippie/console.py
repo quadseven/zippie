@@ -31,7 +31,14 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from zippie.bearer_rollback import DEFAULT_TTL_S, MAX_TTL_S, BearerRollback
 from zippie.config import validate_dashboard_tls
-from zippie.dynamic import RELAY_FILE, DynamicLegs, relay_bindings, announce_host, withdraw_reason
+from zippie.dynamic import (
+    RELAY_FILE,
+    DynamicLegs,
+    RoamingRefused,
+    announce_host,
+    relay_bindings,
+    withdraw_reason,
+)
 from zippie.models import AgentConfig
 from zippie.pairing import PairingRequests
 
@@ -739,8 +746,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 relay_stats=body.get("relay_stats"),
                 leg_report=body.get("leg_report"),
                 managed=managed,
+                roaming=body.get("roaming"),
+                roaming_allowed=body.get("roaming_allowed"),
                 lease_s=float(body.get("lease_s", 45)),
             )
+        except RoamingRefused as exc:
+            self._invalidate_status_cache()
+            log.info("leg refused name=%s reason=roaming by=%s", name.rstrip("\n"), actor)
+            self._reject(409, str(exc))
+            return
         except (ValueError, TypeError, OverflowError) as exc:
             # OverflowError is int() of the inf that json makes of
             # `1e999`: a bad request, answered as one, not a traceback

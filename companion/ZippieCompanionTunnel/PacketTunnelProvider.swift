@@ -336,6 +336,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 do {
                     try await relay.start { _ in }
                     let initialStats = await relay.currentStats()
+                    await reporter.begin()
                     await reporter.record(initialStats)
                     await reporter.flush()
 
@@ -464,6 +465,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let announce = config.announceConfig {
             let resolver = self.ispResolver
             resolver.start()
+            let reporter = self.reporter
+            // The report closure cannot hop to the actor itself. Each note
+            // waits for the one before it, so the last outcome is the one
+            // that stays.
+            let announceNotes = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
             await self.announcer.start(announce,
                                        address: { LocalAddress.wifiIPv4() },
                                        ispName: { resolver.name() },
@@ -479,6 +485,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     // Expected off the router's network, and not
                     // worth an error there.
                     Self.log.debug("console unreachable: \(why, privacy: .public)")
+                }
+                let recorded = RelayAnnounce(outcome)
+                announceNotes.withLock { last in
+                    let before = last
+                    last = Task {
+                        await before?.value
+                        await reporter.noteAnnounce(recorded)
+                    }
                 }
             })
         } else if let issue = config.announcementIssue {
@@ -881,28 +895,54 @@ actor RelayStatusReporter {
     /// by the rest and offer paths, never by a counter update, so a heartbeat
     /// pass or an app message cannot quietly un-rest a resting phone.
     private var resting = false
+    private var announce: RelayAnnounce?
+    /// True from the start of a relay to its stop. A note runs in a task of its
+    /// own and can arrive after the stop, when a new report would say that a
+    /// stopped relay is running (zippie#713).
+    private var running = false
     private var flushPolicy = RelayStatusFlushPolicy()
     init(defaults: UserDefaults?) {
         self.defaults = defaults
     }
 
+    func begin() { running = true }
+
     func record(_ stats: CellularRelay.Stats) { latest = stats }
 
-    func setResting(_ value: Bool) { resting = value }
+    /// The router's last answer goes with the leg: a resting phone withdrew it.
+    func setResting(_ value: Bool) {
+        resting = value
+        if value { announce = nil }
+    }
 
-    /// The report as it stands, for this process's own supervision and for the
-    /// app's message.
+    /// The report as it stands, outcome included, for this process's own
+    /// supervision and for the app's message.
     func status(at now: Date = Date()) -> RelayStatus {
-        RelayStatus(stats: latest, updatedAt: now, resting: resting)
+        RelayStatus(stats: latest, updatedAt: now, announce: announce, resting: resting)
+    }
+
+    /// Store the announcer's outcome and write it now. A later stats flush
+    /// must keep this value, or the next heartbeat would wipe it.
+    func noteAnnounce(_ announce: RelayAnnounce, at now: Date = Date()) {
+        guard running else { return }
+        // A note from before the rest must not bring the withdrawn leg back,
+        // nor write a report that says this phone is not resting (#911).
+        guard !resting else { return }
+        self.announce = announce
+        guard let defaults else { return }
+        RelayStatusStore.write(latest, announce: announce, to: defaults, at: now)
+        flushPolicy.recordFlush(latest, at: now)
     }
 
     func flush(at now: Date = Date()) {
         guard let defaults else { return }
-        RelayStatusStore.writeIfNeeded(latest, to: defaults, policy: &flushPolicy, at: now,
-                                       resting: resting)
+        RelayStatusStore.writeIfNeeded(latest, announce: announce, to: defaults, policy: &flushPolicy,
+                                       at: now, resting: resting)
     }
 
     func clear() {
+        running = false
+        announce = nil
         flushPolicy.reset()
         guard let defaults else { return }
         RelayStatusStore.clear(from: defaults)

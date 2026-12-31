@@ -236,7 +236,9 @@ This file holds what is true for the whole repo. A folder with traps of its own 
 | `companion/`, `companion-android/` | the iOS and Android relay apps | their own |
 | `design/` | tokens, and `generate.py`, which writes the generated token files | none |
 
-## A merge changes live devices
+## Deploy
+
+Merging to `main` interacts with live devices and cluster targets as follows:
 
 | Merged path | What happens by itself |
 |---|---|
@@ -248,12 +250,16 @@ This file holds what is true for the whole repo. A folder with traps of its own 
 | app sources, `travel/datapath-go/**` | nothing at the merge; the daily run (09:07 UTC iOS, 09:17 UTC Android) delivers to the phones |
 
 - There is no staging router. The operator may be traveling on the one that changes.
-- **A merge never installs on the router (#824).** An install restarts the bond, so the operator hears of it first. Then somebody starts `deploy.travel-router.yml` by hand from `main` and names the full commit. It fails when the router does not answer. The router's status names the commit it runs, and only that says what is installed.
+- **A merge never installs on the router (#824).** An install restarts the bond, so the operator hears of it first. Then somebody starts `deploy.travel-router.yml` by hand from `main` and names the full commit: one of main, or the single reviewed one that `travel/router-release.txt` on main names. It fails when the router does not answer. The router's status names the commit it runs, and only that says what is installed.
 - App builds are released at most once a day, with the day's changes grouped: the daily run is that release.
 - Nothing is installed in place without a tested way back (#801).
 - A push applies only the targets whose own folder changed. A `*.md` under `deploy/oke/` applies nothing. The run every 6 hours applies them again, except the two home ends, and warns when one is behind `main` (#829).
 
-## Files that exist twice
+## Traps
+
+Repo-wide traps live below and under `## Pitfalls`; folder-specific traps live in each folder's `AGENTS.md`.
+
+### Files that exist twice
 
 Kustomize cannot read outside its folder, so the cluster runs copies. Change the source, then copy it; a test in the bond-agent suite fails on a difference.
 
@@ -293,10 +299,11 @@ python3 scripts/test_release_workflows.py
 
 ## Checks
 
-Required on `main`: `Grug - Chief`, `Grug - Elder`, `zippie datapath go test` and `android verdict`. Read them live with `gh api repos/quadseven/zippie/rules/branches/main`. A red `zippie agent pytest` does not block the merge button, so look at it yourself.
+Required on `main`: `Grug - Chief`, `Grug - Elder`, `zippie datapath go test` and `android verdict`. Read them live with `gh api repos/quadseven/zippie/rules/branches/main`. A red `zippie agent pytest` (two jobs) does not block the merge button, so look at it yourself.
 
 - Every lint, test and build job runs on a hosted runner. A job is self-hosted only when it needs our network, the cluster, a device or a signing secret (#538). `.github/workflows/_route.yml` holds the only list of who is trusted, and `test_trust_gates.py` pins it.
 - **Leak scan.** A ref to another repo of the organization fails unless `allowed-repo-refs` in `check.leak-scan.yml` names it (`infra-public` and `muster`): in the diff, a commit message, the title or the body. Cite this repo's `#N`, or write "the infrastructure repo".
+- **Made-up private addresses.** `.github/example-addresses.txt` lists, each in full, the ones that tests and examples may hold; the leak scan fails any other. It reads the list from the base commit, so a new entry, and each line that uses it, carries `leak-guard-allow` until the entry is merged. Never list an address of a network somebody runs.
 - **Host names pass the guard.** `check-no-operator-hosts.sh` checks addresses, not bare words, and the router's own name came back that way (#38). Write "the travel router".
 - Elder applies ruff's S rules, which this repo's config does not select, so CI is green and the review is not. Run it first: `git diff --name-only --diff-filter=AM origin/main...HEAD -- '*.py' | xargs -r uvx ruff@0.15.10 check --select S,B,ASYNC --ignore S101,B008,S603,S607`.
 - `README.md` keeps the sections that `test_readme_standard.py` pins, and its last-checked date.

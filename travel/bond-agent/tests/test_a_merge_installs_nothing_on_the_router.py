@@ -40,9 +40,49 @@ def _step(text: str, name: str) -> str:
 def test_the_router_install_has_no_trigger_but_a_start_by_hand():
     triggers = _block(DEPLOY.read_text(encoding="utf-8"), "on:")
     assert re.findall(r"^  (\w+):", triggers, re.MULTILINE) == ["workflow_dispatch"]
-    commit = triggers[triggers.index("      commit:") :]
+    commit = triggers[triggers.index("      commit:") : triggers.index("      reinstall:")]
     assert "required: true" in commit
     assert "default:" not in commit
+    assert "default: false" in triggers[triggers.index("      reinstall:") :]
+
+
+@pytest.mark.parametrize("reinstall", ["false", "true"])
+@pytest.mark.parametrize("said", ["== nothing to install", "== arming the rollback"])
+def test_a_run_that_installed_nothing_says_so_and_can_be_made_to_install(tmp_path, reinstall, said):
+    (tmp_path / "scripts").mkdir()
+    script = tmp_path / "scripts/deploy-openwrt.sh"
+    script.write_text(f'#!/bin/sh\necho "asked: $*"\necho "{said}"\n')
+    script.chmod(0o755)
+    done = subprocess.run(
+        [
+            "bash",
+            "-c",
+            _step(DEPLOY.read_text(encoding="utf-8"), "Deploy, and let the script prove it"),
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "ROUTER_HOST": "router",
+            "REINSTALL": reinstall,
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stderr
+    assert ("asked: router --reinstall" in done.stdout) == (reinstall == "true")
+    assert ("::notice::NOTHING WAS INSTALLED" in done.stdout) == ("nothing" in said)
+
+
+def test_a_failed_install_fails_the_run(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    script = tmp_path / "scripts/deploy-openwrt.sh"
+    script.write_text("#!/bin/sh\nexit 1\n")
+    script.chmod(0o755)
+    step = _step(DEPLOY.read_text(encoding="utf-8"), "Deploy, and let the script prove it")
+    env = {**os.environ, "ROUTER_HOST": "r", "REINSTALL": "false", "RUNNER_TEMP": str(tmp_path)}
+    assert subprocess.run(["bash", "-c", step], cwd=tmp_path, env=env, timeout=30).returncode == 1
 
 
 def test_no_other_workflow_runs_the_router_install():
@@ -123,6 +163,50 @@ def test_the_install_refuses_anything_but_a_full_commit_of_main(history, case, t
     assert "::error::" in done.stdout
     assert _git(repo, "rev-parse", "HEAD") == commits["engine"], "it moved to another commit"
     assert not ran.exists()
+
+
+def _release(repo: Path, text: str, branch: str = "main") -> None:
+    """Name a release on a branch; only what lies on main counts."""
+    _git(repo, "checkout", "-q", branch)
+    (repo / "travel").mkdir(exist_ok=True)
+    (repo / "travel/router-release.txt").write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "Name a release")
+    if branch == "main":
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+
+
+def test_the_install_takes_the_one_release_that_main_names(history):
+    repo, commits = history
+    _release(repo, f"# why\n\n{commits['side']}\n")
+    done = _choose(repo, commits["side"])
+    assert done.returncode == 0, done.stdout
+    assert "main names it" in done.stdout
+    assert _git(repo, "rev-parse", "HEAD") == commits["side"]
+    _git(repo, "checkout", "-q", "main")
+    assert _choose(repo, commits["installed"]).returncode == 0, "a commit of main still goes"
+
+
+@pytest.mark.parametrize("case", ["two names", "another", "comment", "own branch", "unknown"])
+def test_no_other_commit_beside_main_is_a_release(history, case):
+    repo, commits = history
+    side = commits["side"]
+    if case == "own branch":
+        _release(repo, f"{side}\n", branch="side")
+    else:
+        text = {
+            "two names": f"{side}\n{commits['engine']}\n",
+            "another": f"{commits['engine']}\n",
+            "comment": f"# {side}\n",
+            "unknown": "1" * 40 + "\n",
+        }[case]
+        _release(repo, text)
+    before = _git(repo, "rev-parse", "HEAD")
+    done = _choose(repo, "1" * 40 if case == "unknown" else side)
+    assert done.returncode != 0
+    assert "::error::" in done.stdout
+    assert _git(repo, "rev-parse", "HEAD") == before
 
 
 def _reach(tmp_path, ssh_script: str, host: str = "router.example.com"):

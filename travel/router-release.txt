@@ -1,0 +1,8 @@
+# The one commit beside main that deploy.travel-router.yml may install on the router.
+#
+# For a router that must not get everything on main at once, for example while it is
+# somebody's only way to the internet: a small change on top of the version it runs. Two
+# readers read that commit as they read a merge, and the merge of this file is their yes.
+# It is a full commit id and no branch name, so nobody can change afterwards what it means.
+# Only the copy of this file on main counts. Take the line out when main is installed.
+31056d6b88e7af9e2f575823ec6e3aabf2c62cb0

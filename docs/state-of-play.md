@@ -26,8 +26,9 @@
     `<state_dir>/console_token`).
 - **Active gaps**:
   - Data caps remain manually entered in config (no carrier API exists).
-  - Standalone Client mode on mobile is not runnable yet (`zippie-clienthome`
-    has no phone client yet; tracked by `#31`, `#138`, `#2246`).
+  - Standalone Client mode is not proven on any phone. The Android app has its
+    datapath (`#139`) and takes its identity from a managed setting; the iPhone
+    is `#138`.
   - Credential-locked branch of Android `BootReceiver.kt` remains unexercised
     (no handset has a PIN).
   - On-device verification of the packet-mode throughput ceiling (`#22`) and

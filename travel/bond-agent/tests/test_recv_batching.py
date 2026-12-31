@@ -32,7 +32,7 @@ class _FakeSocket:
         self.sent.append((data, addr))
         return len(data)
 
-    def deliver(self, data, addr=("10.0.0.9", 51900)):
+    def deliver(self, data, addr=("192.0.2.9", 51900)):
         self._inbox.append((data, addr))
 
     def recvfrom(self, _n):

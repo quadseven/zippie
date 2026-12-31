@@ -39,6 +39,8 @@ APPS = [
 GEMINI = "agent-google-gemini[bot]"
 # Let in on 2026-12-07 and taken out again: no pull request ever came from it.
 RETIRED = "datadog[bot]"
+# The App of the stopped Loom: off the list since 2026-12-29.
+LOOM = "loom-lanes[bot]"
 # The free-model lanes are not trusted: their PRs run on hosted runners.
 FREE = "agent-free-models[bot]"
 
@@ -73,6 +75,7 @@ HOSTED = {
     "check.agent-tests.yml": {
         "changes": "ubuntu-latest",
         "pytest": "ubuntu-latest",
+        "pytest-engines": "ubuntu-latest",
         "large-udp": "ubuntu-22.04",
         "hubtest": "ubuntu-latest",
         "hubjs": "ubuntu-latest",
@@ -155,6 +158,8 @@ def test_gemini_passes_on_its_own_pr(workflow: str) -> None:
 @pytest.mark.parametrize("workflow", ROUTED)
 def test_a_retired_app_is_blocked_on_its_own_pr(workflow: str) -> None:
     assert _blocks(workflow, RETIRED)
+    assert _blocks(workflow, LOOM)
+    assert _blocks(workflow, LOOM, triggering=OWNER)
     # A look-alike too.
     assert _blocks(workflow, "datadog-bits[bot]")
 
@@ -180,17 +185,16 @@ def test_app_pr_is_blocked_from_a_fork_or_an_outside_actor(workflow: str) -> Non
 
 
 @pytest.mark.parametrize("workflow", ROUTED)
-def test_collaborators_and_loom_lanes_still_pass(workflow: str) -> None:
+def test_collaborators_and_fleet_apps_still_pass(workflow: str) -> None:
     for association in ("OWNER", "MEMBER", "COLLABORATOR"):
         assert not _blocks(workflow, "a-collaborator", association=association)
-    assert not _blocks(workflow, "loom-lanes[bot]")
+    assert not _blocks(workflow, APPS[0])
     # The actor allowlist covers these branches too: the collaborator's own
     # push, the owner or a listed App may push or re-run; nobody else.
     for association in ("OWNER", "MEMBER", "COLLABORATOR"):
         assert not _blocks(workflow, "a-collaborator", association=association, actor=OWNER)
-        assert not _blocks(
-            workflow, "a-collaborator", association=association, actor="loom-lanes[bot]"
-        )
+        assert not _blocks(workflow, "a-collaborator", association=association, actor=APPS[0])
+        assert _blocks(workflow, "a-collaborator", association=association, actor=LOOM)
         assert not _blocks(workflow, "a-collaborator", association=association, triggering=APPS[0])
         assert _blocks(workflow, "a-collaborator", association=association, actor=FREE)
         assert _blocks(
@@ -213,27 +217,27 @@ def test_collaborators_and_loom_lanes_still_pass(workflow: str) -> None:
             workflow, "a-collaborator", association=association, actor="other-collaborator"
         )
     assert _blocks(workflow, "a-contributor", association="CONTRIBUTOR")
-    assert _blocks(workflow, "loom-lanes[bot]", actor=FREE)
-    assert _blocks(workflow, "loom-lanes[bot]", triggering="someone-else")
-    assert not _blocks(workflow, "loom-lanes[bot]", triggering=OWNER)
+    assert _blocks(workflow, APPS[0], actor=FREE)
+    assert _blocks(workflow, APPS[0], triggering="someone-else")
+    assert not _blocks(workflow, APPS[0], triggering=OWNER)
 
 
 def test_a_fork_head_is_untrusted_whoever_opened_it() -> None:
     assert not _trusted("a-collaborator", association="COLLABORATOR", head="a-collaborator/zippie")
-    assert not _trusted("loom-lanes[bot]", head="someone-else/zippie")
+    assert not _trusted(APPS[0], head="someone-else/zippie")
 
 
 def test_only_writer_started_events_are_trusted_outside_a_pull_request() -> None:
     for event in ("push", "schedule"):
         assert _trusted("someone-else", event=event)
     # A manual dispatch counts only on main, and only from the owner or a listed App.
-    for actor in (OWNER, APPS[0], "loom-lanes[bot]"):
+    for actor in (OWNER, GEMINI, *APPS):
         assert _trusted("unused", event="workflow_dispatch", actor=actor)
         assert not _trusted(
             "unused", event="workflow_dispatch", actor=actor, ref="refs/heads/topic"
         )
         assert not _trusted("unused", event="workflow_dispatch", actor=actor, ref="refs/tags/main")
-    for actor in (FREE, "someone-else", "a-collaborator"):
+    for actor in (FREE, LOOM, "someone-else", "a-collaborator"):
         assert not _trusted("unused", event="workflow_dispatch", actor=actor)
     for event in ("pull_request_target", "issue_comment", "workflow_run", "merge_group"):
         assert not _trusted(APPS[0], event=event)

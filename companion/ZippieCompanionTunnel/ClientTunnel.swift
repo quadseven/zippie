@@ -371,14 +371,30 @@ final class ClientTunnel {
             throw ClientTunnelError.datapathFailed("bad local port \(port)")
         }
         let c = NWConnection(host: .ipv4(.loopback), port: p, using: .udp)
-        c.stateUpdateHandler = { state in
-            if case let .failed(e) = state {
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            switch state {
+            case .ready:
+                self?.nameTunnelPort(of: c)
+            case let .failed(e):
                 Self.log.error("loopback failed: \(e.localizedDescription, privacy: .public)")
+            default:
+                break
             }
         }
         c.start(queue: queue)
         socket = c
         readFromDatapath()
+    }
+
+    /// Tells the datapath which local socket is the tunnel's, so it serves no other.
+    private func nameTunnelPort(of connection: NWConnection?) {
+        guard case let .hostPort(_, port)? = connection?.currentPath?.localEndpoint else {
+            Self.log.error("loopback has no local port")
+            return
+        }
+        #if canImport(Zippie)
+        datapath?.setTunnelPort(Int(port.rawValue))
+        #endif
     }
 
     /// Phone -> home. Every packet the OS wants to send.

@@ -44,6 +44,7 @@ data class LegReport(val state: String, val reason: String? = null) {
             quietAfterMs: Long = RelayVerdict.ROUTER_QUIET_AFTER_MS,
         ): LegReport {
             if (stats.budgetExhausted != null) return LegReport("paused", "budget_spent")
+            if (stats.roamingHeld) return LegReport("paused", "roaming")
             if (!stats.listening) return LegReport("listener_not_ready", "listener_failed")
             if (!stats.cellularReady) {
                 val lost = stats.lastError?.startsWith("cellular lost") == true

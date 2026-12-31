@@ -280,6 +280,7 @@ sealed class RelayVerdict {
 
             val stats = report.stats
             stats.budgetExhausted?.let { return Paused(it) }
+            if (stats.roamingHeld) return Paused(Roaming.HELD)
             if (!stats.cellularReady) return NoCellular(stats.lastError)
             if (!stats.listening) return NotListening(stats.lastError)
             BatteryExemption.warningLine(stats.batteryExemption)?.let { return BatteryOptimizationRestricted(it) }
@@ -331,6 +332,7 @@ sealed class RelayVerdict {
             NotReporting,
             Paused("Daily cap of 2 GB reached."),
             Resting,
+            Paused(Roaming.HELD),
             NotListening(null),
             NotListening("cannot listen on 51999: address in use"),
             NoCellular(null),

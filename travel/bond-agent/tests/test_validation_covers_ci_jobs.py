@@ -21,6 +21,7 @@ CONTRACT = ROOT / ".loom" / "validation.conf"
 COVERED = {
     "check.python-lint.yml:ruff": "uvx ruff@0.15.10 check .",
     "check.agent-tests.yml:pytest": "python -m pytest -q",
+    "check.agent-tests.yml:pytest-engines": "python -m pytest -q",
     "check.agent-tests.yml:gotest": "go test ./... -race -count=1",
     "app.companion-ios.ci.yml:kit": "swift test",
     "check.design-tokens.yml:drift": "design/generate.py --check",
@@ -48,6 +49,7 @@ NOT_IN_LANE = {
     "deploy.oke-manifests.yml:deploy": "needs the cluster; not run on a pull request",
     "build.clienthome-image.yml:build": "publishes an image; needs the registry",
     "bench.home-install.yml:bench": "needs docker, a one-node cluster and root",
+    "bench.router-restart.yml:bench": "needs docker, WireGuard, a clock it may set and root",
 }
 
 

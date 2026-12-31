@@ -48,7 +48,7 @@ def _bundle(server_key: str = "SERVERKEY_V1=", ssid: str = "OriginalSSID") -> di
                     "match": {"type": "ssid", "ssid": ssid},
                     "private_key": "k1",
                     "public_key": "p1",
-                    "address_cidr": "10.9.0.2/32",
+                    "address_cidr": "192.0.2.2/32",
                     "port": 51900,
                 }
             ]

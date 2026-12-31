@@ -26,9 +26,14 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: 'The full 40-character commit of main to install. This restarts the bond.'
+        description: 'The full 40-character commit to install: one of main, or the one in travel/router-release.txt. This restarts the bond.'
         required: true
         type: string
+      reinstall:
+        description: 'Install and restart even when the router already holds all of this commit, for example to restart a sick agent.'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -80,8 +85,14 @@ jobs:
             exit 1
           fi
           if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
-            echo "::error::$COMMIT is not on main, so it was not reviewed and is not installed"
-            exit 1
+            # Or the one reviewed commit that main itself names, read from main and never
+            # from the commit in question. Two names in there are no name.
+            named=$(git show origin/main:travel/router-release.txt 2>/dev/null | grep -Ev '^ *(#|$)' || true)
+            if [ "$named" != "$COMMIT" ] || ! git cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
+              echo "::error::$COMMIT is not on main, and main does not name it in travel/router-release.txt, so it was not reviewed and is not installed"
+              exit 1
+            fi
+            echo "::notice::this commit is beside main, and main names it as the reviewed release"
           fi
           git checkout -q --detach "$COMMIT"
           echo "::notice::installing $(git log -1 --format='%h %s')"
@@ -146,6 +157,7 @@ jobs:
 
       - name: Deploy, and let the script prove it
         env:
+          REINSTALL: ${{ inputs.reinstall }}
           ROUTER_HOST: ${{ secrets.ROUTER_DEPLOY_TARGET }}
         # NO --dry-run, NO --prune. Pruning removes modules the repo no longer
         # has, which is a destructive default on a box that is sometimes the only
@@ -156,6 +168,15 @@ jobs:
         # running agent reporting a fingerprint that is not the one installed. So
         # this step's exit code IS the verification, and re-checking it here
         # would be a second answer to a question that already has one.
+        #
+        # A router that already holds all of the commit is left alone, and the run
+        # is green. The notice says so, because a green run that had installed
+        # nothing was once read as an install (#170).
         run: |
           set -euo pipefail
-          scripts/deploy-openwrt.sh "$ROUTER_HOST"
+          flags=()
+          [ "$REINSTALL" != true ] || flags=(--reinstall)
+          scripts/deploy-openwrt.sh "$ROUTER_HOST" "${flags[@]}" | tee "$RUNNER_TEMP/deploy.log"
+          if grep -qx '== nothing to install' "$RUNNER_TEMP/deploy.log"; then
+            echo "::notice::NOTHING WAS INSTALLED and the agent was not restarted: the router already holds all of this commit. Start it again with reinstall to install anyway."
+          fi

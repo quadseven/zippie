@@ -98,7 +98,7 @@ Full status, measurements and known-broken list:
 **Never `ssh root@<router> reboot`.** Use sysrq:
 
 ```bash
-ssh root@<router> 'sync; sync; (sleep 1; echo b > /proc/sysrq-trigger) >/dev/null 2>&1 &'
+ssh root@<router> '/etc/zippie/boot-record.sh asked "by hand, WHY"; sync; sync; (sleep 1; echo b > /proc/sysrq-trigger) >/dev/null 2>&1 &'
 ```
 
 On 2026-08-16 a graceful `reboot` took the travel router down and it **never came back** -
@@ -126,6 +126,29 @@ What hangs is still unattributed (zippie#175). Reproducing it costs a power
 cycle per attempt, so sysrq is the mitigation rather than the fix.
 
 Verified on the travel router 2026-08-19: `kernel.sysrq = 1`, `/proc/sysrq-trigger` present.
+
+## No internet right after a start of the router
+
+Devices behind the router wait until the bond carries, for 45 seconds at most from the moment the uplink is there (`/etc/zippie/boot-wait.sh`). A sign-in page of the network ends the wait too. The router itself and the relay phones do not wait.
+
+```bash
+ssh root@<router> 'logread | grep zippie-boot-wait; nft list table inet zippie_boot_wait'
+```
+
+The first shows how long the wait was and what ended it. The second fails when nobody waits. To open the way by hand: `nft delete table inet zippie_boot_wait`. The script then ends by itself.
+
+## Why did the router start again?
+
+```bash
+ssh root@<router> 'cat /etc/zippie/state/boots.log; head -n 90 /etc/zippie/state/before-boot.1'
+```
+
+`boots.log` has a line for each start with the reason, and some minutes later the time of that start. `before-boot.1` has the last log lines of the run before, up to ten minutes old, with the free memory, the temperature and the load at that time. The log itself is in memory and does not outlive a restart.
+
+- `reason=asked`: a `reboot`, or the command above.
+- `reason=kernel`: the kernel crashed. Its text stands at the end of `before-boot.1`.
+- `reason=watchdog`: the hardware watchdog said so. It is not known whether this router's watchdog ever tells.
+- `reason=unknown`: nothing was left. A lost power supply, the reset button and a hang that the watchdog ended all look like this, so look at the plug and the cable first.
 
 ## Trip checklist
 

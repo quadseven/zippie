@@ -578,6 +578,11 @@ final class CallSiteWiringTests: XCTestCase {
         assertCalls(tunnel, "Self.log.log(\"relay started\")", "startup should remain visible locally")
         assertCalls(tunnel, "Self.log.log(\"announced as a leg", "a successful announce should be visible")
         assertCalls(tunnel, "Self.log.error(\"router refused the announcement", "a refusal should be visible")
+        assertCalls(tunnel, "await reporter.noteAnnounce(", "the outcome has to travel in the relay report")
+        assertCalls(tunnel, "await before?.value", "a later outcome must not be overtaken by an earlier one")
+        assertCalls(tunnel, "await reporter.begin()", "without it no outcome is ever kept")
+        assertCalls(tunnel, "guard running else { return }", "an outcome that arrives after the stop writes no report")
+        assertCalls(tunnel, "guard !resting else { return }", "a late outcome writes a resting phone back as awake")
         assertCalls(tunnel, "await reporter.flush()", "the app still needs the App Group heartbeat")
     }
 
@@ -803,6 +808,8 @@ final class CallSiteWiringTests: XCTestCase {
                     "Diagnostics must use the same run state and report as Relay")
         assertCalls(bond, "measured.withRelay(verdict: verdict, legName: legName)",
                     "BondModel.diagnostics is not applying the shared relay verdict and leg name")
+        assertCalls(bond, ".withRelayReport(latestReport(including: tunnel.report))",
+                    "Diagnostics is not reading announce and bytes from the relay report")
         assertCalls(bond, "LegName.stored(in: defaults)",
                     "BondModel.legName is not reading the persisted leg name without minting")
 

@@ -60,7 +60,7 @@ class FakeSocket:
             raise BlockingIOError()
         return self._inbox.pop(0)
 
-    def deliver(self, data, addr=("10.0.0.9", 51900)):
+    def deliver(self, data, addr=("192.0.2.9", 51900)):
         self._inbox.append((data, addr))
 
     def setblocking(self, _):
@@ -124,9 +124,12 @@ def _one_leg():
     """
     clock = _Clock()
     t = Transport(
-        ("10.0.0.9", 51900), socket_factory=FakeSocket, selector_factory=_FakeSelector, _clock=clock
+        ("192.0.2.9", 51900),
+        socket_factory=FakeSocket,
+        selector_factory=_FakeSelector,
+        _clock=clock,
     )
-    t.add_link(LinkEndpoint(path_id=0, name="wan", device=None, remote=("10.0.0.9", 51900)))
+    t.add_link(LinkEndpoint(path_id=0, name="wan", device=None, remote=("192.0.2.9", 51900)))
     return t, t._socks[0], clock
 
 

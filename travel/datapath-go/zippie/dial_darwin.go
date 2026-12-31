@@ -28,6 +28,9 @@ const (
 )
 
 func dial(ep LinkEndpoint) (*net.UDPConn, error) {
+	if ep.Pin != nil {
+		return nil, fmt.Errorf("link %s: only Android pins a socket through the app", ep.Name)
+	}
 	var idx int
 	if ep.Device != "" {
 		iface, err := net.InterfaceByName(ep.Device)

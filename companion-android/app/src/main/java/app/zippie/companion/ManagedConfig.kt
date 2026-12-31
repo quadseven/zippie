@@ -41,6 +41,10 @@ object ManagedConfig {
     /** Muster's opt-out for this phone (zippie#522). Only "off" acts; see RelayOptOut. */
     const val KEY_RELAY = "relay"
 
+    /** This phone's identity for client mode and where home is, as one JSON
+     *  object that holds a key; see ClientConfiguration. */
+    const val KEY_CLIENT_MODE = "clientMode"
+
     /** Offer this phone as a home screen (#222). Absent means no - see
      *  HomeScreenRole for why the default must be off. */
     const val KEY_HOME_SCREEN_MODE = "homeScreenMode"
@@ -50,7 +54,7 @@ object ManagedConfig {
     val KEYS = listOf(
         KEY_TOKEN, KEY_CONSOLE_LAN_HOST, KEY_CONSOLE_URL, KEY_CONSOLE_PIN, KEY_HOME_HOST,
         KEY_HOME_PORT, KEY_LISTEN_PORT, KEY_AUTO_START,
-        KEY_HOME_SCREEN_MODE, KEY_RELAY,
+        KEY_HOME_SCREEN_MODE, KEY_RELAY, KEY_CLIENT_MODE,
     )
 
     /** The muster value for `relay`, or null when muster set nothing usable. */

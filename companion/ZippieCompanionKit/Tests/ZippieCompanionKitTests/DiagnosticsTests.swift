@@ -177,12 +177,11 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertNil(row.hint)
     }
 
-    func testAStaleCheckInIsRedAndSaysSo() {
+    func testTheCheckInRowIsGone() {
+        // zippie#713: this app does not check in with a server, so the row
+        // that could only say "never" is not drawn.
         let now = Date()
-        let d = Diagnostics(lastCheckIn: now.addingTimeInterval(-3600))
-        let row = d.rows(now: now).first { $0.label == "Last check-in" }!
-        XCTAssertEqual(row.tone, .bad)
-        XCTAssertEqual(row.value, "60 min ago")
+        XCTAssertNil(Diagnostics().rows(now: now).first { $0.label == "Last check-in" })
     }
 
     // MARK: - the happy path still reads well
@@ -325,7 +324,7 @@ final class TailnetAddressTests: XCTestCase {
     }
 
     func testUnrelatedAddressesAreRejected() {
-        for ip in ["192.168.1.1", "10.99.0.1", "192.0.2.2", "", "100", "not.an.ip.x"] {
+        for ip in ["192.168.98.1", "10.99.0.1", "192.0.2.2", "", "100", "not.an.ip.x"] { // leak-guard-allow: made-up LAN address
             XCTAssertFalse(TailnetAddress.isTailnetV4(ip), "\(ip) is not a tailnet address")
         }
     }

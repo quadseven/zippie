@@ -66,6 +66,7 @@ fun RelayScreen(
     onSaveToken: (String) -> Unit,
     onRequestExemption: () -> Unit,
     onContributeChanged: (Boolean) -> Unit,
+    onRoamingAllowedChanged: (Boolean) -> Unit,
 ) {
     Column(
         Modifier
@@ -74,22 +75,22 @@ fun RelayScreen(
     ) {
         SectionTitle("This phone")
         ContributeSwitch(onContributeChanged)
+        RoamingSwitch(onRoamingAllowedChanged)
         RelaySection(state, onStartRelay, onStopRelay, onSaveEndpoints, onSaveToken, onRequestExemption)
 
         Spacer(Modifier.height(Space.section))
         SectionTitle("Client mode")
         Text(
-            // Said plainly rather than hidden behind a disabled button: the
-            // tunnel comes up and carries NOTHING until the gomobile datapath
-            // exists (#2246), and a button that looks ready would be a lie.
-            "Bonding this phone's own links back home needs the gomobile datapath, " +
-                "which is not in this build yet (#2246). The tunnel will establish and " +
-                "carry nothing.",
+            // Said before the tap: this takes over the phone's whole internet.
+            "Sends all of this phone's traffic home over its own Wi-Fi and cellular. " +
+                "It starts only on a phone that is paired for it, and while home does " +
+                "not answer this phone has no internet. To stop it, disconnect Zippie under " +
+                "VPN in Android's settings. Not yet tried on a phone.",
             style = Kind.caption,
             color = Ink.secondary,
         )
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = onStartClient, colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink.live)) { Text("Establish the tunnel anyway") }
+        OutlinedButton(onClick = onStartClient, colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink.live)) { Text("Start client mode") }
     }
 }
 
@@ -447,6 +448,33 @@ private fun ContributeSwitch(onChanged: (Boolean) -> Unit) {
             enabled = !musterHolds,
             onCheckedChange = { next ->
                 contribute = next
+                onChanged(next)
+            },
+        )
+    }
+}
+
+/** The owner's word on roaming. Off, a phone that roams leaves the bond by itself. */
+@Composable
+private fun RoamingSwitch(onChanged: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    var allowed by remember { mutableStateOf(RoamingChoice.allowed(context)) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Relay while roaming", style = Kind.body)
+            Text(
+                if (allowed) {
+                    "On. The bond uses this phone's mobile data on other carriers' networks too, which may cost extra."
+                } else {
+                    "Off. While this phone roams, the bond does not use its mobile data."
+                },
+                style = Kind.body,
+            )
+        }
+        Switch(
+            checked = allowed,
+            onCheckedChange = { next ->
+                allowed = next
                 onChanged(next)
             },
         )

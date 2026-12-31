@@ -33,9 +33,15 @@ class IspWiringTest {
         val cellular =
             relay.substringAfter("private fun registerCellularCallbackLocked(")
                 .substringBefore("private fun reRequestCellular(")
+        // By way of the watch, once it is known that this network may be used.
+        assertTrue(cellular.contains("roamingWatch.available(network)"))
+        assertTrue(cellular.contains("onRoamingChanged()"))
+        val changed =
+            relay.substringAfter("private fun onRoamingChanged() {").substringBefore("\n    }")
+        assertTrue(changed.contains("val network = roamingWatch.network"))
         assertTrue(
             "the cellular network is not handed to the resolver",
-            cellular.contains("ispResolver.onRoute(CellularDnsRoute(network))"),
+            changed.contains("CellularDnsRoute(network) else null"),
         )
 
         val request =

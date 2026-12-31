@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 
 	"github.com/quadseven/zippie-datapath/zippie"
@@ -37,6 +38,7 @@ type Client struct {
 	transport *zippie.Transport
 	started   bool
 	sealed    bool
+	tunnel    *bridge
 }
 
 // Sealed reports whether this client authenticates and encrypts its frames.
@@ -62,7 +64,8 @@ func (c *Client) LocalPort() int {
 // optional fields across the boundary. Fields mirror the control socket's
 // LinkSpec vocabulary so the phone and the router describe a leg identically.
 type config struct {
-	LocalPort       int    `json:"local_port"`
+	// Absent means the router's fixed port, 0 means the system chooses.
+	LocalPort       *int   `json:"local_port"`
 	ReorderMS       int    `json:"reorder_ms"`
 	ClientID        uint32 `json:"client_id"`
 	// Base64 is avoided: gomobile handles []byte fine, but the key arrives
@@ -82,8 +85,8 @@ func NewClient(configJSON string) (*Client, error) {
 		return nil, fmt.Errorf("bad config: %w", err)
 	}
 	cfg := zippie.DefaultTravelConfig()
-	if c.LocalPort > 0 {
-		cfg.Local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: c.LocalPort}
+	if c.LocalPort != nil {
+		cfg.Local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: *c.LocalPort}
 	}
 	if c.ReorderMS > 0 {
 		cfg.ReorderDeadline = time.Duration(c.ReorderMS) * time.Millisecond
@@ -161,6 +164,35 @@ func (c *Client) AddLink(pathID int, name, device, remote string, weight int) er
 	})
 }
 
+// SocketPin is the app's half of a leg on Android. Pin ties the socket fd to the
+// network of the leg and keeps it out of the VPN; an error means no leg. It must
+// not call the client.
+type SocketPin interface {
+	Pin(pathID, fd int) error
+}
+
+// AddPinnedLink is AddLink for a system that names a network by a handle and not
+// by an interface. `remote` is an address and not a name: a look-up made here
+// would go into the tunnel that waits for it.
+func (c *Client) AddPinnedLink(pathID int, name, remote string, weight int, pin SocketPin) error {
+	if pathID < 0 || pathID > 255 {
+		return fmt.Errorf("path id %d does not fit a uint8", pathID)
+	}
+	if pin == nil {
+		return fmt.Errorf("leg %s has nothing to pin it", name)
+	}
+	addr, err := netip.ParseAddrPort(remote)
+	if err != nil || !addr.Addr().Is4() {
+		return fmt.Errorf("bad remote %q: want an IPv4 address and a port", remote)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.transport.AddLink(zippie.LinkEndpoint{
+		PathID: uint8(pathID), Name: name, Remote: net.UDPAddrFromAddrPort(addr), Weight: weight,
+		Pin: func(fd int) error { return pin.Pin(pathID, fd) },
+	})
+}
+
 func (c *Client) RemoveLink(pathID int) {
 	if pathID < 0 || pathID > 255 {
 		return
@@ -186,6 +218,10 @@ func (c *Client) Start() {
 func (c *Client) Stop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.tunnel != nil {
+		c.tunnel.close()
+		c.tunnel = nil
+	}
 	if c.transport != nil {
 		c.transport.Close()
 	}

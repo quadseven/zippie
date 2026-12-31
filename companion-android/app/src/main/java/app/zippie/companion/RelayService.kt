@@ -55,7 +55,6 @@ class RelayService : Service() {
         private const val TAG = "ZippieRelay"
 
         /** Said on screen while the announcement is withheld (zippie#603). */
-        private const val CELLULAR_UNBOUND = "waiting for the cellular network to bind."
 
         /** Said on screen while this phone rests: the system reports no mobile
          *  data and the hold has run out (zippie#911). */
@@ -72,6 +71,9 @@ class RelayService : Service() {
 
         /** Stops the relay from the notification without opening the app. */
         const val ACTION_STOP = "app.zippie.companion.action.STOP_RELAY"
+
+        /** The roaming switch was moved. Sent only to a relay that runs. */
+        const val ACTION_ROAMING_SWITCH = "app.zippie.companion.action.ROAMING_SWITCH"
 
         /** Why [ACTION_STOP] was sent, for the goodbye. Absent means a person. */
         const val EXTRA_STOP_REASON = "stopReason"
@@ -169,6 +171,12 @@ class RelayService : Service() {
     }
 
     @Volatile private var budgetExhausted: String? = null
+
+    /** What Android says of the current cellular network. See [Roaming]. */
+    private val roamingWatch = RoamingWatch<Network>()
+    @Volatile private var roamingAllowed = false
+    private fun roamingNow() = Roaming(roamingWatch.roaming, roamingAllowed)
+
     @Volatile private var cellularReady = false
     @Volatile private var carrier: CarrierInfo? = null
 
@@ -224,6 +232,7 @@ class RelayService : Service() {
     /** The router's last word on this phone's announcement, in the words the
      *  router used. Null until the first attempt returns. */
     @Volatile private var announceState: String? = null
+    @Volatile private var announceOutcome: AnnounceOutcome? = null
 
     /** The name this phone announces itself under, once resolved. Kept so a
      *  label change can be re-announced under the SAME key - a different name
@@ -300,7 +309,13 @@ class RelayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_ROAMING_SWITCH && !running) {
+            // The relay ended before this arrived. The switch starts nothing.
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (running) {
+            readRoamingSwitch()
             // #237: If the relay started before unlock, it was running with an empty token
             // and could not announce. A subsequent start command (from BOOT_COMPLETED
             // or RETRY) delivers the token from the now-unlocked storage and starts
@@ -361,6 +376,7 @@ class RelayService : Service() {
         batteryExemptionCache.refresh()
         cellularGate.reset()
         carrier = CarrierInfo.read(this)
+        roamingAllowed = RoamingChoice.allowed(this)
 
         running = true
         BootReceiver.superviseRunningRelay(this)
@@ -403,6 +419,7 @@ class RelayService : Service() {
             // the leg as down for a reason that has nothing to do with the
             // radio. The relay is stopping anyway; it must not leave a leg.
             announceState = "Not announcing: nothing is listening on ${config.listenPort}."
+            announceOutcome = null
             publish()
             return
         }
@@ -419,6 +436,7 @@ class RelayService : Service() {
             // appears in the bond, which reads as a broken relay.
             announceState = "Not announcing: no console write token set, so the " +
                 "router will not see this phone as a leg."
+            announceOutcome = null
             publish()
             return
         }
@@ -434,29 +452,32 @@ class RelayService : Service() {
             // bind, bind failure and loss callbacks so a change is not left
             // waiting out a renewal interval.
             ispName = { ispResolver.name() },
-            // Nor past its data cap (#777): the pump refuses the router's frames
-            // then, so an announced leg would only lose them.
+            // Nor past its data cap (#777), nor while it roams: the pump refuses
+            // the router's frames then, so an announced leg would only lose them.
             gate = object : LegAnnouncer.Gate {
-                // The cap first, as in LegReport, so both words of one goodbye agree.
-                override fun closedBecause(): String? = when {
-                    offer.isResting -> RESTING
-                    ledger.verdict().reason != null -> ledger.verdict().reason
-                    // A gap shorter than the hold KEEPS the leg (zippie#911): the
-                    // phone goes on renewing it while the system reports no
-                    // mobile data, so the router does not throw a leg out and
-                    // take it in again on the way out of a tunnel.
-                    cellularReady || (offer.keepsLeg && announcer.hasLeg) -> null
-                    else -> CELLULAR_UNBOUND
-                }
-                override fun goodbyeReason(closed: String): String = when (closed) {
-                    CELLULAR_UNBOUND, RESTING -> LegAnnouncer.WITHDRAW_NETWORK_LOST
-                    else -> LegAnnouncer.WITHDRAW_DATA_CAP
-                }
+                override fun closedBecause(): String? =
+                    if (offer.isResting) {
+                        RESTING
+                    } else {
+                        // A gap shorter than the hold KEEPS the leg (zippie#911):
+                        // the phone goes on renewing it while the system reports
+                        // no mobile data, so the router does not throw a leg out
+                        // and take it in again on the way out of a tunnel. Only
+                        // that reason gives way: a spent cap or a phone that is
+                        // known to roam ends the leg in a gap as well.
+                        AnnounceHold.throughGap(
+                            AnnounceHold.closedBecause(ledger.verdict().reason, cellularReady, roamingNow()),
+                            keepsLeg = offer.keepsLeg && announcer.hasLeg,
+                        )
+                    }
+                override fun goodbyeReason(closed: String): String? =
+                    if (closed == RESTING) LegAnnouncer.WITHDRAW_NETWORK_LOST else AnnounceHold.goodbyeReason(closed)
                 // Read at the TOP of a pass, before anything is sent: while the
                 // phone may not announce, it sends nothing at all - not even the
                 // withdraw that explains a held phone.
                 override fun muted(): Boolean = !mayAnnounce
             },
+            roaming = { roamingNow() },
             // Read at each pass, from the same snapshot the screen draws, so the
             // router hears what the phone's own screen says. It rides on the
             // announce, or on the withdraw while the gate above is closed.
@@ -572,8 +593,10 @@ class RelayService : Service() {
         // The goodbye of a phone going to rest has gone out: nothing more is
         // owed the processor for it (zippie#911).
         if (outcome is LegAnnouncer.Outcome.Held && outcome.reason == RESTING) releaseRecovery()
-        if (text == announceState) return
+        val stored = outcome.stored()
+        if (text == announceState && stored == announceOutcome) return
         announceState = text
+        announceOutcome = outcome.stored()
         // Logged without the token, which lives only in the Config and is
         // redacted even in its toString.
         Log.i(TAG, text)
@@ -762,11 +785,22 @@ class RelayService : Service() {
             override fun onAvailable(network: Network) {
                 // Bind, look up home and announce before the phone sleeps again.
                 if (!cellularReady) stayAwakeToRecover()
-                ispResolver.onRoute(CellularDnsRoute(network))
+                roamingWatch.available(network)
+                // The name of the provider is looked up once it is known that
+                // this network may be used.
+                ispResolver.onRoute(null)
                 controller.onAvailable(network)
             }
 
+            // Android calls this right after onAvailable, and again whenever the
+            // phone starts or stops to roam.
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val roams = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+                if (roamingWatch.capabilities(network, roams)) onRoamingChanged()
+            }
+
             override fun onLost(network: Network) {
+                roamingWatch.lost(network)
                 controller.onLost(network)
             }
         }
@@ -872,6 +906,27 @@ class RelayService : Service() {
                 }
             },
         )
+
+    /** Roaming began or ended, or the owner moved the switch. Acted on now, not
+     *  at the next renewal. */
+    private fun onRoamingChanged() {
+        val now = roamingNow()
+        val network = roamingWatch.network
+        ispResolver.onRoute(if (now.mayCarry && network != null) CellularDnsRoute(network) else null)
+        BootLog.record(this, "cellular", "roaming=${now.roaming ?: "unknown"} allowed=${now.allowed}")
+        // The goodbye or the announcement goes out before the phone sleeps again.
+        // A phone that may not announce sends neither (zippie#911).
+        if (mayAnnounce) stayAwakeToRecover()
+        announcer.wake()
+        publish()
+    }
+
+    private fun readRoamingSwitch() {
+        val allowed = RoamingChoice.allowed(this)
+        if (allowed == roamingAllowed) return
+        roamingAllowed = allowed
+        onRoamingChanged()
+    }
 
     private fun onCellularBound(socket: DatagramSocket, resolvedHome: InetSocketAddress) {
         homeAddress = resolvedHome
@@ -1084,6 +1139,7 @@ class RelayService : Service() {
             announcer.leave(LegAnnouncer.WITHDRAW_NETWORK_LOST)
         } else {
             announceState = "Not announcing: $RESTING"
+            announceOutcome = AnnounceOutcome.Held(RESTING)
             releaseRecovery()
         }
         heartbeatThread?.interrupt()
@@ -1165,6 +1221,8 @@ class RelayService : Service() {
                 budgetBlocked.incrementAndGet()
                 continue
             }
+            // Not the gate alone: the router goes on sending until the goodbye arrives.
+            if (!roamingNow().mayCarry) continue
             val cell = cellSocket
             val home = homeAddress
             if (cell == null || home == null) {
@@ -1382,6 +1440,7 @@ class RelayService : Service() {
             downDroppedNoSocket = downDroppedNoSocket.get(),
             downDroppedSendError = downDroppedSendError.get(),
             budgetExhausted = budgetExhausted,
+            roamingHeld = roamingNow().held,
             lastError = RelayFaults.current(seenFaults),
             faults = seenFaults,
             dayUsedBytes = if (ledgerReady) ledger.dayUsed else 0,
@@ -1389,6 +1448,7 @@ class RelayService : Service() {
             budget = if (ledgerReady) ledger.budget else DataBudget.unlimited,
             carrier = carrier,
             announce = announceState,
+            announceOutcome = announceOutcome,
             lastRouterInboundAtMs = lastRouterInboundAtMs,
             lastHomeReplyAtMs = lastHomeReplyAtMs,
             unansweredSinceMs = unansweredSinceMs,
