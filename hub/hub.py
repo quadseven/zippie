@@ -1400,6 +1400,22 @@ def leg_traffic_lines(router: str, status: dict) -> list[str]:
     return lines
 
 
+def agent_run_line(router: str, status: dict) -> str:
+    """How long the agent that answers has run, beside its legs (#944).
+
+    After a silence it tells a router or an agent that started again from one that
+    was only out of reach. It cannot tell those two starts apart: the status names
+    the agent's age, not the router's. A router without a clock of its own may read
+    a minute or two too old after its start, until the time server answers.
+    """
+    value = status.get("uptime_s")
+    known = type(value) in (int, float) and 0 <= value < 1e10
+    return (
+        f"agent_run router={log_value(router)} "
+        f"uptime_s={int(value) if known else 'none'}"
+    )
+
+
 def _leg_sample(row: dict) -> LegSample:
     reading = _leg_reading(row)
     rtt = row.get("rtt_ms")
@@ -1965,6 +1981,7 @@ class Registry:
                 if last is None or tick - last >= LEG_TRAFFIC_INTERVAL_S:
                     self._traffic_at[name] = tick
                     leg_lines += leg_traffic_lines(name, status)
+                    leg_lines.append(agent_run_line(name, status))
             self._router_state[name] = {
                 "status": status,
                 "at": now,
