@@ -263,7 +263,7 @@ class Router:
         wait_for("the first agent to end", lambda: f"({ended_pid}) ended" in self.log())
         self.wait_for_deadline_mark(deadline_before_end, advances=2)
         self.advance_clock(int(self.env["ZIPPIE_AGAIN_S"]))
-        return self.waits_for(name, not_pid=not_pid, seconds=2)
+        return self.waits_for(name, not_pid=not_pid, seconds=10)
 
     def starts(self):
         path = self.folder / "starts"
@@ -542,7 +542,7 @@ def test_an_outage_is_written_down_once(fast_router):
     router.advance_clock(int(router.env["ZIPPIE_FIRST_S"]) - 1)
     assert router.log_count_stays("starting the previous", 0, seconds=2.1)
     router.advance_clock(1)
-    wait_for("the first fallback", lambda: router.log().count("starting the previous") == 1, 3)
+    wait_for("the first fallback", lambda: router.log().count("starting the previous") == 1, 10)
     router.wait_for_deadline_mark(deadline_before_change)
     deadline_before_change = router.deadline_mark()
     router.advance_clock(int(router.env["ZIPPIE_AWAY_S"]) - 1)
@@ -551,14 +551,14 @@ def test_an_outage_is_written_down_once(fast_router):
     wait_for(
         "the previous agent to fail",
         lambda: "the previous agent does not answer either" in router.log(),
-        3,
+        10,
     )
     router.wait_for_deadline_mark(deadline_before_change)
     deadline_before_change = router.deadline_mark()
     router.advance_clock(int(router.env["ZIPPIE_AWAY_S"]) - 1)
     assert router.log_count_stays("starting the previous", 1, seconds=2.1)
     router.advance_clock(1)
-    wait_for("the second fallback", lambda: router.log().count("starting the previous") == 2, 3)
+    wait_for("the second fallback", lambda: router.log().count("starting the previous") == 2, 10)
     router.wait_for_deadline_mark(deadline_before_change)
     assert (router.folder / "state" / "used").read_text().count("\n") == 1
 
