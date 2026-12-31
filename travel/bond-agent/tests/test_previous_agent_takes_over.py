@@ -130,6 +130,9 @@ class Router:
                 count = source.count(limit)
                 assert count > 0, f"keeper deadline source changed: {limit}"
                 source = source.replace(limit, f"{limit}\n  test_mark_deadline", count)
+            next_limit = "_next=$(($(now) + AGAIN_S))"
+            assert source.count(next_limit) == 1, "keeper retry deadline changed"
+            source = source.replace(next_limit, f"{next_limit}\n  test_mark_deadline", 1)
             self.keeper_script.write_text(source)
             self.keeper_script.chmod(0o755)
             self.fake_uptime.write_text("100.0 0.0\n")
@@ -220,10 +223,10 @@ class Router:
             raise AssertionError("this router does not have deadline marks")
         return int(self.deadline_marks.read_text())
 
-    def wait_for_deadline_mark(self, previous, seconds=5):
+    def wait_for_deadline_mark(self, previous, advances=1, seconds=5):
         wait_for(
             "the keeper to set its next deadline",
-            lambda: self.deadline_mark() > previous or time.sleep(0.01),
+            lambda: self.deadline_mark() >= previous + advances or time.sleep(0.01),
             seconds,
         )
 
@@ -238,7 +241,7 @@ class Router:
     def retry_after_failed_agent(self, ended_pid, name, deadline_before_end):
         """Check the failed retry's deadline with a fake clock."""
         wait_for("the first agent to end", lambda: f"({ended_pid}) ended" in self.log())
-        self.wait_for_deadline_mark(deadline_before_end)
+        self.wait_for_deadline_mark(deadline_before_end, advances=2)
         starts = len(self.starts())
         self.advance_clock(int(self.env["ZIPPIE_AGAIN_S"]))
         wait_for("the retry agent to start", lambda: len(self.starts()) > starts)
@@ -258,7 +261,7 @@ class Router:
     def retry_after_settled_agent(self, ended_pid, name, deadline_before_end, not_pid=None):
         """Advance to the first retry after a settled agent ends."""
         wait_for("the first agent to end", lambda: f"({ended_pid}) ended" in self.log())
-        self.wait_for_deadline_mark(deadline_before_end)
+        self.wait_for_deadline_mark(deadline_before_end, advances=2)
         self.advance_clock(int(self.env["ZIPPIE_AGAIN_S"]))
         return self.waits_for(name, not_pid=not_pid, seconds=2)
 
