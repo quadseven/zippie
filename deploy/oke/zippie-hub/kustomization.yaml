@@ -31,6 +31,7 @@ namespace: zippie
 
 resources:
   - zippie-hub.yaml
+  - zippie-hub-ha.yaml
 
 configMapGenerator:
   - name: zippie-hub-app
