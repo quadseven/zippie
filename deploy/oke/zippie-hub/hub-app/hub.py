@@ -438,6 +438,7 @@ def _left_network(record: dict) -> dict:
         "state": "absent",
         "missing": True,
         "in_bond": False,
+        "contributing": False,
         "effective_weight": 0,
         "last_error": None,
     }
@@ -527,25 +528,33 @@ def _relay_status(leg: dict, held: bool) -> dict:
 
 
 def carrying_legs(legs: list[dict]) -> int:
-    """How many of those legs are carrying weight in the bond.
+    """How many of those legs the agent calls carrying.
 
     ONE DEFINITION, TWO READERS. /api/nodes shows this number to a human and
     the health line logs it. If they ever drifted apart, the page and the
     log would disagree about whether the car is online, and the log would
     be the one everybody believed.
 
-    A weight that is not a number counts as no weight rather than raising: see
-    bond_legs for why nothing on this path may throw.
+    This displays the agent's verdict and does not decide it. A weight that is
+    not a number counts as no weight rather than raising: see bond_legs for why
+    nothing on this path may throw.
     """
-    count = 0
-    for path in legs:
-        weight = path.get("effective_weight")
-        if not isinstance(weight, (int, float)) or weight <= 0:
-            continue
-        if path.get("in_bond") is False:
-            continue
-        count += 1
-    return count
+    return sum(1 for path in legs if reads_carrying(path))
+
+
+def reads_carrying(leg: dict) -> bool:
+    """One row of the status document, read the way every other reader does.
+
+    The rule is reads_carrying in travel/bond-agent/zippie/leg_verdict.py. This
+    image cannot import it, so leg_verdict_vectors.json pins both.
+    """
+    published = leg.get("contributing")
+    if isinstance(published, bool):
+        return published
+    weight = leg.get("effective_weight")
+    return (
+        isinstance(weight, (int, float)) and weight > 0 and leg.get("in_bond") is True
+    )
 
 
 # A value written into a log line is bounded and scrubbed, for the reason
@@ -1801,6 +1810,7 @@ class FleetHistory:
                 "state": "down",
                 "missing": True,
                 "in_bond": False,
+                "contributing": False,
                 "effective_weight": 0,
                 "last_error": record.get("last_error") or fallback,
             }

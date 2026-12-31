@@ -5,7 +5,8 @@ import pytest
 
 
 def path(name, **extra):
-    return dict(name=name, interface="wan", effective_weight=2, **extra)
+    row = dict(name=name, interface="wan", effective_weight=2, in_bond=True)
+    return {**row, **extra}
 
 
 # The old expiry boundary remains a regression case even though it is no
@@ -589,3 +590,16 @@ def test_pin_matching_own_slot_reserves_it_for_that_relay(monkeypatch):
     assert {p["name"] for p in node["legs"]} == {"phone-1", "phone-new"}
     (reserved,) = [p for p in node["legs"] if p.get("missing")]
     assert reserved["name"] == "phone-1" and reserved["lastSeen"] is None
+
+
+def test_a_leg_that_is_gone_does_not_go_on_carrying(advance):
+    """Its last good report still says contributing, and that is over (#369)."""
+    reg = hub.Registry([{"name": "r", "expected_legs": ["cable", "phone"]}])
+    both = [path("cable", contributing=True), path("phone", contributing=True)]
+    reg.note_router("r", {"paths": both})
+    assert reg.snapshot()[0]["carrying"] == 2
+    advance(5)
+    reg.note_router("r", {"paths": both[:1]})
+    gone = _legs(reg)["phone"]
+    assert gone["missing"] is True
+    assert hub.reads_carrying(gone) is False

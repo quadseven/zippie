@@ -169,10 +169,10 @@ globalThis.setInterval = () => 0;
 // scope. Rewriting it to add exports would mean testing a file that is not the
 // one the hub serves.
 const src = fs.readFileSync(SRC, 'utf8');
-const probe = '\nglobalThis.__probe = { render, tick, expanded, worry, stateWord, legClass, legRow, duration };\n';
+const probe = '\nglobalThis.__probe = { render, tick, expanded, worry, stateWord, legClass, readsCarrying, legRow, duration };\n';
 await import('data:text/javascript;base64,'
   + Buffer.from(src + probe).toString('base64'));
-const { render, tick, expanded, worry, stateWord, legClass, legRow, duration } = globalThis.__probe;
+const { render, tick, expanded, worry, stateWord, legClass, readsCarrying, legRow, duration } = globalThis.__probe;
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
 const node = (name, extra = {}) => ({
@@ -827,6 +827,13 @@ render([node('first', { kind: 'client', state: 'reporting', reason: null,
   staleMs: 0, carrying: 0, legs: [] })]);
 check('first client report has an age', summaryFor('first').querySelector('.age').textContent, 'just now');
 check('first report can have no paths', summaryFor('first').querySelector('.word').textContent, 'carrying nothing');
+// The table every reader of Carrying runs, in every language (#369).
+const VECTORS = JSON.parse(fs.readFileSync(path.join(
+  HERE, '..', '..', 'travel', 'bond-agent', 'tests', 'fixtures', 'leg_verdict_vectors.json'), 'utf8'));
+for (const v of VECTORS) {
+  check(`leg verdict: ${v.why}`, readsCarrying(v.leg), v.carrying);
+  check(`leg tick: ${v.why}`, legClass({ state: 'up', ...v.leg }), v.carrying ? 'carrying' : '');
+}
 await checkHubLiveTransitions();
 await checkHubOutageAndRecovery();
 await checkUnreadableNodeList();
