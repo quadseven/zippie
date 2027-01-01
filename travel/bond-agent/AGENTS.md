@@ -41,3 +41,4 @@ With `engine_outlives_agent` a new agent finds a bond that works, and it knows n
 - A resolver check that asks for the root name passes while every real lookup times out. Ask for a real name through the client's own listener, as `resolver_query_answers` does.
 - An input of `deploy-openwrt.sh` that is judged after the step that arms the rollback costs two restarts of the bond when it is refused. Judge it before, and say NOTHING was sent.
 - A firmware upgrade keeps only what `/lib/upgrade/keep.d/*` names. A new path the deploy installs goes into `travel/gl-mt3000/zippie.keep`.
+- In fake-uptime keeper tests, an agent-start log can precede the keeper's next `limit=` assignment. Mark the limit assignment in the test keeper copy and wait for that marker before advancing the clock after a transition log.
