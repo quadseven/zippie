@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -397,10 +398,6 @@ func TestShareUsesTheControlSocket(t *testing.T) {
 	}
 	if req.Cmd != "share" || req.Percent == nil || *req.Percent != 10 {
 		t.Fatalf("request %+v", req)
-	}
-	args := NewcomerArgs(path, "odd")
-	if len(args) != 7 || args[3] != "odd" || args[5] != path {
-		t.Fatalf("args %v", args)
 	}
 }
 
@@ -935,5 +932,20 @@ func labReady(old, neu *labEngine, mode string, n int) bool {
 		return neu.sent.Load() >= uint64(n) && neu.recv.Load() == 0
 	default:
 		return neu.recv.Load() >= uint64(n)
+	}
+}
+
+func TestANewcomerHasTheSettingsOfTheEngineInService(t *testing.T) {
+	// As the agent starts it, go_datapath.py, and each dropped flag in its other form too.
+	inService := []string{
+		"-role=travel", "-control-socket=/run/old.sock", "-local-port=51830", "-duplicate=true",
+		"-exit-when-alone-for=60s", "-exit-on-stdin-close", "-auth=enforce", "-auth-key-file=/etc/key",
+		"-auth-peer-id=2", "--join", "even", "-control-socket", "/run/other.sock",
+	}
+	got := strings.Join(NewcomerArgs(inService, "/run/new.sock", "odd"), " ")
+	want := "-role=travel -local-port=51830 -duplicate=true -auth=enforce -auth-key-file=/etc/key " +
+		"-auth-peer-id=2 -join=odd -control-socket=/run/new.sock -exit-on-stdin-close"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }

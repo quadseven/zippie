@@ -8,6 +8,8 @@ Last checked against the code: 2026-12-27.
 
 - One test, from this folder: `go test ./zippie -run '<TestName>' -count=1`. CI adds `-race`, which needs cgo and a C compiler.
 - After a change on the wire, in the scheduler, in retransmits or in the control socket, also from `travel/bond-agent`: `uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q tests/test_datapath_vectors.py tests/test_go_travel_python_home.py tests/test_go_datapath_supervisor.py`. The last two build this engine and run it against the Python home end. Without Go on the machine they skip; CI refuses the skip.
+- The judge starts a new engine with the flags of the engine in service. A new version that no longer knows one of them ends at once and can never pass: drop a flag from the agent's start line one version before the engine.
+- After a change in the judge, from `travel/bond-agent`: `tests/test_judge_runs_a_real_newcomer.py`, the same way.
 - There is no way to mark a shared vector as a known difference. Mend the engine that is wrong.
 
 ## What a merge does

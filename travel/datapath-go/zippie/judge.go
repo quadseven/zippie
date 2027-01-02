@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -660,21 +661,76 @@ func ReadNote(path string) (TrialNote, error) {
 	return note, nil
 }
 
-// NewcomerArgs is the command tail that starts a successor beside the engine
-// in service. -join and -exit-on-stdin-close are how that successor shares
-// ports and dies when this judge's stdin pipe closes.
-func NewcomerArgs(socket, join string) []string {
-	return []string{
-		"-role", "travel",
-		"-join", join,
-		"-control-socket", socket,
-		"-exit-on-stdin-close",
+// notInherited are the flags of the engine in service that a successor does not take
+// over, and whether each has a value. They say where it listens and when it ends.
+var notInherited = map[string]bool{
+	"control-socket": true, "join": true, "exit-when-alone-for": true, "exit-on-stdin-close": false,
+}
+
+// EngineArgs is how the engine with this pid was started, without its program. It
+// holds the path of the key file and never the key.
+func EngineArgs(pid int) ([]string, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return nil, err
 	}
+	words := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	if len(words) < 2 {
+		return nil, fmt.Errorf("process %d shows no settings", pid)
+	}
+	return words[1:], nil
+}
+
+// NewcomerArgs starts a successor with the settings of the engine in service: another
+// key, auth rung or local port and its home end or the tunnel would not hear it.
+// -join and -exit-on-stdin-close are how it shares the ports and dies when this
+// judge's stdin pipe closes.
+func NewcomerArgs(inService []string, socket, join string) []string {
+	var args []string
+	for i := 0; i < len(inService); i++ {
+		name, _, hasValue := strings.Cut(strings.TrimLeft(inService[i], "-"), "=")
+		takesValue, drop := notInherited[name]
+		if !drop {
+			args = append(args, inService[i])
+		} else if takesValue && !hasValue {
+			i++
+		}
+	}
+	return append(args, "-join="+join, "-control-socket="+socket, "-exit-on-stdin-close")
+}
+
+// MirrorLinks gives the newcomer the links of the engine in service and lets it probe
+// them, and names the links it could not open. The agent talks only to the engine in
+// service, so without this a newcomer has no link at all, and would miss each change
+// the agent makes during the trial.
+func MirrorLinks(oldSocket, newSocket string) (missing []string, err error) {
+	old, err := ask(oldSocket, judgeRequest{Cmd: "links"})
+	if err != nil {
+		return nil, err
+	}
+	synced, err := ask(newSocket, judgeRequest{Cmd: "sync_links", Links: old.Links})
+	if err != nil {
+		return nil, err
+	}
+	_, err = ask(newSocket, judgeRequest{Cmd: "keepalives"})
+	return synced.Failed, err
+}
+
+func ask(socket string, req judgeRequest) (controlReply, error) {
+	var reply controlReply
+	if err := callControl(socket, req, &reply); err != nil {
+		return reply, fmt.Errorf("%s: %w", req.Cmd, err)
+	}
+	if !reply.OK {
+		return reply, fmt.Errorf("%s: %s", req.Cmd, reply.Error)
+	}
+	return reply, nil
 }
 
 type judgeRequest struct {
-	Cmd     string `json:"cmd"`
-	Percent *int   `json:"percent,omitempty"`
+	Cmd     string     `json:"cmd"`
+	Percent *int       `json:"percent,omitempty"`
+	Links   []LinkSpec `json:"links,omitempty"`
 }
 
 type controlReply struct {
@@ -689,7 +745,9 @@ type controlReply struct {
 			Received uint64 `json:"received"`
 		} `json:"transport"`
 	} `json:"stats"`
-	Legs map[string]controlLeg `json:"legs"`
+	Legs   map[string]controlLeg `json:"legs"`
+	Links  []LinkSpec            `json:"links"`
+	Failed []string              `json:"failed"`
 }
 
 type controlLeg struct {
