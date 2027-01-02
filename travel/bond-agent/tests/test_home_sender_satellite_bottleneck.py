@@ -28,37 +28,24 @@ result unattributable: the pull would be the role's, not the bottleneck's.
 The default role starts the leg healthy and lets exactly one thing - the
 modelled EAGAIN - pull it.
 
-THE ANSWER, MEASURED 2026-12-28 (this seat, CPython 3.13, loopback)
--------------------------------------------------------------------
-Figures from the run this test performs. The bottleneck is deterministic
-(no loss arm is set); only the offer's wall-clock pacing wobbles, so the
-frame counts below are the run's to the nearest few.
+THE ANSWER, MEASURED ON LOOPBACK
+--------------------------------
+The bottleneck is deterministic (no loss arm is set); only the offer's pacing
+wobbles, so the counts are a run's to the nearest few hundred.
 
     offered 20000 payloads at ~8000/s (~81 Mbit/s) into
     wire 6125000 B/s (49 Mbit/s), delay 250 ms, buffer 212992 B:
 
-    frames the sender put on the wire:  ~360   (~2% of the burst, the head)
-    frames lost at the full buffer:     1      (send_buffer_full == buffer_full)
-    payloads discarded by the sender:   ~19640 (~98% of the burst, no_path)
-    leg pulled by the first EAGAIN:     yes   (out of the carrying set)
+                                    2026-12-28   2027-01-02, after the mend
+    frames put on the wire          ~360         ~12250
+    frames refused by a full buffer 1            ~7750
+    payloads dropped as no_path     ~19640       0
 
-The head is arithmetic, not luck: the wire carries 6125000/1291, about
-4740 frames a second, the offer comes at 8000, so the 165-frame buffer
-fills in about 50 ms and the first EAGAIN lands there. The rest is the
-aftermath, and it dwarfs the fill. The loss is NOT the buffer's frame or
-two. One EAGAIN marks the leg
-unhealthy ("as if the link had gone" - #750's own words), the scheduler
-stops choosing it, and the single-leg sender sheds EVERYTHING behind the
-burst head as no_path. A ~98% silent discard, of which the counted send
-drop is a rounding error. After the leg is shown alive again (one inbound
-frame - `_credit_leg` undoes the demotion), the sender resumes and the
-paced tail crosses the wire entire.
-
-This is the answer the box asks for: the sender loses in a burst, and what
-it does then is pull the leg and shed. Any mend (part 2 of the ticket's own
-one-PR-per-part plan) has to change that aftermath, not the buffer size
-alone - a bigger buffer only delays the first EAGAIN by tens of
-milliseconds of burst.
+The wire carries 6125000/1291, about 4740 frames a second, the offer comes at
+8000, so the buffer fills in about 50 ms. Until the mend that first EAGAIN
+marked the leg unhealthy, as if the link had gone, and the sender dropped
+everything behind it until a frame came in. Now the leg stays, each refused
+frame is the only one lost, and the wire is busy through the whole burst.
 """
 
 from __future__ import annotations
@@ -70,8 +57,7 @@ import pytest
 
 from tools.impairment import Impairer, Impairment
 from tools.loopback_throughput import _ImpairingFactory, _Sink
-from zippie.datapath import Frame
-from zippie.transport import LinkEndpoint, Transport
+from zippie.transport import LinkEndpoint, Transport, receive_drops
 
 LOOP = ("127.0.0.1", 0)
 # The measured satellite link (#750's Why): 49 Mbit/s carried, one-way delay
@@ -158,7 +144,7 @@ def _drain_queue(imp):
         imp.pump()
 
 
-def test_a_burst_into_the_satellite_pulls_the_leg_and_the_sender_sheds(rig):
+def test_a_burst_into_the_satellite_loses_what_the_wire_cannot_carry_and_no_more(rig):
     t, imp, feed, drain = rig
     # The far end is read as the frames land (the house `_Sink`), so the
     # kernel never holds an un-read queue against the sender: a full receive
@@ -179,14 +165,19 @@ def test_a_burst_into_the_satellite_pulls_the_leg_and_the_sender_sheds(rig):
     # printed number has to be the burst's, not the test's running total.
     sent_burst = stats["sent"]
 
-    # THE BURST HEAD CROSSED: the sender emitted frames until the buffer
-    # filled, and everything it emitted was handed to the far socket.
+    # Everything the sender emitted was handed to the far socket.
     assert imp_c["overflowed"] == 0
     assert imp_c["dropped"] == 0
     assert imp_c["passed"] == stats["sent"], (
         "frames the transport counted as sent and frames the wire carried disagree"
     )
-    assert stats["sent"] < OFFER_TOTAL // 4, "the whole burst crossed a half-rate wire"
+
+    # THE WIRE STAYS BUSY through the whole burst: what it carries in that time, and no
+    # less than nine tenths of it, for a runner that stalls. The offer is above it, so
+    # the rest has to go.
+    wire_frames = BURST_S * SAT_RATE_BPS / (PAYLOAD + 28)
+    assert sent_burst > 0.9 * wire_frames, "the sender left the wire idle in the burst"
+    assert sent_burst < OFFER_TOTAL, "the whole burst crossed a half-rate wire"
 
     # CONSERVATION: every payload the transport read took exactly one of the
     # three ways out - the wire (sent), the shed (no_path), the full buffer
@@ -204,22 +195,9 @@ def test_a_burst_into_the_satellite_pulls_the_leg_and_the_sender_sheds(rig):
     # raised EAGAIN, and `_send_on` counted it.
     assert stats["send_buffer_full"] == imp_c["buffer_full"] >= 1
 
-    # WHAT IT DOES THEN, part one: the EAGAIN marks the leg unhealthy, the
-    # scheduler stops choosing it, and a single-leg sender discards every
-    # payload behind the burst head as no_path. That discard - not the
-    # counted buffer drop - is the burst's real loss.
-    assert 0 not in t._healthy_path_ids()
-    assert stats["no_path"] > OFFER_TOTAL // 2, (
-        "the sender kept offering to a leg its own EAGAIN had pulled"
-    )
-
-    # WHAT IT DOES THEN, part two: one inbound frame proves the leg
-    # (`_credit_leg` undoes the demotion), and the sender resumes.
-    leg_addr = t._socks[0].getsockname()
-    proof = Frame(seq=10_000, path_id=0, payload=b"proof-of-life", epoch=t._epoch).pack()
-    drain.sendto(proof, leg_addr)
-    t.run_once(0.0)
-    assert 0 in t._healthy_path_ids(), "an inbound frame did not restore the pulled leg"
+    # WHAT IT DOES THEN: it keeps the leg, and the next frame tries again.
+    assert 0 in t._healthy_path_ids()
+    assert stats["no_path"] == 0, "the sender gave up a leg whose buffer was only full"
 
     before = (stats["no_path"], stats["send_buffer_full"])
     passed_before = imp_c["passed"]
@@ -235,7 +213,10 @@ def test_a_burst_into_the_satellite_pulls_the_leg_and_the_sender_sheds(rig):
     assert stats["send_buffer_full"] == before[1], "the buffer filled again below the wire rate"
     assert imp_c["passed"] == passed_before + RECOVERY_TOTAL
     sink.stop()
-    assert sink.packets == imp_c["passed"], "the wire lost frames the buffer never refused"
+    # A reader that a busy machine holds up loses some in its own receive buffer, and the
+    # kernel counts those.
+    missed = receive_drops(drain)
+    assert sink.packets + missed == imp_c["passed"], "the wire lost frames nobody refused"
 
     # THE FIGURES, printed for the record (pytest -s): the box's evidence is
     # "the test and its figures". The sent figure is the BURST's alone (kept

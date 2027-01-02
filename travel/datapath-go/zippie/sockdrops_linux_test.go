@@ -87,11 +87,17 @@ func TestSendsLostToAFullBufferAreCounted(t *testing.T) {
 	l := &link{ep: LinkEndpoint{PathID: 1}, conn: conn}
 	l.remote.Store(conn.LocalAddr().(*net.UDPAddr))
 	l.limiter.Store(NewRateLimiter(0))
+	tr.links[1] = l
+	tr.scheduler.AddPath(PathState{PathID: 1, Weight: 1, Healthy: true})
 	real := writeToUDPFn
 	defer func() { writeToUDPFn = real }()
 	for _, refusal := range []error{syscall.ENOBUFS, syscall.ENETUNREACH} {
 		writeToUDPFn = func(*net.UDPConn, []byte, *net.UDPAddr) (int, error) { return 0, refusal }
 		tr.sendOnLink(l, []byte("frame"))
+		// A full buffer empties by itself; only the other one is a leg that has gone.
+		if p, _ := tr.scheduler.Path(1); p.Healthy != (refusal == syscall.ENOBUFS) {
+			t.Errorf("after %v: healthy %v", refusal, p.Healthy)
+		}
 	}
 	if all, full := tr.Stats.SendErrors.Load(), tr.Stats.SendBufferFull.Load(); all != 2 || full != 1 {
 		t.Errorf("send errors %d, buffer full %d; want 2 and 1", all, full)

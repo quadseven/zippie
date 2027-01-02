@@ -1505,14 +1505,19 @@ class Transport:
             )
             return True
         except OSError as exc:
+            self.stats.send_errors += 1
+            log.debug("send failed on %s: %s", link.name, exc)
+            if exc.errno in (errno.EAGAIN, errno.ENOBUFS):
+                # The leg works and has more to send than it can carry. This frame
+                # goes over another carrying leg or is lost, and the next one tries
+                # again: taken off here, the leg would carry nothing until a frame
+                # came in, and a burst lost all but its first 50 ms (#750).
+                self.stats.send_buffer_full += 1
+                return False
             # Expected whenever a link drops mid-flight. Mark it unhealthy so
             # the scheduler stops choosing it, and carry on -- one dead link is
             # the situation this whole system exists to survive.
-            self.stats.send_errors += 1
-            if exc.errno in (errno.EAGAIN, errno.ENOBUFS):
-                self.stats.send_buffer_full += 1
             self.set_link_health(path_id, False)
-            log.debug("send failed on %s: %s", link.name, exc)
             return False
 
     def _send_backup(
