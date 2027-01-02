@@ -147,7 +147,7 @@ deploy_again() {
 }
 
 first_boot_secrets() {
-  DD_API_KEY=proof-not-a-key ZIPPIE_TAGS=device:proof bash "${REPO_ROOT}/scripts/openwrt-first-boot.sh" \
+  ZIPPIE_TAGS=device:proof bash "${REPO_ROOT}/scripts/openwrt-first-boot.sh" \
     secrets 127.0.0.1 --client-bundle "${WORK}/client.json" --wifi-secrets "${WORK}/wifi.json"
 }
 
@@ -170,7 +170,7 @@ step "first-boot base again is a no-op" first_boot_base_again && \
 step "deploy-openwrt.sh on the clean router (full rollback pre-test)" deploy && \
 step "deploy again over itself" deploy_again && \
 step "generate throwaway client bundle" make_secrets && \
-step "first-boot secrets: client bundle, Wi-Fi PSKs, telemetry env" first_boot_secrets && \
+step "first-boot secrets: client bundle, Wi-Fi PSKs, tags" first_boot_secrets && \
 step "agent restarts onto the imported keys" agent_after_keys && \
 step "boot persistence: S99zippie and cron enabled" reboot_survival
 

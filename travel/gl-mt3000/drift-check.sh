@@ -29,20 +29,6 @@ PERSIST="${ZIPPIE_WATCHDOG_PERSIST_DIR:-/etc/zippie}"
 log() { logger -t zippie-drift "$*"; echo "$(date -u +%FT%TZ) $*"; }
 cleanup() { rm -rf "$WORK"; }
 
-dd_event() {   # title, text, alert_type
-    (
-        [ -f "$PERSIST/env" ] || exit 0
-        . "$PERSIST/env" 2>/dev/null
-        [ -n "${DD_API_KEY:-}" ] || exit 0
-        _site="${DD_SITE:-datadoghq.com}"
-        _tags="${PATHBOND_TAGS:-device:travel-router}"
-        curl -sS --connect-timeout 5 -m 10 -X POST "https://api.${_site}/api/v1/events" \
-            -H "Content-Type: application/json" -H "DD-API-KEY: ${DD_API_KEY}" \
-            -d "{\"title\":\"$1\",\"text\":\"$2\",\"alert_type\":\"$3\",\"aggregation_key\":\"zippie-drift\",\"tags\":[\"service:zippie\",\"source:drift-check\",\"${_tags}\"]}" \
-            >/dev/null 2>&1
-    ) || true
-}
-
 [ -f "$PERSIST/env" ] && . "$PERSIST/env" 2>/dev/null
 
 # LOCAL STATE FIRST, AND WITHOUT A TOKEN. Who may log in and whether DNS names
@@ -60,9 +46,6 @@ if [ -f "$PERSIST/identity-check.sh" ]; then
     if [ -n "$identity_drift" ]; then
         identity_rc=2
         echo "$identity_drift" | while IFS= read -r line; do log "DRIFT: $line"; done
-        dd_event "Zippie router login keys or resolver drifted" \
-            "drift-check.sh found: $(echo "$identity_drift" | tr '\n' ';'). Re-run scripts/deploy-openwrt.sh with --ssh-keys and NEXTDNS_PROFILE from the secret store." \
-            "warning"
     fi
 fi
 # No helper means a router the deploy has not reached since this check existed:
@@ -95,9 +78,6 @@ for apk in /www/*TESTKEY*.apk /www/*throwaway*.apk; do
     if [ -f "$apk" ]; then
         log "FOUND TESTKEY/throwaway APK IN /www ($apk) - REMOVING"
         rm -f "$apk" 2>/dev/null || true
-        dd_event "TESTKEY APK found in router web root" \
-            "drift-check.sh found and removed $apk from /www. Web root must not serve throwaway builds." \
-            "error"
     fi
 done
 
@@ -123,9 +103,6 @@ case "${http_code:-000}" in
     # will never fix itself. Treating it like a flat tyre is what let this
     # script look healthy while doing nothing.
     log "CANNOT READ $REPO@$REF: HTTP $http_code. This is a credential problem, not a network one."
-    dd_event "Zippie drift check cannot read the repo" \
-        "drift-check.sh got HTTP $http_code fetching $REPO@$REF with its configured ZIPPIE_GH_TOKEN. Check its read-only Contents scope or remove it to disable optional self-reporting." \
-        "error"
     exit 3
     ;;
   *)
@@ -204,16 +181,10 @@ fi
 
 if [ "$code_drifted" -eq 1 ]; then
     log "DRIFT: router is running $local_fp but $REF is $remote_fp$config_note"
-    dd_event "Zippie router has drifted from $REF" \
-        "The agent on the travel router fingerprints $local_fp; $REF fingerprints $remote_fp.$config_note Either a change was merged and never deployed, or the running copy was edited by hand. Deploy with scripts/deploy-openwrt.sh, or find out who wrote to the box." \
-        "warning"
 else
     # Code identical, config not. This is the #228 case exactly, and it is worth
     # its own message: "deploy the agent" is the wrong instruction when the
     # agent is already correct and only the config is stale.
     log "DRIFT: code matches $local_fp but the config does not.$config_note"
-    dd_event "Zippie router config has drifted from $REF" \
-        "The agent on the travel router matches $REF ($local_fp), but /etc/zippie/zippie.toml does not.$config_note A config change was merged and never deployed, or the file was edited on the box. Deploying changes the shape of the bond - which legs exist and what they are capped at - so run scripts/deploy-openwrt.sh with someone watching." \
-        "warning"
 fi
 exit 2

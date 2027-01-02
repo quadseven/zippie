@@ -85,7 +85,7 @@ class Harness:
         #
         #   /api/status  -> the console, which the watchdog asks whether any leg
         #                   is CARRYING before it tears anything down (#173)
-        #   anything else -> Datadog, recorded for the "never silent" assertions
+        #   anything else -> a post off the router, which no test may see (#204)
         #
         # CARRYING BY DEFAULT. Every test written before #173 assumed a teardown
         # would happen, and each of those describes a router where zippie IS in
@@ -109,12 +109,11 @@ class Harness:
             f'    echo \'{{"paths":[{{"name":"phone","in_bond": true, '
             f'"effective_weight": 24}}]}}\'\n'
             f"    ;;\n"
-            f'  *) echo "DD $*" >> "{self.events}" ;;\n'
+            f'  *) echo "POST $*" >> "{self.events}" ;;\n'
             f"esac\nexit 0\n",
         )
-        # A fake credentials file so the Datadog path is actually exercised.
-        # Without it dd_event returns early and the "never silent" assertions
-        # would pass vacuously on a machine that has no real key.
+        # A key as an old router still holds it. Without it "posts nothing" would
+        # also pass for a script that posts whenever it finds one.
         (self.persist / "env").write_text(
             "export DD_API_KEY=test-key-not-real\n"
             "export DD_SITE=datadoghq.com\n"
@@ -196,7 +195,7 @@ class Harness:
         return self.calls.read_text() if self.calls.is_file() else ""
 
     @property
-    def dd(self) -> str:
+    def posts(self) -> str:
         return self.events.read_text() if self.events.is_file() else ""
 
     def run(self) -> None:
@@ -274,7 +273,8 @@ def test_re_arms_once_the_streak_is_met(hz):
     assert hz.stable == 0
     assert hz.budget is not None and hz.budget[0] == 1
     assert "RE-ARMING" in hz.log
-    assert "alert_type" in hz.dd and "re-armed" in hz.dd
+    assert "re-armed: zippie is back" in hz.log
+    assert hz.posts == ""
 
 
 def _fail_the_first_start(hz, sole: bool) -> tuple[Path, int]:
@@ -339,7 +339,8 @@ def test_budget_is_capped_so_a_flapping_device_stays_down(hz):
     assert not hz.running, "must NOT re-arm once the budget is exhausted"
     assert hz.tripped, "stays tripped until a human intervenes"
     assert "budget exhausted" in hz.log
-    assert "error" in hz.dd
+    assert "staying down for a human" in hz.log
+    assert hz.posts == ""
 
 
 def test_rearm_does_not_start_if_the_attempt_cannot_be_recorded(hz):
@@ -397,7 +398,8 @@ def test_a_trip_records_its_marker_and_announces_itself(hz):
         hz.run()
     assert hz.tripped, "trip must be recorded persistently"
     assert "TRIPPED" in hz.log
-    assert "torn down" in hz.dd, "a bond going down must never be silent"
+    assert "tearing zippie down" in hz.log, "a bond going down must never be silent"
+    assert hz.posts == ""
 
 
 # ------------------------------------------------- the teardown premise (#173)
