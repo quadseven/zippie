@@ -35,6 +35,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
 
+# The job below names its own, wider scope; a job added later starts from this one.
+permissions:
+  contents: read
+
 jobs:
   leak-scan:
     uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@fb2ecb06c6cfb4f63508dd9d48ad1ecc06a4709f
