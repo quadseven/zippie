@@ -943,9 +943,25 @@ func TestANewcomerHasTheSettingsOfTheEngineInService(t *testing.T) {
 		"-auth-peer-id=2", "--join", "even", "-control-socket", "/run/other.sock",
 	}
 	got := strings.Join(NewcomerArgs(inService, "/run/new.sock", "odd"), " ")
-	want := "-role=travel -local-port=51830 -duplicate=true -auth=enforce -auth-key-file=/etc/key " +
+	want := "-role=travel -local-port=51830 -duplicate=true -exit-when-alone-for=60s -auth=enforce -auth-key-file=/etc/key " +
 		"-auth-peer-id=2 -join=odd -control-socket=/run/new.sock -exit-on-stdin-close"
 	if got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestTheNextNewcomerHasTheOtherColour(t *testing.T) {
+	for _, c := range []struct {
+		inService []string
+		want      string
+	}{
+		{[]string{"-role=travel"}, "odd"}, // one that joined nobody is even
+		{[]string{"-join=odd"}, "even"},
+		{[]string{"--join", "odd"}, "even"},
+		{[]string{"-join=even"}, "odd"},
+	} {
+		if got := NextColour(c.inService); got != c.want {
+			t.Errorf("after %v: %s, want %s", c.inService, got, c.want)
+		}
 	}
 }

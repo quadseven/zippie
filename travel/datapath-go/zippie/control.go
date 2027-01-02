@@ -180,11 +180,12 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 			Remote: d.remote, Weight: d.spec.Weight, MaxKbps: d.spec.MaxKbps,
 			Reserve: d.spec.Reserve,
 		}
-		if t.cfg.Join != Alone {
-			ep.JoinPort = d.spec.Port
-		}
-
 		cur, exists := live[id]
+		if !t.opensItsOwn() {
+			ep.JoinPort = d.spec.Port
+		} else if exists {
+			ep.JoinPort = cur.JoinPort // where it was opened once moves no leg
+		}
 		switch {
 		case !exists:
 			if !t.dialLink(ep, d.spec.Healthy) {
@@ -352,7 +353,13 @@ type ControlServer struct {
 	// the monotonic clock: a router's wall clock jumps by decades after a boot.
 	born time.Time
 	last atomic.Int64
+
+	release chan chan error
 }
+
+// Release asks the program to live on without the process that started it. It answers on
+// the channel it is given, with nil once that holds.
+func (c *ControlServer) Release() <-chan chan error { return c.release }
 
 // SilentFor is how long no agent has asked for anything.
 func (c *ControlServer) SilentFor() time.Duration {
@@ -391,7 +398,7 @@ func NewControlServer(tr *Transport, path, role string) (*ControlServer, error) 
 		ln.Close()
 		return nil, fmt.Errorf("cannot restrict control socket permissions: %w", err)
 	}
-	return &ControlServer{tr: tr, ln: ln, role: role, born: time.Now()}, nil
+	return &ControlServer{tr: tr, ln: ln, role: role, born: time.Now(), release: make(chan chan error)}, nil
 }
 
 // Serve accepts connections until Close. Blocks.
@@ -469,6 +476,20 @@ func (c *ControlServer) dispatch(line []byte) controlResponse {
 		if err := c.tr.SetShare(*req.Percent); err != nil {
 			return controlResponse{OK: false, Error: err.Error()}
 		}
+		return controlResponse{OK: true}
+
+	case "stand_alone":
+		// The judge ends the old engine on this answer, so it comes after the release.
+		done := make(chan error, 1)
+		select {
+		case c.release <- done:
+		case <-time.After(500 * time.Millisecond):
+			return controlResponse{OK: false, Error: "this engine cannot outlive its parent"}
+		}
+		if err := <-done; err != nil {
+			return controlResponse{OK: false, Error: err.Error()}
+		}
+		c.tr.StandAlone()
 		return controlResponse{OK: true}
 
 	case "forget_link":

@@ -24,6 +24,7 @@ the same record.
 from __future__ import annotations
 
 import collections
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -213,6 +214,9 @@ def _end(proc: subprocess.Popen | _Taken, socket_path: Path) -> None:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             log.error("go datapath: engine %d does not end", proc.pid)
+    line = _first_line(socket_path)
+    if line and int(line[0]) != proc.pid and _born(int(line[0])) == line[1]:
+        return  # a judge has put its successor there
     # A killed engine leaves its socket behind.
     socket_path.unlink(missing_ok=True)
     record = socket_path.with_suffix(".engine")
@@ -784,12 +788,19 @@ class GoDatapath:
     def _write_record(self, pid: int, born: str, unproven: int) -> None:
         """Who the engine is and which agent holds it, how it was started, and how many takeovers no answer
         followed. The first line is for the shell: `stop` in zippie.init reads it."""
-        written = self.record.with_suffix(".new")
-        written.write_text(
-            f"{pid} {born} {os.getpid()} {_born(os.getpid())}\n{json.dumps(self._started_as)}\n{unproven}\n",
-            encoding="utf-8",
-        )
-        written.replace(self.record)
+        # The judge holds the same lock while it writes the next engine into it.
+        with open(f"{self.record}.lock", "w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            line = _first_line(self._engine.socket_path)
+            if line and int(line[0]) != pid and _born(int(line[0])) == line[1]:
+                raise OSError(f"the record already names engine {line[0]}")
+            written = self.record.with_suffix(".new")
+            written.write_text(
+                f"{pid} {born} {os.getpid()} {_born(os.getpid())}\n"
+                f"{json.dumps(self._started_as)}\n{unproven}\n",
+                encoding="utf-8",
+            )
+            written.replace(self.record)
 
     def _identity(self) -> dict[str, Any]:
         """What makes a running engine the one this agent would start."""
@@ -882,7 +893,10 @@ class GoDatapath:
             except OSError as exc:
                 # No binary, or one this machine cannot run. Another attempt
                 # would end the same way.
-                startable, reason = False, f"cannot start: {exc}"
+                reason = f"cannot start: {exc}"
+                with self._lock:
+                    # Unless a judge wrote its engine into the record meanwhile.
+                    startable = self._successor() is not None
             finally:
                 self._stop_engine()
             if self._closed.is_set():
@@ -907,19 +921,57 @@ class GoDatapath:
                 return "closed"
             proc = self._proc  # one that was taken over
             if proc is None:
-                proc = self._proc = self._start_engine()
+                # An engine this agent gave up may have a successor by now.
+                proc = self._proc = self._successor() or self._start_engine()
         if proc.stderr is not None:
             threading.Thread(
                 target=self._forward_log, args=(proc.stderr,), name="zippie-go-log", daemon=True
             ).start()
 
-        # Its own connection, so a hung engine blocks this thread and not the
-        # control loop, which waits on the lock.
-        pinger = _Control(self._engine.socket_path, self._engine.call_timeout_s)
+        while True:
+            # Its own connection, so a hung engine blocks this thread and not the
+            # control loop, which waits on the lock.
+            pinger = _Control(self._engine.socket_path, self._engine.call_timeout_s)
+            try:
+                reason = self._watch(proc, pinger)
+            finally:
+                pinger.close()
+            successor = self._adopt_successor(proc)
+            if successor is None:
+                return reason
+            proc = successor
+
+    def _adopt_successor(self, proc: subprocess.Popen | _Taken) -> _Taken | None:
+        """The engine a judge put in the place of this one after a pass (#801).
+
+        It has this engine's settings and legs, so the agent goes on as before. The
+        judge names it in the record first and ends the old one second.
+        """
+        with self._lock:
+            if self._closed.is_set() or proc.poll() is None:
+                return None
+            successor = self._successor()
+            if successor is not None:
+                self._control.close()
+                self._proc, self._up = successor, False
+            return successor
+
+    def _successor(self) -> _Taken | None:
+        """The running engine that the record names, unless another agent holds it: one
+        that is gone does not, and a judge may have read it there. Requires the lock."""
+        line = _first_line(self._engine.socket_path)
+        if not self._engine.outlive_agent or not line or _held_by_another(self._engine.socket_path):
+            return None
+        successor = _Taken(int(line[0]), line[1])
+        if successor.poll() is not None or not _was_to_stay(successor):
+            return None
         try:
-            return self._watch(proc, pinger)
-        finally:
-            pinger.close()
+            self._started_as = json.loads(self.record.read_text("utf-8").splitlines()[1])
+        except (OSError, ValueError, IndexError) as exc:
+            log.warning("go datapath: the record of engine %d: %s", successor.pid, exc)
+            return None
+        log.info("go datapath: engine %d is the next engine", successor.pid)
+        return successor
 
     def _watch(self, proc: subprocess.Popen | _Taken, pinger: _Control) -> str:
         deadline = time.monotonic() + self._engine.start_timeout_s

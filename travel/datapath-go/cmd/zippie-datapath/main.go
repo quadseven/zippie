@@ -25,6 +25,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,6 +35,9 @@ import (
 // commit is the tree this program was built from, set by the deploy's build
 // (scripts/lib/ship-engine.sh).
 var commit = "unknown"
+
+// main stays on the thread the process began with: see zippie.OutliveParent.
+func init() { runtime.LockOSThread() }
 
 func main() {
 	version := flag.Bool("version", false, "print the commit this program was built from, and exit")
@@ -190,13 +194,20 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	stdinClosed := make(chan struct{})
+	var released atomic.Bool
+	var release <-chan chan error // never, without a control socket
+	if srv != nil {
+		release = srv.Release()
+	}
 	if *exitOnStdinClose {
 		go func() {
 			// Nothing is ever sent, so any end of the read is the parent's.
 			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 				log.Printf("standard input: %v", err)
 			}
-			close(stdinClosed)
+			if !released.Load() {
+				close(stdinClosed)
+			}
 		}()
 	}
 	alone := make(chan struct{})
@@ -225,7 +236,23 @@ func main() {
 	}()
 
 	log.Printf("%s datapath running", *role)
-	t.Run()
+	ended := make(chan struct{})
+	go func() {
+		t.Run()
+		close(ended)
+	}()
+	for {
+		select {
+		case <-ended:
+			return
+		case done := <-release:
+			err := zippie.OutliveParent()
+			if err == nil {
+				released.Store(true)
+			}
+			done <- err
+		}
+	}
 }
 
 func logStats(t *zippie.Transport, every time.Duration) {

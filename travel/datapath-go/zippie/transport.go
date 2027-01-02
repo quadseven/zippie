@@ -248,6 +248,7 @@ func (c Config) sharesTunnelSide() bool { return c.Join != Alone && !c.Roam }
 // outside every lock but deliverMu, which exists to order one socket's writes.
 type Transport struct {
 	cfg   Config
+	alone atomic.Bool // see StandAlone
 	Stats TransportStats
 
 	identity *Identity
@@ -509,7 +510,7 @@ func (t *Transport) joinLeg(ep LinkEndpoint) (*net.UDPConn, error) {
 func (t *Transport) AddLink(ep LinkEndpoint) error {
 	var conn *net.UDPConn
 	var err error
-	if t.cfg.Join == Alone {
+	if t.opensItsOwn() {
 		conn, err = dialFn(ep)
 	} else {
 		conn, err = t.joinLeg(ep)
@@ -866,7 +867,7 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 // Requires t.rxMu. Any pooled buffers discarded by ResetStream are appended to
 // owned so the caller can return them to oooBufPool after releasing t.rxMu.
 func (t *Transport) acceptEpochLocked(f Frame, l *link, owned *[]*[]byte) bool {
-	if t.cfg.Join.foreign(f.Epoch) {
+	if !t.opensItsOwn() && t.cfg.Join.foreign(f.Epoch) {
 		return false
 	}
 	known := t.havePeerEpoch && f.Epoch == t.peerEpoch

@@ -3,6 +3,7 @@ package zippie
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -523,5 +524,26 @@ func assertOnlyLegZeroCarries(t *testing.T, tr *Transport) {
 				t.Fatalf("mode %d packet %d went to %v, want only leg 0", mode, i, ids)
 			}
 		}
+	}
+}
+
+// The judge ends the old engine when this is answered, so a program that did not take the
+// request, or could not do it, must not read as one that did.
+func TestAnEngineStandsAloneOnlyOnceItsProgramAgrees(t *testing.T) {
+	refused := errors.New("refused")
+	for name, program := range map[string]func(<-chan chan error){
+		"nobody listens": func(<-chan chan error) {},
+		"it cannot":      func(c <-chan chan error) { (<-c) <- refused },
+		"it can":         func(c <-chan chan error) { (<-c) <- nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := &Transport{cfg: Config{Join: JoinOdd}}
+			c := &ControlServer{tr: tr, born: time.Now(), release: make(chan chan error)}
+			go program(c.Release())
+			ok := c.dispatch([]byte(`{"cmd":"stand_alone"}`)).OK
+			if want := name == "it can"; ok != want || tr.opensItsOwn() != want {
+				t.Fatalf("answer %v, stands alone %v", ok, tr.opensItsOwn())
+			}
+		})
 	}
 }

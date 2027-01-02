@@ -9,7 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
+	"strings"
 	"time"
 
 	"github.com/quadseven/zippie-datapath/zippie"
@@ -25,8 +25,11 @@ func main() {
 	oldSocket := flag.String("old-socket", "", "control socket of the engine in service")
 	oldPID := flag.Int("old-pid", 0, "process of that engine: its settings are the newcomer's, and it is ended only after a pass")
 	newBin := flag.String("new-bin", "", "newcomer program")
-	join := flag.String("join", "odd", "colour the newcomer joins as")
+	join := flag.String("join", "", "colour the newcomer joins as; empty is the one the engine in service has not")
 	record := flag.String("record", "", "file the trial record is written to")
+	engineRecord := flag.String("engine-record", "",
+		"the agent's record of its engine: after a pass the newcomer is written into it and takes the old control socket")
+	clock := flag.Float64("clock", 1, "length of the stages, as a part of the real one; for tests")
 	poll := flag.Duration("poll", 100*time.Millisecond, "how often both engines are read")
 	flag.Parse()
 	if *record == "" {
@@ -43,7 +46,22 @@ func main() {
 		log.Fatalf("the settings of the engine in service: %v", err)
 	}
 
-	dir, err := os.MkdirTemp("", "zippie-judge-")
+	if *join == "" {
+		*join = zippie.NextColour(settings)
+	}
+	oldEngine, err := zippie.FindProcess(*oldPID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Read now: a deploy may put another program there before the trial ends.
+	program, err := zippie.Digest(*newBin)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Beside the old socket, because only a rename within one file system can give the
+	// newcomer its place.
+	dir, err := os.MkdirTemp(filepath.Dir(*oldSocket), "judge-")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -55,12 +73,23 @@ func main() {
 		log.Fatal(err)
 	}
 	zippie.EndWhenParentDies(cmd)
+	zippie.OwnSession(cmd)
+	if *engineRecord != "" {
+		// The file that the agent reads its engine's lines from.
+		lines, err := os.OpenFile(strings.TrimSuffix(*engineRecord, ".engine")+".log",
+			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer lines.Close()
+		cmd.Stderr = lines
+	}
 	if err := cmd.Start(); err != nil {
 		log.Fatal(err)
 	}
 	defer stdin.Close()
 
-	tr := zippie.NewTrial(time.Now(), zippie.DefaultTrialLimits())
+	tr := zippie.NewTrial(time.Now(), shortened(zippie.DefaultTrialLimits(), *clock))
 	if err := zippie.WriteNote(*record, tr.Note()); err != nil {
 		log.Fatal(err)
 	}
@@ -84,10 +113,27 @@ func main() {
 		if stillRunning(exited) {
 			_ = zippie.SetShare(newSocket, d.Share)
 		}
+		if d.EndOld && *engineRecord != "" {
+			// The note says who is in service, so it waits for the hand-over.
+			close(passed)
+			<-linksKept
+			if err := handOver(*oldSocket, newSocket, *engineRecord, oldEngine, cmd.Process.Pid, program); err != nil {
+				log.Printf("the newcomer is not handed over and ends: %v", err)
+				_ = cmd.Process.Kill()
+				<-exited
+				d.Note.Verdict, d.Note.Reason, d.Note.Service = zippie.VerdictFail, "not handed over", "old"
+			}
+			if err := zippie.WriteNote(*record, d.Note); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
 		if err := zippie.WriteNote(*record, d.Note); err != nil {
 			log.Fatal(err)
 		}
-		if d.EndNew {
+		if d.EndNew || !oldEngine.Alive() {
+			// Without the old engine there is nothing to compare with and, while the
+			// newcomer holds the port, no way for the agent to start another.
 			_ = stdin.Close()
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
@@ -99,9 +145,7 @@ func main() {
 			// An engine that ends, or another one on its socket, has no links to give.
 			close(passed)
 			<-linksKept
-			if *oldPID > 0 {
-				_ = syscall.Kill(*oldPID, syscall.SIGTERM)
-			}
+			oldEngine.End()
 			<-exited
 			return
 		}
@@ -134,6 +178,31 @@ func keepLinks(oldSocket, newSocket string, passed, exited <-chan struct{}) {
 		}
 		trouble = said
 	}
+}
+
+// handOver makes the newcomer the agent's engine. On an error the caller ends the
+// newcomer. The old one then still runs, or the agent starts its own version again.
+func handOver(oldSocket, newSocket, record string, old zippie.Process, pid int, program string) error {
+	neu, err := zippie.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	if err := zippie.StandAlone(newSocket); err != nil {
+		return err
+	}
+	if err := zippie.RecordSuccessor(record, old, neu, program); err != nil {
+		return err
+	}
+	old.End()
+	// Only now: the old engine removes its socket when it ends, by its name.
+	return os.Rename(newSocket, oldSocket)
+}
+
+func shortened(l zippie.TrialLimits, clock float64) zippie.TrialLimits {
+	for _, stage := range []*time.Duration{&l.Probe, &l.Tenth, &l.Turn, &l.Carry, &l.NoVerdict} {
+		*stage = time.Duration(float64(*stage) * clock)
+	}
+	return l
 }
 
 func resumed(path string) bool {

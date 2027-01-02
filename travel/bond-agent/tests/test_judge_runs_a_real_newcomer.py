@@ -115,3 +115,18 @@ def test_a_newcomer_stays_while_it_is_good(service, go_binary, judge_binary):  #
     finally:
         judge.kill()
         judge.wait()
+
+
+def test_a_newcomer_goes_when_the_engine_in_service_ends(service, go_binary, judge_binary):  # noqa: F811
+    """It holds the port, so the agent could not start another engine."""
+    folder, old, far = service
+    judge = start_judge(judge_binary, go_binary, old, folder / "record.json")
+    try:
+        wait_for("the newcomer at its home end", lambda: far.stats.received > 0)
+        newcomer = Path(f"/proc/{newcomer_of(judge)}/stat")
+        old.kill()
+        assert judge.wait(timeout=5) == 0
+        assert not newcomer.exists()
+    finally:
+        judge.kill()
+        judge.wait()

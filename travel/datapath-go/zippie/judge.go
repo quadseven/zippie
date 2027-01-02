@@ -662,9 +662,10 @@ func ReadNote(path string) (TrialNote, error) {
 }
 
 // notInherited are the flags of the engine in service that a successor does not take
-// over, and whether each has a value. They say where it listens and when it ends.
+// over, and whether each has a value. They say where it listens and that it ends with the
+// process that started it.
 var notInherited = map[string]bool{
-	"control-socket": true, "join": true, "exit-when-alone-for": true, "exit-on-stdin-close": false,
+	"control-socket": true, "join": true, "exit-on-stdin-close": false,
 }
 
 // EngineArgs is how the engine with this pid was started, without its program. It
@@ -697,6 +698,21 @@ func NewcomerArgs(inService []string, socket, join string) []string {
 		}
 	}
 	return append(args, "-join="+join, "-control-socket="+socket, "-exit-on-stdin-close")
+}
+
+// NextColour is the colour a newcomer joins as: the one the engine in service has not.
+// An engine that joined nobody is even, and one that passed a trial keeps its colour.
+func NextColour(inService []string) string {
+	for i, word := range inService {
+		name, value, hasValue := strings.Cut(strings.TrimLeft(word, "-"), "=")
+		if name == "join" && !hasValue && i+1 < len(inService) {
+			value = inService[i+1]
+		}
+		if name == "join" && value == "odd" {
+			return "even"
+		}
+	}
+	return "odd"
 }
 
 // MirrorLinks gives the newcomer the links of the engine in service and lets it probe
