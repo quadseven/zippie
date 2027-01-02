@@ -448,11 +448,9 @@ class ShedController:
         }
 
 
-# Datadog is configured from the environment, and a BondAgent that finds a key
-# there ships metrics AND attaches a WARNING+ log handler at construction. A
-# measurement rig must not do either: the harness's own "tier gate excludes"
-# warnings would land in the same dashboards as the live router's.
-_TELEMETRY_ENV = ("DD_API_KEY", "DD_AGENT_HOST")
+# A BondAgent that finds a metrics collector in the environment sends to it. A
+# measurement rig must not: its figures would stand beside the live router's.
+_TELEMETRY_ENV = ("DD_AGENT_HOST",)
 
 
 class PolicyController:

@@ -683,25 +683,13 @@ class BondAgent:
         # with no device:travel-router to filter on. Accept both; the new name wins.
         _raw = os.environ.get("ZIPPIE_TAGS") or os.environ.get("PATHBOND_TAGS", "")
         _tags = [t for t in _raw.split(",") if t]
-        # HTTP API preferred: a travel device cannot rely on reaching a home
-        # agent, least of all while the bond is degraded.
-        if os.environ.get("DD_API_KEY"):
-            self.telemetry = telemetry.DatadogApiTelemetry(
-                api_key=os.environ["DD_API_KEY"],
-                site=os.environ.get("DD_SITE", "datadoghq.com"),
-                extra_tags=_tags,
-            )
-            # Ship WARNING+ log records too. The router has no DD agent, so
-            # without this every error the agent prints is readable only by
-            # SSHing into the box -- the standing rule is that zippie errors
-            # must be diagnosable from Datadog alone.
-            telemetry.attach_dd_log_handler(extra_tags=_tags)
-        else:
-            self.telemetry = telemetry.Telemetry(
-                host=os.environ.get("DD_AGENT_HOST", ""),
-                port=int(os.environ.get("DD_DOGSTATSD_PORT", "8125")),
-                extra_tags=_tags,
-            )
+        # DD_API_KEY is not read: the service was turned off (#204), and a key left in a
+        # router's env file kept a post a second going out over its only uplink.
+        self.telemetry = telemetry.Telemetry(
+            host=os.environ.get("DD_AGENT_HOST", ""),
+            port=int(os.environ.get("DD_DOGSTATSD_PORT", "8125")),
+            extra_tags=_tags,
+        )
         self._lock = threading.Lock()
         self._status_cache_lock = threading.Lock()
         self._published_status: tuple[float, dict[str, Any], bytes | None, bytes | None] | None = (
