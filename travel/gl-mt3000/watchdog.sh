@@ -132,31 +132,6 @@ fallback_uplink_exists() {
     ip route show default 2>/dev/null | grep -qv "dev ${ZIPPIE_IFACE}"
 }
 
-# Tell Datadog. A bond that is down must never be silent - both 2026-08-01
-# outages were invisible except as a 502 on the console, and by the time
-# anyone looked, logread had rotated past the cause.
-#
-# The key is sourced in a SUBSHELL and never echoed, so it cannot leak into
-# the cron log. Failure to emit must never affect the remedy, hence the
-# unconditional true: a dead uplink is exactly when this call fails, and that
-# is the moment the teardown matters most.
-dd_event() {   # title, text, alert_type(info|warning|error|success)
-    (
-        # Same dir as the rest of the persistent state, so it follows the
-        # override and is exercised in tests rather than silently skipped.
-        [ -f "$WD_PERSIST/env" ] || exit 0
-        . "$WD_PERSIST/env" 2>/dev/null
-        [ -n "${DD_API_KEY:-}" ] || exit 0
-        _site="${DD_SITE:-datadoghq.com}"
-        _tags="${PATHBOND_TAGS:-device:travel-router}"
-        curl -sS --connect-timeout 5 -m 10 -X POST "https://api.${_site}/api/v1/events" \
-            -H "Content-Type: application/json" \
-            -H "DD-API-KEY: ${DD_API_KEY}" \
-            -d "{\"title\":\"$1\",\"text\":\"$2\",\"alert_type\":\"$3\",\"aggregation_key\":\"zippie-watchdog\",\"tags\":[\"service:zippie\",\"source:watchdog\",\"${_tags}\"]}" \
-            >/dev/null 2>&1
-    ) || true
-}
-
 # Read "count window_start" from the budget file, resetting the window if it
 # has aged out. Echoes "count window_start".
 rearm_budget() {
@@ -240,9 +215,6 @@ if [ -z "$why" ]; then
         if [ ! -f "${REARM_FILE}.capped" ]; then
             : > "${REARM_FILE}.capped"
             logger -t zippie-watchdog "re-arm budget exhausted ($count/$MAX_REARMS in window) - staying down for a human"
-            dd_event "Zippie bond down - re-arm budget exhausted" \
-                     "Tripped and re-armed $count times within ${REARM_WINDOW}s. Staying down; needs a human." \
-                     "error"
         fi
         exit 0
     fi
@@ -258,16 +230,10 @@ if [ -z "$why" ]; then
     if zippie_running; then
         rm -f "$TRIPPED_FILE"
         logger -t zippie-watchdog "re-armed: zippie is back"
-        dd_event "Zippie bond re-armed automatically" \
-                 "Internet stable for ${stable} checks after a trip. Re-arm $((count + 1))/$MAX_REARMS in window." \
-                 "success"
     else
         # Re-arm consumed budget and did not take. Say so - silently failing
         # here would look identical to never having tried.
         logger -t zippie-watchdog "re-arm FAILED: zippie did not start"
-        dd_event "Zippie re-arm failed" \
-                 "Attempted automatic re-arm after a trip; the service did not come up." \
-                 "error"
     fi
     exit 0
 fi
@@ -307,9 +273,6 @@ if [ -f "$TRIPPED_FILE" ] && ! zippie_running && ! fallback_uplink_exists; then
         if [ ! -f "${REARM_FILE}.capped" ]; then
             : > "${REARM_FILE}.capped"
             logger -t zippie-watchdog "sole-uplink re-arm budget exhausted ($count/$MAX_REARMS) - staying down for a human"
-            dd_event "Zippie down as sole uplink - budget exhausted" \
-                     "Torn down while it was the only uplink and re-armed $count times in ${REARM_WINDOW}s. Needs a human." \
-                     "error"
         fi
         exit 0
     fi
@@ -322,14 +285,8 @@ if [ -f "$TRIPPED_FILE" ] && ! zippie_running && ! fallback_uplink_exists; then
     if zippie_running; then
         rm -f "$TRIPPED_FILE"
         logger -t zippie-watchdog "re-armed: zippie is back (sole uplink)"
-        dd_event "Zippie re-armed as sole uplink" \
-                 "Restored after ${down} checks down. Reachability could not be used as evidence; nothing else provides the uplink." \
-                 "success"
     else
         logger -t zippie-watchdog "sole-uplink re-arm FAILED: zippie did not start"
-        dd_event "Zippie sole-uplink re-arm failed" \
-                 "Attempted to restore the only uplink after a trip; the service did not come up." \
-                 "error"
     fi
     exit 0
 fi
@@ -414,9 +371,6 @@ logger -t zippie-watchdog "TRIPPED ($why) - tearing zippie down"
 # marker is what tells the next boot a re-arm is owed; writing it afterwards
 # would lose exactly the case that most needs recovering.
 date +%s > "$TRIPPED_FILE" 2>/dev/null
-dd_event "Zippie bond torn down by watchdog" \
-         "$why for ${MAX_FAILS} consecutive checks. Will re-arm automatically after ${STABLE_MIN} stable checks, budget permitting." \
-         "warning"
 
 # `zippie down` withdraws the metric-1 route, removes the pb* interfaces AND
 # clears the fail-closed rules. Plain `stop` did none of the last one, which is

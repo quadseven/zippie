@@ -303,7 +303,7 @@ def _write_env_merge_ssh_stub(tmp_path: Path) -> tuple[Path, Path, Path]:
 def _run_secrets_with_env(bin_dir: Path, overrides: dict[str, str]):
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-    for name in ("DD_API_KEY", "DD_SITE", "ZIPPIE_TAGS", "MUSTER_BASE_URL"):
+    for name in ("ZIPPIE_TAGS", "MUSTER_BASE_URL"):
         if name in overrides:
             env[name] = overrides[name]
         else:
@@ -318,16 +318,15 @@ def _run_secrets_with_env(bin_dir: Path, overrides: dict[str, str]):
 
 
 def test_first_boot_secrets_merge_keeps_unknown_env_lines(tmp_path: Path) -> None:
-    """#650: the secrets step overwrote /etc/zippie/env with the telemetry
+    """#650: the secrets step overwrote /etc/zippie/env with its own
     exports alone, so a router set up with it never refreshed from muster.
-    The step merges now: the four lines it owns are replaced, every other
+    The step merges now: the two lines it owns are replaced, every other
     line survives, MUSTER_BASE_URL comes from the environment, and no value
     rides a command line."""
     bin_dir, argv_log, fake_env = _write_env_merge_ssh_stub(tmp_path)
     res = _run_secrets_with_env(
         bin_dir,
         {
-            "DD_API_KEY": "newtelemetrykey",
             "ZIPPIE_TAGS": "fresh",
             "MUSTER_BASE_URL": "https://muster.example.net",
         },
@@ -335,44 +334,38 @@ def test_first_boot_secrets_merge_keeps_unknown_env_lines(tmp_path: Path) -> Non
     assert res.returncode == 0, res.stdout + res.stderr
     assert "secrets are done" in res.stdout
     merged = fake_env.read_text()
-    assert "export DD_API_KEY=newtelemetrykey" in merged
-    assert "export DD_SITE=datadoghq.com" in merged, "the default site filled in"
     assert "export ZIPPIE_TAGS=fresh" in merged
     assert "export MUSTER_BASE_URL=https://muster.example.net" in merged
     assert "export SOMETHING_ELSE=keepme" in merged, "an unknown line did not survive"
     assert "# written by hand" in merged, "a comment did not survive"
-    assert "oldtelemetrykey" not in merged, "the owned line was not replaced"
-    assert "newtelemetrykey" not in argv_log.read_text(), "a value rode a command line"
+    assert "stale" not in merged, "the owned line was not replaced"
+    assert "muster.example.net" not in argv_log.read_text(), "a value rode a command line"
     assert stat.S_IMODE(fake_env.stat().st_mode) == 0o600
 
 
-def test_first_boot_secrets_muster_url_alone_leaves_telemetry_lines(tmp_path: Path) -> None:
-    """Setting the muster URL on a router whose telemetry is already
-    configured must not turn that telemetry off: an owned line with no new
-    value this run stays exactly as it is."""
+def test_first_boot_secrets_muster_url_alone_leaves_the_tags(tmp_path: Path) -> None:
+    """An owned line with no new value this run stays exactly as it is."""
     bin_dir, _argv_log, fake_env = _write_env_merge_ssh_stub(tmp_path)
     res = _run_secrets_with_env(bin_dir, {"MUSTER_BASE_URL": "https://muster.example.net"})
     assert res.returncode == 0, res.stdout + res.stderr
     merged = fake_env.read_text()
-    assert "export DD_API_KEY=oldtelemetrykey" in merged
     assert "export ZIPPIE_TAGS=stale" in merged
     assert "export MUSTER_BASE_URL=https://muster.example.net" in merged
 
 
-def test_a_hand_set_site_survives_a_run_that_gives_none(tmp_path: Path) -> None:
-    """Review finding (1) on #897: DD_SITE was the one owned line whose
-    default traveled on every run, so a site set by hand on the router was
-    overwritten with datadoghq.com even when this run gave none. The run
-    sends DD_SITE empty like the other owned values; the default fills only
-    a file that has no site line at all."""
+def test_first_boot_secrets_takes_out_the_key_of_the_service_that_was_turned_off(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#204: a key left in the file kept a router posting over its only uplink. An old
+    key and site go out of the file, and one in the operator's shell does not go in."""
     bin_dir, _argv_log, fake_env = _write_env_merge_ssh_stub(tmp_path)
-    merged_old = fake_env.read_text()
-    fake_env.write_text(merged_old + "export DD_SITE=https://dd.example/custom\n")
-    res = _run_secrets_with_env(bin_dir, {"MUSTER_BASE_URL": "https://muster.example.net"})
+    fake_env.write_text(fake_env.read_text() + "export DD_SITE=https://dd.example/custom\n")
+    monkeypatch.setenv("DD_API_KEY", "newtelemetrykey")
+    res = _run_secrets_with_env(bin_dir, {"ZIPPIE_TAGS": "fresh"})
     assert res.returncode == 0, res.stdout + res.stderr
-    merged = fake_env.read_text()
-    assert "export DD_SITE=https://dd.example/custom" in merged, "a hand-set site was overwritten"
-    assert "datadoghq.com" not in merged, "the default rode a run that gave no site"
+    assert "export ZIPPIE_TAGS=fresh" in fake_env.read_text()
+    assert "export SOMETHING_ELSE=keepme" in fake_env.read_text()
+    assert "DD_" not in fake_env.read_text()
 
 
 def test_a_failed_write_never_reaches_the_mv(tmp_path: Path) -> None:
@@ -387,7 +380,7 @@ def test_a_failed_write_never_reaches_the_mv(tmp_path: Path) -> None:
     try:
         res = _run_secrets_with_env(
             bin_dir,
-            {"DD_API_KEY": "newtelemetrykey", "MUSTER_BASE_URL": "https://muster.example.net"},
+            {"ZIPPIE_TAGS": "fresh", "MUSTER_BASE_URL": "https://muster.example.net"},
         )
     finally:
         fake_env.parent.chmod(0o755)

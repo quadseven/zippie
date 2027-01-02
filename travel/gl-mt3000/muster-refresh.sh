@@ -34,13 +34,12 @@ IDENT="${MUSTER_IDENTITY_DIR:-$PERSIST/muster}"
 KEYS="${ZIPPIE_KEYS:-$PERSIST/keys.json}"
 BOND_KEY="${MUSTER_BOND_KEY:-$PERSIST/bond.key}"
 LOG="$STATE/muster-refresh.log"
-TOLD="$STATE/muster-cert-warned"
 TRIED="$STATE/muster-renew-tried"
 
 # NOT IN THE REPO, DELIBERATELY. This is a public repository and muster's own
 # guard exists because a scrub found the operator's domain in 42 places. The
-# base URL lives in /etc/zippie/env (0600, root-only) beside DD_API_KEY, which
-# is already the established home for values that belong to this deployment
+# base URL lives in /etc/zippie/env (0600, root-only), which
+# is the established home for values that belong to this deployment
 # rather than to the project.
 [ -f "$PERSIST/env" ] && . "$PERSIST/env"
 BASE="${MUSTER_BASE_URL:-}"
@@ -48,20 +47,6 @@ BASE="${MUSTER_BASE_URL:-}"
 mkdir -p "$STATE" 2>/dev/null
 
 log() { logger -t zippie-muster "$*"; echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
-
-# Copied in shape from drift-check.sh on purpose - the tags and aggregation key
-# are what make these land in one Datadog stream with the router's other events.
-dd_event() {   # title, text, alert_type
-    (
-        [ -n "${DD_API_KEY:-}" ] || exit 0
-        _site="${DD_SITE:-datadoghq.com}"
-        _tags="${PATHBOND_TAGS:-device:travel-router}"
-        curl -sS --connect-timeout 5 -m 10 -X POST "https://api.${_site}/api/v1/events" \
-            -H "Content-Type: application/json" -H "DD-API-KEY: ${DD_API_KEY}" \
-            -d "{\"title\":\"$1\",\"text\":\"$2\",\"alert_type\":\"$3\",\"aggregation_key\":\"zippie-muster\",\"tags\":[\"service:zippie\",\"source:muster-refresh\",\"${_tags}\"]}" \
-            >/dev/null 2>&1
-    ) || true
-}
 
 # The log is capped rather than rotated. This runs hourly forever on a router
 # with 8MB of usable overlay, and a file nothing ever truncates is a full
@@ -114,15 +99,6 @@ case "$severity" in
         ;;
     attention|urgent)
         log "$message"
-        # ONCE A DAY, NOT ONCE AN HOUR. Twenty-four identical events a day for
-        # forty-five days is 1080 events that train an operator to mute the
-        # aggregation key this depends on.
-        warned_today=$(date -u +%F)
-        if [ "$(cat "$TOLD" 2>/dev/null)" != "$warned_today" ]; then
-            [ "$severity" = "urgent" ] && kind=error || kind=warning
-            dd_event "zippie: the travel router needs enrolling again" "$message" "$kind"
-            echo "$warned_today" > "$TOLD"
-        fi
         ;;
     *)
         # Includes the empty string, which is what a python that would not start
@@ -172,7 +148,6 @@ except Exception as bad:
     case "${renewal%%|*}" in
         ok)
             log "${renewal#*|}"
-            dd_event "zippie: the travel router renewed its own certificate"                      "${renewal#*|}" info
             echo "$today" > "$TRIED"
             ;;
         early)
@@ -186,7 +161,6 @@ except Exception as bad:
             # told, and the daily marker keeps it to one page rather than one an
             # hour.
             log "REVOKED: ${renewal#*|}"
-            dd_event "zippie: the travel router has been revoked"                      "${renewal#*|}" error
             echo "$today" > "$TRIED"
             ;;
         soft)
@@ -197,7 +171,6 @@ except Exception as bad:
             ;;
         *)
             log "renewal REFUSED: ${renewal#*|}"
-            dd_event "zippie: the travel router refused a renewal"                      "${renewal#*|}" error
             echo "$today" > "$TRIED"
             ;;
     esac
@@ -239,8 +212,7 @@ case "$result" in
         case "$detail" in
             unchanged*) echo "$(date -u +%FT%TZ) $detail" >> "$LOG" ;;
             *)          log "$detail"
-                        dd_event "zippie: the travel router took a new datapath key" \
-                                 "$detail" info ;;
+            ;;
         esac
         ;;
     soft)
@@ -256,7 +228,6 @@ case "$result" in
         # landed, and only the phone roster or the console token would not
         # write. The next poll retries it.
         log "REFUSED: $detail"
-        dd_event "zippie: the travel router refused muster's answer" "$detail" error
         exit 2
         ;;
     *)

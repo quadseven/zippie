@@ -49,7 +49,7 @@ standard input, never as a command-line argument.
 | Client bundle (`client.json`) | `openwrt-first-boot.sh secrets --client-bundle` | `zippie-home add-client` on the home server. It carries one WireGuard private key per leg, so it is a secret. |
 | Wi-Fi passphrases (JSON map of SSID to passphrase) | `openwrt-first-boot.sh secrets --wifi-secrets` | The operator's password manager. |
 | `NEXTDNS_PROFILE` | `openwrt-first-boot.sh base` | The resolver account's profile id. Required: `base` and the deploy refuse without one (the deploy keeps the router's own value when it already has one). The deploy also sets `report_client_info=1` and verifies dnsmasq's only upstream is the resolver client with `add-mac`. |
-| `DD_API_KEY`, `DD_SITE`, `ZIPPIE_TAGS` | `openwrt-first-boot.sh secrets` | The operator's secret store for the telemetry key; the site and tags are plain settings. Optional: unset leaves telemetry off. |
+| `ZIPPIE_TAGS` | `openwrt-first-boot.sh secrets` | A plain setting: the tags on the agent's metrics. Optional. |
 | CI deploy key and target | `.github/workflows/deploy.travel-router.yml` | Repository secrets `ROUTER_DEPLOY_SSH_KEY_B64` and `ROUTER_DEPLOY_TARGET`. If the rebuilt router's tailnet address differs from the old one, update the target secret. Not needed for the rebuild itself, only for deploys on merge afterwards. |
 
 Muster enrollment (docs/adr/0023-muster-delivered-router-secrets.md) is a
@@ -146,7 +146,7 @@ is the one just installed.
 
 ```sh
 bash scripts/openwrt-first-boot.sh secrets <router> \
-  --client-bundle ~/client.json --wifi-secrets ~/wifi.json    # plus DD_API_KEY if set
+  --client-bundle ~/client.json --wifi-secrets ~/wifi.json
 ```
 
 The client bundle is imported into a scratch directory and only `keys.json` is

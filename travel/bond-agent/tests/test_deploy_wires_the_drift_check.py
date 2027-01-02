@@ -127,7 +127,7 @@ def test_a_credential_failure_is_loud(drift):
     branch = drift.split("401|403|404)", 1)
     assert len(branch) == 2, "the credential branch is gone"
     body = branch[1].split(";;", 1)[0]
-    assert "dd_event" in body, "a credential failure must page, not just log"
+    assert "CANNOT READ" in body and "credential problem" in body
     assert "exit 3" in body, "a credential failure must exit non-zero"
 
 
@@ -137,7 +137,6 @@ def test_a_network_failure_is_still_quiet(drift):
     unreachable would make the check untrustworthy exactly when the bond is."""
     body = drift.split("  *)", 1)[1].split(";;", 1)[0]
     assert "exit 0" in body
-    assert "dd_event" not in body
 
 
 def test_an_absent_config_is_not_reported_as_drift(drift):

@@ -147,3 +147,17 @@ def test_muster_refresh_survives_an_identity_path_containing_a_quote(tmp_path):
         f"the check ran but did not report the dummy certificate: {log.strip()!r}"
     )
     assert "no MUSTER_BASE_URL" in log
+
+
+def test_no_router_script_posts_to_the_monitoring_service_that_was_turned_off() -> None:
+    """#204: three scripts posted events whenever the env file held a key. What they said
+    stands in the router's own log, so nothing of it leaves over a metered uplink."""
+    scripts = [p for p in ROUTER.iterdir() if p.is_file()]
+    assert len(scripts) > 15, "nothing was scanned"
+    found = {
+        p.name: word
+        for p in scripts
+        for word in ("DD_API_KEY", "DD-API-KEY", "datadog" + "hq")
+        if word in _code(p.read_text())
+    }
+    assert found == {}
