@@ -156,6 +156,7 @@ cron_lines() {
   echo '17 4 * * * /etc/zippie/drift-check.sh >/dev/null 2>&1 # zippie-drift'
   echo '1,6,11,16,21,26,31,36,41,46,51,56 * * * * /etc/zippie/muster-refresh.sh --if-requested >/dev/null 2>&1 # relay-repair'
   echo '4,14,24,34,44,54 * * * * /etc/zippie/boot-record.sh tick >/dev/null 2>&1 # zippie-boot-record'
+  echo '* * * * * /etc/zippie/boot-record.sh look >/dev/null 2>&1 # zippie-boot-look'
   echo '9,39 * * * * /etc/zippie/boot-wait.sh phones >/dev/null 2>&1 # zippie-boot-wait'
   echo '23 * * * * /etc/zippie/muster-refresh.sh >/dev/null 2>&1 # zippie-muster'
 }
