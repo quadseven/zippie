@@ -85,7 +85,6 @@ def carries(bond, end, tag):
                 wg.send(data(tag=tag))
             except ConnectionRefusedError:
                 return False
-        time.sleep(0.05)
         return data(tag=tag) in end.payloads
 
     wait_for(f"packet {tag} at the far end", one)
