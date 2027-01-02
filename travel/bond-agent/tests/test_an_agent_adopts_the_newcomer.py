@@ -7,6 +7,8 @@ Real engines, the real judge with a short clock, and two real home ends."""
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -14,9 +16,11 @@ import time
 
 import pytest
 from go_engine import free_port, go_binary, judge_binary, socket_path  # noqa: F401
+from test_datapath_contract import wait_for
 from test_engine_outlives_agent import agents, alive, legs_of  # noqa: F401
 from test_two_versions_side_by_side import _WireGuards
 
+from zippie.go_datapath import _born
 from zippie.home_transport import HomeTransportConfig, build_home_transport
 from zippie.transport import LinkEndpoint
 
@@ -42,11 +46,16 @@ def homes():
         thread = threading.Thread(target=end.run, daemon=True)
         thread.start()
         ends.append((end, thread))
-    yield tunnel, port
-    for end, thread in ends:
+
+    def stop(number):
+        end, thread = ends[number]
         end.stop()
         thread.join(timeout=5)
         end.close()
+
+    yield tunnel, port, lambda: stop(1)
+    stop(0)
+    stop(1)
     tunnel.close()
 
 
@@ -68,7 +77,7 @@ def test_the_agent_and_the_next_one_keep_the_new_engine(
     socket_path,
     tmp_path,
 ):
-    tunnel, port = homes
+    tunnel, port, end_the_odd_home = homes
     first = agents()
     one_pass(first, port)
     old = first._proc.pid
@@ -119,3 +128,57 @@ def test_the_agent_and_the_next_one_keep_the_new_engine(
     assert second._proc.pid == new
     assert set(second.taken) == {"leg0", "leg1", "leg2"}
     assert legs_of(socket_path) == legs
+
+    # The ordinary home end comes back. Its colour is the one a joiner refuses.
+    end_the_odd_home()
+    tunnel.back.clear()
+    end = time.monotonic() + 20
+    while time.monotonic() < end and len(tunnel.back) < 20:
+        one_pass(second, port)
+        for _ in range(10):
+            tunnel.near.sendto(sent.to_bytes(4, "big") + bytes(96), ("127.0.0.1", second.port))
+            sent += 1
+            time.sleep(0.02)
+    assert len(tunnel.back) >= 20, "the engine is deaf to an ordinary home end"
+
+
+@pytest.fixture()
+def handed_over(agents, go_binary, socket_path, tmp_path):
+    """An agent with its engine, and a second engine that the record already names."""
+    agent = agents(max_missed_polls=3, call_timeout_s=0.2)
+    other = socket_path.with_name("other.sock")
+    engine = subprocess.Popen(
+        [
+            str(go_binary),
+            "-role=travel",
+            f"-control-socket={other}",
+            f"-local-port={free_port()}",
+            "-exit-when-alone-for=60s",
+        ],
+        stderr=subprocess.DEVNULL,
+    )
+    wait_for("the second engine", other.exists)
+    first, *rest = agent.record.read_text("utf-8").splitlines()
+    words = [str(engine.pid), _born(engine.pid), *first.split()[2:]]
+    agent.record.write_text("\n".join([" ".join(words), *rest]) + "\n", encoding="utf-8")
+    yield agent, engine, other
+    engine.kill()
+    engine.wait()
+
+
+def test_an_agent_that_gives_up_the_old_engine_starts_no_third(handed_over, socket_path):
+    """The judge has written the record, and the old engine hangs before it is ended."""
+    agent, engine, other = handed_over
+    old = agent._proc.pid
+    os.kill(old, signal.SIGSTOP)
+    wait_for("the end of the old engine", lambda: not alive(old))
+    os.replace(other, socket_path)
+    wait_for("an engine that answers", lambda: agent._up)
+    assert agent._proc.pid == engine.pid
+
+
+def test_an_agent_does_not_write_over_the_successor(handed_over):
+    agent, engine, _ = handed_over
+    named = agent.record.read_text("utf-8")
+    agent.proven()
+    assert agent.record.read_text("utf-8") == named

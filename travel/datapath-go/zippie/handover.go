@@ -74,6 +74,15 @@ func Digest(path string) (string, error) {
 // RecordSuccessor names the newcomer in the agent's record of its engine. The newcomer
 // has the settings of the old engine, so only the process and the program change.
 func RecordSuccessor(path string, old, neu Process, program string) error {
+	// The agent writes the record too, and holds the same lock while it does.
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err

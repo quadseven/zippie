@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"os"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -355,12 +354,12 @@ type ControlServer struct {
 	born time.Time
 	last atomic.Int64
 
-	release  sync.Once
-	released chan struct{}
+	release chan chan error
 }
 
-// Released is closed when the engine has to live on without the process that started it.
-func (c *ControlServer) Released() <-chan struct{} { return c.released }
+// Release asks the program to live on without the process that started it. It answers on
+// the channel it is given, with nil once that holds.
+func (c *ControlServer) Release() <-chan chan error { return c.release }
 
 // SilentFor is how long no agent has asked for anything.
 func (c *ControlServer) SilentFor() time.Duration {
@@ -399,7 +398,7 @@ func NewControlServer(tr *Transport, path, role string) (*ControlServer, error) 
 		ln.Close()
 		return nil, fmt.Errorf("cannot restrict control socket permissions: %w", err)
 	}
-	return &ControlServer{tr: tr, ln: ln, role: role, born: time.Now(), released: make(chan struct{})}, nil
+	return &ControlServer{tr: tr, ln: ln, role: role, born: time.Now(), release: make(chan chan error)}, nil
 }
 
 // Serve accepts connections until Close. Blocks.
@@ -480,8 +479,17 @@ func (c *ControlServer) dispatch(line []byte) controlResponse {
 		return controlResponse{OK: true}
 
 	case "stand_alone":
+		// The judge ends the old engine on this answer, so it comes after the release.
+		done := make(chan error, 1)
+		select {
+		case c.release <- done:
+		case <-time.After(500 * time.Millisecond):
+			return controlResponse{OK: false, Error: "this engine cannot outlive its parent"}
+		}
+		if err := <-done; err != nil {
+			return controlResponse{OK: false, Error: err.Error()}
+		}
 		c.tr.StandAlone()
-		c.release.Do(func() { close(c.released) })
 		return controlResponse{OK: true}
 
 	case "forget_link":

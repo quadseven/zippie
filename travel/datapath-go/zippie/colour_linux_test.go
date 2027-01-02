@@ -259,6 +259,15 @@ func TestAJoinerNeverFollowsTheOtherColour(t *testing.T) {
 	}
 }
 
+// The odd home end goes one day, and an ordinary one is always even.
+func TestAnEngineThatStandsAloneFollowsAnOrdinaryHomeEnd(t *testing.T) {
+	tr := &Transport{cfg: Config{Join: JoinOdd}, reassembler: NewReassembler(time.Second)}
+	tr.StandAlone()
+	if !tr.acceptEpochLocked(Frame{Epoch: 8, Payload: []byte("x")}, nil, nil) {
+		t.Fatal("deaf to an even home end")
+	}
+}
+
 func TestTheNextJoinerTakesTheOtherColourAfterThePromotion(t *testing.T) {
 	b := newBench(t)
 	first, firstHome := b.pair(Alone, b.legs())

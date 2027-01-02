@@ -700,6 +700,21 @@ func NewcomerArgs(inService []string, socket, join string) []string {
 	return append(args, "-join="+join, "-control-socket="+socket, "-exit-on-stdin-close")
 }
 
+// NextColour is the colour a newcomer joins as: the one the engine in service has not.
+// An engine that joined nobody is even, and one that passed a trial keeps its colour.
+func NextColour(inService []string) string {
+	for i, word := range inService {
+		name, value, hasValue := strings.Cut(strings.TrimLeft(word, "-"), "=")
+		if name == "join" && !hasValue && i+1 < len(inService) {
+			value = inService[i+1]
+		}
+		if name == "join" && value == "odd" {
+			return "even"
+		}
+	}
+	return "odd"
+}
+
 // MirrorLinks gives the newcomer the links of the engine in service and lets it probe
 // them, and names the links it could not open. The agent talks only to the engine in
 // service, so without this a newcomer has no link at all, and would miss each change

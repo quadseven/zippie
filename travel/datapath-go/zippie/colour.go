@@ -62,7 +62,8 @@ func (c Colour) epoch(drawn uint32) uint32 {
 func (c Colour) foreign(epoch uint32) bool { return c != Alone && epoch&1 != c.bit() }
 
 // StandAlone is for a joiner that stays when the engine it joined ends. It keeps its legs
-// and its colour, and opens every later leg by itself: nobody is left to name a port.
+// and its epoch, and opens every later leg by itself: nobody is left to name a port. It
+// also follows a home end of either colour from now on, because an ordinary one is even.
 func (t *Transport) StandAlone() { t.alone.Store(true) }
 
 func (t *Transport) opensItsOwn() bool { return t.cfg.Join == Alone || t.alone.Load() }

@@ -25,6 +25,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -193,9 +194,10 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	stdinClosed := make(chan struct{})
-	var released <-chan struct{} // never, without a control socket
+	var released atomic.Bool
+	var release <-chan chan error // never, without a control socket
 	if srv != nil {
-		released = srv.Released()
+		release = srv.Release()
 	}
 	if *exitOnStdinClose {
 		go func() {
@@ -203,9 +205,7 @@ func main() {
 			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 				log.Printf("standard input: %v", err)
 			}
-			select {
-			case <-released: // the judge that started this engine has let it go
-			default:
+			if !released.Load() {
 				close(stdinClosed)
 			}
 		}()
@@ -241,15 +241,18 @@ func main() {
 		t.Run()
 		close(ended)
 	}()
-	select {
-	case <-ended:
-		return
-	case <-released:
+	for {
+		select {
+		case <-ended:
+			return
+		case done := <-release:
+			err := zippie.OutliveParent()
+			if err == nil {
+				released.Store(true)
+			}
+			done <- err
+		}
 	}
-	if err := zippie.OutliveParent(); err != nil {
-		log.Printf("this engine still ends with its parent: %v", err)
-	}
-	<-ended
 }
 
 func logStats(t *zippie.Transport, every time.Duration) {

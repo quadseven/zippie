@@ -949,3 +949,19 @@ func TestANewcomerHasTheSettingsOfTheEngineInService(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
+
+func TestTheNextNewcomerHasTheOtherColour(t *testing.T) {
+	for _, c := range []struct {
+		inService []string
+		want      string
+	}{
+		{[]string{"-role=travel"}, "odd"}, // one that joined nobody is even
+		{[]string{"-join=odd"}, "even"},
+		{[]string{"--join", "odd"}, "even"},
+		{[]string{"-join=even"}, "odd"},
+	} {
+		if got := NextColour(c.inService); got != c.want {
+			t.Errorf("after %v: %s, want %s", c.inService, got, c.want)
+		}
+	}
+}

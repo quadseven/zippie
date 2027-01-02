@@ -867,7 +867,7 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 // Requires t.rxMu. Any pooled buffers discarded by ResetStream are appended to
 // owned so the caller can return them to oooBufPool after releasing t.rxMu.
 func (t *Transport) acceptEpochLocked(f Frame, l *link, owned *[]*[]byte) bool {
-	if t.cfg.Join.foreign(f.Epoch) {
+	if !t.opensItsOwn() && t.cfg.Join.foreign(f.Epoch) {
 		return false
 	}
 	known := t.havePeerEpoch && f.Epoch == t.peerEpoch
