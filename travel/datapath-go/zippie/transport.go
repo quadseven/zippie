@@ -124,6 +124,7 @@ type TransportStats struct {
 type link struct {
 	ep   LinkEndpoint
 	conn *net.UDPConn
+	out  legWriter
 	// Reply target, mutated by roaming. Atomic so readLink and sendOn do not
 	// contend on linkMu.
 	remote atomic.Pointer[net.UDPAddr]
@@ -493,8 +494,18 @@ var dialFn = dial
 
 // writeToUDPFn is the UDP write seam, swappable in tests to deterministically
 // simulate a slow outbound socket without replacing net.UDPConn.
-var writeToUDPFn = func(conn *net.UDPConn, b []byte, addr *net.UDPAddr) (int, error) {
-	return conn.WriteToUDP(b, addr)
+var writeToUDPFn = func(l *link, b []byte, addr *net.UDPAddr) error {
+	return l.out.write(l.conn, b, nil, addr)
+}
+
+// waitToWrite sends when the leg has room.
+func waitToWrite(l *link, b []byte, addr *net.UDPAddr) error {
+	var class []byte
+	if goesFirst(b) {
+		class = expedited
+	}
+	_, _, err := l.conn.WriteMsgUDP(b, class, addr)
+	return err
 }
 
 // joinLeg opens the port the other engine uses for this leg, or listens on at home.
@@ -1223,20 +1234,35 @@ func (t *Transport) sendOnMode(id uint8, wire []byte, control bool) bool {
 	if !ok {
 		return false
 	}
-	return t.sendOnLinkMode(l, wire, control)
+	return t.sendOnLinkMode(l, wire, control, 1)
 }
 
 // sendOnLink enforces the link rate limit and writes wire to the link's UDP
 // socket with no Transport lock held.
 func (t *Transport) sendOnLink(l *link, wire []byte) bool {
-	return t.sendOnLinkMode(l, wire, false)
+	return t.sendOnLinkMode(l, wire, false, 1)
 }
 
 func (t *Transport) sendControlOnLink(l *link, wire []byte) bool {
-	return t.sendOnLinkMode(l, wire, true)
+	return t.sendOnLinkMode(l, wire, true, 1)
 }
 
-func (t *Transport) sendOnLinkMode(l *link, wire []byte, control bool) bool {
+// A full buffer has room again within milliseconds, but data takes it at once. Without
+// these tries a busy leg answered no probe for up to two seconds.
+const (
+	probeTries    = 10
+	probeTryEvery = 5 * time.Millisecond
+)
+
+// carriesAlone says whether this leg is the only one that carries.
+func (t *Transport) carriesAlone(id uint8) bool {
+	t.linkMu.RLock()
+	defer t.linkMu.RUnlock()
+	carrying := t.scheduler.carryingPaths(nil)
+	return len(carrying) == 1 && carrying[0] == id
+}
+
+func (t *Transport) sendOnLinkMode(l *link, wire []byte, control bool, tries int) bool {
 	if len(wire) == 0 {
 		return false
 	}
@@ -1266,7 +1292,16 @@ func (t *Transport) sendOnLinkMode(l *link, wire []byte, control bool) bool {
 	if goesFirst(wire) {
 		write = writeFirst
 	}
-	if _, err := write(l.conn, wire, remote); err != nil {
+	err := write(l, wire, remote)
+	if errors.Is(err, syscall.EAGAIN) && t.carriesAlone(l.ep.PathID) {
+		// No other leg is held up by waiting, and the frame has nowhere else to go.
+		err = waitToWrite(l, wire, remote)
+	}
+	for ; errors.Is(err, syscall.EAGAIN) && tries > 1; tries-- {
+		time.Sleep(probeTryEvery)
+		err = write(l, wire, remote)
+	}
+	if err != nil {
 		t.Stats.SendErrors.Add(1)
 		if errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) {
 			// The leg works and has more to send than it can carry. It stays, as in
@@ -1469,7 +1504,7 @@ func (t *Transport) SendKeepalives() {
 		// never reaches the data stream.
 		wire := Frame{Seq: tgt.probe, PathID: tgt.id, Flags: FlagKeepalive, Payload: tgt.payload,
 			Epoch: t.cfg.Epoch}.PackAuth(ident, t.auth)
-		sent := t.sendControlOnLink(tgt.l, wire)
+		sent := t.sendOnLinkMode(tgt.l, wire, true, probeTries)
 		t.linkMu.Lock()
 		if t.links[tgt.id] == tgt.l {
 			if sent {
