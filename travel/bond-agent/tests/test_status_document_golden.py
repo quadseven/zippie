@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -75,6 +76,10 @@ def _normalized(doc: dict) -> dict:
 @pytest.fixture()
 def fixed_agent(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_mod.time, "time", lambda: NOW)
+    # uptime_s counts on the monotonic clock. Pinned for the agent module alone,
+    # so the golden does not depend on how long the fixture takes to build.
+    pinned = SimpleNamespace(**{**vars(agent_mod.time), "monotonic": lambda: 5000.0})
+    monkeypatch.setattr(agent_mod, "time", pinned)
     etc = tmp_path / "etc"
     etc.mkdir()
     (etc / "watchdog.rearms").write_text(f"1 {NOW - 3600}\n")

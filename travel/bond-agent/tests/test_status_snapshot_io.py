@@ -6,9 +6,11 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from zippie import agent as agent_mod
 from zippie import net
 from zippie.agent import BondAgent
 from zippie.config import parse_config
@@ -50,6 +52,26 @@ def _make_agent(tmp_path: Path, paths: list[dict] | None = None) -> BondAgent:
         p.wg_iface = f"pbz-{p.name}"
         p.local_ip = "192.0.2.10"
     return agent
+
+
+def test_uptime_ignores_a_step_of_the_wall_clock(tmp_path, monkeypatch):
+    """A router without a battery clock boots at its last saved time, then jumps.
+
+    Seen on a travel router: 210 s into a new run the agent reported 34,948 s,
+    so the restart read as one long run of the old agent.
+    """
+    wall = {"now": 1_798_866_719.0}
+    mono = {"now": 40.0}
+    clock = {**vars(time), "time": lambda: wall["now"], "monotonic": lambda: mono["now"]}
+    monkeypatch.setattr(agent_mod, "time", SimpleNamespace(**clock))
+    monkeypatch.setattr(net, "wan_gateways", dict)
+    monkeypatch.setattr(net, "wg_peer_endpoint", lambda iface: None)
+    agent = _make_agent(tmp_path)
+
+    mono["now"] += 210.0
+    wall["now"] += 34_948.0
+
+    assert agent.status_dict()["uptime_s"] == 210.0
 
 
 def test_status_snapshot_performs_io_outside_agent_lock(tmp_path, monkeypatch):
