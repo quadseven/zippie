@@ -118,7 +118,7 @@ func main() {
 			close(passed)
 			<-linksKept
 			if err := handOver(*oldSocket, newSocket, *engineRecord, oldEngine, cmd.Process.Pid, program); err != nil {
-				log.Printf("the newcomer is not handed over, the old engine stays: %v", err)
+				log.Printf("the newcomer is not handed over and ends: %v", err)
 				_ = cmd.Process.Kill()
 				<-exited
 				d.Note.Verdict, d.Note.Reason, d.Note.Service = zippie.VerdictFail, "not handed over", "old"
@@ -180,8 +180,8 @@ func keepLinks(oldSocket, newSocket string, passed, exited <-chan struct{}) {
 	}
 }
 
-// handOver makes the newcomer the agent's engine. Until the record names it, an error
-// leaves everything with the old one.
+// handOver makes the newcomer the agent's engine. On an error the caller ends the
+// newcomer. The old one then still runs, or the agent starts its own version again.
 func handOver(oldSocket, newSocket, record string, old zippie.Process, pid int, program string) error {
 	neu, err := zippie.FindProcess(pid)
 	if err != nil {
@@ -195,10 +195,7 @@ func handOver(oldSocket, newSocket, record string, old zippie.Process, pid int, 
 	}
 	old.End()
 	// Only now: the old engine removes its socket when it ends, by its name.
-	if err := os.Rename(newSocket, oldSocket); err != nil {
-		log.Printf("the newcomer's control socket stays at %s: %v", newSocket, err)
-	}
-	return nil
+	return os.Rename(newSocket, oldSocket)
 }
 
 func shortened(l zippie.TrialLimits, clock float64) zippie.TrialLimits {
