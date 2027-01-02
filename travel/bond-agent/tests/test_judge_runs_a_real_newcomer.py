@@ -74,9 +74,7 @@ def newcomer_of(judge) -> int:
     return pid
 
 
-def test_a_good_newcomer_stays_until_it_freezes_or_its_home_end_is_gone(
-    service, go_binary, judge_binary
-):  # noqa: F811
+def test_a_newcomer_stays_while_it_is_good(service, go_binary, judge_binary):  # noqa: F811
     folder, old, far = service
     record = folder / "record.json"
     judge = start_judge(judge_binary, go_binary, old, record)
