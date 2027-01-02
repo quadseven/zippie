@@ -7,6 +7,7 @@ Real engines, the real judge with a short clock, and two real home ends."""
 
 from __future__ import annotations
 
+import operator
 import os
 import signal
 import subprocess
@@ -69,57 +70,75 @@ def one_pass(bond, port, legs=(0, 1)):
     bond.send_keepalives()
 
 
-def test_the_agent_and_the_next_one_keep_the_new_engine(
-    agents,
-    homes,
-    go_binary,
-    judge_binary,
-    socket_path,
-    tmp_path,
-):
+class _Traffic:
+    """Packets from the router's WireGuard, and an agent that goes through its legs."""
+
+    def __init__(self, tunnel, port) -> None:
+        self.tunnel, self.port, self.sent = tunnel, port, 0
+
+    def flow(self, bond, seconds, until=lambda: False) -> bool:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.sent % 25 == 0:
+                one_pass(bond, self.port)
+            packet = self.sent.to_bytes(4, "big") + bytes(96)
+            self.tunnel.near.sendto(packet, ("127.0.0.1", bond.port))
+            self.sent += 1
+            time.sleep(0.02)
+            if until():
+                return True
+        return False
+
+    def check_that_all_came_back(self) -> None:
+        time.sleep(0.5)
+        back = [self.tunnel.back[i] for i in sorted(self.tunnel.back)]
+        assert len(back) >= self.sent - 2
+        assert max(map(operator.sub, back[1:], back)) < 2, "the bond paused"
+
+
+@pytest.fixture()
+def passed(agents, homes, go_binary, judge_binary, socket_path, tmp_path):
+    """An agent whose engine a judge has just replaced, and the packets through it."""
     tunnel, port, end_the_odd_home = homes
-    first = agents()
-    one_pass(first, port)
-    old = first._proc.pid
+    agent, note = agents(), tmp_path / "trial.json"
+    one_pass(agent, port)
+    old = agent._proc.pid
     judge = subprocess.Popen(
         [
             str(judge_binary),
             f"-old-socket={socket_path}",
             f"-old-pid={old}",
             f"-new-bin={go_binary}",
-            f"-record={tmp_path / 'trial.json'}",
-            f"-engine-record={first.record}",
+            f"-record={note}",
+            f"-engine-record={agent.record}",
             f"-clock={CLOCK}",
         ]
     )
-    sent, adopted = 0, None
+    traffic = _Traffic(tunnel, port)
+
+    def adopted():
+        return agent._up and agent._proc is not None and agent._proc.pid != old
+
     try:
-        end = time.monotonic() + 60
-        while time.monotonic() < end and (adopted is None or time.monotonic() < adopted + 3):
-            if sent % 25 == 0:
-                one_pass(first, port)
-            tunnel.near.sendto(sent.to_bytes(4, "big") + bytes(96), ("127.0.0.1", first.port))
-            sent += 1
-            time.sleep(0.02)
-            if adopted is None and first._proc and first._proc.pid != old and first._up:
-                adopted = time.monotonic()
-                before = legs_of(socket_path)
-        assert adopted, (tmp_path / "trial.json").read_text()
+        assert traffic.flow(agent, 60, until=adopted), note.read_text()
         assert judge.wait(timeout=5) == 0
     finally:
         judge.kill()
         judge.wait()
-    time.sleep(0.5)
-    new = first._proc.pid
-    assert not alive(old) and alive(new)
-    assert len(before) == 2 and legs_of(socket_path) == before, "a leg was dialled again"
-    back = [tunnel.back[i] for i in sorted(tunnel.back)]
-    assert len(back) >= sent - 2
-    assert max(b - a for a, b in zip(back, back[1:])) < 2
+    assert not alive(old)
+    yield agent, traffic, end_the_odd_home
+
+
+def test_the_agent_and_the_next_one_keep_the_new_engine(passed, agents, socket_path):
+    first, traffic, end_the_odd_home = passed
+    new, legs = first._proc.pid, legs_of(socket_path)
+    traffic.flow(first, 3)
+    assert len(legs) == 2 and legs_of(socket_path) == legs, "a leg was dialled again"
+    traffic.check_that_all_came_back()
 
     # It opens a leg of its own, with no other engine to take a port from.
-    one_pass(first, port, legs=(0, 1, 2))
-    assert before < legs_of(socket_path) and 2 in first._links
+    one_pass(first, traffic.port, legs=(0, 1, 2))
+    assert legs < legs_of(socket_path) and 2 in first._links
 
     agents.end(first)
     assert alive(new)
@@ -131,15 +150,9 @@ def test_the_agent_and_the_next_one_keep_the_new_engine(
 
     # The ordinary home end comes back. Its colour is the one a joiner refuses.
     end_the_odd_home()
-    tunnel.back.clear()
-    end = time.monotonic() + 20
-    while time.monotonic() < end and len(tunnel.back) < 20:
-        one_pass(second, port)
-        for _ in range(10):
-            tunnel.near.sendto(sent.to_bytes(4, "big") + bytes(96), ("127.0.0.1", second.port))
-            sent += 1
-            time.sleep(0.02)
-    assert len(tunnel.back) >= 20, "the engine is deaf to an ordinary home end"
+    back = traffic.tunnel.back
+    back.clear()
+    assert traffic.flow(second, 20, until=lambda: len(back) >= 20), "deaf to an ordinary home end"
 
 
 @pytest.fixture()
@@ -175,6 +188,37 @@ def test_an_agent_that_gives_up_the_old_engine_starts_no_third(handed_over, sock
     os.replace(other, socket_path)
     wait_for("an engine that answers", lambda: agent._up)
     assert agent._proc.pid == engine.pid
+
+
+def test_a_record_of_an_agent_that_is_gone_still_names_the_engine(handed_over, socket_path):
+    """The agent restarted, and the judge had read the one before it."""
+    agent, engine, other = handed_over
+    first, *rest = agent.record.read_text("utf-8").splitlines()
+    words = [*first.split()[:2], str(os.getpid()), "1"]  # this number, another start
+    agent.record.write_text("\n".join([" ".join(words), *rest]) + "\n", encoding="utf-8")
+    os.kill(agent._proc.pid, signal.SIGKILL)
+    os.replace(other, socket_path)
+    wait_for("the next engine", lambda: agent._proc and agent._proc.pid == engine.pid)
+    assert agent.engine == "go"
+
+
+def test_a_judge_that_is_faster_than_the_agent_costs_no_engine(
+    handed_over, socket_path, monkeypatch
+):
+    """The record names the next engine after the agent looked and before it wrote."""
+    agent, engine, other = handed_over
+    look, looks = agent._successor, []
+
+    def late():
+        looks.append(1)
+        return look() if len(looks) > 2 else None
+
+    monkeypatch.setattr(agent, "_successor", late)
+    os.kill(agent._proc.pid, signal.SIGKILL)
+    wait_for("two looks", lambda: len(looks) >= 2)
+    os.replace(other, socket_path)
+    wait_for("the next engine", lambda: agent._proc and agent._proc.pid == engine.pid)
+    assert agent.engine == "go"
 
 
 def test_an_agent_does_not_write_over_the_successor(handed_over):

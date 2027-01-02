@@ -893,7 +893,10 @@ class GoDatapath:
             except OSError as exc:
                 # No binary, or one this machine cannot run. Another attempt
                 # would end the same way.
-                startable, reason = False, f"cannot start: {exc}"
+                reason = f"cannot start: {exc}"
+                with self._lock:
+                    # Unless a judge wrote its engine into the record meanwhile.
+                    startable = self._successor() is not None
             finally:
                 self._stop_engine()
             if self._closed.is_set():
@@ -954,12 +957,13 @@ class GoDatapath:
             return successor
 
     def _successor(self) -> _Taken | None:
-        """The running engine that the record gives to this agent. Requires the lock."""
+        """The running engine that the record names, unless another agent holds it: one
+        that is gone does not, and a judge may have read it there. Requires the lock."""
         line = _first_line(self._engine.socket_path)
-        if not self._engine.outlive_agent or not line or int(line[2]) != os.getpid():
+        if not self._engine.outlive_agent or not line or _held_by_another(self._engine.socket_path):
             return None
         successor = _Taken(int(line[0]), line[1])
-        if successor.poll() is not None or line[3] != _born(os.getpid()):
+        if successor.poll() is not None or not _was_to_stay(successor):
             return None
         try:
             self._started_as = json.loads(self.record.read_text("utf-8").splitlines()[1])
