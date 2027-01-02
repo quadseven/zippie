@@ -17,6 +17,7 @@ from go_engine import free_port, go_binary  # noqa: F401
 from test_datapath_contract import wait_for
 
 from zippie import transport
+from zippie.auth import AuthLevel
 from zippie.datapath import Frame
 from zippie.go_datapath import _Control
 from zippie.home_transport import HomeTransportConfig, build_home_transport
@@ -78,17 +79,24 @@ class _WireGuards:
         self.far.close()
 
 
+def home_auth(key) -> dict:
+    return {"auth_level": AuthLevel.REQUIRE, "auth_key_file": str(key)} if key else {}
+
+
 class _Pair:
     """One router engine, as a process, and one home end."""
 
-    def __init__(self, binary, folder, tunnel, router_port, home_port, join=None, legs=None):
-        self.local = free_port()
+    def __init__(
+        self, binary, folder, tunnel, router_port, home_port, join=None, legs=None, key=None
+    ):
+        self.local, self.key = free_port(), key
         self.home = build_home_transport(
             HomeTransportConfig(
                 listen_addr=("127.0.0.1", home_port),
                 local_addr=("127.0.0.1", self.local),
                 wg_server=tunnel.far.getsockname(),
                 join=join,
+                **home_auth(key),
             )
         )
         self._thread = threading.Thread(target=self.home.run, daemon=True)
@@ -96,6 +104,8 @@ class _Pair:
         path = folder / f"{join or 'first'}.sock"
         command = [str(binary), "-role=travel", f"-local-port={router_port}"]
         command += [f"-control-socket={path}", "-stats-interval=0"]
+        if key:
+            command += ["-auth=require", f"-auth-key-file={key}", "-auth-peer-id=1"]
         self.engine = subprocess.Popen(
             [*command, f"-join={join}"] if join else command, stderr=subprocess.DEVNULL
         )

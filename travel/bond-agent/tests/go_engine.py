@@ -18,22 +18,31 @@ import pytest
 _MODULE = Path(__file__).resolve().parents[2] / "datapath-go"
 
 
-@pytest.fixture(scope="session")
-def go_binary():
+def _build(program: str):
     go = shutil.which("go")
     if go is None:
         if os.environ.get("CI"):
             pytest.fail("no Go toolchain on the CI runner")
         pytest.skip("no Go toolchain here")
     with tempfile.TemporaryDirectory(prefix="zd") as out:
-        binary = Path(out) / "zippie-datapath"
+        binary = Path(out) / program
         subprocess.run(
-            [go, "build", "-o", str(binary), "./cmd/zippie-datapath"],
+            [go, "build", "-o", str(binary), f"./cmd/{program}"],
             cwd=_MODULE,
             check=True,
             env={**os.environ, "CGO_ENABLED": "0"},
         )
         yield binary
+
+
+@pytest.fixture(scope="session")
+def go_binary():
+    yield from _build("zippie-datapath")
+
+
+@pytest.fixture(scope="session")
+def judge_binary():
+    yield from _build("zippie-judge")
 
 
 @pytest.fixture()

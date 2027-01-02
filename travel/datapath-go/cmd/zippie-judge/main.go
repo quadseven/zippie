@@ -4,6 +4,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -14,9 +15,13 @@ import (
 	"github.com/quadseven/zippie-datapath/zippie"
 )
 
+// mirrorEvery is how often the newcomer gets the links of the engine in service and
+// probes them, which is how often the agent does it for that engine.
+const mirrorEvery = time.Second
+
 func main() {
 	oldSocket := flag.String("old-socket", "", "control socket of the engine in service")
-	oldPID := flag.Int("old-pid", 0, "process of that engine; signaled only after a pass")
+	oldPID := flag.Int("old-pid", 0, "process of that engine: its settings are the newcomer's, and it is ended only after a pass")
 	newBin := flag.String("new-bin", "", "newcomer program")
 	join := flag.String("join", "odd", "colour the newcomer joins as")
 	record := flag.String("record", "", "file the trial record is written to")
@@ -28,8 +33,12 @@ func main() {
 	if resumed(*record) {
 		return
 	}
-	if *oldSocket == "" || *newBin == "" {
-		log.Fatal("need -old-socket and -new-bin")
+	if *oldSocket == "" || *newBin == "" || *oldPID <= 0 {
+		log.Fatal("need -old-socket, -old-pid and -new-bin")
+	}
+	settings, err := zippie.EngineArgs(*oldPID)
+	if err != nil {
+		log.Fatalf("the settings of the engine in service: %v", err)
 	}
 
 	dir, err := os.MkdirTemp("", "zippie-judge-")
@@ -38,7 +47,7 @@ func main() {
 	}
 	defer os.RemoveAll(dir)
 	newSocket := filepath.Join(dir, "new.sock")
-	cmd := exec.Command(*newBin, zippie.NewcomerArgs(newSocket, *join)...)
+	cmd := exec.Command(*newBin, zippie.NewcomerArgs(settings, newSocket, *join)...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		log.Fatal(err)
@@ -60,8 +69,20 @@ func main() {
 	}()
 	tick := time.NewTicker(*poll)
 	defer tick.Stop()
+	var mirrored time.Time
+	trouble := ""
 	for range tick.C {
 		now := time.Now()
+		if stillRunning(exited) && now.Sub(mirrored) >= mirrorEvery {
+			missing, err := zippie.MirrorLinks(*oldSocket, newSocket)
+			if err == nil {
+				mirrored = now
+			}
+			if said := fmt.Sprint(missing, err); said != trouble && (err != nil || len(missing) > 0) {
+				trouble = said
+				log.Printf("links of the newcomer: not opened %v, error %v", missing, err)
+			}
+		}
 		old := readEngine(*oldSocket, now, true)
 		neu := readEngine(newSocket, now, stillRunning(exited))
 		d := tr.Step(now, old, neu)
