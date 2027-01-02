@@ -39,28 +39,78 @@ class Router:
         self.never = 10**6
         self.uplink = self.bond = self.portal = self.never
         self.started(60)
-        self.stub("logger", f'echo "$@" >> "{self.syslog}"')
-        self.stub("nft", f'echo "$(up) $*" >> "{self.nft}"; [ "$1" != -f ] || cat >> "{self.nft}"')
-        self.stub("sleep", f'echo "$(($(up) + $1)).00 1.00" > "{self.uptime}"')
-        self.stub("up", f'cut -d. -f1 "{self.uptime}"')
+        self._defaults = {
+            "logger": f'echo "$@" >> "{self.syslog}"',
+            "nft": f'echo "$(up) $*" >> "{self.nft}"; [ "$1" != -f ] || cat >> "{self.nft}"',
+            "sleep": f'echo "$(($(up) + $1)).00 1.00" > "{self.uptime}"',
+            "up": f'read -r _u _ < "{self.uptime}"; echo "${{_u%%.*}}"',
+        }
+        for name, body in self._defaults.items():
+            self.stub(name, body)
 
     def stub(self, name: str, body: str) -> None:
         path = self.bin / name
         path.write_text(f"#!/bin/sh\n{body}\n")
         path.chmod(0o755)
 
+    def _uses_default_stub(self, name: str, expected_body: str) -> bool:
+        path = self.bin / name
+        return path.exists() and path.read_text() == f"#!/bin/sh\n{expected_body}\n"
+
     def started(self, seconds: int) -> None:
         self.uptime.write_text(f"{seconds}.00 1.00\n")
 
     def run(self, what: str) -> int:
         """The uptime at which the script came back."""
-        self.stub(
-            "ip",
+        default_ip = (
             f"[ $(up) -lt {self.uplink} ] || echo default via 198.51.100.1 dev up0 metric 20\n"
-            f"[ $(up) -lt {self.bond} ] || echo default dev pbz0 metric 1",
+            f"[ $(up) -lt {self.bond} ] || echo default dev pbz0 metric 1"
         )
-        self.stub("ubus", f"[ $(up) -lt {self.portal} ] || echo '\"portal\": true,'")
-        self.carrying.write_text(f"any_leg_carrying() {{ [ $(up) -ge {self.bond} ]; }}\n")
+        default_ubus = f"[ $(up) -lt {self.portal} ] || echo '\"portal\": true,'"
+        self.stub("ip", default_ip)
+        self.stub("ubus", default_ubus)
+        self.carrying.write_text(
+            f'any_leg_carrying() {{ read -r _tc _ < "{self.uptime}"; '
+            f'[ "${{_tc%%.*}}" -ge {self.bond} ]; }}\n'
+        )
+        funcs: list[str] = ['timeout() { shift; "$@"; }']
+        if self._uses_default_stub("logger", self._defaults["logger"]):
+            funcs.append(f'logger() {{ echo "$@" >> "{self.syslog}"; }}')
+        if self._uses_default_stub("nft", self._defaults["nft"]):
+            funcs.append(
+                "nft() {\n"
+                f'  read -r _tn _ < "{self.uptime}"\n'
+                f'  printf "%s %s\\n" "${{_tn%%.*}}" "$*" >> "{self.nft}"\n'
+                '  if [ "${1:-}" = -f ]; then\n'
+                "    while IFS= read -r _tl; do\n"
+                f'      printf "%s\\n" "$_tl" >> "{self.nft}"\n'
+                "    done\n"
+                "  fi\n"
+                "}"
+            )
+        if self._uses_default_stub("sleep", self._defaults["sleep"]):
+            funcs.append(
+                "sleep() {\n"
+                f'  read -r _ts _ < "{self.uptime}"\n'
+                f'  printf "%s.00 1.00\\n" "$((${{_ts%%.*}} + $1))" > "{self.uptime}"\n'
+                "}"
+            )
+        if self._uses_default_stub("ip", default_ip):
+            funcs.append(
+                "ip() {\n"
+                f'  read -r _ti _ < "{self.uptime}"\n'
+                '  _ti="${_ti%%.*}"\n'
+                f'  [ "$_ti" -lt {self.uplink} ] || echo default via 198.51.100.1 dev up0 metric 20\n'
+                f'  [ "$_ti" -lt {self.bond} ] || echo default dev pbz0 metric 1\n'
+                "}"
+            )
+        if self._uses_default_stub("ubus", default_ubus):
+            funcs.append(
+                "ubus() {\n"
+                f'  read -r _tb _ < "{self.uptime}"\n'
+                f'  [ "${{_tb%%.*}}" -lt {self.portal} ] || echo \'"portal": true,\'\n'
+                "}"
+            )
         env = dict(
             os.environ,
             PATH=f"{self.bin}:{os.environ['PATH']}",
@@ -69,7 +119,10 @@ class Router:
             ZIPPIE_BOOT_WAIT_STATUS=str(self.status),
             ZIPPIE_CARRYING_LIB=str(self.carrying),
         )
-        subprocess.run(["sh", str(SCRIPT), what], env=env, check=True, timeout=60)
+        harness = "\n".join(funcs) + '\n_test_script="$1"\nshift\n. "$_test_script"\n'
+        subprocess.run(
+            ["sh", "-c", harness, "sh", str(SCRIPT), what], env=env, check=True, timeout=60
+        )
         return int(self.uptime.read_text().split(".")[0])
 
     def leases(self) -> list[tuple[int, int]]:

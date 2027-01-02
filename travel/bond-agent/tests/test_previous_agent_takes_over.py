@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import random
+import shutil
 import signal
 import socket
 import subprocess
@@ -95,11 +96,12 @@ def quiet_port():
 
 
 class Router:
-    def __init__(self, folder, fake_clock=False):
+    def __init__(self, folder, fake_clock=False, fast_sleep=False):
         self.folder, self.port, self.keeper = folder, quiet_port(), None
         self.fake_uptime = folder / "uptime" if fake_clock else None
         self.deadline_marks = folder / "deadlines" if fake_clock else None
         self.limit_marks = folder / "deadline-limits" if fake_clock else None
+        self.poll_marks = folder / "polls" if fast_sleep else None
         self.keeper_script = KEEPER
         if fake_clock:
             source = KEEPER.read_text()
@@ -152,6 +154,14 @@ class Router:
         (tools / "logger").write_text(f'#!/bin/sh\nshift 2\necho "$*" >> {folder}/log\n')
         (tools / "logger").chmod(0o755)
         (tools / "python3").symlink_to(sys.executable)
+        if fast_sleep:
+            real_sleep = shutil.which("sleep")
+            assert real_sleep is not None, "sleep binary not found"
+            self.poll_marks.write_text("")
+            (tools / "sleep").write_text(
+                f'#!/bin/sh\necho x >> "{self.poll_marks}"\nexec "{real_sleep}" 0.05\n'
+            )
+            (tools / "sleep").chmod(0o755)
         self.env = {
             **os.environ,
             "PATH": f"{tools}:{os.environ['PATH']}",
@@ -204,13 +214,15 @@ class Router:
             ours = str(page.get("pid")) in {pid for _, pid, *_ in self.starts()}
             if ours and page.get("from") == name and page["pid"] != not_pid:
                 return page["pid"]
-            time.sleep(0.1)
+            time.sleep(0.02)
         raise AssertionError(f"{name} never answered; starts: {self.starts()}; log: {self.log()}")
 
     def settled(self, name):
         """One that has lived long enough to count as back, by the keeper's own clock."""
         pid = self.waits_for(name)
-        wait_for("the keeper's answer", lambda: f"({pid}) answers" in self.log() or time.sleep(0.1))
+        wait_for(
+            "the keeper's answer", lambda: f"({pid}) answers" in self.log() or time.sleep(0.02)
+        )
         if self.fake_uptime is None:
             time.sleep(int(self.env["ZIPPIE_AWAY_S"]) + 1)
         else:
@@ -242,8 +254,48 @@ class Router:
             seconds,
         )
 
+    def poll_mark(self):
+        if self.poll_marks is None:
+            raise AssertionError("this router does not have poll marks")
+        return self.poll_marks.read_text().count("x")
+
+    def wait_for_polls(self, count, seconds=5, min_seconds=0.0):
+        start = self.poll_mark()
+        earliest = time.monotonic() + min_seconds
+        wait_for(
+            f"{count} keeper poll cycles",
+            lambda: (
+                (self.poll_mark() >= start + count and time.monotonic() >= earliest)
+                or time.sleep(0.01)
+            ),
+            seconds,
+        )
+
+    def waits_for_advancing(self, name, not_pid=None, seconds=30):
+        """Wait for an agent to answer on a fake clock, advancing past retry delays."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            page = self.page()
+            starts = self.starts()
+            ours = str(page.get("pid")) in {pid for _, pid, *_ in starts}
+            if ours and page.get("from") == name and page["pid"] != not_pid:
+                return page["pid"]
+            if self.fake_uptime is not None and starts and not alive(int(starts[-1][1])):
+                self.advance_clock(int(self.env["ZIPPIE_AGAIN_S"]))
+            time.sleep(0.05)
+        raise AssertionError(f"{name} never answered; starts: {self.starts()}; log: {self.log()}")
+
     def log_count_stays(self, phrase, count, seconds):
         until = time.monotonic() + seconds
+        if self.poll_marks is not None:
+            target_polls = self.poll_mark() + max(3, int(seconds) + 2)
+            while time.monotonic() < until:
+                if self.log().count(phrase) != count:
+                    return False
+                if self.poll_mark() >= target_polls:
+                    return self.log().count(phrase) == count
+                time.sleep(0.02)
+            return self.log().count(phrase) == count
         while time.monotonic() < until:
             if self.log().count(phrase) != count:
                 return False
@@ -321,14 +373,21 @@ ps() {{ for p in $AGENTS; do echo "$p root python3 -m zippie up"; done; }}
 
 @pytest.fixture()
 def router(tmp_path):
-    made = Router(tmp_path)
+    made = Router(tmp_path, fast_sleep=True)
     yield made
     made.end()
 
 
 @pytest.fixture()
 def fast_router(tmp_path):
-    made = Router(tmp_path, fake_clock=True)
+    made = Router(tmp_path, fake_clock=True, fast_sleep=True)
+    yield made
+    made.end()
+
+
+@pytest.fixture()
+def real_sleep_fast_router(tmp_path):
+    made = Router(tmp_path, fake_clock=True, fast_sleep=False)
     yield made
     made.end()
 
@@ -349,15 +408,19 @@ def test_an_agent_that_does_not_come_back_is_replaced_by_the_previous(fast_route
         "/etc/zippie/wifi-secrets.json",
     ]
     # It stays, and the snapshot of the rollback lies where it lay.
-    time.sleep(1.5)
+    time.sleep(0.25)
     assert router.page()["pid"] == pid and (router.saved / "zippie").is_dir()
     assert not [s for s in router.starts()[:-1] if s[0] == "live" and alive(int(s[1]))]
     assert (router.folder / "state" / "used").read_text().count("\n") == 1
 
 
-def test_going_back_to_the_previous_agent_is_no_cut(fast_router, go_binary, socket_path):  # noqa: F811
+def test_going_back_to_the_previous_agent_is_no_cut(
+    real_sleep_fast_router,
+    go_binary,  # noqa: F811
+    socket_path,  # noqa: F811
+):
     """With the real engine, and a packet every 10 ms through all of it."""
-    router = fast_router
+    router = real_sleep_fast_router
     ends = [FarEnd() for _ in range(3)]
     for end in ends:
         end.payloads = Stamped()
@@ -427,8 +490,9 @@ def test_an_agent_that_comes_back_in_time_stays(fast_router):
     assert {name for name, *_ in router.starts()} == {"live"}
 
 
-def test_an_answer_from_another_agent_does_not_count(router):
+def test_an_answer_from_another_agent_does_not_count(fast_router):
     """A leftover agent holds the page, and the new one is judged by it."""
+    router = fast_router
     router.env["ZIPPIE_FIRST_S"] = "4"
     other = Router.package(router.folder / "stranger", "answers")
     stranger = subprocess.Popen(
@@ -440,7 +504,12 @@ def test_an_answer_from_another_agent_does_not_count(router):
         wait_for("the stranger's page", lambda: router.page().get("from") == "stranger")
         (router.live / "does").write_text("hangs")
         router.start()
-        wait_for("the previous agent", lambda: router.starts()[-1][0] == "saved" or time.sleep(0.1))
+        router.wait_for_deadline_mark(0)
+        router.wait_for_polls(2)
+        router.advance_clock(int(router.env["ZIPPIE_FIRST_S"]))
+        wait_for(
+            "the previous agent", lambda: router.starts()[-1][0] == "saved" or time.sleep(0.02)
+        )
         assert "answers" not in router.log()
     finally:
         stranger.kill()
@@ -448,7 +517,8 @@ def test_an_answer_from_another_agent_does_not_count(router):
 
 
 @pytest.mark.parametrize("lacks", ["package", "setting", "code"])
-def test_without_a_fitting_previous_agent_the_installed_one_is_tried_on(router, lacks):
+def test_without_a_fitting_previous_agent_the_installed_one_is_tried_on(fast_router, lacks):
+    router = fast_router
     router.env["ZIPPIE_FIRST_S"] = "4"
     if lacks == "package":
         (router.saved / "config").unlink()
@@ -458,16 +528,21 @@ def test_without_a_fitting_previous_agent_the_installed_one_is_tried_on(router, 
         (router.saved / "zippie" / "models.py").write_text("")
     (router.live / "does").write_text("fails")
     router.start()
-    wait_for("the end of the first time", lambda: "trying on" in router.log() or time.sleep(0.1))
+    router.wait_for_deadline_mark(0)
+    router.advance_clock(int(router.env["ZIPPIE_FIRST_S"]))
+    wait_for("the end of the first time", lambda: "trying on" in router.log() or time.sleep(0.02))
     (router.live / "does").write_text("answers")
-    router.waits_for("live")
+    router.waits_for_advancing("live")
     assert {name for name, *_ in router.starts()} == {"live"}
 
 
-def test_restart_agent_changes_the_agent_and_goes_back_to_the_installed_one(router):
+def test_restart_agent_changes_the_agent_and_goes_back_to_the_installed_one(fast_router):
+    router = fast_router
     router.env["ZIPPIE_FIRST_S"] = "4"
     (router.live / "does").write_text("fails")
     router.start()
+    router.wait_for_deadline_mark(0)
+    router.advance_clock(int(router.env["ZIPPIE_FIRST_S"]))
     old = router.waits_for("saved")
     (router.live / "does").write_text("answers")
     assert router.init("restart_agent").returncode == 0
@@ -484,10 +559,13 @@ def test_restart_agent_without_a_keeper_does_nothing_and_says_so(router):
 
 
 def test_a_stop_starts_no_other_agent_and_the_keeper_ends(router):
+    router.env["ZIPPIE_AGAIN_S"] = "0"
     router.start()
     first = router.waits_for("live")
+    agent_record = (router.folder / "run" / "keeper.agent").read_text()
     router.init("stop_service")
-    time.sleep(2.5)
+    router.wait_for_polls(5, min_seconds=1.0)
+    assert (router.folder / "run" / "keeper.agent").read_text() == agent_record
     assert not alive(first) and len(router.starts()) == 1
     router.keeper.terminate()
     assert router.keeper.wait(timeout=6) == 0
@@ -589,6 +667,7 @@ def test_an_outage_is_written_down_once(fast_router):
 
 def test_the_next_keeper_is_not_robbed_by_the_one_that_ends(router):
     """`restart`: procd may start the new one while the old one still ends."""
+    router.env["ZIPPIE_AGAIN_S"] = "0"
     router.start()
     router.waits_for("live")
     old = router.keeper
@@ -608,9 +687,11 @@ def test_the_next_keeper_is_not_robbed_by_the_one_that_ends(router):
 
     # And a stop reaches the keeper that runs, also when the file is gone.
     (run / "keeper.pid").unlink()
+    agent_record = (run / "keeper.agent").read_text()
     starts = len(router.starts())
     router.init("stop_service")
-    time.sleep(2.5)
+    router.wait_for_polls(5, min_seconds=1.0)
+    assert (run / "keeper.agent").read_text() == agent_record
     assert len(router.starts()) == starts
 
 
