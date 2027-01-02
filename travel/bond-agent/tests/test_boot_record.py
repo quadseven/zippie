@@ -251,6 +251,21 @@ def test_a_look_before_the_record_does_not_write_over_the_last_run(router):
     assert (router.keep / "last-lines").read_text() == before
 
 
+def test_a_look_and_a_tick_in_the_same_minute_do_not_share_a_file(router):
+    """cron starts both at once. Here the tick runs while the look is writing."""
+    router.restart()
+    router.a_leg_carries(False)
+    once = router.bin / "once"
+    router.stub(
+        "dd",
+        f'cat > "${{1#of=}}"\n[ -e "{once}" ] || {{ : > "{once}"; sh "{SCRIPT}" tick; }}',
+    )
+    router.run("look")
+    assert once.exists()
+    assert (router.keep / "last-lines").read_text().endswith("last line\n")
+    assert sorted(path.name for path in router.keep.iterdir()) == ["boots.log", "last-lines"]
+
+
 def test_a_look_without_the_shared_question_does_nothing(router):
     router.restart()
     router.carrying_sh.unlink()

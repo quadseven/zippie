@@ -41,6 +41,8 @@ CLOCKED="$RAM/zippie-boot-clocked"
 DARK="$RAM/zippie-boot-dark"             # saves since a leg last carried
 DARK_DAY="$RAM/zippie-boot-dark-day"     # the day, and the saves in it
 
+CALL="${1:-none}"    # boot, asked, tick or look
+
 LINES_KEPT=80
 LINE_WIDTH=300
 BOOTS_KEPT=40
@@ -53,8 +55,10 @@ umask 077
 mkdir -p "$DIR" || exit 1
 
 # Standard input into a file that is whole or the old one, also when the power goes.
+# The tick and the look start in the same second, so each call has a name of its own.
+# Not the process number: a power cut would leave one more file behind each time.
 put() {
-  dd of="$1.new" conv=fsync 2>/dev/null && mv "$1.new" "$1"
+  dd of="$1.$CALL" conv=fsync 2>/dev/null && mv "$1.$CALL" "$1"
 }
 
 add_line() {
