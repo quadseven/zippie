@@ -259,13 +259,31 @@ class Router:
             raise AssertionError("this router does not have poll marks")
         return self.poll_marks.read_text().count("x")
 
-    def wait_for_polls(self, count, seconds=5):
+    def wait_for_polls(self, count, seconds=5, min_seconds=0.0):
         start = self.poll_mark()
+        earliest = time.monotonic() + min_seconds
         wait_for(
             f"{count} keeper poll cycles",
-            lambda: self.poll_mark() >= start + count or time.sleep(0.01),
+            lambda: (
+                (self.poll_mark() >= start + count and time.monotonic() >= earliest)
+                or time.sleep(0.01)
+            ),
             seconds,
         )
+
+    def waits_for_advancing(self, name, not_pid=None, seconds=30):
+        """Wait for an agent to answer on a fake clock, advancing past retry delays."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            page = self.page()
+            starts = self.starts()
+            ours = str(page.get("pid")) in {pid for _, pid, *_ in starts}
+            if ours and page.get("from") == name and page["pid"] != not_pid:
+                return page["pid"]
+            if self.fake_uptime is not None and starts and not alive(int(starts[-1][1])):
+                self.advance_clock(int(self.env["ZIPPIE_AGAIN_S"]))
+            time.sleep(0.05)
+        raise AssertionError(f"{name} never answered; starts: {self.starts()}; log: {self.log()}")
 
     def log_count_stays(self, phrase, count, seconds):
         until = time.monotonic() + seconds
@@ -514,7 +532,7 @@ def test_without_a_fitting_previous_agent_the_installed_one_is_tried_on(fast_rou
     router.advance_clock(int(router.env["ZIPPIE_FIRST_S"]))
     wait_for("the end of the first time", lambda: "trying on" in router.log() or time.sleep(0.02))
     (router.live / "does").write_text("answers")
-    router.waits_for("live")
+    router.waits_for_advancing("live")
     assert {name for name, *_ in router.starts()} == {"live"}
 
 
@@ -545,7 +563,7 @@ def test_a_stop_starts_no_other_agent_and_the_keeper_ends(router):
     router.start()
     first = router.waits_for("live")
     router.init("stop_service")
-    router.wait_for_polls(5)
+    router.wait_for_polls(5, min_seconds=1.0)
     assert not alive(first) and len(router.starts()) == 1
     router.keeper.terminate()
     assert router.keeper.wait(timeout=6) == 0
@@ -669,7 +687,7 @@ def test_the_next_keeper_is_not_robbed_by_the_one_that_ends(router):
     (run / "keeper.pid").unlink()
     starts = len(router.starts())
     router.init("stop_service")
-    router.wait_for_polls(5)
+    router.wait_for_polls(5, min_seconds=1.0)
     assert len(router.starts()) == starts
 
 
