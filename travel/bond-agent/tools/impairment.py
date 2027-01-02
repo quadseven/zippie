@@ -263,7 +263,7 @@ class Impairer:
             # THE BOTTLENECK. Queue in front of a wire of fixed rate; when the
             # buffer is full, raise EAGAIN like the kernel would. The raise is
             # the whole point: `_send_on` drops the frame, counts
-            # send_buffer_full and marks the leg unhealthy - the sender
+            # send_buffer_full and keeps the leg - the sender
             # experiences its own buffer, instead of the harness absorbing
             # the burst on its behalf.
             now = self._clock()

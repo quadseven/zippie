@@ -1291,9 +1291,8 @@ def test_the_control_pass_probes_every_leg_including_the_dead_one(tmp_path):
 # end's sender does at the end of that pipe when a download bursts above the
 # rate - and the one behaviour worth modelling exactly is the kernel's own:
 # a non-blocking UDP sendto into a full send buffer raises EAGAIN. The
-# transport already counts that (`send_buffer_full`, #750 box 3) and marks
-# the leg unhealthy on it; what nobody has done is put a satellite behind
-# the sender and watch.
+# transport counts that (`send_buffer_full`) and keeps the leg;
+# test_home_sender_satellite_bottleneck.py puts a satellite behind the sender.
 
 
 def _bottleneck(buffer_bytes, rate_bytes_s, delay_ms=0.0):
@@ -1388,8 +1387,8 @@ def test_the_delay_does_not_join_the_serial_clock():
 
 def test_a_full_bottleneck_buffer_raises_eagain_like_the_kernel():
     """THE BEHAVIOUR THE WHOLE EXPERIMENT TURNS ON. A non-blocking UDP
-    sendto into a full send buffer raises EAGAIN; `_send_on` then drops the
-    frame and marks the leg unhealthy. An impairment that swallowed the
+    sendto into a full send buffer raises EAGAIN; `_send_on` then counts
+    it and keeps the leg. An impairment that swallowed the
     excess silently would answer "the sender never loses anything" by
     construction - measuring its own mercy instead of the datapath."""
     imp, sock, _inner, _advance = _bottleneck(buffer_bytes=2000, rate_bytes_s=1200.0)

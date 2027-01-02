@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -275,6 +276,31 @@ func stepped(t *testing.T, legs int) (tr *Transport, fars []*far) {
 		t.Fatal(err)
 	}
 	return tr, fars
+}
+
+func TestAFullSendBufferCallsTheReserveOnlyWhenItStaysFullAndSilent(t *testing.T) {
+	tr, _ := stepped(t, 1)
+	real := writeToUDPFn
+	defer func() { writeToUDPFn = real }()
+	writeToUDPFn = func(*net.UDPConn, []byte, *net.UDPAddr) (int, error) { return 0, syscall.ENOBUFS }
+	start := time.Now()
+	tr.linkMu.Lock()
+	tr.linkRX[1] = start
+	tr.linkMu.Unlock()
+	took := time.Duration(0)
+	for at := 20 * time.Millisecond; at <= 2*time.Second && took == 0; at += 20 * time.Millisecond {
+		now := start.Add(at)
+		tr.lastPayloadNano.Store(now.UnixNano())
+		tr.sendOn(1, []byte("refused"))
+		tr.takeoverStep(now)
+		if tr.Stats.Takeovers.Load() > 0 {
+			took = at
+		}
+	}
+	// TakeoverAfter is half a second here, and the ticket of the takeover allows one.
+	if took < 500*time.Millisecond || took > time.Second {
+		t.Fatalf("the reserve was called after %v, want half a second to one", took)
+	}
 }
 
 func TestALegThatAnsweredOnceAndDiedStaysOutAtTheReturn(t *testing.T) {

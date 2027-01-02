@@ -87,11 +87,17 @@ func TestSendsLostToAFullBufferAreCounted(t *testing.T) {
 	l := &link{ep: LinkEndpoint{PathID: 1}, conn: conn}
 	l.remote.Store(conn.LocalAddr().(*net.UDPAddr))
 	l.limiter.Store(NewRateLimiter(0))
+	tr.links[1] = l
+	tr.scheduler.AddPath(PathState{PathID: 1, Weight: 1, Healthy: true})
 	real := writeToUDPFn
 	defer func() { writeToUDPFn = real }()
 	for _, refusal := range []error{syscall.ENOBUFS, syscall.ENETUNREACH} {
 		writeToUDPFn = func(*net.UDPConn, []byte, *net.UDPAddr) (int, error) { return 0, refusal }
 		tr.sendOnLink(l, []byte("frame"))
+		// A full buffer empties by itself; only the other one is a leg that has gone.
+		if p, _ := tr.scheduler.Path(1); p.Healthy != (refusal == syscall.ENOBUFS) {
+			t.Errorf("after %v: healthy %v", refusal, p.Healthy)
+		}
 	}
 	if all, full := tr.Stats.SendErrors.Load(), tr.Stats.SendBufferFull.Load(); all != 2 || full != 1 {
 		t.Errorf("send errors %d, buffer full %d; want 2 and 1", all, full)
@@ -101,5 +107,40 @@ func TestSendsLostToAFullBufferAreCounted(t *testing.T) {
 	tr.deliver(conn.LocalAddr().(*net.UDPAddr), [][]byte{[]byte("one"), []byte("two")})
 	if got := tr.Stats.LocalSendErrors.Load(); got != 2 {
 		t.Errorf("local send errors %d, want 2", got)
+	}
+}
+
+func TestRefusedFramesGoToTheStrongestOtherLeg(t *testing.T) {
+	tr := newTestTransport(t)
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for id := uint8(1); id <= 3; id++ {
+		l := &link{ep: LinkEndpoint{PathID: id}, conn: conn}
+		l.remote.Store(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(id)})
+		l.limiter.Store(NewRateLimiter(0))
+		l.rec.Store(&legRecord{})
+		tr.links[id] = l
+	}
+	// The weakest stands before the strongest.
+	for _, p := range []PathState{{PathID: 1, Weight: 50}, {PathID: 2, Weight: 10}, {PathID: 3, Weight: 40}} {
+		p.Healthy = true
+		tr.scheduler.AddPath(p)
+	}
+	real := writeToUDPFn
+	defer func() { writeToUDPFn = real }()
+	var took []int
+	writeToUDPFn = func(_ *net.UDPConn, b []byte, to *net.UDPAddr) (int, error) {
+		if to.Port == 1 {
+			return 0, syscall.ENOBUFS
+		}
+		took = append(took, to.Port)
+		return len(b), nil
+	}
+	frame := Frame{Seq: 7, PathID: 1, Payload: []byte("x")}.Pack()
+	if !tr.sendBuiltFrames([]byte("x"), []uint8{1}, [][]byte{frame}) || len(took) != 1 || took[0] != 3 {
+		t.Fatalf("the refused frame went over legs %v, want only 3", took)
 	}
 }

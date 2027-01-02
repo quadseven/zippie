@@ -82,6 +82,36 @@ def test_a_full_send_buffer_is_told_apart_from_a_dead_link(transport, error, ful
     transport._socks[1] = real
     assert _counters(transport)["send_errors"] == 1
     assert _counters(transport)["send_buffer_full"] == full
+    # A full buffer empties by itself within milliseconds. Only the other one is a leg
+    # that has gone, and nothing would bring this one back before its next frame.
+    assert (1 in transport._healthy_path_ids()) is bool(full)
+
+
+def test_a_frame_a_full_buffer_refuses_goes_over_another_carrying_leg(transport):
+    far = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    far.bind(("127.0.0.1", 0))
+    far.settimeout(1)
+    transport.add_link(LinkEndpoint(2, "second", None, far.getsockname(), weight=1))
+    real, transport._socks[1] = (
+        transport._socks[1],
+        _Refuses(BlockingIOError(errno.EAGAIN, "full")),
+    )
+    try:
+        for _ in range(4):
+            assert transport.send_payload(b"x" * 1000) == 1
+            far.recv(2048)
+    finally:
+        transport._socks[1] = real
+        far.close()
+
+
+def test_refused_frames_go_to_the_strongest_other_leg_not_to_the_first_in_the_list(transport):
+    for path_id, weight in ((2, 10), (3, 40)):
+        transport.add_link(LinkEndpoint(path_id, "leg", None, ("127.0.0.1", 9), weight=weight))
+    tried = []
+    transport._send_on = lambda path_id, _wire: tried.append(path_id) or path_id != 1
+    assert transport._send_backup(7, b"x", {1}) == 3
+    assert tried == [3]
 
 
 def test_a_packet_that_cannot_reach_wireguard_is_counted(transport):

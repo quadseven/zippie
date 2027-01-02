@@ -1,12 +1,14 @@
 package zippie
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -821,6 +823,12 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 	} else {
 		t.linkMu.RLock()
 		candidates := t.scheduler.carryingPaths(nil)
+		// The strongest leg first, as in _send_backup of transport.py.
+		slices.SortStableFunc(candidates, func(a, b uint8) int {
+			pa, _ := t.scheduler.Path(a)
+			pb, _ := t.scheduler.Path(b)
+			return cmp.Compare(pb.Weight, pa.Weight)
+		})
 		t.linkMu.RUnlock()
 		ident := t.signIdent()
 		for _, backupID := range candidates {
@@ -1259,13 +1267,16 @@ func (t *Transport) sendOnLinkMode(l *link, wire []byte, control bool) bool {
 		write = writeFirst
 	}
 	if _, err := write(l.conn, wire, remote); err != nil {
+		t.Stats.SendErrors.Add(1)
+		if errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) {
+			// The leg works and has more to send than it can carry. It stays, as in
+			// _send_on of transport.py, which says why (#750).
+			t.Stats.SendBufferFull.Add(1)
+			return false
+		}
 		// Expected whenever a link drops mid-flight. Mark it unhealthy so the
 		// scheduler stops choosing it and carry on - one dead link is the
 		// situation this whole system exists to survive.
-		t.Stats.SendErrors.Add(1)
-		if errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) {
-			t.Stats.SendBufferFull.Add(1)
-		}
 		t.linkMu.Lock()
 		if t.links[l.ep.PathID] == l {
 			t.setHealthLocked(l.ep.PathID, false)
