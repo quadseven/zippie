@@ -17,8 +17,8 @@
   preserved and `MY_PACKAGE_REPLACED` restart verified.
 - **Resolved since the 2026-07-30 baseline**:
   - WAN address-loss failover: completed (2026-07-30, measured at 23 ms).
-  - Datadog log shipping: completed (`telemetry.DatadogLogHandler` ships
-    `WARNING+` records directly from the router).
+  - Datadog log shipping: completed then, off since 2027-01-02: the service was
+    turned off (#204), and the agent no longer reads `DD_API_KEY`.
   - `apcli*` glob replacement: completed (`travel/gl-mt3000/zippie.toml` splits
     5 GHz `apclix0` and 2.4 GHz `apcli0` into explicit interface-matched paths).
   - Console write API: completed (authenticated POST endpoints accept a
@@ -369,11 +369,9 @@ stop paying the rebuild too (it was the dominant term in the loop period).
 
 The event is observable off-box: `custom.zippie.addr_loss_withdrawn`
 (count, tagged interface+path, verified arriving in Datadog),
-`addr_monitor_alive` / `addr_monitor_restarts` gauges in the status stream,
-and the agent's WARNING+ log records now ship to Datadog Logs directly
-(`telemetry.DatadogLogHandler` - the router has no DD agent). The wrapper
-sources `/etc/zippie/env` (0600) for `DD_API_KEY`; see
-`travel/gl-mt3000/zippie.wrapper`.
+`addr_monitor_alive` / `addr_monitor_restarts` gauges in the status stream.
+Since the service was turned off (#204) the agent sends neither metrics nor log
+records there and does not read `DD_API_KEY`.
 
 **Trap paid for on the way (2026-07-30):** the hotspot path was SSID-matched
 and the hotspot got renamed mid-trip, so the path silently fell out of the

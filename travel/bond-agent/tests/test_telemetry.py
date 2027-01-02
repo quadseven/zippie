@@ -297,6 +297,38 @@ class TestTelemetryWiringRegressions:
         assert "device:new" in a.telemetry.extra_tags
         assert "device:old" not in a.telemetry.extra_tags
 
+    def test_a_key_left_in_the_env_file_opens_no_sender_to_the_vendor(self, monkeypatch):
+        """The service was turned off on 2026-10-05, and a router went on posting to it
+        once a second over its only uplink because the key still stood in its env file."""
+        import logging
+
+        from zippie import telemetry as tel
+        from zippie.agent import BondAgent
+        from zippie.config import parse_config
+
+        asked = []
+        monkeypatch.setattr(tel.urllib.request, "urlopen", lambda *a, **k: asked.append(a))
+        monkeypatch.setenv("DD_API_KEY", "k")
+        monkeypatch.delenv("DD_AGENT_HOST", raising=False)
+        logger = logging.getLogger("zippie")
+        handlers = list(logger.handlers)
+        threads = {t.name for t in threading.enumerate()}
+        agent = BondAgent(
+            parse_config(
+                {
+                    "home": {"endpoint": "h", "server_public_key": "k"},
+                    "paths": [{"name": "a", "interface": "eth0"}],
+                }
+            )
+        )
+        agent.telemetry.emit_status(STATUS)
+        agent.telemetry.emit_count("t", 1, [])
+        assert type(agent.telemetry) is tel.Telemetry and not agent.telemetry.enabled
+        assert logger.handlers == handlers, "a log handler ships records off the router"
+        started = {t.name for t in threading.enumerate()} - threads
+        assert not started & {"zippie-telemetry", "zippie-dd-logs"}
+        assert asked == []
+
     def test_dd_log_handler_defaults_to_info_not_warning(self, monkeypatch):
         """Hardcoded WARNING+ meant nexthop changes and path transitions never
         left the router - the exact events needed to explain a bond wobble."""
