@@ -562,8 +562,10 @@ def test_a_stop_starts_no_other_agent_and_the_keeper_ends(router):
     router.env["ZIPPIE_AGAIN_S"] = "0"
     router.start()
     first = router.waits_for("live")
+    agent_record = (router.folder / "run" / "keeper.agent").read_text()
     router.init("stop_service")
     router.wait_for_polls(5, min_seconds=1.0)
+    assert (router.folder / "run" / "keeper.agent").read_text() == agent_record
     assert not alive(first) and len(router.starts()) == 1
     router.keeper.terminate()
     assert router.keeper.wait(timeout=6) == 0
@@ -685,9 +687,11 @@ def test_the_next_keeper_is_not_robbed_by_the_one_that_ends(router):
 
     # And a stop reaches the keeper that runs, also when the file is gone.
     (run / "keeper.pid").unlink()
+    agent_record = (run / "keeper.agent").read_text()
     starts = len(router.starts())
     router.init("stop_service")
     router.wait_for_polls(5, min_seconds=1.0)
+    assert (run / "keeper.agent").read_text() == agent_record
     assert len(router.starts()) == starts
 
 
