@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -254,7 +255,10 @@ def test_a_real_kernel_refuses_the_uplink_alone_and_opens_by_itself(house, tmp_p
     assert reaches("198.51.100.2"), "a relay phone is left out"
     script("refuse && renew 15 && renew 4")
     assert not reaches("198.51.100.2")
-    subprocess.run(["sleep", "6"], check=True)
-    assert reaches("198.51.100.2"), "nobody renewed it"
+    # `renew 4` expires after four seconds; retain two seconds of kernel slack.
+    deadline = time.monotonic() + 6
+    while not reaches("198.51.100.2"):
+        assert time.monotonic() < deadline, "nobody renewed it"
+        time.sleep(0.1)
     script("refuse && renew 15 && open_up")
     assert reaches("198.51.100.2")
