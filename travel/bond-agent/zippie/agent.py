@@ -672,7 +672,9 @@ class BondAgent:
         self._link_devices: dict[int, str | None] = {}
         self._link_refused = False  # in this pass
         self._links_behind_since: float | None = None
-        self._started = time.time()
+        # Monotonic: a router without a battery clock boots at its last saved
+        # time and then jumps, and the jump must not count as uptime.
+        self._started = time.monotonic()
         # Metrics ride the very links being measured, so this is
         # fire-and-forget UDP that can never block or fail the bond.
         # PATHBOND_TAGS is the pre-rename name and is still what the live
@@ -3658,7 +3660,7 @@ class BondAgent:
                 "metered_while_free": tuple(self._metered_while_free_last),
                 "primary": self.primary,
                 "pairing_requests": self.pairing.pending(),
-                "uptime_s": time.time() - self._started,
+                "uptime_s": time.monotonic() - self._started,
                 "home": self.config.home.endpoint,
                 "home_ip": self._home_ip,
                 "addr_monitor_alive": self.addr_monitor.alive,
