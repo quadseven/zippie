@@ -124,6 +124,7 @@ type TransportStats struct {
 type link struct {
 	ep   LinkEndpoint
 	conn *net.UDPConn
+	out  legWriter
 	// Reply target, mutated by roaming. Atomic so readLink and sendOn do not
 	// contend on linkMu.
 	remote atomic.Pointer[net.UDPAddr]
@@ -493,8 +494,8 @@ var dialFn = dial
 
 // writeToUDPFn is the UDP write seam, swappable in tests to deterministically
 // simulate a slow outbound socket without replacing net.UDPConn.
-var writeToUDPFn = func(conn *net.UDPConn, b []byte, addr *net.UDPAddr) (int, error) {
-	return conn.WriteToUDP(b, addr)
+var writeToUDPFn = func(l *link, b []byte, addr *net.UDPAddr) error {
+	return l.out.write(l.conn, b, nil, addr)
 }
 
 // joinLeg opens the port the other engine uses for this leg, or listens on at home.
@@ -1266,7 +1267,7 @@ func (t *Transport) sendOnLinkMode(l *link, wire []byte, control bool) bool {
 	if goesFirst(wire) {
 		write = writeFirst
 	}
-	if _, err := write(l.conn, wire, remote); err != nil {
+	if err := write(l, wire, remote); err != nil {
 		t.Stats.SendErrors.Add(1)
 		if errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) {
 			// The leg works and has more to send than it can carry. It stays, as in

@@ -92,7 +92,7 @@ func TestSendsLostToAFullBufferAreCounted(t *testing.T) {
 	real := writeToUDPFn
 	defer func() { writeToUDPFn = real }()
 	for _, refusal := range []error{syscall.ENOBUFS, syscall.ENETUNREACH} {
-		writeToUDPFn = func(*net.UDPConn, []byte, *net.UDPAddr) (int, error) { return 0, refusal }
+		writeToUDPFn = func(*link, []byte, *net.UDPAddr) error { return refusal }
 		tr.sendOnLink(l, []byte("frame"))
 		// A full buffer empties by itself; only the other one is a leg that has gone.
 		if p, _ := tr.scheduler.Path(1); p.Healthy != (refusal == syscall.ENOBUFS) {
@@ -132,12 +132,12 @@ func TestRefusedFramesGoToTheStrongestOtherLeg(t *testing.T) {
 	real := writeToUDPFn
 	defer func() { writeToUDPFn = real }()
 	var took []int
-	writeToUDPFn = func(_ *net.UDPConn, b []byte, to *net.UDPAddr) (int, error) {
+	writeToUDPFn = func(_ *link, _ []byte, to *net.UDPAddr) error {
 		if to.Port == 1 {
-			return 0, syscall.ENOBUFS
+			return syscall.ENOBUFS
 		}
 		took = append(took, to.Port)
-		return len(b), nil
+		return nil
 	}
 	frame := Frame{Seq: 7, PathID: 1, Payload: []byte("x")}.Pack()
 	if !tr.sendBuiltFrames([]byte("x"), []uint8{1}, [][]byte{frame}) || len(took) != 1 || took[0] != 3 {

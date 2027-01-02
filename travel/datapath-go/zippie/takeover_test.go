@@ -282,7 +282,7 @@ func TestAFullSendBufferCallsTheReserveOnlyWhenItStaysFullAndSilent(t *testing.T
 	tr, _ := stepped(t, 1)
 	real := writeToUDPFn
 	defer func() { writeToUDPFn = real }()
-	writeToUDPFn = func(*net.UDPConn, []byte, *net.UDPAddr) (int, error) { return 0, syscall.ENOBUFS }
+	writeToUDPFn = func(*link, []byte, *net.UDPAddr) error { return syscall.ENOBUFS }
 	start := time.Now()
 	tr.linkMu.Lock()
 	tr.linkRX[1] = start

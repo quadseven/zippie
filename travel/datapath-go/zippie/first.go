@@ -64,7 +64,6 @@ func goesFirst(wire []byte) bool {
 
 // writeFirst sends with the class of voice, so that the packet also passes the
 // others in the queue of a Wi-Fi leg.
-func writeFirst(conn *net.UDPConn, b []byte, addr *net.UDPAddr) (int, error) {
-	n, _, err := conn.WriteMsgUDP(b, expedited, addr)
-	return n, err
+func writeFirst(l *link, b []byte, addr *net.UDPAddr) error {
+	return l.out.write(l.conn, b, expedited, addr)
 }

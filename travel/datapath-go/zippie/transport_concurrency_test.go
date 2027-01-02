@@ -420,14 +420,14 @@ func TestTransportSlowWriteDoesNotStallReceive(t *testing.T) {
 	releaseWrite := make(chan struct{})
 	var blockOnce sync.Once
 	origWrite := writeToUDPFn
-	writeToUDPFn = func(conn *net.UDPConn, b []byte, addr *net.UDPAddr) (int, error) {
-		if conn == slowConn {
+	writeToUDPFn = func(l *link, b []byte, addr *net.UDPAddr) error {
+		if l.conn == slowConn {
 			blockOnce.Do(func() {
 				close(writeStarted)
 				<-releaseWrite
 			})
 		}
-		return origWrite(conn, b, addr)
+		return origWrite(l, b, addr)
 	}
 	t.Cleanup(func() {
 		select {
