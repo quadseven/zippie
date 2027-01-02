@@ -8,7 +8,8 @@ import (
 
 // legWriter sends on a leg's socket and never waits. net.UDPConn waits at a full send
 // buffer until half of it is free, which took 0.5 s at 5 Mbit/s, and one goroutine sends
-// for all legs: a call on the good leg stood still for as long (#750).
+// for all legs: a call on the good leg stood still for as long (#750). Only a leg that
+// carries alone waits, see sendOnLinkMode.
 //
 // The callback and the address are kept, so that a packet costs no allocation.
 type legWriter struct {

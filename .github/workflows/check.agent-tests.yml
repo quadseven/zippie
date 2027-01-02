@@ -359,8 +359,8 @@ jobs:
       - name: go test
         if: ${{ steps.scope.outputs.run == 'true' }}
         run: go test ./... -race -count=1
-      # Only a real interface fills the send buffer of a real socket, so this test makes
-      # one, as root and in a network namespace that ends with it. The step above skips it.
+      # Only a real interface fills the send buffer of a real socket, so these tests make
+      # one, as root and in a network namespace that ends with it. The step above skips them.
       - name: go test (a full leg, as root)
         if: ${{ steps.scope.outputs.run == 'true' }}
         run: |
@@ -369,6 +369,7 @@ jobs:
           sudo unshare -n env CI=true ZIPPIE_SLOW_LEG=1 TEST="$RUNNER_TEMP/full-leg.test" bash -c \
             'ip link set lo up && "$TEST" -test.run "^TestAFullLeg" -test.v -test.count=1' | tee "$RUNNER_TEMP/full-leg.log"
           grep -q -- '--- PASS: TestAFullLegDoesNotHoldUpTheOther' "$RUNNER_TEMP/full-leg.log"
+          grep -q -- '--- PASS: TestAFullLegLosesNothingWhenItCarriesAlone' "$RUNNER_TEMP/full-leg.log"
       # THE MOBILE BIND LAYER IS A NESTED MODULE, and `./...` does not descend
       # into one. `travel/datapath-go/mobile` has its own go.mod, so the step
       # above lists exactly three packages - cmd/zippie-clienthome,

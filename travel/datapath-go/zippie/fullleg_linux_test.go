@@ -80,3 +80,28 @@ func TestAFullLegDoesNotHoldUpTheOther(t *testing.T) {
 		tr.Close()
 	}
 }
+
+func TestAFullLegLosesNothingWhenItCarriesAlone(t *testing.T) {
+	slowInterface(t)
+	tr, err := New(Config{LocalBind: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	if _, err := tr.SyncLinks([]LinkSpec{
+		{PathID: 1, Name: "slow", Remote: "192.0.2.2:7001", Weight: 50, Healthy: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 1300)
+	start := time.Now()
+	for seq := uint64(1); seq <= 600; seq++ {
+		frame := Frame{Seq: seq, PathID: 1, Payload: payload}.Pack()
+		if !tr.sendBuiltFrames(payload, []uint8{1}, [][]byte{frame}) {
+			t.Fatalf("frame %d was lost", seq)
+		}
+	}
+	if took := time.Since(start); took < 200*time.Millisecond {
+		t.Errorf("600 frames left in %v: the buffer never filled, so this test proves nothing", took)
+	}
+}
