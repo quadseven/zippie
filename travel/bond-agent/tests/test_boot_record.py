@@ -32,6 +32,9 @@ class Router:
         self.running(4000)
         self.log(["first line", "last line"])
         self.stub("logger", f'echo "$@" >> "{self.syslog}"')
+        self.carrying_sh = tmp / "carrying.sh"
+        self.a_leg_carries(True)
+        self.looks = 0
 
     def stub(self, name: str, body: str) -> None:
         path = self.bin / name
@@ -46,6 +49,24 @@ class Router:
     def running(self, seconds: int) -> None:
         self.uptime.write_text(f"{seconds}.12 100.00\n")
 
+    def a_leg_carries(self, yes: bool) -> None:
+        # The name and the meaning are those of gl-mt3000/carrying.sh.
+        self.carrying_sh.write_text(f"any_leg_carrying() {{ return {0 if yes else 1}; }}\n")
+
+    def on(self, day: str) -> None:
+        self.stub("date", f'case "$*" in *%H*) echo {day}T12:00:00Z ;; *) echo {day} ;; esac')
+
+    def saves(self, looks: int) -> int:
+        """How many of these looks write last-lines. Each log is a new one."""
+        written = 0
+        for _ in range(looks):
+            self.looks += 1
+            self.log([f"look {self.looks}"])
+            self.run("look")
+            last = self.keep / "last-lines"
+            written += last.exists() and last.read_text().endswith(f"look {self.looks}\n")
+        return written
+
     def run(self, *args: str) -> None:
         env = dict(
             os.environ,
@@ -55,6 +76,7 @@ class Router:
             ZIPPIE_BOOT_RECORD_PSTORE=str(self.pstore),
             ZIPPIE_BOOT_RECORD_UPTIME=str(self.uptime),
             ZIPPIE_BOOT_RECORD_BOOTSTATUS=str(self.bootstatus),
+            ZIPPIE_BOOT_RECORD_CARRYING=str(self.carrying_sh),
         )
         subprocess.run(["sh", str(SCRIPT), *args], env=env, check=True, timeout=20)
 
@@ -175,9 +197,95 @@ def test_the_service_records_at_boot_and_at_shutdown_and_never_waits_long():
     assert re.search(r'timeout \d+ "\$BOOT_RECORD"', helper)
 
 
+def test_a_look_writes_nothing_while_a_leg_carries(router):
+    router.restart()
+    assert router.saves(looks=3) == 0
+
+
+def test_the_last_lines_of_a_router_without_a_connection_are_kept(router):
+    router.run("tick")
+    router.restart()
+    router.a_leg_carries(False)
+    router.running(4100)
+    router.log(["the supply sagged"])
+    router.run("look")
+    router.restart()
+    kept = (router.keep / "before-boot.1").read_text()
+    assert "the supply sagged" in kept
+    assert "uptime=4100" in router.boots()[-1]
+
+
+def test_each_time_without_a_connection_saves_ten_times_at_most(router):
+    router.restart()
+    router.a_leg_carries(False)
+    assert router.saves(looks=12) == 10
+    router.a_leg_carries(True)
+    router.run("look")
+    router.a_leg_carries(False)
+    assert router.saves(looks=12) == 10
+
+
+def test_a_connection_that_comes_and_goes_saves_a_hundred_times_a_day_at_most(router):
+    router.restart()
+
+    def flapping(times: int) -> int:
+        written = 0
+        for _ in range(times):
+            router.a_leg_carries(False)
+            written += router.saves(looks=10)
+            router.a_leg_carries(True)
+            router.run("look")
+        return written
+
+    router.on("2026-01-01")
+    assert flapping(11) == 100
+    router.on("2026-01-02")
+    assert flapping(1) == 10
+
+
+def test_a_look_before_the_record_does_not_write_over_the_last_run(router):
+    router.run("tick")
+    before = (router.keep / "last-lines").read_text()
+    router.a_leg_carries(False)
+    assert router.saves(looks=2) == 0
+    assert (router.keep / "last-lines").read_text() == before
+
+
+def test_a_look_and_a_tick_in_the_same_minute_do_not_share_a_file(router):
+    """cron starts both at once. Here the tick runs while the look is writing."""
+    router.restart()
+    router.a_leg_carries(False)
+    once = router.bin / "once"
+    router.stub(
+        "dd",
+        f'cat > "${{1#of=}}"\n[ -e "{once}" ] || {{ : > "{once}"; sh "{SCRIPT}" tick; }}',
+    )
+    router.run("look")
+    assert once.exists()
+    assert (router.keep / "last-lines").read_text().endswith("last line\n")
+    assert sorted(path.name for path in router.keep.iterdir()) == ["boots.log", "last-lines"]
+
+
+def test_a_look_without_the_shared_question_does_nothing(router):
+    router.restart()
+    router.carrying_sh.unlink()
+    assert router.saves(looks=2) == 0
+
+
+def test_the_look_asks_the_shared_question():
+    """One answer to "does a leg carry" for every script on the router."""
+    assert "any_leg_carrying()" in (SCRIPT.parent / "carrying.sh").read_text()
+    assert ":-/etc/zippie/carrying.sh}" in SCRIPT.read_text()
+
+
 def test_the_deploy_ships_it_and_keeps_six_times_an_hour():
     deploy = DEPLOY.read_text()
     assert re.search(r"HELPER_SCRIPTS=\([^)]*\bboot-record\.sh", deploy)
-    (line,) = re.findall(r"echo '(.*boot-record\.sh.*)'", deploy)
+    (line,) = re.findall(r"echo '(.*boot-record\.sh tick.*)'", deploy)
     assert len(line.split()[0].split(",")) == 6
     assert "boot-record" in re.search(r"CRON_OURS='(.*)'", deploy).group(1)
+
+
+def test_the_deploy_looks_every_minute():
+    (line,) = re.findall(r"echo '(.*boot-record\.sh look.*)'", DEPLOY.read_text())
+    assert line.split()[:5] == ["*"] * 5
