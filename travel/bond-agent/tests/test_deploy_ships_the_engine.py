@@ -8,11 +8,13 @@ repo uses for the parts that need a router.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -82,10 +84,71 @@ def installed(root):
     return root / "zippie" / "bin" / "zippie-datapath"
 
 
-def test_the_router_program_is_static_arm64_from_this_commit(tmp_path, go_binary):  # noqa: F811
-    done = sh('build_engine arm64 "$OUT"; echo "sha=${ENGINE_SHA}"', OUT=tmp_path, COMMIT="abc1234")
+def _build_engines(tmp_path_factory):
+    """Build the arm64 (twice, for reproducibility) and host-arch engines in parallel."""
+    arm64_dir = tmp_path_factory.mktemp("engine_arm64")
+    host_dir = tmp_path_factory.mktemp("engine_host")
+
+    def _build_arm64():
+        return sh(
+            'build_engine arm64 "$OUT/a"; one=$ENGINE_SHA; echo "sha=${one}";'
+            ' build_engine arm64 "$OUT/b";'
+            ' [ "$one" = "$ENGINE_SHA" ] && echo same',
+            OUT=arm64_dir,
+            COMMIT="abc1234",
+        )
+
+    def _build_host():
+        return sh(
+            'build_engine "$(go env GOARCH)" "$OUT" && "$OUT/zippie-datapath" -version',
+            OUT=host_dir,
+            COMMIT="abc1234",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        arm64_fut = pool.submit(_build_arm64)
+        host_fut = pool.submit(_build_host)
+        return {
+            "arm64_dir": arm64_dir,
+            "arm64": arm64_fut.result(),
+            "host": host_fut.result(),
+        }
+
+
+@pytest.fixture(scope="module")
+def _built_engines(tmp_path_factory, go_binary):  # noqa: F811
+    return _build_engines(tmp_path_factory)
+
+
+def test_build_engines_uses_distinct_dirs_and_propagates_errors(monkeypatch, tmp_path_factory):
+    calls = []
+
+    def fake_sh(body: str, **env):
+        calls.append((body, env["OUT"], env["COMMIT"]))
+        return subprocess.CompletedProcess(["bash"], 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(sys.modules[__name__], "sh", fake_sh)
+    built = _build_engines(tmp_path_factory)
+    # Two build invocations: one arm64 pair (a + b) and one host-arch build, in distinct dirs.
+    assert len(calls) == 2
+    assert len({out for _, out, _ in calls}) == 2
+    assert all(commit == "abc1234" for _, _, commit in calls)
+    assert built["arm64"].returncode == 0 and built["host"].returncode == 0
+
+    def failing_sh(body: str, **env):
+        if "GOARCH" in body:
+            raise RuntimeError("host-build-boom")
+        return subprocess.CompletedProcess(["bash"], 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(sys.modules[__name__], "sh", failing_sh)
+    with pytest.raises(RuntimeError, match="host-build-boom"):
+        _build_engines(tmp_path_factory)
+
+
+def test_the_router_program_is_static_arm64_from_this_commit(_built_engines):
+    done = _built_engines["arm64"]
     assert done.returncode == 0, done.stderr
-    program = (tmp_path / "zippie-datapath").read_bytes()
+    program = (_built_engines["arm64_dir"] / "a" / "zippie-datapath").read_bytes()
     assert program[:5] == b"\x7fELF\x02"  # 64-bit
     assert int.from_bytes(program[18:20], "little") == 183  # EM_AARCH64
     # A dynamic program names its loader; the router has no glibc one.
@@ -94,23 +157,16 @@ def test_the_router_program_is_static_arm64_from_this_commit(tmp_path, go_binary
     assert f"sha={hashlib.sha256(program).hexdigest()}" in done.stdout
 
 
-def test_two_builds_of_one_commit_are_the_same_bytes(tmp_path, go_binary):  # noqa: F811
-    done = sh(
-        'build_engine arm64 "$OUT/a"; one=$ENGINE_SHA; build_engine arm64 "$OUT/b";'
-        ' [ "$one" = "$ENGINE_SHA" ] && echo same',
-        OUT=tmp_path,
-        COMMIT="abc1234",
-    )
+def test_two_builds_of_one_commit_are_the_same_bytes(_built_engines):
+    done = _built_engines["arm64"]
+    assert done.returncode == 0, done.stderr
     assert "same" in done.stdout, done.stderr
 
 
-def test_the_real_program_names_its_commit(tmp_path, go_binary):  # noqa: F811
+def test_the_real_program_names_its_commit(_built_engines):
     """Built for this machine, so that it can run here."""
-    done = sh(
-        'build_engine "$(go env GOARCH)" "$OUT" && "$OUT/zippie-datapath" -version',
-        OUT=tmp_path,
-        COMMIT="abc1234",
-    )
+    done = _built_engines["host"]
+    assert done.returncode == 0, done.stderr
     assert "zippie-datapath abc1234 " in done.stdout, done.stderr
 
 

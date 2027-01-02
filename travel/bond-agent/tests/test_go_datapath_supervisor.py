@@ -197,7 +197,9 @@ while True:
     )
     binary.chmod(0o755)
     caplog.set_level(logging.WARNING, logger=LOGGER)
-    bond = start(binary=binary, start_timeout_s=1.0)
+    # Retry counting is pinned in test_repeated_failures_fall_back_to_python_with_one_line;
+    # max_failures=1 exercises the same malformed-reply rejection and fallback without 3x start waits.
+    bond = start(binary=binary, start_timeout_s=1.0, max_failures=1)
     wait_for("the fall back", lambda: bond.engine == "python", timeout=20)
     assert "lacks what the agent needs" in caplog.text
     attach(bond, far)
