@@ -466,6 +466,9 @@ class PolicyConfig:
     # least adaptive-in-the-generous-direction setting, same rule every other
     # knob in this file follows.
     shaper_capacity_decay_s: float = 30.0
+    # Hold an upload back only while it makes the first hop slow (upload_hold.py).
+    # Needs no cake, and stays out of the way when cake is on the bond.
+    upload_hold: bool = False
     # THE ROUTER'S OWN RESOLVER, restarted whenever the default route MOVES
     # (#21). On 2026-08-02 installing `default dev pbz0` on the travel router killed the
     # router's DNS outright while the tunnel underneath it was perfectly

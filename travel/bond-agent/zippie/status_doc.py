@@ -189,6 +189,8 @@ class StatusSnapshot:
     standdown_reason: str | None
     shaper_auto_rate: bool
     shaper_applied_kbit: tuple[int, int] | None
+    #: What `UploadQueue.status` says, or None when `upload_hold` is off.
+    upload_hold: dict | None
     pid: int
     # Phones that are held and say why. Not legs: never counted, never routed.
     withdrawn_reports: tuple[tuple[str, dict], ...] = ()
@@ -519,6 +521,7 @@ def build(snap: StatusSnapshot) -> dict[str, Any]:
         "shaper_auto_rate": snap.shaper_auto_rate,
         "shaper_download_kbit": kbit[0] if kbit else None,
         "shaper_upload_kbit": kbit[1] if kbit else None,
+        "upload_hold": snap.upload_hold,
         # Bearer-token rollback state during certificate migration (#344).
         # Published so an operator can see whether bearer acceptance has been
         # re-enabled locally, and whether it has expired.

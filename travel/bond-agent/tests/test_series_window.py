@@ -178,6 +178,7 @@ def test_append_happens_once_per_control_loop_pass(monkeypatch):
         "probe_paths",
         "apply_policy",
         "_update_bond_shaper_rate",
+        "_tell_upload_queue",
         "sync_transport",
         "_resolve_home_ip",
         "write_status_file",

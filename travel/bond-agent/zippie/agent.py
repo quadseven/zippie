@@ -28,6 +28,7 @@ from zippie import (
     shaper,
     status_doc,
     telemetry,
+    upload_queue,
     wifi,
     # Re-exported: tests patch station_info as agent.wifi_uci, and the roster's
     # real host adapter reads that same module at call time.
@@ -612,6 +613,7 @@ class BondAgent:
         # running `tc qdisc show` by hand - the same reason path.weight and
         # every other live-computed number in this class is exported.
         self._shaper_applied_kbit: tuple[float, float] | None = None
+        self._upload_queue = upload_queue.UploadQueue(PACKET_IFACE)
         # SEEDED FROM DISK so a cold boot has somewhere to send keepalives
         # before DNS works at all (#182). Without this the agent cannot resolve
         # home without internet, cannot get internet without a carrying leg, and
@@ -1574,6 +1576,25 @@ class BondAgent:
         self._next_shaper_check = now + SHAPER_CHECK_INTERVAL_S
         download_kbit, upload_kbit = result
         self._apply_shaper_rate(download_kbit, upload_kbit)
+
+    def _holds_uploads(self) -> bool:
+        policy = self.config.policy
+        return policy.upload_hold and policy.datapath is Datapath.PACKET
+
+    def _tell_upload_queue(self) -> None:
+        if not self._holds_uploads():
+            return
+        gateways = net.wan_gateways()
+        legs = []
+        for path in self.paths:
+            pid = self._transport_ids.get(path.name)
+            if not self._leg_activity_facts(path, pid)["contributing"]:
+                continue
+            ifname = path.interface or ""
+            # A relay's interface is the local network, and its hop is not ours.
+            gateway = "" if path.config.relay_endpoint else gateways.get(ifname, "")
+            legs.append(upload_queue.Leg(ifname, gateway, path.ssid or "", path.tx_bps or 0.0))
+        self._upload_queue.tell(legs)
 
     def _apply_shaper_rate(self, download_kbit: float, upload_kbit: float) -> None:
         try:
@@ -3662,6 +3683,7 @@ class BondAgent:
                 "standdown_reason": self._standdown.reason,
                 "shaper_auto_rate": self.config.policy.shaper_auto_rate,
                 "shaper_applied_kbit": self._shaper_applied_kbit,
+                "upload_hold": self._upload_queue.status() if self._holds_uploads() else None,
                 "config_meta": dict(self.config_meta),
             }
             return fields, captured_legs
@@ -5016,6 +5038,7 @@ class BondAgent:
                 # lagging them by one tick, the same ordering apply_auto_cost_class
                 # above already follows for the same reason (#41).
                 self._update_bond_shaper_rate()
+                self._tell_upload_queue()
                 self.sync_transport(tunnels)
                 # In the TICK, not inside sync_transport, which returns early in route
                 # mode. Resolution health is exactly as interesting there - route mode
@@ -5048,6 +5071,12 @@ class BondAgent:
         if self._standby_interval and self.config.policy.datapath is Datapath.PACKET:
             threading.Thread(target=self._standby_loop, name="relay-standby", daemon=True).start()
         self.addr_monitor.start()
+        if not net.dry_run():
+            # Also when it is off: a former agent may have left one behind.
+            if self._holds_uploads():
+                self._upload_queue.start()
+            else:
+                self._upload_queue.clear_leftover()
         log.info(
             "zippie agent starting mode=%s paths=%s home=%s",
             self.config.policy.mode.value,
@@ -5079,6 +5108,8 @@ class BondAgent:
             except Exception as exc:  # noqa: BLE001
                 log.warning("final usage flush failed: %s", exc)
             self.addr_monitor.stop()
+            if self._holds_uploads():
+                self._upload_queue.stop()
             probe = getattr(self, "_bootstrap_probe", None)
             if probe is not None:
                 probe.disarm()
