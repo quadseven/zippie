@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -180,11 +181,12 @@ func (t *Transport) SyncLinks(specs []LinkSpec) (SyncResult, error) {
 			Remote: d.remote, Weight: d.spec.Weight, MaxKbps: d.spec.MaxKbps,
 			Reserve: d.spec.Reserve,
 		}
-		if t.cfg.Join != Alone {
-			ep.JoinPort = d.spec.Port
-		}
-
 		cur, exists := live[id]
+		if !t.opensItsOwn() {
+			ep.JoinPort = d.spec.Port
+		} else if exists {
+			ep.JoinPort = cur.JoinPort // where it was opened once moves no leg
+		}
 		switch {
 		case !exists:
 			if !t.dialLink(ep, d.spec.Healthy) {
@@ -352,7 +354,13 @@ type ControlServer struct {
 	// the monotonic clock: a router's wall clock jumps by decades after a boot.
 	born time.Time
 	last atomic.Int64
+
+	release  sync.Once
+	released chan struct{}
 }
+
+// Released is closed when the engine has to live on without the process that started it.
+func (c *ControlServer) Released() <-chan struct{} { return c.released }
 
 // SilentFor is how long no agent has asked for anything.
 func (c *ControlServer) SilentFor() time.Duration {
@@ -391,7 +399,7 @@ func NewControlServer(tr *Transport, path, role string) (*ControlServer, error) 
 		ln.Close()
 		return nil, fmt.Errorf("cannot restrict control socket permissions: %w", err)
 	}
-	return &ControlServer{tr: tr, ln: ln, role: role, born: time.Now()}, nil
+	return &ControlServer{tr: tr, ln: ln, role: role, born: time.Now(), released: make(chan struct{})}, nil
 }
 
 // Serve accepts connections until Close. Blocks.
@@ -469,6 +477,11 @@ func (c *ControlServer) dispatch(line []byte) controlResponse {
 		if err := c.tr.SetShare(*req.Percent); err != nil {
 			return controlResponse{OK: false, Error: err.Error()}
 		}
+		return controlResponse{OK: true}
+
+	case "stand_alone":
+		c.tr.StandAlone()
+		c.release.Do(func() { close(c.released) })
 		return controlResponse{OK: true}
 
 	case "forget_link":

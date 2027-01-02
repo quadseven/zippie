@@ -35,6 +35,9 @@ import (
 // (scripts/lib/ship-engine.sh).
 var commit = "unknown"
 
+// main stays on the thread the process began with: see zippie.OutliveParent.
+func init() { runtime.LockOSThread() }
+
 func main() {
 	version := flag.Bool("version", false, "print the commit this program was built from, and exit")
 	role := flag.String("role", "home", "home or travel")
@@ -190,13 +193,21 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	stdinClosed := make(chan struct{})
+	var released <-chan struct{} // never, without a control socket
+	if srv != nil {
+		released = srv.Released()
+	}
 	if *exitOnStdinClose {
 		go func() {
 			// Nothing is ever sent, so any end of the read is the parent's.
 			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 				log.Printf("standard input: %v", err)
 			}
-			close(stdinClosed)
+			select {
+			case <-released: // the judge that started this engine has let it go
+			default:
+				close(stdinClosed)
+			}
 		}()
 	}
 	alone := make(chan struct{})
@@ -225,7 +236,20 @@ func main() {
 	}()
 
 	log.Printf("%s datapath running", *role)
-	t.Run()
+	ended := make(chan struct{})
+	go func() {
+		t.Run()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+		return
+	case <-released:
+	}
+	if err := zippie.OutliveParent(); err != nil {
+		log.Printf("this engine still ends with its parent: %v", err)
+	}
+	<-ended
 }
 
 func logStats(t *zippie.Transport, every time.Duration) {

@@ -61,6 +61,12 @@ func (c Colour) epoch(drawn uint32) uint32 {
 // follow the wrong far end and refuse every frame of its own.
 func (c Colour) foreign(epoch uint32) bool { return c != Alone && epoch&1 != c.bit() }
 
+// StandAlone is for a joiner that stays when the engine it joined ends. It keeps its legs
+// and its colour, and opens every later leg by itself: nobody is left to name a port.
+func (t *Transport) StandAlone() { t.alone.Store(true) }
+
+func (t *Transport) opensItsOwn() bool { return t.cfg.Join == Alone || t.alone.Load() }
+
 // ErrNotJoined is returned for a share asked of an engine that joined nobody.
 var ErrNotJoined = errors.New("this engine joined no other one on WireGuard's side, so it has no share")
 

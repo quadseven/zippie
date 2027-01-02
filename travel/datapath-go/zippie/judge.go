@@ -662,9 +662,10 @@ func ReadNote(path string) (TrialNote, error) {
 }
 
 // notInherited are the flags of the engine in service that a successor does not take
-// over, and whether each has a value. They say where it listens and when it ends.
+// over, and whether each has a value. They say where it listens and that it ends with the
+// process that started it.
 var notInherited = map[string]bool{
-	"control-socket": true, "join": true, "exit-when-alone-for": true, "exit-on-stdin-close": false,
+	"control-socket": true, "join": true, "exit-on-stdin-close": false,
 }
 
 // EngineArgs is how the engine with this pid was started, without its program. It

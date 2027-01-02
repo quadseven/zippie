@@ -943,7 +943,7 @@ func TestANewcomerHasTheSettingsOfTheEngineInService(t *testing.T) {
 		"-auth-peer-id=2", "--join", "even", "-control-socket", "/run/other.sock",
 	}
 	got := strings.Join(NewcomerArgs(inService, "/run/new.sock", "odd"), " ")
-	want := "-role=travel -local-port=51830 -duplicate=true -auth=enforce -auth-key-file=/etc/key " +
+	want := "-role=travel -local-port=51830 -duplicate=true -exit-when-alone-for=60s -auth=enforce -auth-key-file=/etc/key " +
 		"-auth-peer-id=2 -join=odd -control-socket=/run/new.sock -exit-on-stdin-close"
 	if got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)

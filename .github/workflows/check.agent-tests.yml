@@ -150,7 +150,7 @@ jobs:
       # anything else writes to.
       #
       # The files left out here run in the next job, beside this one.
-      test-cmd: "uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q --durations=20 --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\" --ignore=tests/test_engine_outlives_agent.py --ignore=tests/test_go_travel_python_home.py --ignore=tests/test_previous_agent_takes_over.py"
+      test-cmd: "uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q --durations=20 --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\" --ignore=tests/test_engine_outlives_agent.py --ignore=tests/test_go_travel_python_home.py --ignore=tests/test_previous_agent_takes_over.py --ignore=tests/test_judge_runs_a_real_newcomer.py --ignore=tests/test_an_agent_adopts_the_newcomer.py"
       timeout-minutes: 6
 
   # The files that start real engines and agents and wait for them. With them the
@@ -168,7 +168,7 @@ jobs:
       working-directory: travel/bond-agent
       install-cmd: "true"
       ruff: false
-      test-cmd: "uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q --durations=20 --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\" tests/test_engine_outlives_agent.py tests/test_go_travel_python_home.py tests/test_previous_agent_takes_over.py"
+      test-cmd: "uv run --with 'pytest>=8.0' --with tomli --python 3.9 python -m pytest -q --durations=20 --basetemp=\"${RUNNER_TEMP:-/tmp}/zippie-pytest\" tests/test_engine_outlives_agent.py tests/test_go_travel_python_home.py tests/test_previous_agent_takes_over.py tests/test_judge_runs_a_real_newcomer.py tests/test_an_agent_adopts_the_newcomer.py"
       timeout-minutes: 6
 
   # The kernel of ubuntu-latest does not let a rule take the "do not fragment" mark

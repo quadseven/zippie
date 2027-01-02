@@ -248,6 +248,7 @@ func (c Config) sharesTunnelSide() bool { return c.Join != Alone && !c.Roam }
 // outside every lock but deliverMu, which exists to order one socket's writes.
 type Transport struct {
 	cfg   Config
+	alone atomic.Bool // see StandAlone
 	Stats TransportStats
 
 	identity *Identity
@@ -509,7 +510,7 @@ func (t *Transport) joinLeg(ep LinkEndpoint) (*net.UDPConn, error) {
 func (t *Transport) AddLink(ep LinkEndpoint) error {
 	var conn *net.UDPConn
 	var err error
-	if t.cfg.Join == Alone {
+	if t.opensItsOwn() {
 		conn, err = dialFn(ep)
 	} else {
 		conn, err = t.joinLeg(ep)

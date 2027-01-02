@@ -14,3 +14,14 @@ func EndWhenParentDies(cmd *exec.Cmd) {
 	}
 	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
 }
+
+// OutliveParent takes EndWhenParentDies back, for the process that calls it. The kernel
+// keeps that wish for the one thread that was there at the start, so call it from main,
+// locked to its thread since init.
+func OutliveParent() error {
+	_, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, syscall.PR_SET_PDEATHSIG, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
