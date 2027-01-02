@@ -5,10 +5,13 @@ judge_test.go judges made-up samples. Here the newcomer has to carry real packet
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from go_engine import free_port, go_binary, judge_binary  # noqa: F401
@@ -65,7 +68,15 @@ def start_judge(judge, go_binary, old, record):  # noqa: F811
     )
 
 
-def test_a_good_newcomer_stays_until_its_home_end_is_gone(service, go_binary, judge_binary):  # noqa: F811
+def newcomer_of(judge) -> int:
+    tasks = Path(f"/proc/{judge.pid}/task").glob("*/children")
+    (pid,) = [int(word) for task in tasks for word in task.read_text().split()]
+    return pid
+
+
+def test_a_good_newcomer_stays_until_it_freezes_or_its_home_end_is_gone(
+    service, go_binary, judge_binary
+):  # noqa: F811
     folder, old, far = service
     record = folder / "record.json"
     judge = start_judge(judge_binary, go_binary, old, record)
@@ -74,7 +85,7 @@ def test_a_good_newcomer_stays_until_its_home_end_is_gone(service, go_binary, ju
         end = time.monotonic() + seconds
         while time.monotonic() < end and not until():
             old.control.call("keepalives")
-            time.sleep(0.5)
+            time.sleep(0.2)
 
     try:
         wait_for("the newcomer at its home end", lambda: far.stats.received > 0)
@@ -84,7 +95,17 @@ def test_a_good_newcomer_stays_until_its_home_end_is_gone(service, go_binary, ju
         assert json.loads(record.read_text())["verdict"] == "in_progress"
 
         if not old.key:
-            return  # the way back does not depend on the key, and it takes its time
+            # The two ways back do not depend on the key, so each is shown once. A frozen
+            # engine still takes connections and answers none. The hang limit is 2 s and
+            # one question waits 1 s, so nothing else may be asked in the judging loop.
+            os.kill(newcomer_of(judge), signal.SIGSTOP)
+            frozen = time.monotonic()
+            agent_probes(10, until=lambda: judge.poll() is not None)
+            assert judge.poll() == 0
+            assert time.monotonic() - frozen < 4.5
+            assert json.loads(record.read_text())["reason"] == "hung"
+            assert old.engine.poll() is None
+            return
         far.stop()
         # An idle bond shows it only by its probes, one a second. The judge believes a
         # loss once it has twenty of them, so this takes longer than under traffic.

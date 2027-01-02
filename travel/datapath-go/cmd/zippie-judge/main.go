@@ -19,6 +19,8 @@ import (
 // probes them, which is how often the agent does it for that engine.
 const mirrorEvery = time.Second
 
+const mirrorRetry = 100 * time.Millisecond
+
 func main() {
 	oldSocket := flag.String("old-socket", "", "control socket of the engine in service")
 	oldPID := flag.Int("old-pid", 0, "process of that engine: its settings are the newcomer's, and it is ended only after a pass")
@@ -69,20 +71,13 @@ func main() {
 	}()
 	tick := time.NewTicker(*poll)
 	defer tick.Stop()
-	var mirrored time.Time
-	trouble := ""
+	passed, linksKept := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(linksKept)
+		keepLinks(*oldSocket, newSocket, passed, exited)
+	}()
 	for range tick.C {
 		now := time.Now()
-		if stillRunning(exited) && now.Sub(mirrored) >= mirrorEvery {
-			missing, err := zippie.MirrorLinks(*oldSocket, newSocket)
-			if err == nil {
-				mirrored = now
-			}
-			if said := fmt.Sprint(missing, err); said != trouble && (err != nil || len(missing) > 0) {
-				trouble = said
-				log.Printf("links of the newcomer: not opened %v, error %v", missing, err)
-			}
-		}
 		old := readEngine(*oldSocket, now, true)
 		neu := readEngine(newSocket, now, stillRunning(exited))
 		d := tr.Step(now, old, neu)
@@ -101,12 +96,43 @@ func main() {
 			return
 		}
 		if d.EndOld {
+			// An engine that ends, or another one on its socket, has no links to give.
+			close(passed)
+			<-linksKept
 			if *oldPID > 0 {
 				_ = syscall.Kill(*oldPID, syscall.SIGTERM)
 			}
 			<-exited
 			return
 		}
+	}
+}
+
+// keepLinks runs beside the judging loop: a frozen newcomer leaves each question waiting
+// for a second, and the loop has to end that newcomer, not wait with it.
+func keepLinks(oldSocket, newSocket string, passed, exited <-chan struct{}) {
+	trouble := ""
+	for wait := time.Duration(0); ; {
+		select {
+		case <-passed:
+			return
+		case <-exited:
+			return
+		case <-time.After(wait):
+		}
+		missing, err := zippie.MirrorLinks(oldSocket, newSocket)
+		wait = mirrorEvery
+		if err != nil {
+			wait = mirrorRetry // a newcomer that starts has no socket yet
+		}
+		said := ""
+		if err != nil || len(missing) > 0 {
+			said = fmt.Sprintf("links of the newcomer: not opened %v, error %v", missing, err)
+		}
+		if said != "" && said != trouble {
+			log.Print(said)
+		}
+		trouble = said
 	}
 }
 
