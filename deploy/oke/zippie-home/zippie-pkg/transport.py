@@ -1523,7 +1523,11 @@ class Transport:
     def _send_backup(
         self, seq: int, payload: bytes, attempted: set[int], flags: int = 0
     ) -> int | None:
-        for backup_id in self._carrying_path_ids():
+        # The strongest leg first: after a full buffer this is no single frame but
+        # all that the other leg cannot carry (#750).
+        with self._adaptive_lock:
+            ranked = sorted(self.scheduler.carrying_paths, key=lambda path: -path.weight)
+        for backup_id in [path.path_id for path in ranked]:
             if backup_id in attempted:
                 continue
             wire = self._pack(

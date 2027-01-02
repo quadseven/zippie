@@ -1,12 +1,14 @@
 package zippie
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -821,6 +823,12 @@ func (t *Transport) sendBuiltFrames(payload []byte, ids []uint8, frames [][]byte
 	} else {
 		t.linkMu.RLock()
 		candidates := t.scheduler.carryingPaths(nil)
+		// The strongest leg first, as in _send_backup of transport.py.
+		slices.SortStableFunc(candidates, func(a, b uint8) int {
+			pa, _ := t.scheduler.Path(a)
+			pb, _ := t.scheduler.Path(b)
+			return cmp.Compare(pb.Weight, pa.Weight)
+		})
 		t.linkMu.RUnlock()
 		ident := t.signIdent()
 		for _, backupID := range candidates {
